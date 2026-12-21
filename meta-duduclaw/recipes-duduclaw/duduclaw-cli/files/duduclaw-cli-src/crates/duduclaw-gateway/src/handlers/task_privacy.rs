@@ -31,13 +31,18 @@ const CONTENT_FIELDS: &[(&str, fn() -> Value)] = &[
     ("tags", || Value::Array(Vec::new())),
     ("blocked_reason", || Value::Null),
     ("judge_feedback", || Value::Null),
+    ("pending_question", || Value::Null),
     ("acceptance_criteria", || Value::Null),
     ("acceptance_criteria_baseline", || Value::Null),
     ("result_summary", || Value::Null),
     ("goal_state", || Value::Null),
     ("risk_boundary", || Value::Null),
     ("plan_pending", || Value::Null),
+    ("plan_review", || Value::Null),
     ("message_id", || Value::Null),
+    // Who a task was assigned for (`user:<account id>`) and from where.
+    ("on_behalf_of", || Value::Null),
+    ("created_via", || Value::Null),
 ];
 
 /// Identity for one task-content read, re-read from the identity store.
@@ -53,10 +58,16 @@ pub(crate) fn live_reader_context(home: &Path, ctx: &UserContext) -> Result<User
     crate::review_evidence::audience::fresh_dashboard_context(home, ctx).map_err(|_| ())
 }
 
+/// Host-stamped principals narrow every dashboard path, including Admin.
+pub(crate) fn a2a_owner_allows(home: &Path, live: &UserContext, task_id: &str) -> bool {
+    TaskStore::a2a_principal_allows(home, task_id, &format!("user:{}", live.user_id))
+}
+
 /// `true` when the task's packet audience (if any) admits this live reader.
 /// An unreadable or corrupt packet set denies.
 pub(crate) fn task_audience_allows(home: &Path, live: &UserContext, task_id: &str) -> bool {
-    crate::review_evidence::audience::dashboard_may_read_task(
+    a2a_owner_allows(home, live, task_id)
+        && crate::review_evidence::audience::dashboard_may_read_task(
         live,
         &crate::review_evidence::audience::task_audience(home, task_id),
     )
@@ -103,20 +114,35 @@ pub(crate) fn restricted_activity_json(full: &Value) -> Value {
 
 /// Per-call reader for list RPCs: one live identity, one audience lookup per
 /// task (cached for the call).
+///
+/// v1.81 P1b: in protected mode it also carries the Personal employees the
+/// reader does not own (`personal_visibility::hidden_from`, read once per
+/// call; unreadable ⇒ refused). Their rows are content-restricted here and
+/// list RPCs drop them ([`Self::hides`]) — listing ⇔ access. A listing's own
+/// `agent_id` was authorized by the dispatch gate ([`Self::admit_scope`]).
 pub(crate) struct TaskReader<'a> {
     home: &'a Path,
     live: UserContext,
     visible: std::sync::Mutex<HashMap<String, bool>>,
+    hidden: std::collections::BTreeSet<String>,
 }
 
 impl<'a> TaskReader<'a> {
     pub(crate) fn new(home: &'a Path, ctx: &UserContext) -> Result<Self, WsFrame> {
-        let live = live_reader_context(home, ctx)
-            .map_err(|_| WsFrame::error_response("", PERMISSION_DENIED))?;
+        Self::build(home, ctx, crate::runtime_readiness::isolation_active())
+    }
+
+    /// [`Self::new`] with the protected-mode flag passed in (tests).
+    pub(crate) fn build(home: &'a Path, ctx: &UserContext, protected: bool) -> Result<Self, WsFrame> {
+        let denied = || WsFrame::error_response("", PERMISSION_DENIED);
+        let live = live_reader_context(home, ctx).map_err(|_| denied())?;
+        let hidden = crate::personal_visibility::hidden_from(home, protected, &live.user_id)
+            .map_err(|_| denied())?;
         Ok(Self {
             home,
             live,
             visible: std::sync::Mutex::new(HashMap::new()),
+            hidden,
         })
     }
 
@@ -124,7 +150,33 @@ impl<'a> TaskReader<'a> {
         &self.live
     }
 
+    /// `agent` is a Personal employee this reader does not own: lists drop
+    /// its rows. Always `false` outside protected mode.
+    pub(crate) fn hides(&self, agent: &str) -> bool {
+        self.hidden.contains(agent)
+    }
+
+    /// The employees [`Self::hides`] (P1c): store page queries exclude them
+    /// before LIMIT and COUNT so totals match the listing. Empty outside
+    /// protected mode.
+    pub(crate) fn hidden(&self) -> &std::collections::BTreeSet<String> {
+        &self.hidden
+    }
+
+    /// The listing is scoped to `agent`, which the dispatch gate
+    /// (`personal_gates_for_params`) already admitted (owner, or an audited
+    /// Admin step-up). Only call with the request's own `agent_id`.
+    pub(crate) fn admit_scope(mut self, agent: Option<&str>) -> Self {
+        if let Some(agent) = agent {
+            self.hidden.remove(agent);
+        }
+        self
+    }
+
     pub(crate) fn can_read(&self, task_id: &str, owner: &str) -> bool {
+        if self.hides(owner) {
+            return false;
+        }
         let cached = self
             .visible
             .lock()
@@ -145,14 +197,35 @@ impl<'a> TaskReader<'a> {
     pub(crate) fn can_read_owned(&self, task_id: &str, owner: Option<&str>) -> bool {
         match owner {
             Some(owner) => self.can_read(task_id, owner),
-            None => self.live.is_admin(),
+            None => self.live.is_admin() && a2a_owner_allows(self.home, &self.live, task_id),
         }
+    }
+
+    /// [`Self::can_read`] for a whole row: also the person the task was
+    /// handed over for (`on_behalf_of = user:<reader>`, written by the
+    /// gateway from the assigner's own identity) while they may still call
+    /// its employee and its audience admits them. A Manager who assigned
+    /// work to a report's employee can follow what they asked for without
+    /// gaining that employee's other tasks.
+    pub(crate) fn can_read_row(&self, row: &TaskRow) -> bool {
+        !self.hides(&row.assigned_to)
+            && a2a_owner_allows(self.home, &self.live, &row.id)
+            && (self.can_read(&row.id, &row.assigned_to) || self.assigned_by_reader(row))
+    }
+
+    fn assigned_by_reader(&self, row: &TaskRow) -> bool {
+        let Some(me) = crate::trigger_route::assign::principal_for_user(&self.live.user_id) else {
+            return false;
+        };
+        row.on_behalf_of.as_deref() == Some(me.as_str())
+            && self.live.can_call_agent(&row.assigned_to)
+            && task_audience_allows(self.home, &self.live, &row.id)
     }
 
     /// Full row when readable, the board card otherwise.
     pub(crate) fn task_json(&self, row: &TaskRow) -> Value {
         let full = task_row_to_json(row);
-        if self.can_read(&row.id, &row.assigned_to) {
+        if self.can_read_row(row) {
             full
         } else {
             restricted_task_json(&full)
@@ -164,6 +237,9 @@ impl<'a> TaskReader<'a> {
     /// only).
     pub(crate) fn activity_json(&self, row: &ActivityRow, owner: Option<&str>) -> Value {
         let full = activity_row_to_json(row);
+        if self.hides(&row.agent_id) {
+            return restricted_activity_json(&full);
+        }
         match row.task_id.as_deref().filter(|t| !t.is_empty()) {
             Some(task_id) if !self.can_read_owned(task_id, owner) => {
                 restricted_activity_json(&full)
@@ -205,6 +281,7 @@ impl MethodHandler {
     ) -> Result<(TaskRow, UserContext), WsFrame> {
         let denied = || WsFrame::error_response("", PERMISSION_DENIED);
         let live = live_reader_context(&self.home_dir, ctx).map_err(|_| denied())?;
+        if !a2a_owner_allows(&self.home_dir, &live, task_id) { return Err(denied()); }
         let task = match store.get_task(task_id).await {
             Ok(Some(row)) => row,
             Ok(None) if live.is_admin() => {
@@ -217,7 +294,8 @@ impl MethodHandler {
             Err(e) => return Err(WsFrame::error_response("", &format!("get task: {e}"))),
         };
         let audience = crate::review_evidence::audience::task_audience(&self.home_dir, task_id);
-        if !live.has_agent_access(&task.assigned_to, level)
+        if !a2a_owner_allows(&self.home_dir, &live, task_id)
+            || !live.has_agent_access(&task.assigned_to, level)
             || !crate::review_evidence::audience::dashboard_may_read_task(&live, &audience)
         {
             return Err(denied());
@@ -244,7 +322,7 @@ impl MethodHandler {
         let denied = || WsFrame::error_response("", PERMISSION_DENIED);
         if matches!(store.get_task(task_id).await, Ok(None)) {
             let live = live_reader_context(&self.home_dir, ctx).map_err(|_| denied())?;
-            return if live.is_admin() { Ok(()) } else { Err(denied()) };
+            return if live.is_admin() && a2a_owner_allows(&self.home_dir, &live, task_id) { Ok(()) } else { Err(denied()) };
         }
         self.authorize_private_task_read(store, ctx, task_id, level)
             .await

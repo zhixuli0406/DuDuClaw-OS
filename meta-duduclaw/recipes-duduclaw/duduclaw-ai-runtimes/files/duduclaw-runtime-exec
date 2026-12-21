@@ -1,13 +1,13 @@
 #!/bin/sh
 # DuDuClaw OS — one dispatcher behind every /usr/bin AI-runtime name.
 #
-# /usr/bin/claude, /usr/bin/codex, /usr/bin/gemini, /usr/bin/qwen,
+# /usr/bin/claude, /usr/bin/codex, /usr/bin/qwen,
 # /usr/bin/kimi, /usr/bin/copilot, /usr/bin/grok, /usr/bin/agent,
 # /usr/bin/cursor-agent, /usr/bin/opencode and /usr/bin/vibe are all
 # symlinks to this file. It dispatches on $0's basename. ONE script instead
-# of eleven near-identical ones because the environment every runtime needs
+# of ten near-identical ones because the environment every runtime needs
 # (NODE_PATH / PATH / PYTHONPATH pointing into /opt/duduclaw/runtimes) is
-# the same three lines in each -- eleven copies would be eleven places for
+# the same three lines in each -- ten copies would be ten places for
 # that to drift.
 #
 # Kiro CLI has NO entry and no /usr/bin name on purpose: it is not in the
@@ -126,7 +126,6 @@ run_bin() {
 case "$SELF" in
     claude)   run_node_cli claude "$@" ;;
     codex)    run_node_cli codex "$@" ;;
-    gemini)   run_node_cli gemini "$@" ;;
     qwen)     run_node_cli qwen "$@" ;;
     kimi)     run_node_cli kimi "$@" ;;
     copilot)  run_node_cli copilot "$@" ;;

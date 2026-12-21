@@ -36,6 +36,8 @@ pub enum WsFrame {
         seq: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         state_version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot_id: Option<String>,
     },
 }
 
@@ -56,7 +58,8 @@ impl WsFrame {
             id: id.to_owned(),
             ok: false,
             payload: None,
-            error: Some(serde_json::Value::String(error.to_owned())),
+            error: Some(crate::model_tier::save::SaveRefusal::decode(error)
+                .map(|refusal| refusal.payload()).unwrap_or_else(|| serde_json::Value::String(error.to_owned()))),
         }
     }
 
@@ -67,6 +70,7 @@ impl WsFrame {
             payload,
             seq: None,
             state_version: None,
+            boot_id: None,
         }
     }
 }

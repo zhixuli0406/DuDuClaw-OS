@@ -28,6 +28,7 @@
 //! - `wecom_callback_token` (`_enc`) — callback Token (signature key)
 //! - `wecom_encoding_aes_key` (`_enc`) — 43-char EncodingAESKey
 
+use crate::isolation_http::LiveRequest;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -350,9 +351,9 @@ async fn fetch_access_token(
     let resp: serde_json::Value = http
         .get(format!("{WECOM_API}/gettoken"))
         .query(&[("corpid", corp_id), ("corpsecret", corp_secret)])
-        .send()
+        .send_authorized()
         .await
-        .map_err(|e| format!("WeCom gettoken failed: {}", scrub_reqwest_err(e)))?
+        .map_err(|e| format!("WeCom gettoken failed: {}", e))?
         .json()
         .await
         .map_err(|e| format!("WeCom gettoken parse failed: {}", scrub_reqwest_err(e)))?;
@@ -618,7 +619,7 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
         return;
     }
 
-    info!("📩 WeCom [{from_user}]: {}", truncate_bytes(&text, 80));
+    info!("📩 WeCom [{from_user}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
 
     let session_id = format!("wecom:{from_user}");
 
@@ -631,15 +632,19 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
                     .map(|a| a.config.agent.name.clone())
                     .unwrap_or_default()
             };
-            let reply = crate::chat_commands::handle_command_for_sender(
-                &cmd,
-                &state.ctx,
-                "wecom",
-                &session_id,
-                &agent_id,
-                &from_user,
-            )
-            .await;
+            // Same access gate as the reply path; a WeCom app conversation
+            // here is one person's (`wecom:<user>`).
+            let origin = crate::chat_commands::CommandOrigin {
+                channel: "wecom",
+                gate_session: &session_id,
+                command_session: &session_id,
+                sender: &from_user,
+                text: &text,
+                shared: false,
+            };
+            let reply =
+                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, &agent_id)
+                    .await;
             if !reply.trim().is_empty() {
                 send_text(state, &from_user, &reply, None).await;
             }
@@ -658,11 +663,9 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
             .unwrap_or_else(std::time::Instant::now),
     ));
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
-        if matches!(
-            event,
-            crate::channel_reply::ProgressEvent::Step { .. }
-                | crate::channel_reply::ProgressEvent::ModelInfo { .. }
-        ) {
+        // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
+        // reach the channel — and never consume the progress throttle.
+        if !forwards_progress(&event) {
             return;
         }
         let is_todo = matches!(
@@ -686,22 +689,39 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
         });
     });
 
-    let guarded = build_guarded_reply_with_session(
-        &text,
-        &state.ctx,
-        &session_id,
-        &from_user,
-        Some(on_progress),
-    )
-    .await;
+    // Thinking display: this platform cannot edit messages, so the answer
+    // ends with one "💭 思考了 N 秒" line (+ summary for allowed senders).
+    let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
+        "wecom",
+        // One-to-one by construction: the reply goes out as an app message
+        // to `touser = FromUserName` (the sender alone), never to a group.
+        false,
+        crate::trigger_route::texts::lang_for(&state.ctx.home_dir),
+        None,
+    );
+    let on_progress = thinking.wrap(on_progress);
+    let guarded = thinking
+        .scope(build_guarded_reply_with_session(
+            &text,
+            &state.ctx,
+            &session_id,
+            &from_user,
+            Some(on_progress),
+        ))
+        .await;
+    let thinking_footer = thinking.finish().await;
     if guarded.text.trim().is_empty() {
         warn!(from_user, "WeCom: reply is empty — skipping send");
         return;
     }
+    let reply_text = crate::thinking::channel_presenter::with_footer(
+        guarded.text.clone(),
+        thinking_footer.as_ref(),
+    );
 
     // Rich reply: msgtype markdown (WeCom client renders a markdown subset);
     // fall back to plain text per chunk on rejection.
-    for chunk in crate::channel_format::split_text(&guarded.text, WECOM_TEXT_CHUNK) {
+    for chunk in crate::channel_format::split_text(&reply_text, WECOM_TEXT_CHUNK) {
         if !guarded.still_valid().await {
             send_text(
                 state,
@@ -792,7 +812,7 @@ async fn send_wecom_msg(
             .post(format!("{WECOM_API}/message/send"))
             .query(&[("access_token", token.as_str())])
             .json(&body)
-            .send()
+            .send_authorized()
             .await;
         match resp {
             Ok(r) => {
@@ -809,13 +829,13 @@ async fn send_wecom_msg(
                     40014 | 42001 if attempt == 0 => continue,
                     code => {
                         let errmsg = v.get("errmsg").and_then(|m| m.as_str()).unwrap_or("");
-                        warn!("WeCom send errcode {code}: {}", truncate_bytes(errmsg, 200));
+                        warn!("WeCom send errcode {code}: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(errmsg), 200));
                         return false;
                     }
                 }
             }
             Err(e) => {
-                warn!("WeCom send error: {}", scrub_reqwest_err(e));
+                warn!("WeCom send error: {}", e);
                 return false;
             }
         }
@@ -859,9 +879,9 @@ pub async fn send_text_via_config(home_dir: &Path, touser: &str, text: &str) -> 
             .post(format!("{WECOM_API}/message/send"))
             .query(&[("access_token", token.as_str())])
             .json(&body)
-            .send()
+            .send_authorized()
             .await
-            .map_err(|e| format!("wecom send chunk {}: {}", i + 1, scrub_reqwest_err(e)))?
+            .map_err(|e| format!("wecom send chunk {}: {}", i + 1, e))?
             .json()
             .await
             .map_err(|e| format!("wecom send parse chunk {}: {}", i + 1, scrub_reqwest_err(e)))?;
@@ -916,9 +936,9 @@ pub async fn send_photo_via_config(
         .post(format!("{WECOM_API}/media/upload"))
         .query(&[("access_token", token.as_str()), ("type", "image")])
         .multipart(form)
-        .send()
+        .send_authorized()
         .await
-        .map_err(|e| format!("wecom media upload: {}", scrub_reqwest_err(e)))?
+        .map_err(|e| format!("wecom media upload: {}", e))?
         .json()
         .await
         .map_err(|e| format!("wecom media upload parse: {}", scrub_reqwest_err(e)))?;
@@ -946,9 +966,9 @@ pub async fn send_photo_via_config(
         .post(format!("{WECOM_API}/message/send"))
         .query(&[("access_token", token.as_str())])
         .json(&body)
-        .send()
+        .send_authorized()
         .await
-        .map_err(|e| format!("wecom sendImage: {}", scrub_reqwest_err(e)))?
+        .map_err(|e| format!("wecom sendImage: {}", e))?
         .json()
         .await
         .map_err(|e| format!("wecom sendImage parse: {}", scrub_reqwest_err(e)))?;
@@ -1243,4 +1263,11 @@ mod tests {
             "a removed credential set must read as unconfigured on the very next call"
         );
     }
+}
+
+/// Progress-callback filter: only events a text channel can render
+/// (allowlist — Step / ModelInfo / Thinking are dashboard-only and would
+/// otherwise reach the customer as an empty or unintended message).
+pub(crate) fn forwards_progress(event: &crate::channel_reply::ProgressEvent) -> bool {
+    event.is_channel_text()
 }

@@ -2,6 +2,297 @@ use super::*;
 use crate::mcp::caller_shims::handle_agent_update;
 
 #[tokio::test]
+async fn evolution_toggle_denies_unrelated_peers_without_writing_or_probing() {
+    let tmp = delegation_home();
+    let home = tmp.path();
+    for (caller, target) in [("sales-lead", "mkt-rep"), ("sales-rep", "sales-rep2")] {
+        let path = home.join("agents").join(target).join("agent.toml");
+        let before = fs::read(&path).unwrap();
+        let params = serde_json::json!({ "agent_id": target, "field": "gvu_enabled", "value": true });
+        let out = handle_evolution_toggle(&params, home, RecordActor::Agent(caller)).await;
+        assert_eq!(out["isError"], true, "{out}");
+        let text = out["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("Error: ") && text.contains("不在你的團隊之內"),
+            "{out}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // The same denial precedes parsing or even finding the target file.
+        fs::write(&path, "not valid TOML").unwrap();
+        assert_eq!(
+            handle_evolution_toggle(&params, home, RecordActor::Agent(caller)).await,
+            out
+        );
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            handle_evolution_toggle(&params, home, RecordActor::Agent(caller)).await,
+            out
+        );
+    }
+}
+
+#[tokio::test]
+async fn evolution_toggle_rechecks_revoked_authority_at_locked_write() {
+    for authoritative_store in [false, true] {
+        let tmp = delegation_home();
+        let home = tmp.path();
+        if authoritative_store {
+            duduclaw_core::org_store::seed_if_absent(home).unwrap();
+        }
+        let path = home.join("agents/sales-rep/agent.toml");
+        let before = fs::read(&path).unwrap();
+        let actor = RecordActor::Agent("ceo");
+        check_org_subject_allowed(home, actor.id(), "sales-rep", "調整 AI 員工演化設定")
+            .await
+            .expect("the front gate must pass before revocation");
+
+        // Revoke an intermediate reporting link after the front gate. In
+        // the store case the mirror deliberately still grants the old link.
+        if authoritative_store {
+            duduclaw_core::org_store::with_org_lock(home, |org| {
+                duduclaw_core::org_store::upsert(org, "sales-lead", duduclaw_core::org_store::OrgEntry::new("", "業務"))
+            })
+            .unwrap();
+        } else {
+            tamper_agent_toml(home, "sales-lead", "", "業務");
+        }
+
+        let err = super::super::evolution::write_evolution_toggle(
+            home,
+            "sales-rep",
+            actor,
+            "gvu_enabled",
+            toml::Value::Boolean(true),
+        )
+        .expect_err("the locked write must re-read the revoked reporting link");
+        assert!(err.contains("不在你的團隊之內"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!home.join("agent_file_history/sales-rep/agent_toml/index.jsonl").exists());
+        let audit = fs::read_to_string(home.join("security_audit.jsonl")).unwrap_or_default();
+        assert!(!audit.contains("agent_file_changed"), "{audit}");
+    }
+}
+
+#[tokio::test]
+async fn evolution_toggle_allows_subordinates_and_operators() {
+    let tmp = delegation_home();
+    let home = tmp.path();
+    for (actor, target) in [
+        (RecordActor::Agent("sales-lead"), "sales-rep"),
+        (RecordActor::Agent("ceo"), "sales-rep2"),
+        (RecordActor::Operator("dashboard"), "mkt-rep"),
+        (RecordActor::Operator("external-admin"), "sales-lead"),
+    ] {
+        let params = serde_json::json!({ "agent_id": target, "field": "gvu_enabled", "value": true });
+        let out = handle_evolution_toggle(&params, home, actor).await;
+        assert_ne!(out["isError"], true, "{actor:?}: {out}");
+        let cfg: toml::Table = fs::read_to_string(home.join("agents").join(target).join("agent.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(cfg["evolution"]["gvu_enabled"].as_bool(), Some(true));
+
+        let index = fs::read_to_string(
+            home.join("agent_file_history").join(target).join("agent_toml/index.jsonl"),
+        )
+        .unwrap();
+        let version: Value = serde_json::from_str(index.lines().last().unwrap()).unwrap();
+        assert_eq!(version["source"], "mcp");
+        assert_eq!(version["user_id"], actor.id());
+        let audit = fs::read_to_string(home.join("security_audit.jsonl")).unwrap();
+        let event = audit
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .rev()
+            .find(|event| event["event_type"] == "agent_file_changed" && event["agent_id"] == target)
+            .expect("successful toggle must be audited");
+        assert_eq!(event["details"]["source"], "mcp");
+        assert_eq!(event["details"]["user_id"], actor.id());
+    }
+
+    // The documented Open-policy escape hatch still permits known employees.
+    fs::write(home.join("config.toml"), "[delegation]\npolicy = 'open'\n").unwrap();
+    let out = handle_evolution_toggle(
+        &serde_json::json!({ "agent_id": "mkt-rep", "field": "gvu_enabled", "value": false }),
+        home,
+        RecordActor::Agent("sales-rep"),
+    )
+    .await;
+    assert_ne!(out["isError"], true, "{out}");
+    let cfg: toml::Table = fs::read_to_string(home.join("agents/mkt-rep/agent.toml"))
+        .unwrap().parse().unwrap();
+    assert_eq!(cfg["evolution"]["gvu_enabled"].as_bool(), Some(false));
+}
+
+#[tokio::test]
+async fn evolution_toggle_allows_non_authority_self_settings() {
+    let tmp = delegation_home();
+    let home = tmp.path();
+    for (field, value) in [
+        ("gvu_enabled", serde_json::json!(true)),
+        ("max_silence_hours", serde_json::json!(24)),
+        ("skill_token_budget", serde_json::json!(5000)),
+        ("max_active_skills", serde_json::json!(10)),
+    ] {
+        let params = serde_json::json!({ "agent_id": "sales-rep", "field": field, "value": value });
+        let out = handle_evolution_toggle(&params, home, RecordActor::Agent("sales-rep")).await;
+        assert_ne!(out["isError"], true, "{field}: {out}");
+        let cfg: toml::Table = fs::read_to_string(home.join("agents/sales-rep/agent.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(serde_json::to_value(&cfg["evolution"][field]).unwrap(), value);
+    }
+}
+
+#[tokio::test]
+async fn skill_budget_unlimited_is_admin_only() {
+    let tmp = delegation_home();
+    let home = tmp.path();
+    let path = home.join("agents/sales-rep/agent.toml");
+    let before = fs::read(&path).unwrap();
+    let params = serde_json::json!({
+        "agent_id": "sales-rep",
+        "field": "skill_budget_unlimited",
+        "value": true
+    });
+
+    let out = handle_evolution_toggle(&params, home, RecordActor::Agent("sales-rep")).await;
+    assert_eq!(out["isError"], true, "{out}");
+    assert_eq!(out["content"][0]["text"], "技能內容不設上限只能由管理員在員工設定調整。");
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let err = super::super::evolution::write_evolution_toggle(
+        home,
+        "sales-rep",
+        RecordActor::Agent("sales-rep"),
+        "skill_budget_unlimited",
+        toml::Value::Boolean(true),
+    )
+    .expect_err("employees must not reach the writer for this field");
+    assert_eq!(err, "技能內容不設上限只能由管理員在員工設定調整。");
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let out = handle_evolution_toggle(&params, home, RecordActor::Operator("dashboard")).await;
+    assert_ne!(out["isError"], true, "{out}");
+    let cfg: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(cfg["evolution"]["skill_budget_unlimited"].as_bool(), Some(true));
+}
+
+#[tokio::test]
+async fn evolution_toggle_rejects_invalid_agent_ids() {
+    let tmp = delegation_home();
+    let home = tmp.path();
+    let path = home.join("agents/sales-rep/agent.toml");
+    let before = fs::read(&path).unwrap();
+    for id in ["", "../sales-rep", "SALES", "員工", &"a".repeat(65)] {
+        let out = handle_evolution_toggle(
+            &serde_json::json!({ "agent_id": id, "field": "gvu_enabled", "value": true }),
+            home,
+            RecordActor::Operator("dashboard"),
+        )
+        .await;
+        assert_eq!(out["isError"], true, "{id}: {out}");
+        assert!(out["content"][0]["text"].as_str().unwrap().starts_with("Error: "), "{out}");
+    }
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn evolution_toggle_denies_empty_and_reserved_callers_even_with_open_policy() {
+    let tmp = delegation_home();
+    let home = tmp.path();
+    fs::write(home.join("config.toml"), "[delegation]\npolicy = 'open'\n").unwrap();
+    let path = home.join("agents/sales-rep/agent.toml");
+    let before = fs::read(&path).unwrap();
+    for caller in [
+        "", "dashboard", "heartbeat-scheduler", "workflow",
+    ] {
+        let out = handle_evolution_toggle(
+            &serde_json::json!({ "agent_id": "sales-rep", "field": "gvu_enabled", "value": true }),
+            home,
+            RecordActor::Agent(caller),
+        )
+        .await;
+        assert_eq!(out["isError"], true, "{caller}: {out}");
+        assert!(out["content"][0]["text"].as_str().unwrap().starts_with("Error: "), "{out}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn evolution_toggle_denies_unknown_callers_under_default_policy() {
+    let tmp = delegation_home();
+    let home = tmp.path();
+    let path = home.join("agents/sales-rep/agent.toml");
+    let before = fs::read(&path).unwrap();
+    let params = serde_json::json!({ "agent_id": "sales-rep", "field": "gvu_enabled", "value": true });
+    for caller in ["unknown", "__untrusted__", "gateway-internal"] {
+        let out = handle_evolution_toggle(&params, home, RecordActor::Agent(caller)).await;
+        assert_eq!(out["isError"], true, "{caller}: {out}");
+        assert!(out["content"][0]["text"].as_str().unwrap().contains("不在你的團隊之內"), "{out}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn evolution_toggle_unreadable_config_keeps_default_subtree_gate() {
+    let tmp = delegation_home();
+    let home = tmp.path();
+    let config = home.join("config.toml");
+    let peer_path = home.join("agents/mkt-rep/agent.toml");
+    let before = fs::read(&peer_path).unwrap();
+    let subordinate_path = home.join("agents/sales-rep/agent.toml");
+    let subordinate_before = fs::read(&subordinate_path).unwrap();
+    // Unreadable/invalid config keeps the default Department authorization:
+    // outsiders are denied there; managers and operators reach the writer,
+    // which fails closed when it cannot determine the Product profile.
+    for malformed in [false, true] {
+        if malformed {
+            fs::write(&config, "not valid TOML").unwrap();
+        } else {
+            fs::create_dir(&config).unwrap();
+        }
+        let out = handle_evolution_toggle(
+            &serde_json::json!({ "agent_id": "mkt-rep", "field": "gvu_enabled", "value": true }),
+            home,
+            RecordActor::Agent("sales-lead"),
+        )
+        .await;
+        assert_eq!(out["isError"], true, "{out}");
+        let text = out["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Error: ") && text.contains("不在你的團隊之內"), "{out}");
+        assert_eq!(fs::read(&peer_path).unwrap(), before);
+
+        let expected_error = if malformed {
+            "Error writing agent.toml: Invalid config.toml; Product profile cannot be determined"
+        } else {
+            "Error writing agent.toml: Unable to read Product profile configuration"
+        };
+        for actor in [
+            RecordActor::Agent("sales-lead"),
+            RecordActor::Operator("dashboard"),
+        ] {
+            let out = handle_evolution_toggle(
+                &serde_json::json!({ "agent_id": "sales-rep", "field": "gvu_enabled", "value": true }),
+                home,
+                actor,
+            )
+            .await;
+            assert_eq!(out["isError"], true, "{actor:?}: {out}");
+            assert_eq!(out["content"][0]["text"], expected_error, "{actor:?}: {out}");
+            assert_eq!(fs::read(&subordinate_path).unwrap(), subordinate_before);
+        }
+        if malformed {
+            fs::remove_file(&config).unwrap();
+        } else {
+            fs::remove_dir(&config).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn org_subject_gate_protects_other_teams() {
     let tmp = delegation_home();
     let home = tmp.path();
@@ -61,9 +352,13 @@ async fn agent_update_reports_to_enforces_subtree_rule() {
     );
     assert_eq!(read_parent("mkt-rep"), "mkt-lead");
 
-    // Legitimate: sales-lead moves its own rep under its other rep.
+    // Even a superior cannot change protected org authority through AI.
     let params = serde_json::json!({ "agent_id": "sales-rep", "reports_to": "sales-rep2" });
     let res = handle_agent_update(&params, home, "sales-lead").await;
+    assert_eq!(res["isError"], true, "{res}");
+    assert_eq!(read_parent("sales-rep"), "sales-lead");
+    assert!(update_text(&res).contains("管理介面"));
+    let res = handle_agent_update(&params, home, "dashboard").await;
     assert_ne!(res["isError"], true, "{res}");
     assert_eq!(read_parent("sales-rep"), "sales-rep2");
 }
@@ -152,9 +447,8 @@ async fn agent_update_gates_non_org_fields_too() {
 
 // ── WP-B: conversational database-source grants via agent_update ──────
 //
-// Chat route for 「把客戶 CRM 資料庫開給小美」. The grant list is
-// deny-by-default, so these tests pin both directions: what a legitimate
-// grant writes, and that an unknown id writes nothing at all.
+// Human-operator grant mechanics. AI narrowing / refusal is covered by
+// record_authz_tests; a superior is no longer a grant authority.
 
 /// `db_sources` REPLACES the list, and the success text names the result.
 #[tokio::test]
@@ -165,7 +459,7 @@ async fn agent_update_db_sources_replaces_the_grant_list() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources": "crm, hr" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -182,7 +476,7 @@ async fn agent_update_db_sources_replaces_the_grant_list() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources": "hr" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -205,7 +499,7 @@ async fn agent_update_db_sources_add_is_idempotent() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_add": "CRM" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -219,7 +513,7 @@ async fn agent_update_db_sources_add_is_idempotent() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_add": "crm,crm" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -231,7 +525,7 @@ async fn agent_update_db_sources_add_is_idempotent() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_add": "hr" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -248,14 +542,14 @@ async fn agent_update_db_sources_remove_ignores_unheld_ids() {
     handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources": "crm" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
 
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_remove": "hr, crm" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -295,7 +589,7 @@ async fn agent_update_db_sources_remove_clears_a_stale_unconfigured_grant() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_add": "old" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_eq!(res["isError"], true, "{res}");
@@ -304,7 +598,7 @@ async fn agent_update_db_sources_remove_clears_a_stale_unconfigured_grant() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_remove": "old" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -315,7 +609,7 @@ async fn agent_update_db_sources_remove_clears_a_stale_unconfigured_grant() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_remove": "../../etc/passwd" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_eq!(res["isError"], true, "{res}");
@@ -331,7 +625,7 @@ async fn agent_update_db_sources_precedence_is_replace_add_remove() {
     handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources": "hr" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
 
@@ -344,7 +638,7 @@ async fn agent_update_db_sources_precedence_is_replace_add_remove() {
             "db_sources_remove": "crm",
         }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -363,7 +657,7 @@ async fn agent_update_db_sources_rejects_unknown_id_without_writing() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_add": "crm,payroll" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_eq!(res["isError"], true, "{res}");
@@ -389,7 +683,7 @@ async fn agent_update_db_sources_rejects_unknown_id_without_writing() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources": "nope" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_eq!(res["isError"], true, "{res}");
@@ -405,7 +699,7 @@ async fn agent_update_db_sources_empty_string_revokes_all() {
     handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources": "crm,hr" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_eq!(read_db_grants(home, "sales-rep").len(), 2);
@@ -413,7 +707,7 @@ async fn agent_update_db_sources_empty_string_revokes_all() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources": "" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -444,7 +738,7 @@ async fn agent_update_db_sources_preserves_unrelated_sections() {
     let res = handle_agent_update(
         &serde_json::json!({ "agent_id": "sales-rep", "db_sources_add": "crm" }),
         home,
-        "sales-lead",
+        "dashboard",
     )
     .await;
     assert_ne!(res["isError"], true, "{res}");
@@ -595,4 +889,114 @@ async fn create_agent_omitted_reports_to_defaults_to_non_main_caller() {
     let cfg: duduclaw_core::types::AgentConfig =
         toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(cfg.agent.reports_to, "sales-rep");
+    assert!(cfg.evolution.enabled);
+    assert!(cfg.evolution.gvu_enabled);
+}
+
+#[tokio::test]
+async fn synthesis_authorizes_subject_and_checks_caller_and_target_pause() {
+    use crate::mcp::record_authz::RecordActor;
+    let home = delegation_home();
+    let result = crate::mcp::skills_lifecycle::handle_skill_synthesis_run(
+        &serde_json::json!({"agent_id": "mkt-rep", "dry_run": true}),
+        home.path(), RecordActor::Agent("sales-lead"),
+    ).await;
+    assert_eq!(result["isError"], true);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("不在你的團隊之內"));
+
+    for paused in [Some("ceo"), Some("sales-rep"), None] {
+        let home = delegation_home();
+        duduclaw_core::autonomy_gate::set_pause(home.path(), paused, "test", "operator").unwrap();
+        let result = crate::mcp::skills_lifecycle::handle_skill_synthesis_run(
+            &serde_json::json!({"agent_id": "sales-rep", "dry_run": true}),
+            home.path(), RecordActor::Agent("ceo"),
+        ).await;
+        assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("暫停"));
+        assert!(!home.path().join("skills").exists());
+    }
+}
+
+#[tokio::test]
+async fn db_source_grant_needs_admin_card() {
+    use duduclaw_gateway::approval::{ApprovalBroker, action_grant::{ActionGrant, verify_and_consume}};
+    for policy in ["hierarchy", "open"] {
+        let tmp = db_grant_home();
+        let home = tmp.path();
+        let cfg = fs::read_to_string(home.join("config.toml")).unwrap();
+        fs::write(home.join("config.toml"), format!("{cfg}\n[delegation]\npolicy='{policy}'\n")).unwrap();
+        let caller_path = home.join("agents/sales-lead/agent.toml");
+        let cfg = fs::read_to_string(&caller_path).unwrap();
+        fs::write(&caller_path, cfg.replace("[capabilities]", "[capabilities]\naction_rules=[{tool='agent_update',verdict='allow'}]")).unwrap();
+        let users = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let user = users.create_user("db-admin@test.invalid", "Admin", "fixture-password", duduclaw_auth::UserRole::Admin).unwrap();
+        let ctx = users.live_user_context(&user.id).unwrap().unwrap();
+        let broker = ApprovalBroker::open(home).unwrap();
+        let path = home.join("agents/sales-rep/agent.toml");
+        let before = fs::read(&path).unwrap();
+        let request = async {
+            handle_agent_update(&serde_json::json!({"agent_id":"sales-rep", "db_sources":"crm,hr"}), home, "sales-lead").await
+        };
+        let decision = async {
+            let card = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let cards = broker.list_pending(None).await.unwrap();
+                    if let Some(card) = cards.into_iter().find(|c| c.action_kind == "db_source_grant") { break card; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let changed = serde_json::json!({"arguments":{"agent_id":"sales-rep", "db_sources":["hr"]}});
+            assert!(verify_and_consume(&broker, &card.id, &ActionGrant::build("sales-lead", "agent_update", &changed)).await.is_err());
+            broker.decide_egress_dashboard(&card.id, &ctx, true).await.unwrap();
+            assert!(verify_and_consume(&broker, &card.id, &ActionGrant::build("sales-lead", "agent_update", &changed)).await.is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            card
+        };
+        let (out, card) = tokio::join!(request, decision);
+        assert_ne!(out["isError"], true, "{out}");
+        assert_eq!(read_db_grants(home, "sales-rep"), vec!["crm", "hr"]);
+        let grant = ActionGrant::build("sales-lead", "agent_update", &card.payload);
+        assert!(verify_and_consume(&broker, &card.id, &grant).await.is_err());
+        let out = handle_agent_update(&serde_json::json!({"agent_id":"sales-rep", "db_sources_remove":"crm"}), home, "sales-lead").await;
+        assert_ne!(out["isError"], true, "{out}");
+        assert_eq!(read_db_grants(home, "sales-rep"), vec!["hr"]);
+        assert!(broker.list_pending(None).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn db_source_grant_denial_or_changed_baseline_never_writes() {
+    use duduclaw_gateway::approval::ApprovalBroker;
+    for approve in [false, true] {
+        let tmp = db_grant_home();
+        let home = tmp.path();
+        let users = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let user = users.create_user("db-admin@test.invalid", "Admin", "fixture-password", duduclaw_auth::UserRole::Admin).unwrap();
+        let ctx = users.live_user_context(&user.id).unwrap().unwrap();
+        let broker = ApprovalBroker::open(home).unwrap();
+        let path = home.join("agents/sales-rep/agent.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        let request = async {
+            handle_agent_update(&serde_json::json!({"agent_id":"sales-rep", "db_sources_add":"crm"}), home, "sales-lead").await
+        };
+        let decision = async {
+            let card = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(card) = broker.list_pending(None).await.unwrap().into_iter().find(|c| c.action_kind == "db_source_grant") { break card; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            let expected = if approve {
+                original.replace("[capabilities]", "[capabilities]\ndb_sources=['hr']")
+            } else { original.clone() };
+            fs::write(&path, &expected).unwrap();
+            broker.decide_egress_dashboard(&card.id, &ctx, approve).await.unwrap();
+            expected
+        };
+        let (out, expected) = tokio::join!(request, decision);
+        assert_eq!(out["isError"], true, "{out}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert!(!fs::read_to_string(home.join("security_audit.jsonl")).unwrap_or_default().contains("db_source_grant_applied"));
+    }
 }

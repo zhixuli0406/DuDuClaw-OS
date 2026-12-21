@@ -29,6 +29,24 @@ use crate::channel_settings::keys;
 
 const DISCORD_API: &str = "https://discord.com/api/v10";
 
+#[path = "discord/agent_selection.rs"]
+mod agent_selection;
+#[cfg(test)]
+#[path = "discord/routing_test_transport.rs"]
+mod routing_test_transport;
+#[cfg(test)]
+#[path = "discord/routing_tests.rs"]
+mod routing_tests;
+#[cfg(test)]
+#[path = "discord/slash_gate_tests.rs"]
+mod slash_gate_tests;
+
+#[cfg(test)]
+pub(crate) fn test_sender_url(token: &str, original: &str) -> String {
+    let scoped = routing_test_transport::sender_url(token, original);
+    crate::test_channel_provider::url(token, &scoped)
+}
+
 // ── Discord API types ───────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -114,9 +132,7 @@ const BOT_INTENTS: u64 = INTENT_GUILDS
 // ── Slash command definitions ───────────────────────────────
 
 fn slash_command_definitions() -> Vec<Value> {
-    // Product attribution is fixed across messaging channels.
-    let product =
-        "DuDuClaw".to_string();
+    let product = crate::distributor_brand::product_name();
     vec![
         json!({
             "name": "ask",
@@ -452,6 +468,15 @@ async fn spawn_discord_bot(
     home_dir: &Path,
     quiet_on_auth_failure: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    // F6h (H5, A11): in protected mode an employee's own bot needs a live
+    // lifecycle and an active channel route; unchanged otherwise.
+    if let Some(agent) = &agent_name {
+        if !crate::isolation_label_stores::channel_bot_allowed(home_dir, agent, "discord").await {
+            warn!(agent = %agent, "per-agent Discord bot not started: no live protected lifecycle or channel route");
+            crate::isolation_label_bots::refused(home_dir, "discord", agent);
+            return None;
+        }
+    }
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -555,7 +580,11 @@ async fn spawn_discord_bot(
     let gateway_url = format!("{gateway_url}/?v=10&encoding=json");
     info!("   Discord [{label}] Gateway: {gateway_url}");
 
-    let handle = tokio::spawn(async move {
+    let agent = agent_name.clone();
+    // F6fb item 9: message handlers and their helper tasks are tracked in the
+    // bot's scope and stop with it.
+    let scope = crate::isolation_label_bots::BotScope::new();
+    let handle = tokio::spawn(crate::isolation_label_bots::scoped(scope.clone(), async move {
         gateway_loop(
             token,
             bot_id,
@@ -567,7 +596,14 @@ async fn spawn_discord_bot(
             agent_name,
         )
         .await;
-    });
+    }));
+    // F6h (H5): a per-agent bot is registered so a tombstone can stop it.
+    if let Some(agent) = agent {
+        if !crate::isolation_label_bots::admit(home_dir, "discord", &agent, handle.abort_handle(), scope).await {
+            warn!(agent = %agent, "per-agent Discord bot stopped: the employee is no longer live");
+            return None;
+        }
+    }
 
     Some(handle)
 }
@@ -597,7 +633,7 @@ async fn register_slash_commands(http: &reqwest::Client, token: &str, app_id: &s
             let body = resp.text().await.unwrap_or_default();
             warn!(
                 "Discord: slash command registration failed ({status}): {}",
-                truncate_bytes(&body, 200)
+                truncate_bytes(&duduclaw_security::credential_detect::mask(&body), 200)
             );
         }
         Err(e) => {
@@ -938,7 +974,7 @@ async fn gateway_loop(
                     let payload: GatewayPayload = match serde_json::from_str(&msg) {
                         Ok(p) => p,
                         Err(e) => {
-                            warn!("Discord Gateway: failed to parse payload: {e} (first 200 chars: {})", truncate_bytes(&msg, 200));
+                            warn!("Discord Gateway: failed to parse payload: {e}");
                             continue;
                         }
                     };
@@ -959,7 +995,8 @@ async fn gateway_loop(
 
                             let interval = std::time::Duration::from_millis(heartbeat_interval_ms);
                             let tx = heartbeat_tx.clone();
-                            let hb_handle = tokio::spawn(async move {
+                            // F6fb item 9: every task of the bot stops with it.
+                            let hb_handle = crate::isolation_label_bots::spawn_scoped(async move {
                                 loop {
                                     tokio::time::sleep(interval).await;
                                     // try_send: drop ticks rather than block when receiver is slow.
@@ -1037,7 +1074,8 @@ async fn gateway_loop(
                                             // The handler takes its own permit: a
                                             // decision-shaped message only after the
                                             // sender passed the access check (F5-C).
-                                            tokio::spawn(async move {
+                                            // F6fb item 9: tracked in the bot's scope.
+                                            crate::isolation_label_bots::spawn_scoped(async move {
                                                 handle_message_create(
                                                     &d, &bot_id, &http, &token, &ctx,
                                                     agent.as_deref(), &message_app_id
@@ -1053,7 +1091,8 @@ async fn gateway_loop(
                                             let bot_id = bot_id.clone();
                                             let app_id = app_id.clone();
                                             let ctx = ctx.clone();
-                                            tokio::spawn(async move {
+                                            let agent = agent_name.clone();
+                                            crate::isolation_label_bots::spawn_scoped(async move {
                                                 // Decision lane only for a decision
                                                 // button whose presser passed the access
                                                 // check (F5-C, review F4-M1).
@@ -1061,7 +1100,7 @@ async fn gateway_loop(
                                                 let _permit = crate::channel_decision_route::current_discord_permits()
                                                     .acquire(lane)
                                                     .await;
-                                                handle_interaction(&d, &bot_id, &app_id, &http, &token, &ctx).await;
+                                                handle_interaction(&d, &bot_id, &app_id, &http, &token, &ctx, agent.as_deref()).await;
                                             });
                                         }
                                     }
@@ -1097,7 +1136,7 @@ async fn gateway_loop(
                                             info!("Discord: joined guild '{guild_name}' ({guild_id})");
                                             if !guild_id.is_empty() {
                                                 let ctx = ctx.clone();
-                                                tokio::spawn(async move {
+                                                crate::isolation_label_bots::spawn_scoped(async move {
                                                     let settings = &ctx.channel_settings;
                                                     // Record the guild name for status reporting
                                                     // (upsert keeps renames fresh).
@@ -1126,7 +1165,7 @@ async fn gateway_loop(
                                             if archived && !thread_id.is_empty() {
                                                 let ctx = ctx.clone();
                                                 let reason = if event == "THREAD_DELETE" { "deleted" } else { "archived" };
-                                                tokio::spawn(async move {
+                                                crate::isolation_label_bots::spawn_scoped(async move {
                                                     let session_id = format!("discord:thread:{thread_id}");
                                                     match ctx.session_manager.delete_session(&session_id).await {
                                                         Ok(()) => info!("Discord: thread {thread_id} {reason} — session closed"),
@@ -1344,6 +1383,86 @@ fn discord_reply_context(data: &Value, bot_id: &str) -> Option<String> {
     Some(channel_format::format_quoted_context(&who, &excerpt))
 }
 
+/// Media admission uses the final reply session, including a newly created
+/// thread. The caller has already passed the incoming guild/channel policy.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_discord_attachments(
+    data: &Value, token: &str, ctx: &Arc<ReplyContext>, storage_agent: Option<&str>,
+    selected: Option<&str>, session: &str, sender: &str, text: &str,
+    combined: &str, policy: &crate::channel_reply::UserAccessPolicy,
+) -> Result<String, String> {
+    match crate::channel_reply::attachment_gate::check(
+        ctx, session, session, sender, text, selected, Some(policy),
+    ).await {
+        crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
+        crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles => return Ok(combined.to_string()),
+        crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(command) => return Ok(command),
+        crate::channel_reply::attachment_gate::AttachmentEntry::Refuse(reply) => return Err(reply),
+    }
+    // WP1.3: download attachments to disk (agent-Readable absolute paths) so
+    // office documents can be parsed by skills, not just linked. Files land in
+    // the shared `{home}/attachments/` (the DELIVER validator trusts this root
+    // too); download failures degrade to a plain URL reference.
+    let mut attachment_lines: Vec<String> = Vec::new();
+    if let Some(arr) = data["attachments"].as_array() {
+        let attach_base =
+            crate::channel_reply::resolve_attachment_base(ctx.as_ref(), storage_agent).await;
+        for att in arr {
+            let Some(url) = att["url"].as_str() else {
+                continue;
+            };
+            let content_type = att["content_type"]
+                .as_str()
+                .unwrap_or("application/octet-stream");
+            let filename = att["filename"].as_str().unwrap_or("file");
+            let mt = crate::media::media_type_from_mime(content_type);
+            #[cfg(test)]
+            attachment_download_probe::record(token);
+            // F5-C (review F4-M1): bounded, so one slow attachment cannot
+            // hold an ordinary permit indefinitely.
+            let download = tokio::time::timeout(
+                DISCORD_ATTACHMENT_TIMEOUT,
+                crate::media::download_url(
+                    url,
+                    None,
+                    crate::media::MAX_FILE_SIZE as usize,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| Err("attachment download timed out".into()));
+            match download
+            {
+                Ok(bytes) => {
+                    match crate::media::save_attachment_in_base(&attach_base, &bytes, filename)
+                        .await
+                    {
+                        Ok(path) => {
+                            attachment_lines
+                                .push(crate::media::format_attachment_ref(&mt, filename, &path));
+                        }
+                        Err(e) => {
+                            warn!("Discord: failed to save attachment {filename}: {e}");
+                            attachment_lines.push(format!("[Attached file: {filename}]({url})"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Discord: failed to download attachment {filename}: {e}");
+                    attachment_lines.push(crate::media::attachment_download_failed(filename));
+                }
+            }
+        }
+    }
+
+    Ok(if attachment_lines.is_empty() {
+        combined.to_string()
+    } else if combined.is_empty() {
+        attachment_lines.join("\n")
+    } else {
+        format!("{combined}\n\n{}", attachment_lines.join("\n"))
+    })
+}
+
 async fn handle_message_create(
     data: &Value,
     bot_id: &str,
@@ -1422,6 +1541,14 @@ async fn handle_message_create(
         return;
     }
 
+    let message_id = data["id"].as_str().unwrap_or("");
+    let user_id = author_id;
+    let scope_id = if guild_id.is_empty() { "dm" } else { guild_id };
+    let author_name = author
+        .and_then(|a| a["username"].as_str())
+        .unwrap_or("someone");
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(ctx, current_channel.context_group.is_some(), "discord", scope_id, current_channel.context_group.as_deref().unwrap_or(""), is_thread.then_some(channel_id), message_id, user_id, author_name, if content.is_empty() { "[附件]" } else { content }).await;
+
     if decision_shaped {
         let scope = crate::decision_notify::DecisionAccessScope {
             channel_id: (!guild_id.is_empty()).then_some(channel_id),
@@ -1469,76 +1596,15 @@ async fn handle_message_create(
         return;
     }
 
-    // WP1.3: download attachments to disk (agent-Readable absolute paths) so
-    // office documents can be parsed by skills, not just linked. Files land in
-    // the shared `{home}/attachments/` (the DELIVER validator trusts this root
-    // too); download failures degrade to a plain URL reference.
-    let mut attachment_lines: Vec<String> = Vec::new();
-    if let Some(arr) = data["attachments"].as_array() {
-        let attach_base =
-            crate::channel_reply::resolve_attachment_base(ctx.as_ref(), agent_name).await;
-        for att in arr {
-            let Some(url) = att["url"].as_str() else {
-                continue;
-            };
-            let content_type = att["content_type"]
-                .as_str()
-                .unwrap_or("application/octet-stream");
-            let filename = att["filename"].as_str().unwrap_or("file");
-            let mt = crate::media::media_type_from_mime(content_type);
-            #[cfg(test)]
-            attachment_download_probe::record(token);
-            // F5-C (review F4-M1): bounded, so one slow attachment cannot
-            // hold an ordinary permit indefinitely.
-            let download = tokio::time::timeout(
-                DISCORD_ATTACHMENT_TIMEOUT,
-                crate::media::download_url(
-                    &ctx.http,
-                    url,
-                    None,
-                    crate::media::MAX_FILE_SIZE as usize,
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| Err("attachment download timed out".into()));
-            match download
-            {
-                Ok(bytes) => {
-                    match crate::media::save_attachment_in_base(&attach_base, &bytes, filename)
-                        .await
-                    {
-                        Ok(path) => {
-                            attachment_lines
-                                .push(crate::media::format_attachment_ref(&mt, filename, &path));
-                        }
-                        Err(e) => {
-                            warn!("Discord: failed to save attachment {filename}: {e}");
-                            attachment_lines.push(format!("[Attached file: {filename}]({url})"));
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("Discord: failed to download attachment {filename}: {e}");
-                    attachment_lines.push(format!("[Attached file: {filename}]({url})"));
-                }
-            }
-        }
-    }
-
-    if content.is_empty() && attachment_lines.is_empty() {
+    let has_attachments = data["attachments"].as_array().is_some_and(|a| !a.is_empty());
+    if content.is_empty() && !has_attachments {
         return;
     }
-
-    let message_id = data["id"].as_str().unwrap_or("");
 
     // W2-7: cache channel->guild before any filtering below returns early —
     // maximizes the chance the mapping is already known by the time a
     // same-channel `/goal` command or approval fan-out needs it.
     record_channel_guild(&ctx.home_dir, channel_id, guild_id);
-    let author_name = author
-        .and_then(|a| a["username"].as_str())
-        .unwrap_or("someone");
-    let user_id = author_id;
 
     // Check if bot is mentioned
     let mentions = data["mentions"].as_array();
@@ -1556,7 +1622,6 @@ async fn handle_message_create(
         == Some(bot_id);
 
     let settings = &ctx.channel_settings;
-    let scope_id = if guild_id.is_empty() { "dm" } else { guild_id };
     if settings
         .refresh_channel_snapshot("discord", scope_id)
         .await
@@ -1564,6 +1629,7 @@ async fn handle_message_create(
     {
         return;
     }
+
 
     // ── Mention-only filter ──
     // Per-agent bots default to mention-only in guilds to prevent all bots
@@ -1611,12 +1677,16 @@ async fn handle_message_create(
             .and_then(|m| m.get("id"))
             .and_then(|v| v.as_str())
         {
-            if let Some(outcome) = crate::decision_text::route_text_reply(
-                &ctx.home_dir,
-                "discord",
-                author_id,
-                channel_id,
-                ref_mid,
+            if let Some(outcome) = crate::decision_text::route_verified_text_reply(
+                ctx, &decision_context,
+                &crate::approval::chat_admin::press::PressOrigin {
+                    message_id: Some(ref_mid.into()), private: guild_id.is_empty() && discord_private_mail_chat(http, token, channel_id).await,
+                    account: crate::chat_link_intercept::account_label("discord", agent_name), dm: channel_id.into(),
+                },
+                crate::decision_notify::DecisionAccessScope {
+                    channel_id: (!guild_id.is_empty()).then_some(channel_id),
+                    guild_id: (!guild_id.is_empty()).then_some(guild_id), session_id: Some(current_session_id),
+                },
                 content,
             )
             .await
@@ -1643,23 +1713,36 @@ async fn handle_message_create(
         None => stripped.to_string(),
     };
 
-    // Combine text content with attachment references
-    let combined = if attachment_lines.is_empty() {
-        combined
-    } else if combined.is_empty() {
-        attachment_lines.join("\n")
-    } else {
-        format!("{combined}\n\n{}", attachment_lines.join("\n"))
-    };
+    // Commands act on the incoming conversation and never create a thread.
+    // Ordinary media waits until Discord has returned the actual thread id:
+    // channel and thread bindings can select different employees.
+    let command_with_files = has_attachments
+        && crate::chat_commands::parse_command(combined.trim(), None).is_some();
+    let combined = if command_with_files {
+        match agent_selection::explicit_agent(ctx, agent_name, guild_id).await {
+            Ok(selected) => {
+                match prepare_discord_attachments(data, token, ctx, agent_name,
+                    selected.as_deref(), current_session_id, user_id,
+                    stripped, &combined, &user_access_policy).await {
+                    Ok(text) => text,
+                    Err(reply) => {
+                        let _ = send_discord_message(http, token, channel_id, json!({ "content": reply })).await;
+                        return;
+                    }
+                }
+            }
+            // No download; preserve the existing command intercept's answer.
+            Err(()) => combined,
+        }
+    } else { combined };
     let clean_content = combined.trim();
-
-    if clean_content.is_empty() {
+    if clean_content.is_empty() && !has_attachments {
         return;
     }
 
     info!(
         "📩 Discord [{author_name}] (guild:{guild_id}): {}",
-        truncate_bytes(&clean_content, 80)
+        truncate_bytes(&duduclaw_security::credential_detect::mask(&clean_content), 80)
     );
 
     // ── Auto-thread ──
@@ -1737,26 +1820,56 @@ async fn handle_message_create(
                 .await;
                 return;
             }
-            let agent_id = match agent_name {
-                Some(a) => a.to_string(),
-                None => {
-                    let reg = ctx.registry.read().await;
-                    reg.main_agent()
-                        .map(|a| a.config.agent.name.clone())
-                        .unwrap_or_default()
+            let explicit = match agent_selection::explicit_agent(ctx, agent_name, guild_id).await {
+                Ok(selected) => selected,
+                Err(()) => {
+                    let _ = send_discord_message(http, token, channel_id, json!({"content":crate::channel_reply::SELECTED_AGENT_UNAVAILABLE})).await;
+                    return;
                 }
             };
+            let agent_id = match agent_selection::command_agent(ctx, explicit.as_deref(), session_id, user_id).await {
+                Ok(name) => name,
+                Err(()) => {
+                    let _ = send_discord_message(http, token, channel_id, json!({"content":crate::channel_reply::SELECTED_AGENT_UNAVAILABLE})).await;
+                    return;
+                }
+            };
+            // A guild channel/thread is shared by its members: only a
+            // verified Admin/Manager may clear it (DMs reset as before).
+            if let Some(refusal) = crate::chat_commands::shared_reset_refusal(
+                &ctx.home_dir,
+                "discord",
+                user_id,
+                !guild_id.is_empty(),
+                &cmd,
+            ) {
+                let _ = send_discord_message(http, token, channel_id, json!({ "content": refusal })).await;
+                return;
+            }
             // Real per-channel admin status (fail-closed) — never hardcoded.
             let is_admin =
                 crate::channel_reply::is_channel_admin(ctx, "discord", &[user_id, &session_id])
                     .await;
-            let reply = crate::chat_commands::handle_command(
+            let caller = crate::chat_commands::CommandCaller::for_channel(&ctx.home_dir, "discord", user_id);
+            let origin = crate::chat_commands::CommandOrigin {
+                channel: "discord", gate_session: session_id, command_session: session_id,
+                sender: user_id, text: clean_content, shared: !guild_id.is_empty(),
+            };
+            if let Some(refusal) = crate::chat_commands::command_entry_refusal(
+                &cmd, ctx, &origin, &agent_id,
+            ).await {
+                if !refusal.is_empty() {
+                    let _ = send_discord_message(http, token, channel_id, json!({ "content": refusal })).await;
+                }
+                return;
+            }
+            let reply = crate::chat_commands::handle_command_with_caller(
                 &cmd,
                 ctx,
                 &session_id,
                 &agent_id,
                 is_admin,
-                user_id,
+                &caller,
             )
             .await;
             let _ =
@@ -1765,6 +1878,20 @@ async fn handle_message_create(
         }
     }
 
+    // Select once after the existing sender gates, before any thread is made.
+    // Unspecified stays None so the shared default + trigger route still runs.
+    let effective_agent = match agent_selection::explicit_agent(ctx, agent_name, guild_id).await {
+        Ok(selected) => selected,
+        Err(()) => {
+            let _ = send_discord_message(http, token, channel_id, json!({"content":crate::channel_reply::SELECTED_AGENT_UNAVAILABLE})).await;
+            return;
+        }
+    };
+
+    // A media-only message has no local file reference yet. Use a temporary
+    // nonempty title; after admission/download restore the usual final title.
+    let thread_seed = if clean_content.is_empty() { "附件" } else { clean_content };
+    let initial_thread_name = discord_thread_name(thread_seed);
     // Track whether we created a new thread (for guide message later)
     let mut created_thread = false;
     let reply_channel_id = if auto_thread && !is_thread && !guild_id.is_empty() {
@@ -1780,7 +1907,7 @@ async fn handle_message_create(
             token,
             channel_id,
             message_id,
-            clean_content,
+            thread_seed,
             archive_minutes,
         )
         .await
@@ -1803,6 +1930,58 @@ async fn handle_message_create(
         current_session_id.clone()
     };
 
+    let combined = if has_attachments && !command_with_files {
+        match prepare_discord_attachments(data, token, ctx, agent_name,
+            effective_agent.as_deref(), &session_id, user_id,
+            stripped, clean_content, &user_access_policy).await {
+            Ok(text) => text,
+            Err(reply) => {
+                let _ = send_discord_message(http, token, &reply_channel_id, json!({ "content": reply })).await;
+                return;
+            }
+        }
+    } else { combined };
+    let clean_content = combined.trim();
+    if clean_content.is_empty() { return; }
+    // Dropping files also removes quoted context. An exempt command that
+    // was hidden by that context now needs its command handler, rather than
+    // entering the ordinary model pipeline after the earlier intercept.
+    if has_attachments && !command_with_files
+        && let Some(cmd) = crate::chat_commands::parse_command(clean_content, None)
+        && crate::entry_gate::command_is_exempt(&cmd)
+    {
+        let agent = match agent_selection::command_agent(ctx, effective_agent.as_deref(), &session_id, user_id).await {
+            Ok(agent) => agent,
+            Err(()) => {
+                let _ = send_discord_message(http, token, &reply_channel_id,
+                    json!({ "content": crate::channel_reply::SELECTED_AGENT_UNAVAILABLE })).await;
+                return;
+            }
+        };
+        let origin = crate::chat_commands::CommandOrigin {
+            channel: "discord", gate_session: &session_id, command_session: &session_id,
+            sender: user_id, text: clean_content, shared: !guild_id.is_empty(),
+        };
+        let reply = crate::chat_commands::handle_gated_command(&cmd, ctx, &origin, &agent).await;
+        if !reply.is_empty() {
+            let _ = send_discord_message(http, token, &reply_channel_id, json!({ "content": reply })).await;
+        }
+        return;
+    }
+    if created_thread && has_attachments {
+        let name = discord_thread_name(clean_content);
+        if name != initial_thread_name {
+            let url = format!("{DISCORD_API}/channels/{reply_channel_id}");
+            #[cfg(test)]
+            let url = crate::test_channel_provider::url(token, &url);
+            let renamed = http.patch(url).header("Authorization", format!("Bot {token}"))
+                .json(&json!({ "name": name })).send().await;
+            if !matches!(renamed, Ok(response) if response.status().is_success()) {
+                warn!("Discord: failed to restore the attachment thread title");
+            }
+        }
+    }
+
     #[cfg(test)]
     if ordinary_dispatch_probe::record_if_installed(token, &session_id) {
         return;
@@ -1813,13 +1992,19 @@ async fn handle_message_create(
         let typing_http = http.clone();
         let typing_token = token.to_string();
         let typing_channel = reply_channel_id.clone();
+        #[cfg(test)]
+        let typing_home = ctx.home_dir.clone();
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag_clone = flag.clone();
-        let handle = tokio::spawn(async move {
+        // F6fb item 9: helper tasks of a handler stop with the bot.
+        let handle = crate::isolation_label_bots::spawn_scoped(async move {
             let mut consecutive_failures = 0u32;
             while flag_clone.load(Ordering::Relaxed) {
+                let url = format!("{DISCORD_API}/channels/{typing_channel}/typing");
+                #[cfg(test)]
+                let url = routing_test_transport::url(&typing_home, &typing_token, &url);
                 match typing_http
-                    .post(format!("{DISCORD_API}/channels/{typing_channel}/typing"))
+                    .post(&url)
                     .header("Authorization", format!("Bot {typing_token}"))
                     .send()
                     .await
@@ -1849,6 +2034,8 @@ async fn handle_message_create(
     let progress_http = http.clone();
     let progress_token = token.to_string();
     let progress_channel = reply_channel_id.clone();
+    #[cfg(test)]
+    let progress_home = ctx.home_dir.clone();
     let last_progress = Arc::new(std::sync::Mutex::new(
         std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(60))
@@ -1859,6 +2046,13 @@ async fn handle_message_create(
         Arc::new(std::sync::Mutex::new(None));
     let progress_msg_id_cb = progress_msg_id.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
+        // Allowlist (thinking display, 2026-10): Discord had no event filter
+        // at all, so dashboard-only events (Step / ModelInfo) were posted as
+        // EMPTY messages and used up the 30 s progress throttle. Filter
+        // before the throttle so they cannot delay a real progress line.
+        if !forwards_progress(&event) {
+            return;
+        }
         let mut last = match last_progress.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -1875,23 +2069,31 @@ async fn handle_message_create(
         let t = progress_token.clone();
         let ch = progress_channel.clone();
         let mid = progress_msg_id_cb.clone();
-        tokio::spawn(async move {
+        #[cfg(test)]
+        let home = progress_home.clone();
+        crate::isolation_label_bots::spawn_scoped(async move {
             let existing_id = match mid.lock() {
                 Ok(g) => g.clone(),
                 Err(e) => e.into_inner().clone(),
             };
             if let Some(msg_id) = existing_id {
                 // Edit the existing progress message
+                let url = format!("{DISCORD_API}/channels/{ch}/messages/{msg_id}");
+                #[cfg(test)]
+                let url = routing_test_transport::url(&home, &t, &url);
                 let _ = c
-                    .patch(format!("{DISCORD_API}/channels/{ch}/messages/{msg_id}"))
+                    .patch(&url)
                     .header("Authorization", format!("Bot {t}"))
                     .json(&json!({ "content": msg_text }))
                     .send()
                     .await;
             } else {
                 // Send the first progress message and save its ID
+                let url = format!("{DISCORD_API}/channels/{ch}/messages");
+                #[cfg(test)]
+                let url = routing_test_transport::url(&home, &t, &url);
                 let resp = c
-                    .post(format!("{DISCORD_API}/channels/{ch}/messages"))
+                    .post(&url)
                     .header("Authorization", format!("Bot {t}"))
                     .json(&json!({ "content": msg_text }))
                     .send()
@@ -1912,47 +2114,26 @@ async fn handle_message_create(
     let cleanup_http = http.clone();
     let cleanup_token = token.to_string();
     let cleanup_channel = reply_channel_id.clone();
+    #[cfg(test)]
+    let cleanup_home = ctx.home_dir.clone();
+    // Thinking display: one editable status message (spoiler summary for
+    // senders allowed to see it; mentions disabled).
+    let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
+        "discord",
+        !guild_id.is_empty(),
+        crate::trigger_route::texts::lang_for(&ctx.home_dir),
+        Some(Arc::new(crate::thinking::channel_surfaces::DiscordStatus {
+            http: http.clone(),
+            token: token.to_string(),
+            channel_id: reply_channel_id.clone(),
+        })),
+    );
+    let on_progress = thinking.wrap(on_progress);
 
-    // ── Resolve effective agent ──
-    // Per-agent bot binding wins; otherwise a guild-level `/agent` override
-    // (AGENT_OVERRIDE, written by the slash command / select menu) applies.
-    // v1.68.0: the dashboard's 「指定 AI 員工」 writes the `global` scope; it
-    // now applies (to guilds and DMs) wherever no per-guild value is set.
-    let guild_agent_override = if agent_name.is_none() {
-        match settings
-            .get_scoped_or_global("discord", scope_id, keys::AGENT_OVERRIDE)
-            .await
-        {
-            Some(name) if !name.is_empty() => {
-                let reg = ctx.registry.read().await;
-                if reg.get(&name).is_some() {
-                    Some(name)
-                } else {
-                    warn!(
-                        "Discord guild {guild_id}: agent_override '{name}' is not a loaded agent — ignoring"
-                    );
-                    None
-                }
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let effective_agent: Option<String> =
-        agent_name.map(|s| s.to_string()).or(guild_agent_override);
-
-    // ── Get agent display name for embed footer ──
-    let display_name = {
-        let reg = ctx.registry.read().await;
-        match &effective_agent {
-            Some(name) => reg.get(name).map(|a| a.config.agent.display_name.clone()),
-            None => reg
-                .main_agent()
-                .map(|a| a.config.agent.display_name.clone()),
-        }
-    };
-
+    // No guild ID also describes group DMs. Only a fresh authenticated
+    // channel lookup can attest a one-to-one audience for mail confirmation.
+    let private_mail_chat = guild_id.is_empty() && reply_channel_id == channel_id
+        && discord_private_mail_chat(http, token, channel_id).await;
     let context = crate::approval::DecisionContext {
         channel: "discord".into(),
         account_id: app_id.into(),
@@ -1967,6 +2148,7 @@ async fn handle_message_create(
     )
     .map(|target| {
         target
+            .with_chat_type(private_mail_chat.then_some("1"))
             .with_user_access_policy(user_access_policy)
             .with_decision_access_scope(crate::decision_notify::DecisionAccessScope {
                 channel_id: (!guild_id.is_empty()).then_some(channel_id),
@@ -1974,7 +2156,9 @@ async fn handle_message_create(
                 session_id: Some(&session_id),
             })
     });
-    let guarded = crate::approval::scope_trusted_reply(target, async {
+    let guarded = crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
+        private_mail_chat.then(|| crate::ccr_runtime::OneToOneAttestation::discord_dm(channel_id, user_id)).flatten(),
+        group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, user_id, false, thinking.scope(crate::approval::scope_trusted_reply(target, async {
         if let Some(agent) = &effective_agent {
             build_guarded_reply_for_agent(
                 clean_content,
@@ -1995,8 +2179,11 @@ async fn handle_message_create(
             )
             .await
         }
-    })
+    })))))
     .await;
+    // Default routing may have selected a bound or explicitly called employee.
+    // Attribute the reply to that actual selection instead of guessing main.
+    let display_name = guarded.answered_by.as_ref().map(|who| who.display_name.clone());
 
     // Stop typing (explicit drop; also runs automatically on panic via Drop)
     drop(typing_guard);
@@ -2011,23 +2198,36 @@ async fn handle_message_create(
             http: http.clone(),
         };
         if !guarded.still_valid().await {
+            thinking.abandon().await;
             return;
         }
-        crate::channel_reply::deliver_documents_for_reply_guarded(
-            ctx.as_ref(),
-            effective_agent.as_deref(),
-            guarded.text.clone(),
-            &sender,
-            Some(&guarded),
-        )
-        .await
+        if let Some(answered) = &guarded.answered_by {
+            let delivery = crate::channel_reply::deliver_documents_for_reply_guarded(
+                ctx.as_ref(),
+                Some(&answered.id),
+                guarded.text.clone(),
+                &sender,
+                Some(&guarded),
+            );
+            #[cfg(test)]
+            let delivered = routing_test_transport::scope_sender(&ctx.home_dir, delivery).await;
+            #[cfg(not(test))]
+            let delivered = delivery.await;
+            delivered
+        } else {
+            // A refused/unresolved turn cannot borrow main's document folder.
+            crate::office_docs::parse_deliverables(&guarded.text).0
+        }
     };
 
     // ── Guard: don't send empty replies (Discord rejects empty content) ──
     if reply.trim().is_empty() {
         warn!(channel_id, "Discord: reply is empty — skipping send");
+        thinking.abandon().await;
         return;
     }
+    // The thinking status becomes "思考了 N 秒" (+ spoiler) above the answer.
+    let _ = thinking.finish().await;
 
     // ── Send reply with embed + buttons (respecting per-guild response_mode) ──
     let response_mode = channel_format::ResponseMode::parse(
@@ -2068,7 +2268,7 @@ async fn handle_message_create(
     // embedded in `reply` still works fine on its own.
     let buttons = if crate::goal_intent::reply_has_confirmation_menu(&reply) {
         crate::goal_intent::pending_button_nonce(&session_id)
-            .map(|nonce| channel_format::discord_gintent_buttons(&nonce))
+            .map(|nonce| channel_format::discord_gintent_buttons(&nonce, crate::trigger_route::texts::lang_for(&ctx.home_dir)))
             .unwrap_or_else(|| channel_format::discord_conversation_buttons(&session_id))
     } else {
         channel_format::discord_conversation_buttons(&session_id)
@@ -2086,9 +2286,12 @@ async fn handle_message_create(
         let c = cleanup_http;
         let t = cleanup_token;
         let ch = cleanup_channel;
-        tokio::spawn(async move {
+        crate::isolation_label_bots::spawn_scoped(async move {
+            let url = format!("{DISCORD_API}/channels/{ch}/messages/{pmid}");
+            #[cfg(test)]
+            let url = routing_test_transport::url(&cleanup_home, &t, &url);
             let _ = c
-                .delete(format!("{DISCORD_API}/channels/{ch}/messages/{pmid}"))
+                .delete(&url)
                 .header("Authorization", format!("Bot {t}"))
                 .send()
                 .await;
@@ -2096,11 +2299,12 @@ async fn handle_message_create(
     }
 
     // ── Send every message (long replies span several; nothing is dropped) ──
+    let delivery = group_turn.delivery(ctx, guarded.answered_by.as_ref(), (is_thread || created_thread).then_some(reply_channel_id.as_str()));
     for payload in payloads {
         if !guarded.still_valid().await {
             return;
         }
-        if let Err(e) = send_discord_message(http, token, &reply_channel_id, payload).await {
+        if let Err(e) = delivery.scope(send_discord_message(http, token, &reply_channel_id, payload)).await {
             warn!(
                 channel_id = %e.channel_id,
                 status = ?e.status,
@@ -2123,6 +2327,7 @@ async fn handle_message_create(
         }
     }
 
+
     // ── Guide message in original channel when a new thread was created ──
     // Users may not notice the thread indicator on their message, so send a
     // brief pointer in the channel (as a reply) that auto-deletes after 30s.
@@ -2131,7 +2336,9 @@ async fn handle_message_create(
         let guide_token = token.to_string();
         let guide_channel = channel_id.to_string();
         let guide_msg_id = message_id.to_string();
-        tokio::spawn(async move {
+        #[cfg(test)]
+        let guide_home = ctx.home_dir.clone();
+        crate::isolation_label_bots::spawn_scoped(async move {
             let guide = json!({
                 "content": "💬 已在對話串中回覆 ↓",
                 "message_reference": {
@@ -2140,8 +2347,11 @@ async fn handle_message_create(
                     "fail_if_not_exists": false,
                 },
             });
+            let url = format!("{DISCORD_API}/channels/{guide_channel}/messages");
+            #[cfg(test)]
+            let url = routing_test_transport::url(&guide_home, &guide_token, &url);
             let resp = guide_http
-                .post(format!("{DISCORD_API}/channels/{guide_channel}/messages"))
+                .post(&url)
                 .header("Authorization", format!("Bot {guide_token}"))
                 .json(&guide)
                 .send()
@@ -2152,10 +2362,11 @@ async fn handle_message_create(
                     if let Some(mid) = body["id"].as_str() {
                         let mid = mid.to_string();
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        let url = format!("{DISCORD_API}/channels/{guide_channel}/messages/{mid}");
+                        #[cfg(test)]
+                        let url = routing_test_transport::url(&guide_home, &guide_token, &url);
                         let _ = guide_http
-                            .delete(format!(
-                                "{DISCORD_API}/channels/{guide_channel}/messages/{mid}"
-                            ))
+                            .delete(&url)
                             .header("Authorization", format!("Bot {guide_token}"))
                             .send()
                             .await;
@@ -2184,6 +2395,20 @@ fn thread_archive_minutes(raw: &str) -> u32 {
     }
 }
 
+fn discord_thread_name(content: &str) -> String {
+    // Thread name: first 97 chars, filter control characters (safe for CJK multi-byte)
+    let name: String = content
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(97)
+        .collect();
+    if content.chars().filter(|c| !c.is_control()).count() > 97 {
+        format!("{name}...")
+    } else {
+        name
+    }
+}
+
 async fn create_thread(
     http: &reqwest::Client,
     token: &str,
@@ -2192,17 +2417,7 @@ async fn create_thread(
     content: &str,
     archive_minutes: u32,
 ) -> Option<String> {
-    // Thread name: first 97 chars, filter control characters (safe for CJK multi-byte)
-    let name: String = content
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(97)
-        .collect();
-    let name = if content.chars().filter(|c| !c.is_control()).count() > 97 {
-        format!("{name}...")
-    } else {
-        name
-    };
+    let name = discord_thread_name(content);
 
     let url = format!("{DISCORD_API}/channels/{channel_id}/messages/{message_id}/threads");
     #[cfg(test)]
@@ -2223,7 +2438,7 @@ async fn create_thread(
         let body = resp.text().await.unwrap_or_default();
         warn!(
             "Discord: failed to create thread ({status}): {}",
-            truncate_bytes(&body, 200)
+            truncate_bytes(&duduclaw_security::credential_detect::mask(&body), 200)
         );
         return None;
     }
@@ -2290,7 +2505,7 @@ async fn send_raw(
     #[cfg(test)]
     let url = crate::test_channel_provider::url(token, &url);
     match http
-        .post(url)
+        .post(&url)
         .header("Authorization", format!("Bot {token}"))
         .json(&cleaned)
         .send()
@@ -2299,7 +2514,7 @@ async fn send_raw(
         Ok(resp) if !resp.status().is_success() => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            let detail = truncate_bytes(&body, 200).to_string();
+            let detail = truncate_bytes(&duduclaw_security::credential_detect::mask(&body), 200).to_string();
 
             // Retry without message_reference when Discord reports a cross-channel
             // reference error.  This can happen when gateway channel metadata is
@@ -2314,7 +2529,7 @@ async fn send_raw(
                     obj.remove("message_reference");
                 }
                 match http
-                    .post(format!("{DISCORD_API}/channels/{channel_id}/messages"))
+                    .post(&url)
                     .header("Authorization", format!("Bot {token}"))
                     .json(&fallback)
                     .send()
@@ -2322,12 +2537,14 @@ async fn send_raw(
                 {
                     Ok(r2) if r2.status().is_success() => {
                         info!("Discord: retry without message_reference succeeded");
+                        let receipt = r2.json::<Value>().await.ok();
+                        crate::channel_reply::group_buffer::delivered(&crate::channel_reply::group_buffer::payload_text(&fallback), receipt.as_ref().and_then(|v| v.get("id")).and_then(|v| v.as_str())).await;
                         return Ok(());
                     }
                     Ok(r2) => {
                         let s2 = r2.status();
                         let b2 = r2.text().await.unwrap_or_default();
-                        let d2 = truncate_bytes(&b2, 200).to_string();
+                        let d2 = truncate_bytes(&duduclaw_security::credential_detect::mask(&b2), 200).to_string();
                         error!("Discord send failed on retry ({s2}): {d2}");
                         return Err(DiscordSendError {
                             status: Some(s2.as_u16()),
@@ -2361,7 +2578,11 @@ async fn send_raw(
                 channel_id: channel_id.to_string(),
             })
         }
-        _ => Ok(()),
+        Ok(resp) => {
+            let receipt = resp.json::<Value>().await.ok();
+            crate::channel_reply::group_buffer::delivered(&crate::channel_reply::group_buffer::payload_text(&cleaned), receipt.as_ref().and_then(|v| v.get("id")).and_then(|v| v.as_str())).await;
+            Ok(())
+        },
     }
 }
 
@@ -2374,6 +2595,7 @@ async fn handle_interaction(
     http: &reqwest::Client,
     token: &str,
     ctx: &Arc<ReplyContext>,
+    agent_name: Option<&str>,
 ) {
     let interaction_type = data["type"].as_u64().unwrap_or(0);
     let interaction_id = data["id"].as_str().unwrap_or("");
@@ -2391,6 +2613,7 @@ async fn handle_interaction(
                 http,
                 token,
                 ctx,
+                agent_name,
             )
             .await;
         }
@@ -2403,6 +2626,7 @@ async fn handle_interaction(
                 app_id,
                 http,
                 ctx,
+                agent_name,
             )
             .await;
         }
@@ -2479,12 +2703,27 @@ pub(crate) mod attachment_download_probe {
     }
 }
 
+async fn discord_private_mail_chat(http: &reqwest::Client, token: &str, channel_id: &str) -> bool {
+    let url = format!("{DISCORD_API}/channels/{channel_id}");
+    #[cfg(test)]
+    let url = crate::test_channel_provider::url(token, &url);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        http.get(url).header("Authorization", format!("Bot {token}"))
+            .send().await?.error_for_status()?.json::<Value>().await
+    }).await;
+    matches!(result, Ok(Ok(channel)) if channel["id"].as_str() == Some(channel_id)
+        && channel["type"].as_u64() == Some(1) && channel["guild_id"].is_null())
+}
+
 fn discord_bound_text(text: &str) -> bool {
     crate::channel_decision_route::is_strict_decision(text)
 }
 struct DiscordCurrentChannel {
     session_id: String,
     is_thread: bool,
+    // A thread's verified parent is its group-context owner. A missing
+    // parent disables context capture without changing normal reply routing.
+    context_group: Option<String>,
 }
 async fn discord_verified_message_identity(
     http: &reqwest::Client,
@@ -2501,6 +2740,7 @@ async fn discord_verified_message_identity(
         return Some(DiscordCurrentChannel {
             session_id: format!("discord:{channel_id}"),
             is_thread: false,
+            context_group: None,
         });
     }
     let url = format!("{DISCORD_API}/channels/{channel_id}");
@@ -2530,7 +2770,17 @@ async fn discord_verified_message_identity(
             format!("discord:{channel_id}")
         },
         is_thread,
+        context_group: discord_context_group(&channel, channel_id, is_thread),
     })
+}
+
+fn discord_context_group(channel: &Value, channel_id: &str, is_thread: bool) -> Option<String> {
+    if is_thread {
+        channel.get("parent_id").and_then(Value::as_str)
+            .filter(|id| !id.is_empty()).map(str::to_owned)
+    } else {
+        Some(channel_id.to_owned())
+    }
 }
 
 /// Resolve only platform-provided channel metadata; missing type must never
@@ -2565,6 +2815,7 @@ async fn handle_component_interaction(
     app_id: &str,
     http: &reqwest::Client,
     ctx: &Arc<ReplyContext>,
+    agent_name: Option<&str>,
 ) {
     let cdata = match data.get("data") {
         Some(d) => d,
@@ -2573,15 +2824,38 @@ async fn handle_component_interaction(
     let custom_id = cdata["custom_id"].as_str().unwrap_or("");
     let guild_id = data["guild_id"].as_str().unwrap_or("");
 
-    // Goal-intent confirmation buttons (P1) — a separate, deliberately
-    // UN-authorized codec from `decision_action` below (see
+    // Every non-decision component (goal-intent, new conversation, agent
+    // menu / select) passes the DuDuClaw access policy on the real presser
+    // first; MANAGE_GUILD checks below only narrow it further. Decision
+    // buttons keep their own trusted authorization path.
+    if crate::decision_action::parse(custom_id).is_none() {
+        let presser = data["member"]["user"]["id"]
+            .as_str()
+            .or_else(|| data["user"]["id"].as_str())
+            .unwrap_or("");
+        let channel_id = data["channel_id"].as_str().unwrap_or("");
+        if let Some(reply) =
+            discord_interaction_gate(ctx, app_id, guild_id, channel_id, presser, "").await
+        {
+            if reply.is_empty() {
+                send_interaction_response(http, interaction_id, interaction_token, 6, None).await;
+            } else {
+                send_interaction_response(http, interaction_id, interaction_token, 4,
+                    Some(json!({ "content": reply, "flags": 64 }))).await;
+            }
+            return;
+        }
+    }
+
+    // Goal-intent confirmation buttons (P1) use a separate
+    // codec from `decision_action` below (see
     // `channel_format`'s "Goal-intent confirmation" module doc): wire format
     // `gintent:<choice>:<nonce>`, NOT `duduclaw:…`, so this must be checked
     // BEFORE the `ns != "duduclaw"` gate right below — that gate would
     // otherwise silently swallow every gintent press before it's ever
     // decoded (custom_id.splitn(3, ':').next() would be "gintent", not
-    // "duduclaw"). Consuming it needs no pressing-user identity, only the
-    // single-use nonce.
+    // "duduclaw"). Ordinary employees keep nonce-based confirmation;
+    // machine employees also require the pressing sender's verified Admin.
     //
     // Deferred response (type 5, "thinking…"): `handle_gintent_button`'s
     // plan-first branch calls a live LLM (`goal_plan::generate_plan_first`),
@@ -2592,9 +2866,11 @@ async fn handle_component_interaction(
     // `3` as plain text would have produced.
     if let Some((choice, nonce)) = crate::goal_intent::parse_gintent_action(custom_id) {
         send_interaction_response(http, interaction_id, interaction_token, 5, None).await;
-        let outcome = crate::goal_intent::handle_gintent_button(ctx, choice, &nonce).await;
+        let sender = data["member"]["user"]["id"].as_str()
+            .or_else(|| data["user"]["id"].as_str()).unwrap_or("");
+        let outcome = crate::goal_intent::handle_gintent_button_for_sender(ctx, choice, &nonce, "discord", sender).await;
         let payload = channel_format::to_discord_message(&outcome, None, false);
-        edit_interaction_response(http, app_id, interaction_token, &payload).await;
+        edit_interaction_response(http, app_id, interaction_token, &payload, &ctx.home_dir).await;
         return;
     }
 
@@ -2639,8 +2915,14 @@ async fn handle_component_interaction(
                     guild_id: data["guild_id"].as_str(),
                     session_id: Some(&discord_component_session(data)),
                 },
+                &crate::approval::chat_admin::press::PressOrigin {
+                    message_id: data["message"]["id"].as_str().map(str::to_owned),
+                    private: data["guild_id"].is_null() && data["channel"]["type"].as_u64() == Some(1),
+                    account: crate::chat_link_intercept::account_label("discord", agent_name),
+                    dm: data["channel_id"].as_str().unwrap_or("").into(),
+                },
             )
-            .await
+            .await.map(crate::approval::chat_admin::press::PressOutcome::into_reply)
         };
         match outcome {
             // Decision landed → light ephemeral ack. The persistent card
@@ -2695,9 +2977,37 @@ async fn handle_component_interaction(
             } else {
                 payload.to_string()
             };
-            let msg = match ctx.session_manager.delete_session(&session_id).await {
-                Ok(()) => "✅ 已開啟新的對話".to_string(),
-                Err(e) => format!("⚠️ 清除工作階段失敗：{e}"),
+            let presser = data["member"]["user"]["id"]
+                .as_str()
+                .or_else(|| data["user"]["id"].as_str())
+                .unwrap_or("");
+            // Same checks as a typed `/new`: the access gate (also on the
+            // target session, which only narrows the gate above), then the
+            // rule that only a verified Admin/Manager clears a guild
+            // conversation.
+            if let Some(reply) =
+                crate::channel_reply::check_command_access_gate(ctx, &session_id, presser, "").await
+            {
+                if reply.is_empty() {
+                    send_interaction_response(http, interaction_id, interaction_token, 6, None).await;
+                } else {
+                    send_interaction_response(http, interaction_id, interaction_token, 4,
+                        Some(ephemeral(reply))).await;
+                }
+                return;
+            }
+            let msg = if crate::chat_commands::shared_clear_refused(
+                &ctx.home_dir,
+                "discord",
+                presser,
+                !guild_id.is_empty(),
+            ) {
+                crate::chat_commands::GROUP_RESET_REFUSED.to_string()
+            } else {
+                match ctx.session_manager.delete_session(&session_id).await {
+                    Ok(()) => "✅ 已開啟新的對話".to_string(),
+                    Err(e) => format!("⚠️ 清除工作階段失敗：{e}"),
+                }
             };
             send_interaction_response(
                 http,
@@ -2709,20 +3019,16 @@ async fn handle_component_interaction(
             .await;
         }
         "agent_menu" => {
-            let agents: Vec<String> = {
-                let reg = ctx.registry.read().await;
-                reg.list()
-                    .iter()
-                    .map(|a| a.config.agent.name.clone())
-                    .collect()
-            };
+            let agents = if has_manage_guild_permission(data) {
+                agent_selection::allowed_choices(ctx, guild_id).await
+            } else { vec![] };
             if agents.is_empty() {
                 send_interaction_response(
                     http,
                     interaction_id,
                     interaction_token,
                     4,
-                    Some(ephemeral("沒有可切換的 Agent".to_string())),
+                    Some(ephemeral(agent_selection::CHOICES_UNAVAILABLE.to_string())),
                 )
                 .await;
                 return;
@@ -2771,25 +3077,23 @@ async fn handle_component_interaction(
                 .await;
                 return;
             }
-            let known = {
-                let reg = ctx.registry.read().await;
-                reg.get(selected).is_some()
-            };
+            let known = agent_selection::allowed_choices(ctx, guild_id).await.iter().any(|id| id == selected);
             if !known {
                 send_interaction_response(
                     http,
                     interaction_id,
                     interaction_token,
                     4,
-                    Some(ephemeral(format!("❌ 找不到 Agent `{selected}`"))),
+                    Some(ephemeral(agent_selection::CHOICES_UNAVAILABLE.to_string())),
                 )
                 .await;
                 return;
             }
-            let _ = ctx
-                .channel_settings
-                .set("discord", guild_id, keys::AGENT_OVERRIDE, selected)
-                .await;
+            if ctx.channel_settings.set("discord", guild_id, keys::AGENT_OVERRIDE, selected).await.is_err() {
+                send_interaction_response(http, interaction_id, interaction_token, 4,
+                    Some(ephemeral("設定未儲存，請稍後再試。".to_string()))).await;
+                return;
+            }
             send_interaction_response(
                 http,
                 interaction_id,
@@ -2826,6 +3130,61 @@ async fn handle_component_interaction(
     }
 }
 
+/// The access verdict for one slash command or component press, before
+/// dispatch. `None` = may run; `Some("")` = silence (blocked, or the policy
+/// could not be read/parsed); `Some(text)` = ephemeral reply (guild not
+/// authorised, pairing hint, `/pair` verdict). Reads the trusted guild /
+/// channel / user policy once, fail-closed.
+pub(crate) async fn discord_interaction_gate(
+    ctx: &ReplyContext,
+    app_id: &str,
+    guild_id: &str,
+    channel_id: &str,
+    invoker: &str,
+    text: &str,
+) -> Option<String> {
+    // Guild whitelist applies to slash commands too.
+    if !guild_id.is_empty()
+        && !ctx
+            .channel_settings
+            .is_guild_allowed("discord", guild_id)
+            .await
+    {
+        let product = crate::distributor_brand::channel_name();
+        return Some(format!("❌ 此伺服器未被授權使用 {product}"));
+    }
+    let session_id = format!("discord:{channel_id}");
+    let access = match crate::decision_notify::read_trusted_channel_access(
+        ctx,
+        &crate::approval::DecisionContext {
+            channel: "discord".into(),
+            account_id: app_id.into(),
+            conversation_id: channel_id.into(),
+            principal_id: invoker.into(),
+        },
+        crate::decision_notify::DecisionAccessScope {
+            channel_id: (!guild_id.is_empty()).then_some(channel_id),
+            guild_id: (!guild_id.is_empty()).then_some(guild_id),
+            session_id: Some(&session_id),
+        },
+    )
+    .await
+    {
+        Ok(policy) => policy,
+        Err(_) => {
+            crate::channel_reply::record_silent_reply(
+                &ctx.home_dir,
+                &session_id,
+                invoker,
+                "silent_by_design: access_policy_unavailable",
+            );
+            return Some(String::new());
+        }
+    };
+    crate::channel_reply::check_command_access_with_policy(ctx, &session_id, invoker, text, &access)
+        .await
+}
+
 /// Check if the member has MANAGE_GUILD permission (bit 5).
 fn has_manage_guild_permission(data: &Value) -> bool {
     const MANAGE_GUILD: u64 = 1 << 5;
@@ -2845,6 +3204,7 @@ async fn handle_slash_command(
     http: &reqwest::Client,
     _bot_token: &str,
     ctx: &Arc<ReplyContext>,
+    agent_name: Option<&str>,
 ) {
     let cmd_data = match data.get("data") {
         Some(d) => d,
@@ -2864,70 +3224,53 @@ async fn handle_slash_command(
 
     info!("Discord /{cmd_name} from [{username}] guild:{guild_id}");
 
+    // Every slash command passes the DuDuClaw access policy on the real
+    // invoking user BEFORE dispatch. Discord permissions (MANAGE_GUILD for
+    // /config and /agent) are an additional restriction checked later; they
+    // never replace this gate.
+    let ask_prompt = cmd_data["options"]
+        .as_array()
+        .and_then(|opts| opts.first())
+        .and_then(|o| o["value"].as_str())
+        .unwrap_or("");
+    let gate_text = if cmd_name == "ask" { ask_prompt } else { "" };
+    let invoker = user.and_then(|u| u["id"].as_str()).unwrap_or("");
+    if let Some(reply) =
+        discord_interaction_gate(ctx, app_id, guild_id, channel_id, invoker, gate_text).await
+    {
+        if !reply.is_empty() {
+            send_interaction_response(http, interaction_id, interaction_token, 4,
+                Some(json!({"content": reply, "flags": 64}))).await;
+        }
+        return; // blocked / unreadable policy: silence, like a message
+    }
+
     match cmd_name {
         "ask" => {
-            // Guild whitelist applies to slash commands too.
-            if !guild_id.is_empty()
-                && !ctx
-                    .channel_settings
-                    .is_guild_allowed("discord", guild_id)
-                    .await
-            {
-                let product = "DuDuClaw".to_string();
-                send_interaction_response(http, interaction_id, interaction_token, 4,
-                    Some(json!({"content": format!("❌ 此伺服器未被授權使用 {product}"), "flags": 64}))).await;
-                return;
-            }
-
             // Deferred response (type 5) — we'll edit it later
             send_interaction_response(http, interaction_id, interaction_token, 5, None).await;
 
-            let prompt = cmd_data["options"]
-                .as_array()
-                .and_then(|opts| opts.first())
-                .and_then(|o| o["value"].as_str())
-                .unwrap_or("");
-
-            // Honour the guild-level agent override (written by /agent or the
-            // Switch Agent select menu).
-            let scope = if guild_id.is_empty() { "dm" } else { guild_id };
-            let agent_override = match ctx
-                .channel_settings
-                .get("discord", scope, keys::AGENT_OVERRIDE)
-                .await
-            {
-                Some(name) if !name.is_empty() => {
-                    let reg = ctx.registry.read().await;
-                    if reg.get(&name).is_some() {
-                        Some(name)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
+            let prompt = ask_prompt;
             let session_id = format!("discord:{channel_id}");
+            let agent_override = match agent_selection::explicit_agent(ctx, agent_name, guild_id).await {
+                Ok(selected) => selected,
+                Err(()) => {
+                    edit_interaction_response(http, app_id, interaction_token, &json!({"content":crate::channel_reply::SELECTED_AGENT_UNAVAILABLE}), &ctx.home_dir).await;
+                    return;
+                }
+            };
             let guarded = if let Some(agent) = &agent_override {
                 build_guarded_reply_for_agent(prompt, ctx, agent, &session_id, user_id, None).await
             } else {
                 build_guarded_reply_with_session(prompt, ctx, &session_id, user_id, None).await
             };
 
-            let agent_name = {
-                let reg = ctx.registry.read().await;
-                match &agent_override {
-                    Some(n) => reg.get(n).map(|a| a.config.agent.display_name.clone()),
-                    None => reg
-                        .main_agent()
-                        .map(|a| a.config.agent.display_name.clone()),
-                }
-            };
+            let display_name = guarded.answered_by.as_ref().map(|who| who.display_name.clone());
 
             let payload =
-                channel_format::to_discord_message(&guarded.text, agent_name.as_deref(), false);
+                channel_format::to_discord_message(&guarded.text, display_name.as_deref(), false);
             if guarded.still_valid().await {
-                edit_interaction_response(http, app_id, interaction_token, &payload).await;
+                edit_interaction_response(http, app_id, interaction_token, &payload, &ctx.home_dir).await;
             }
         }
 
@@ -2963,13 +3306,12 @@ async fn handle_slash_command(
                 if auto_thread { "✅" } else { "❌" },
             );
 
-            let product =
-                "DuDuClaw".to_string();
+            let product = crate::distributor_brand::product_name().replace('@', "@\u{200b}");
             let embed = json!({
                 "embeds": [{
                     "title": format!("{product} Status"),
                     "description": status_text,
-                    "color": 0xF59E0B,
+                    "color": crate::channel_format::DUDUCLAW_COLOR,
                     "footer": { "text": product }
                 }]
             });
@@ -3124,7 +3466,13 @@ async fn handle_slash_command(
 
             match sub_name {
                 "info" => {
-                    let info = match ctx.session_manager.get_or_create(&session_id, "main").await {
+                    let info = match crate::session_origin::ensure_turn_session(
+                        &ctx.session_manager,
+                        &session_id,
+                        "main",
+                    )
+                    .await
+                    {
                         Ok(s) => format!(
                             "**Session**: `{}`\n**Tokens**: {}\n**Last Active**: {}",
                             s.id, s.total_tokens, s.last_active
@@ -3141,9 +3489,21 @@ async fn handle_slash_command(
                     .await;
                 }
                 "reset" => {
-                    let msg = match ctx.session_manager.delete_session(&session_id).await {
-                        Ok(()) => format!("✅ Session `{session_id}` cleared."),
-                        Err(e) => format!("⚠️ Failed to clear session: {e}"),
+                    // Same checks as a typed `/new`: the access gate (ran
+                    // before dispatch), then only a verified Admin/Manager
+                    // clears a guild channel.
+                    let msg = if crate::chat_commands::shared_clear_refused(
+                        &ctx.home_dir,
+                        "discord",
+                        user_id,
+                        !guild_id.is_empty(),
+                    ) {
+                        crate::chat_commands::GROUP_RESET_REFUSED.to_string()
+                    } else {
+                        match ctx.session_manager.delete_session(&session_id).await {
+                            Ok(()) => format!("✅ Session `{session_id}` cleared."),
+                            Err(e) => format!("⚠️ Failed to clear session: {e}"),
+                        }
                     };
                     send_interaction_response(
                         http,
@@ -3201,46 +3561,17 @@ async fn handle_slash_command(
                 .and_then(|o| o["value"].as_str())
                 .unwrap_or("");
 
-            let scope = if guild_id.is_empty() {
-                "global"
+            let allowed = agent_selection::allowed_choices(ctx, guild_id).await;
+            let msg = if allowed.iter().any(|id| id == agent_name) {
+                match ctx.channel_settings.set("discord", guild_id, keys::AGENT_OVERRIDE, agent_name).await {
+                    Ok(()) => format!("此伺服器已切換至 AI 員工：**{agent_name}**"),
+                    Err(_) => "設定未儲存，請稍後再試。".to_string(),
+                }
             } else {
-                guild_id
+                agent_selection::CHOICES_UNAVAILABLE.to_string()
             };
-            let reg = ctx.registry.read().await;
-            if reg.get(agent_name).is_some() {
-                drop(reg);
-                let _ = ctx
-                    .channel_settings
-                    .set("discord", scope, keys::AGENT_OVERRIDE, agent_name)
-                    .await;
-                let msg = format!("Switched to agent: **{agent_name}**");
-                send_interaction_response(
-                    http,
-                    interaction_id,
-                    interaction_token,
-                    4,
-                    Some(json!({"content": msg})),
-                )
-                .await;
-            } else {
-                let agents: Vec<String> = reg
-                    .list()
-                    .iter()
-                    .map(|a| a.config.agent.name.clone())
-                    .collect();
-                let msg = format!(
-                    "Agent `{agent_name}` not found.\nAvailable: {}",
-                    agents.join(", ")
-                );
-                send_interaction_response(
-                    http,
-                    interaction_id,
-                    interaction_token,
-                    4,
-                    Some(json!({"content": msg, "flags": 64})),
-                )
-                .await;
-            }
+            send_interaction_response(http, interaction_id, interaction_token, 4,
+                Some(json!({"content": msg, "flags": 64}))).await;
         }
 
         _ => {
@@ -3287,17 +3618,20 @@ async fn edit_interaction_response(
     app_id: &str,
     interaction_token: &str,
     data: &Value,
+    _home: &Path,
 ) {
     let cleaned = data.clone();
 
     let url = format!("{DISCORD_API}/webhooks/{app_id}/{interaction_token}/messages/@original");
+    #[cfg(test)]
+    let url = routing_test_transport::url(_home, interaction_token, &url);
     match http.patch(&url).json(&cleaned).send().await {
         Ok(resp) if !resp.status().is_success() => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             error!(
                 "Discord edit interaction failed ({status}): {}",
-                truncate_bytes(&body, 200)
+                truncate_bytes(&duduclaw_security::credential_detect::mask(&body), 200)
             );
         }
         Err(e) => error!("Discord edit interaction error: {e}"),
@@ -3668,6 +4002,7 @@ mod native_callback_acl_tests {
                 "A1",
                 &reqwest::Client::new(),
                 &fixture.ctx,
+                None,
             )
             .await;
             if allowed {
@@ -3762,6 +4097,7 @@ mod thread_type_decision_acl_tests {
                             "A1",
                             &reqwest::Client::new(),
                             &fixture.ctx,
+                            None,
                         )
                         .await;
                     } else {
@@ -3995,13 +4331,44 @@ mod ordinary_current_channel_acl_tests {
                 .unwrap();
         }
     }
+    /// RM-173: `/new` moves the conversation to `{id}#cleared:{ms}` (archived,
+    /// reason `user`) and leaves no row at `id`. Asserts exactly one of the
+    /// two states and reports whether the conversation was cleared.
     fn archived(fixture: &NativeCuFixture, session: &str) -> bool {
+        match cleared_id(fixture, session) {
+            Some(_) => {
+                let db =
+                    rusqlite::Connection::open(fixture.home.path().join("sessions.db")).unwrap();
+                let live: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                        [session],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(!live, "a cleared id has no row until the next message");
+                true
+            }
+            None => {
+                let db =
+                    rusqlite::Connection::open(fixture.home.path().join("sessions.db")).unwrap();
+                db.query_row(
+                    "SELECT archived_at IS NOT NULL FROM sessions WHERE id=?1",
+                    [session],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            }
+        }
+    }
+    fn cleared_id(fixture: &NativeCuFixture, session: &str) -> Option<String> {
         let db = rusqlite::Connection::open(fixture.home.path().join("sessions.db")).unwrap();
-        db.query_row(
-            "SELECT archived_at IS NOT NULL FROM sessions WHERE id=?1",
+        rusqlite::OptionalExtension::optional(db.query_row(
+            "SELECT id FROM sessions WHERE substr(id,1,length(?1)+9)=?1||'#cleared:'
+               AND archived_at IS NOT NULL AND archive_reason='user'",
             [session],
             |row| row.get(0),
-        )
+        ))
         .unwrap()
     }
     fn message(content: &str) -> Value {
@@ -4105,16 +4472,29 @@ mod ordinary_current_channel_acl_tests {
                             .get_messages("discord:C1")
                             .await
                             .unwrap();
+                        // RM-173: a cleared thread's history moves with it
+                        // (kept, restorable) and the thread id starts fresh.
+                        let thread_id = cleared_id(&fixture, "discord:thread:C1")
+                            .unwrap_or_else(|| "discord:thread:C1".to_owned());
                         let thread = fixture
                             .ctx
                             .session_manager
-                            .get_messages("discord:thread:C1")
+                            .get_messages(&thread_id)
                             .await
                             .unwrap();
                         assert_eq!(base.len(), 1);
                         assert_eq!(base[0].content, "base-history");
                         assert_eq!(thread.len(), 1, "archiving retains replayable history");
                         assert_eq!(thread[0].content, "thread-history");
+                        if allowed && content == "/new" {
+                            assert!(fixture
+                                .ctx
+                                .session_manager
+                                .get_messages("discord:thread:C1")
+                                .await
+                                .unwrap()
+                                .is_empty());
+                        }
                         assert!(!archived(&fixture, "discord:C1"));
                         assert_eq!(
                             archived(&fixture, "discord:thread:C1"),
@@ -4622,3 +5002,49 @@ mod normal_pairing_acl_tests {
 #[cfg(test)]
 #[path = "channel_decision_route/adapter_tests/discord.rs"]
 mod f4_decision_route_tests;
+
+#[cfg(test)]
+#[path = "discord/attachment_gate_tests.rs"]
+mod attachment_gate_tests;
+
+/// Progress-callback filter: only events a text channel can render
+/// (allowlist — Step / ModelInfo / Thinking are dashboard-only and would
+/// otherwise reach the customer as an empty or unintended message).
+pub(crate) fn forwards_progress(event: &crate::channel_reply::ProgressEvent) -> bool {
+    event.is_channel_text()
+}
+
+#[cfg(test)]
+mod group_context_parent_tests {
+    use super::*;
+
+    #[test]
+    fn group_context_discord_parent_comes_from_verified_channel() {
+        assert_eq!(discord_context_group(&json!({"parent_id":"P1"}), "T1", true).as_deref(), Some("P1"));
+        assert_eq!(discord_context_group(&json!({"parent_id":"category"}), "C1", false).as_deref(), Some("C1"));
+        assert_eq!(discord_context_group(&json!({}), "T1", true), None);
+        assert_eq!(discord_context_group(&json!({"parent_id":""}), "T1", true), None);
+    }
+}
+
+#[cfg(test)]
+mod mail_requester_audience_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mail_requester_discord_requires_verified_individual_dm_type() {
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        for (metadata, expected) in [
+            (serde_json::json!({"id":"dm","type":1}), true),
+            (serde_json::json!({"id":"dm","type":3}), false),
+            (serde_json::json!({"id":"dm","type":0,"guild_id":"guild"}), false),
+            (serde_json::json!({"id":"dm"}), false),
+            (serde_json::json!({"id":"other","type":1}), false),
+        ] {
+            provider.enqueue_response("/channels/dm", metadata);
+            assert_eq!(discord_private_mail_chat(&reqwest::Client::new(), &provider.token, "dm").await, expected);
+        }
+        provider.refuse();
+        assert!(!discord_private_mail_chat(&reqwest::Client::new(), &provider.token, "dm").await);
+    }
+}

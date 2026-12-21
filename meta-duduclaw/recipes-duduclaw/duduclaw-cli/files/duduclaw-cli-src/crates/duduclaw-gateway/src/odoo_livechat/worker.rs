@@ -166,7 +166,7 @@ async fn run(home: PathBuf, ctx: Arc<ReplyContext>) {
 }
 
 fn fail(e: &str) {
-    warn!(error = %e, "odoo livechat: bridge error");
+    warn!("odoo livechat: bridge error");
     update_status(|s| {
         s.state = "error".into();
         s.message = e.to_string();
@@ -329,8 +329,8 @@ async fn go_offline(c: &Conns) {
             PresenceApi::Bus => &c.bot,
             PresenceApi::Mail => c.admin.as_ref().unwrap_or(&c.bot),
         };
-        if let Err(e) = rpc::set_offline(conn, api, c.bot_uid).await {
-            warn!(error = %e, "odoo livechat: could not mark the bot offline");
+        if rpc::set_offline(conn, api, c.bot_uid).await.is_err() {
+            warn!("odoo livechat: could not mark the bot offline");
         }
     }
     super::set_presence_handle(None);

@@ -11,7 +11,7 @@
 # avoids enigo/xcap and their wayland/pipewire/gbm transitive pull-in).
 #
 # Why a mini-workspace instead of duduclaw-sysd's single-flattened-crate
-# approach: duduclaw-cli has real PATH dependencies on 20 other DuDuClaw
+# approach: duduclaw-cli has path dependencies on other DuDuClaw
 # crates (duduclaw-core, duduclaw-gateway, duduclaw-memory, ...), so there's
 # no way to inline everything into one Cargo.toml the way sysd's ~10 purely
 # EXTERNAL deps allowed. Instead this reconstructs a trimmed COPY of the
@@ -70,18 +70,20 @@ OUT_DIR="$_SCRIPT_DIR/files/duduclaw-cli-src"
 # optional ones included, because cargo loads the manifest of every declared
 # path dependency), computed by a BFS over the platform's Cargo.toml files.
 # First derived 2026-08-25 (21 members + duduclaw-desktop + duduclaw-relay);
-# re-derived 2026-10-13 for platform v1.73.1: duduclaw-cli-worker is gone
-# from the platform, duduclaw-db is new (duduclaw-gateway depends on it), and
-# duduclaw-desktop dropped out (the gateway's `desktop` feature is now empty
-# and no member references the crate). Re-derive whenever the platform adds
+# re-derived for platform v1.88.0, including the protected Linux dependencies.
+# Re-derive whenever the platform adds
 # or removes a crate: a missing member fails `cp` here or cargo's "failed to
 # read .../Cargo.toml" right away, so staleness is loud, not silent.
 MEMBERS=(
-    duduclaw-agent duduclaw-auth duduclaw-cli duduclaw-cli-runtime
+    duduclaw-agent duduclaw-api-worker duduclaw-auth duduclaw-cli duduclaw-cli-runtime
     duduclaw-container duduclaw-core duduclaw-dashboard duduclaw-db
-    duduclaw-fork duduclaw-gateway duduclaw-identity duduclaw-inference
-    duduclaw-license duduclaw-llm duduclaw-memory duduclaw-odoo duduclaw-os
-    duduclaw-redaction duduclaw-sandbox duduclaw-security duduclaw-sysd
+    duduclaw-egress duduclaw-execution duduclaw-fork duduclaw-gateway
+    duduclaw-identity duduclaw-import duduclaw-inference duduclaw-isolation
+    duduclaw-isolation-storage duduclaw-knowledge duduclaw-license duduclaw-llm
+    duduclaw-mcp-boundary duduclaw-memory duduclaw-migration duduclaw-odoo
+    duduclaw-onnx duduclaw-os duduclaw-parse-worker duduclaw-redaction
+    duduclaw-run duduclaw-sandbox duduclaw-security duduclaw-spawnd duduclaw-sysd
+    duduclaw-tui duduclaw-updated
     # duduclaw-gateway declares an optional `duduclaw-relay = { workspace =
     # true }` path dependency that stays inactive under the dashboard-only
     # feature set, but cargo still needs its manifest present to load the
@@ -89,6 +91,11 @@ MEMBERS=(
     # without it).
     duduclaw-relay
 )
+
+if [[ ! -f "$REPO_ROOT/crates/duduclaw-dashboard/dist/index.html" ]]; then
+    echo "refresh-src: dashboard dist/index.html is missing" >&2
+    exit 1
+fi
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/crates"
@@ -113,6 +120,24 @@ cp "$REPO_ROOT/LICENSE" "$OUT_DIR/LICENSE"
 mkdir -p "$OUT_DIR/templates" "$OUT_DIR/docs"
 cp -R "$REPO_ROOT/templates/." "$OUT_DIR/templates/"
 cp "$REPO_ROOT/docs/README.md" "$OUT_DIR/docs/README.md"
+
+# The Linux installer and gateway embed assets outside their crate trees.
+ASSETS=(
+    scripts/googlechat/bootstrap.sh
+    scripts/linux-protected/spawnd/duduclaw-employees.slice
+    scripts/linux-protected/spawnd/duduclaw-isolation-probe@.service
+    scripts/linux-protected/spawnd/duduclaw-isolation-selftest.service
+    scripts/linux-protected/spawnd/duduclaw-spawnd.service
+    scripts/linux-protected/spawnd/duduclaw-spawnd.socket
+    scripts/linux-protected/spawnd/duduclaw-tcb.slice
+    scripts/linux-protected/spawnd/duduclaw.slice
+    scripts/linux-protected/updated/duduclaw-updated.service
+    web/src/lib/canvas-doc.ts
+)
+for asset in "${ASSETS[@]}"; do
+    mkdir -p "$OUT_DIR/$(dirname "$asset")"
+    cp "$REPO_ROOT/$asset" "$OUT_DIR/$asset"
+done
 # fixtures/ (2026-10-13, platform v1.73.1): duduclaw-gateway's
 # handle_causal_extraction_eval (non-test code in src/server.rs) embeds
 # `../../../fixtures/causal-extraction-synthetic.json`; the other fixture
@@ -130,6 +155,10 @@ fi
 if [[ -d "$REPO_ROOT/vendor" ]]; then
     mkdir -p "$OUT_DIR/vendor"
     cp -R "$REPO_ROOT/vendor/." "$OUT_DIR/vendor/"
+fi
+if [[ -d "$REPO_ROOT/third_party/sqlx-sqlite-stub" ]]; then
+    mkdir -p "$OUT_DIR/third_party"
+    cp -R "$REPO_ROOT/third_party/sqlx-sqlite-stub" "$OUT_DIR/third_party/"
 fi
 
 # Root Cargo.toml: copy the REAL one verbatim, then narrow `members = [...]`

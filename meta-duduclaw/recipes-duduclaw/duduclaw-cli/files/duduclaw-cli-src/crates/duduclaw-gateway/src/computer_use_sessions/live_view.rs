@@ -95,9 +95,9 @@ pub(crate) struct DockerLiveView {
 /// `docker exec -i … duduclaw-vnc-relay`'s stdin + stdout as one stream; the
 /// child is killed when this is dropped.
 struct ChildIo {
-    _child: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
-    stdout: tokio::process::ChildStdout,
+    _child: duduclaw_core::execution_gate::Child,
+    stdin: duduclaw_core::execution_gate::ChildStdin,
+    stdout: duduclaw_core::execution_gate::ChildStdout,
 }
 
 impl tokio::io::AsyncRead for ChildIo {
@@ -179,13 +179,13 @@ impl LiveViewAccess for DockerLiveView {
     }
 
     async fn open_relay(&self) -> Result<Box<dyn RelayStream>, ComputerUseError> {
-        let mut child = tokio::process::Command::new("docker")
-            .args(relay_args(&self.container))
+        let mut command = tokio::process::Command::new("docker");
+        command.args(relay_args(&self.container))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let mut child = duduclaw_core::execution_gate::spawn(&mut command, duduclaw_core::execution_gate::ExecutionClass::EmployeeTool).await
             .map_err(|e| ComputerUseError::ApiError(format!("relay spawn failed: {e}")))?;
         let stdin = child.stdin.take().ok_or_else(|| ComputerUseError::ApiError("relay stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| ComputerUseError::ApiError("relay stdout".into()))?;
@@ -348,6 +348,16 @@ pub enum LiveAction {
 /// Watch: a Manager bound to the employee, or anyone bound at Operator level
 /// or above. Control: a Manager bound at Operator level or above.
 pub fn authorize(live: &UserContext, agent_id: &str, action: LiveAction) -> bool {
+    // v1.81 P1g (F2): another person's Personal employee — watching needs
+    // the owner or the audited Admin step-up of this request (dispatch gate,
+    // category Sessions); controlling it is owner-only (no break-glass).
+    let denied = match action {
+        LiveAction::Watch => live.hides_agent(agent_id),
+        LiveAction::Control => live.owner_only_denied(agent_id),
+    };
+    if denied {
+        return false;
+    }
     if live.is_admin() {
         return true;
     }
@@ -381,6 +391,23 @@ pub struct ViewTicket {
     /// The identity the ticket was issued to; re-read again on connect.
     pub ctx: UserContext,
     pub expires: Instant,
+    /// Original access-token expiry, retained for the entire viewer connection.
+    pub access_expires: Option<u64>,
+    /// Verified dashboard JWT session, carried into derivative viewer credentials.
+    pub dashboard_session: Option<String>,
+}
+
+impl ViewTicket {
+    pub(crate) fn credential_valid(&self, home: &std::path::Path) -> bool {
+        if !self.credential_unexpired() { return false; }
+        let Some(session) = self.dashboard_session.as_deref() else { return true; };
+        let Ok(conn) = rusqlite::Connection::open_with_flags(home.join("users.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return false; };
+        duduclaw_auth::remembered_sessions::session_valid(&conn, Some(session), &self.ctx.user_id,
+            chrono::Utc::now().timestamp()).unwrap_or(false)
+    }
+    pub(crate) fn credential_unexpired(&self) -> bool {
+        self.access_expires.is_none_or(|exp| (chrono::Utc::now().timestamp().max(0) as u64) < exp)
+    }
 }
 
 /// Single-use, short-lived tickets (a leaf lock, never held across await).
@@ -419,7 +446,7 @@ impl TicketBook {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(token)?;
-        (ticket.expires > now).then_some(ticket)
+        (ticket.expires > now && ticket.credential_unexpired()).then_some(ticket)
     }
 }
 
@@ -429,11 +456,16 @@ mod tests {
 
     fn ctx(role: UserRole, access: &[(&str, AccessLevel)]) -> UserContext {
         UserContext {
+            origin: duduclaw_auth::acl::ContextOrigin::Other,
+            member_key_id: None,
+            credential_epoch: 0,
             user_id: "u1".into(),
             email: "u1@example.com".into(),
             role,
             agent_access: access.iter().map(|(a, l)| (a.to_string(), *l)).collect(),
             must_change_password: false,
+            team_access: Default::default(),
+            acl_generation: 0,
         }
     }
 
@@ -488,6 +520,8 @@ mod tests {
             session_id: "cu-1".into(),
             ctx: ctx(UserRole::Admin, &[]),
             expires: now + TICKET_TTL,
+            access_expires: None,
+            dashboard_session: None,
         };
         let token = book.issue(t.clone(), now);
         assert!(book.consume(&token, now).is_some());

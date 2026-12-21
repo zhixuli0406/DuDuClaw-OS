@@ -63,6 +63,8 @@ pub(crate) struct Report {
     pub platform: String,
     pub source: String,
     pub apply: bool,
+    pub profile_preview: serde_json::Value,
+    pub profile_confirmation: Option<String>,
     pub items: Vec<Item>,
     /// Extra freeform notes surfaced to the operator (v1 non-goals, hints).
     pub notes: Vec<String>,
@@ -74,6 +76,8 @@ impl Report {
             platform: platform.to_string(),
             source: source.to_string(),
             apply,
+            profile_preview: serde_json::Value::Null,
+            profile_confirmation: None,
             items: Vec::new(),
             notes: Vec::new(),
         }
@@ -101,6 +105,19 @@ impl Report {
 
     pub fn partial(&mut self, category: &str, name: &str, reason: impl Into<String>) {
         self.push(category, name, Status::Partial(reason.into()));
+    }
+
+    /// Absorb one line from the shared agent-import slot writer.
+    pub fn absorb(&mut self, o: &crate::expert::agent_config::outcome::Outcome) {
+        use crate::expert::agent_config::outcome::Status as S;
+        match o.status {
+            S::Imported => {
+                let name = if o.detail.is_empty() { o.name.clone() } else { format!("{} {}", o.name, o.detail) };
+                self.imported(o.kind, &name)
+            }
+            S::Skipped => self.skipped(o.kind, &o.name, o.detail.clone()),
+            S::Warning => self.partial(o.kind, &o.name, o.detail.clone()),
+        }
     }
 
     pub fn note(&mut self, note: impl Into<String>) {
@@ -138,8 +155,7 @@ impl Report {
         };
         println!();
         println!(
-            "  {} 從 {} 轉移到 DuDuClaw — {}",
-            style("🐾").cyan(),
+            "  從 {} 轉移到 DuDuClaw — {}",
             style(&self.platform).bold(),
             style(mode).dim()
         );
@@ -225,6 +241,8 @@ impl Report {
             "platform": self.platform,
             "source": self.source,
             "dry_run": !self.apply,
+            "profile_preview": self.profile_preview,
+            "profile_confirmation": self.profile_confirmation,
             "items": items,
             "summary": {
                 "imported": self.count("IMPORTED"),

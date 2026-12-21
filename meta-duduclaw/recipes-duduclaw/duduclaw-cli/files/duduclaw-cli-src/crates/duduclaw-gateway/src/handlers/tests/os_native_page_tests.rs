@@ -81,15 +81,16 @@ fn error_code(f: &WsFrame) -> Option<String> {
 
 #[tokio::test]
 async fn personal_quota_rejects_second_os_native_agent() {
-    // SAFETY: single-threaded test; ensure Personal edition regardless of
-    // the ambient env so the quota is a deterministic 1.
-    unsafe {
-        std::env::set_var("DUDUCLAW_EDITION", "personal");
-    }
     let home = tempfile::tempdir().unwrap();
     seed_agent(home.path(), "alpha", true); // already OS-native
     seed_agent(home.path(), "bravo", false);
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    // Personal through the handler override, not `DUDUCLAW_EDITION`: the env
+    // var is process-global, and setting it raced with tests that pin
+    // Enterprise via the override (env outranks the override).
+    handler
+        .set_edition_override(Some(duduclaw_core::EditionProfile::Personal))
+        .await;
 
     // Turning bravo os_native ON would make 2 > quota(1) → structured reject.
     let frame = handler
@@ -109,19 +110,19 @@ async fn personal_quota_rejects_second_os_native_agent() {
         std::fs::read_to_string(home.path().join("agents").join("bravo").join("agent.toml"))
             .unwrap();
     assert!(!toml.contains("os_native = true"));
-    unsafe {
-        std::env::remove_var("DUDUCLAW_EDITION");
-    }
 }
 
 #[tokio::test]
 async fn re_saving_already_os_native_agent_is_allowed_under_quota() {
-    unsafe {
-        std::env::set_var("DUDUCLAW_EDITION", "personal");
-    }
     let home = tempfile::tempdir().unwrap();
     seed_agent(home.path(), "alpha", true);
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    // Personal through the handler override, not `DUDUCLAW_EDITION`: the env
+    // var is process-global, and setting it raced with tests that pin
+    // Enterprise via the override (env outranks the override).
+    handler
+        .set_edition_override(Some(duduclaw_core::EditionProfile::Personal))
+        .await;
 
     // Re-saving alpha (already the one OS-native seat) must not be blocked.
     let frame = handler
@@ -135,9 +136,6 @@ async fn re_saving_already_os_native_agent_is_allowed_under_quota() {
         Some(OS_NATIVE_QUOTA_ERROR_CODE),
         "idempotent re-save must not hit the quota gate: {frame:?}"
     );
-    unsafe {
-        std::env::remove_var("DUDUCLAW_EDITION");
-    }
 }
 
 /// `agents.update` persists the `[proactive]` notify target
@@ -363,13 +361,16 @@ async fn unified_log_renders_channel_recovered_as_an_info_row_not_a_blank_warnin
 
 #[tokio::test]
 async fn os_status_reports_quota_edition_and_agents() {
-    unsafe {
-        std::env::set_var("DUDUCLAW_EDITION", "personal");
-    }
     let home = tempfile::tempdir().unwrap();
     seed_agent(home.path(), "alpha", true);
     seed_agent(home.path(), "bravo", false);
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    // Personal through the handler override, not `DUDUCLAW_EDITION`: the env
+    // var is process-global, and setting it raced with tests that pin
+    // Enterprise via the override (env outranks the override).
+    handler
+        .set_edition_override(Some(duduclaw_core::EditionProfile::Personal))
+        .await;
 
     let frame = handler.handle_os_status().await;
     let payload = match frame {
@@ -392,9 +393,6 @@ async fn os_status_reports_quota_edition_and_agents() {
     assert!(agents[0].get("frontmost").is_some());
     assert_eq!(agents[1]["agent_id"].as_str(), Some("bravo"));
     assert_eq!(agents[1]["os_native"].as_bool(), Some(false));
-    unsafe {
-        std::env::remove_var("DUDUCLAW_EDITION");
-    }
 }
 
 #[tokio::test]
@@ -409,7 +407,9 @@ async fn os_settings_update_remaps_and_writes_footprint() {
             "footprint": true,
             "frontmost_poll_secs": 45,
             "proactive": { "enabled": true, "base_threshold": 4 },
-        }), None)
+        // `[os_watch]` is admin-only (`agent_authority`); the route itself is
+        // admin-gated, so production always passes the admin caller.
+        }), Some(&UserContext::admin_fallback()))
         .await;
     assert!(
         frame_ok(&frame),
@@ -506,11 +506,16 @@ async fn os_events_recent_reads_os_events_only() {
 
 fn manager_ctx() -> UserContext {
     UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch: 0,
         user_id: "m1".to_string(),
         email: "m1@test.local".to_string(),
         role: UserRole::Manager,
         agent_access: std::collections::HashMap::new(),
         must_change_password: false,
+        team_access: Default::default(),
+        acl_generation: 0,
     }
 }
 
@@ -553,4 +558,48 @@ async fn os_events_subscribe_denies_non_admin() {
         .handle("os.events.unsubscribe", json!({}), &ctx)
         .await;
     assert!(!frame_ok(&frame2), "manager must be denied, got {frame2:?}");
+}
+
+#[tokio::test]
+async fn unified_log_tool_name_filter_is_exact_optional_and_strictly_typed() {
+    let home=tempfile::tempdir().unwrap();
+    let rows=["google_drive_write","drive_read","google_drive_write_extra"].map(|name|
+        json!({"timestamp":"2026-11-27T00:00:00Z","tool_name":name,"agent_id":"bot"}).to_string());
+    std::fs::write(home.path().join("tool_calls.jsonl"),rows.join("\n")).unwrap();
+    std::fs::write(home.path().join("channel_failures.jsonl"),
+        json!({"timestamp":"2026-11-27T00:00:00Z","event":"send_failed"}).to_string()).unwrap();
+    let handler=MethodHandler::new(home.path().to_path_buf()).await;
+    for (params,count) in [(json!({}),4), (json!({"tool_name_filter":"google_drive_write"}),1),
+        (json!({"tool_name_filter":"google_drive"}),0)] {
+        let WsFrame::Response {ok:true,payload:Some(payload),..}=handler.handle_audit_unified_log(params.clone()).await
+            else { panic!("expected successful audit response"); };
+        assert_eq!(payload["events"].as_array().unwrap().len(),count);
+        assert_eq!(payload["total"],json!(count));
+        if params.get("tool_name_filter").is_some() {
+            assert!(payload["events"].as_array().unwrap().iter().all(|r| r["source"]=="tool_call"));
+        }
+    }
+    for filter in [json!(null),json!(true),json!(1),json!([]),json!({}),json!("x".repeat(65))] {
+        assert!(matches!(handler.handle_audit_unified_log(json!({"tool_name_filter":filter})).await,
+            WsFrame::Response {ok:false,..}));
+    }
+}
+
+#[tokio::test]
+async fn unified_log_accepts_legacy_and_structured_drive_requesters() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [json!("DashboardUser { user_id: \"old-secret-id\" }"),
+        json!({"kind":"channel_user", "user_id":"bound-id", "channel":"line"})]
+        .map(|requester| json!({"timestamp":"2026-11-27T00:00:00Z", "agent_id":"bot", "tool_name":"google_drive_write", "requester":requester}).to_string());
+    std::fs::write(home.path().join("tool_calls.jsonl"), rows.join("\n")).unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let WsFrame::Response {ok:true,payload:Some(p),..} = handler.handle_audit_unified_log(json!({"tool_name_filter":"google_drive_write"})).await else {panic!("audit response")};
+    let events = p["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    let requesters: Vec<_> = events.iter().map(|r| &r["details"]["tool_call"]["requester"]).collect();
+    assert!(requesters.iter().any(|r| r["kind"] == "legacy" && r["label"] == "先前的紀錄"));
+    assert!(requesters.iter().any(|r| r["kind"] == "channel_user" && r["label"] == "通訊軟體使用者"));
+    assert!(!p.to_string().contains("DashboardUser"));
+    assert!(!p.to_string().contains("old-secret-id"));
+    assert!(!p.to_string().contains("bound-id"));
 }

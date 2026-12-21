@@ -306,7 +306,13 @@ pub fn load_interaction_history(
             return InteractionHistory::empty();
         }
     };
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    if let Err(e) = conn.busy_timeout(std::time::Duration::from_secs(2)) {
+        debug!(
+            agent = agent_id,
+            "Natural-timing: busy_timeout failed ({e}); cold start"
+        );
+        return InteractionHistory::empty();
+    }
 
     // RFC3339 strings from `Utc::now().to_rfc3339()` compare lexicographically
     // — the same convention `heartbeat::poll_assigned_tasks` already relies on.
@@ -319,7 +325,7 @@ pub fn load_interaction_history(
     let mut sql = String::from(
         "SELECT m.timestamp FROM session_messages m \
          JOIN sessions s ON m.session_id = s.id \
-         WHERE s.agent_id = ?1 AND m.role = 'user' AND m.undone_at IS NULL \
+         WHERE s.agent_id = ?1 AND m.role = 'user' AND m.hidden = 0 AND m.undone_at IS NULL \
            AND m.timestamp >= ?2",
     );
     let channel_prefix = channel.map(|c| format!("{c}:%"));
@@ -776,6 +782,7 @@ mod tests {
                  content TEXT NOT NULL,
                  tokens INTEGER DEFAULT 0,
                  timestamp TEXT NOT NULL,
+                 hidden INTEGER NOT NULL DEFAULT 0,
                  undone_at TEXT
              );",
         )

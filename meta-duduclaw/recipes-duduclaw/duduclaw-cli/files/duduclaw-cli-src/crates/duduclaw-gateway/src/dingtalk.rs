@@ -22,6 +22,7 @@
 //! - `dingtalk_app_secret` (`_enc`) — robot AppSecret (signature key)
 //! - `dingtalk_app_key` — robot AppKey / Client ID (stored for reference)
 
+use crate::isolation_http::LiveRequest;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -335,6 +336,7 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
     // (group robots are normally only called when mentioned, so absent ⇒
     // mentioned).
     let is_group = payload.get("conversationType").and_then(|v| v.as_str()) == Some("2");
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group, "dingtalk", "global", &conversation_id, None, payload.get("msgId").and_then(|v| v.as_str()).unwrap_or(""), &sender, payload.get("senderNick").and_then(|v| v.as_str()).unwrap_or(&sender), &text).await;
     let mentioned = payload
         .get("isInAtList")
         .and_then(|v| v.as_bool())
@@ -364,7 +366,7 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
         );
     }
 
-    info!("📩 DingTalk [{sender}]: {}", truncate_bytes(&text, 80));
+    info!("📩 DingTalk [{sender}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
 
     let session_id = format!(
         "dingtalk:{}",
@@ -384,15 +386,24 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
                     .map(|a| a.config.agent.name.clone())
                     .unwrap_or_default()
             };
-            let reply = crate::chat_commands::handle_command_for_sender(
-                &cmd,
-                &state.ctx,
-                "dingtalk",
-                &session_id,
-                &agent_id,
-                &sender,
-            )
-            .await;
+            // Same access gate as the reply path (same session, same
+            // laundered sender); a group's history is cleared only by a
+            // verified Admin/Manager. An empty conversation id falls back to
+            // the sender's own session, which is one person's.
+            let origin = crate::chat_commands::CommandOrigin {
+                channel: "dingtalk",
+                gate_session: &session_id,
+                command_session: &session_id,
+                sender: crate::ccr_runtime::reply_principal_for_sender(&sender),
+                text: &text,
+                shared: is_group || (!conversation_id.is_empty() && payload
+                    .get("conversationType")
+                    .and_then(|v| v.as_str())
+                    != Some("1")),
+            };
+            let reply =
+                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, &agent_id)
+                    .await;
             if !reply.trim().is_empty() {
                 send_via_webhook(&state.http, &session_webhook, &reply, false).await;
             }
@@ -411,11 +422,9 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
             .unwrap_or_else(std::time::Instant::now),
     ));
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
-        if matches!(
-            event,
-            crate::channel_reply::ProgressEvent::Step { .. }
-                | crate::channel_reply::ProgressEvent::ModelInfo { .. }
-        ) {
+        // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
+        // reach the channel — and never consume the progress throttle.
+        if !forwards_progress(&event) {
             return;
         }
         let is_todo = matches!(
@@ -445,14 +454,25 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
     // never become the CCR principal — every unidentified sender would hash to
     // one shared retrieval scope. `reply_principal_for_sender` yields "" there,
     // which turns CCR off for the turn (fail-closed).
-    let guarded = build_guarded_reply_with_session(
-        &text,
-        &state.ctx,
-        &session_id,
-        crate::ccr_runtime::reply_principal_for_sender(&sender),
-        Some(on_progress),
-    )
-    .await;
+    // Thinking display: this platform cannot edit messages, so the answer
+    // ends with one "💭 思考了 N 秒" line (+ summary for allowed senders).
+    let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
+        "dingtalk",
+        crate::thinking::channel_policy::dingtalk_is_group(payload),
+        crate::trigger_route::texts::lang_for(&state.ctx.home_dir),
+        None,
+    );
+    let on_progress = thinking.wrap(on_progress);
+    let guarded = group_turn.scope(thinking
+        .scope(build_guarded_reply_with_session(
+            &text,
+            &state.ctx,
+            &session_id,
+            crate::ccr_runtime::reply_principal_for_sender(&sender),
+            Some(on_progress),
+        )))
+        .await;
+    let thinking_footer = thinking.finish().await;
     if guarded.text.trim().is_empty() {
         warn!(conversation_id, "DingTalk: reply is empty — skipping send");
         return;
@@ -465,7 +485,12 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
         );
         return;
     }
-    send_via_webhook_guarded(&state.http, &session_webhook, &guarded.text, true, &guarded).await;
+    let reply_text = crate::thinking::channel_presenter::with_footer(
+        guarded.text.clone(),
+        thinking_footer.as_ref(),
+    );
+    group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), None)
+        .scope(send_via_webhook_guarded(&state.http, &session_webhook, &reply_text, true, &guarded)).await;
 }
 
 async fn send_via_webhook_guarded(
@@ -474,7 +499,7 @@ async fn send_via_webhook_guarded(
     text: &str,
     try_markdown: bool,
     guarded: &crate::channel_reply::GuardedReply,
-) {
+) -> bool {
     for chunk in crate::channel_format::split_text(text, DINGTALK_TEXT_CHUNK) {
         if !guarded.still_valid().await {
             send_via_webhook(
@@ -484,7 +509,7 @@ async fn send_via_webhook_guarded(
                 false,
             )
             .await;
-            return;
+            return false;
         }
         let mut delivered = false;
         if try_markdown {
@@ -503,7 +528,7 @@ async fn send_via_webhook_guarded(
                     false,
                 )
                 .await;
-                return;
+                return false;
             }
             let body = serde_json::json!({
                 "msgtype": "text",
@@ -511,10 +536,12 @@ async fn send_via_webhook_guarded(
             });
             if !post_webhook(http, webhook, &body).await {
                 warn!("DingTalk webhook send failed — dropping remaining chunks");
-                return;
+                return false;
             }
         }
+        crate::channel_reply::group_buffer::delivered(&chunk, None).await;
     }
+    true
 }
 
 /// POST to a sessionWebhook. `try_markdown = true` sends msgtype `markdown`
@@ -581,7 +608,7 @@ async fn post_webhook(http: &reqwest::Client, webhook: &str, body: &serde_json::
         warn!("DingTalk sessionWebhook host not on the dingtalk.com allowlist — refusing send");
         return false;
     }
-    match http.post(webhook).json(body).send().await {
+    match http.post(webhook).json(body).send_authorized().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
             Ok(v) => {
                 let code = v.get("errcode").and_then(|c| c.as_i64()).unwrap_or(0);
@@ -589,7 +616,7 @@ async fn post_webhook(http: &reqwest::Client, webhook: &str, body: &serde_json::
                     let errmsg = v.get("errmsg").and_then(|m| m.as_str()).unwrap_or("");
                     warn!(
                         "DingTalk webhook errcode {code}: {}",
-                        truncate_bytes(errmsg, 200)
+                        truncate_bytes(&duduclaw_security::credential_detect::mask(errmsg), 200)
                     );
                 }
                 code == 0
@@ -601,7 +628,7 @@ async fn post_webhook(http: &reqwest::Client, webhook: &str, body: &serde_json::
             let text = resp.text().await.unwrap_or_default();
             warn!(
                 "DingTalk webhook send failed ({status}): {}",
-                truncate_bytes(&text, 200)
+                truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 200)
             );
             false
         }
@@ -610,7 +637,7 @@ async fn post_webhook(http: &reqwest::Client, webhook: &str, body: &serde_json::
             // query string and reqwest's Display embeds the full URL.
             warn!(
                 "DingTalk webhook send error: {}",
-                crate::wecom::scrub_reqwest_err(e)
+                e
             );
             false
         }
@@ -666,6 +693,14 @@ async fn read_dingtalk_config(home_dir: &Path, field: &str) -> Option<String> {
 }
 
 // ── Tests ───────────────────────────────────────────────────────
+
+
+/// Progress-callback filter: only events a text channel can render
+/// (allowlist — Step / ModelInfo / Thinking are dashboard-only and would
+/// otherwise reach the customer as an empty or unintended message).
+pub(crate) fn forwards_progress(event: &crate::channel_reply::ProgressEvent) -> bool {
+    event.is_channel_text()
+}
 
 #[cfg(test)]
 mod tests {

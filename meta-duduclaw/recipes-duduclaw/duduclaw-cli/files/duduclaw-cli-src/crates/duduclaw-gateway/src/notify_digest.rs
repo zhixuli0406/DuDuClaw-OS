@@ -267,15 +267,19 @@ fn render_rule_trials(stats: &DigestStats) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("、"))
 }
 
-/// Millicents → a human amount. 100_000 millicents = US$1.00.
+/// Stored telemetry cents → a human amount; the field is historically misnamed.
 fn format_millicents(mc: u64) -> String {
-    let dollars = mc as f64 / 100_000.0;
+    let dollars = mc as f64 / 100.0;
     if dollars < 0.01 {
         "< US$0.01".to_string()
     } else {
         format!("US${dollars:.2}")
     }
 }
+
+#[cfg(test)]
+#[path = "notify_digest_cost_scope_tests.rs"]
+mod cost_scope_tests;
 
 // ── Collection ───────────────────────────────────────────────────────────
 
@@ -343,12 +347,16 @@ pub async fn collect(home_dir: &Path, since: DateTime<Utc>, now: DateTime<Utc>) 
         }
     }
 
-    if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
-        let hours = ((now - since).num_hours().max(1)) as u64;
-        match telemetry.summary_global(hours).await {
-            Ok(sum) => stats.cost_millicents = sum.total_cost_millicents,
-            Err(e) => debug!(error = %e, "notify-digest: 讀取花費統計失敗（略過此項）"),
-        }
+    let hours = ((now - since).num_hours().max(1)) as u64;
+    match crate::cost_telemetry::CostTelemetry::summary_existing(
+        &home_dir.join("cost_telemetry.db"),
+        hours,
+    )
+    .await
+    {
+        Ok(Some(sum)) => stats.cost_millicents = sum.total_cost_millicents,
+        Ok(None) => {}
+        Err(e) => debug!(error = %e, "notify-digest: 讀取花費統計失敗（略過此項）"),
     }
 
     stats.broken_notify_types = crate::notify_stats::broken_types(home_dir, 30);
@@ -488,7 +496,7 @@ impl DailyDigestScheduler {
         };
         // The digest's landing spot is the HITL inbox: the pending-decision
         // count is the only line in it a person can act on.
-        let link = crate::deep_link::deep_link(
+        let link = crate::deep_link::public_deep_link(
             &self.home_dir,
             crate::deep_link::DeepLinkKind::Approval,
             "",
@@ -694,8 +702,8 @@ mod tests {
             tasks_done: 1,
             ..Default::default()
         };
-        let body = render(&stats, Some("http://localhost:18789/tasks")).unwrap();
-        assert!(body.ends_with("👉 http://localhost:18789/tasks"));
+        let body = render(&stats, Some("http://localhost:18889/tasks")).unwrap();
+        assert!(body.ends_with("👉 http://localhost:18889/tasks"));
         // No link ⇒ text reads exactly as it would without the feature.
         assert!(!render(&stats, None).unwrap().contains("👉"));
     }
@@ -763,14 +771,14 @@ mod tests {
 
     #[test]
     fn cost_is_formatted_as_money_not_millicents() {
-        assert_eq!(format_millicents(100_000), "US$1.00");
-        assert_eq!(format_millicents(250_000), "US$2.50");
-        assert_eq!(format_millicents(500), "< US$0.01");
+        assert_eq!(format_millicents(100), "US$1.00");
+        assert_eq!(format_millicents(250), "US$2.50");
+        assert_eq!(format_millicents(500), "US$5.00");
         let stats = DigestStats {
             cost_millicents: 123_456,
             ..Default::default()
         };
-        assert!(render(&stats, None).unwrap().contains("US$1.23"));
+        assert!(render(&stats, None).unwrap().contains("US$1234.56"));
     }
 
     // ── learning-event classification ────────────────────────────

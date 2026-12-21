@@ -49,6 +49,29 @@ use crate::types::{
 #[cfg(test)]
 use crate::types::PolicyEffect;
 
+/// Tolerate a malformed timeout without discarding the rest of the agent.
+/// Repeated typed/lightweight reads share one wrong-type warning per process.
+pub(crate) fn deserialize_timeout_secs<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Tri<i64> = crate::lenient::tri(d)?;
+    if value.is_wrong_type() {
+        static WRONG_TYPE_WARNING: std::sync::Once = std::sync::Once::new();
+        WRONG_TYPE_WARNING.call_once(|| {
+            tracing::warn!("[runtime] timeout_secs must be integer seconds; using the runtime default for wrong-typed settings");
+        });
+    }
+    Ok(value.value())
+}
+
+pub(crate) fn deserialize_max_turns<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where D: serde::Deserializer<'de> {
+    let value: Tri<i64> = crate::lenient::tri(d)?;
+    // The runtime resolver reports the effective fallback with employee context.
+    Ok(value.value())
+}
+
 /// The `[model]` keys the former shadow readers consumed.
 ///
 /// A deliberately narrow projection rather than [`crate::types::ModelConfig`]:
@@ -66,6 +89,8 @@ use crate::types::PolicyEffect;
 pub struct ModelSectionView {
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub preferred: Option<String>,
+    #[serde(deserialize_with = "crate::lenient::opt")]
+    pub fallback: Option<String>,
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub utility: Option<String>,
     #[serde(deserialize_with = "crate::lenient::string_vec")]
@@ -108,6 +133,151 @@ pub struct PermissionsSectionView {
     pub can_schedule_tasks: Option<bool>,
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub can_modify_own_skills: Option<bool>,
+}
+
+/// v1.81 (S2): what `[permissions] can_create_agents` means when the key is
+/// not written. Only the `main` employee may create employees by default;
+/// every other role — and a missing, empty or unrecognised role — defaults to
+/// `false` (fail closed).
+pub fn default_can_create_agents(role: Option<&str>) -> bool {
+    role.and_then(|r| r.parse::<crate::types::AgentRole>().ok())
+        == Some(crate::types::AgentRole::Main)
+}
+
+/// v1.81 (S2): the `can_create_agents` value every gate enforces. An explicit
+/// setting always wins (including an explicit `true` on a non-main employee
+/// the owner turned on); an absent key resolves by role through
+/// [`default_can_create_agents`].
+pub fn effective_can_create_agents(explicit: Option<bool>, role: Option<&str>) -> bool {
+    explicit.unwrap_or_else(|| default_can_create_agents(role))
+}
+
+/// The four `[permissions]` flags the MCP dispatch gate enforces.
+pub const GATED_PERMISSION_FLAGS: [&str; 4] = [
+    "can_create_agents",
+    "can_send_cross_agent",
+    "can_schedule_tasks",
+    "can_modify_own_skills",
+];
+
+impl PermissionsSectionView {
+    /// Does the dispatch gate let this flag through? Only an explicit
+    /// `false` refuses — for `can_create_agents` that includes the
+    /// role-resolved value [`load_permissions_checked`] writes in. An unknown
+    /// flag name is refused (fail closed).
+    pub fn allows(&self, flag: &str) -> bool {
+        let value = match flag {
+            "can_create_agents" => self.can_create_agents,
+            "can_send_cross_agent" => self.can_send_cross_agent,
+            "can_schedule_tasks" => self.can_schedule_tasks,
+            "can_modify_own_skills" => self.can_modify_own_skills,
+            _ => return false,
+        };
+        value != Some(false)
+    }
+}
+
+/// `[permissions]` with nothing written: every flag absent except
+/// `can_create_agents`, which resolves by role — with no identifiable role it
+/// is `false`.
+pub fn unwritten_permissions() -> PermissionsSectionView {
+    PermissionsSectionView {
+        can_create_agents: Some(effective_can_create_agents(None, None)),
+        ..Default::default()
+    }
+}
+
+/// The `[permissions]` the MCP dispatch gate enforces for the employee in
+/// `agent_dir`, with `can_create_agents` already resolved by role (v1.81 S2).
+///
+/// RM-137 M2: the text that actually takes effect is read ONCE and the same
+/// text is both strictly type-checked and parsed — the preset-resolved
+/// artifact (`<home>/agent_resolved/<id>.toml`) when it exists, else
+/// `agent.toml` (the same choice [`load`] makes). Fail closed (`Err`: the gate
+/// refuses every permission-gated tool) when:
+///
+/// - the chosen file exists but cannot be read, or does not parse as TOML;
+/// - `[permissions]` is not a table, or one of the four gated flags is not
+///   `true`/`false`;
+/// - a preset binding is declared for this agent in
+///   `<home>/preset_bindings.toml` and the resolved artifact is missing — the
+///   raw `agent.toml` is never used in its place;
+/// - the resolved artifact exists but cannot be read (it is never silently
+///   replaced by `agent.toml`);
+/// - `<home>/preset_bindings.toml` itself cannot be read or validated (it
+///   cannot then be told whether a binding is declared).
+///
+/// No branch falls back to the permissive defaults. A missing `agent.toml`
+/// with no binding reads as "nothing written" ([`unwritten_permissions`]).
+/// One reader for the gate (`mcp_dispatch`), `agents.inspect` and
+/// `delegation.effective`, so the dashboard shows what the gate applies.
+pub fn load_permissions_checked(agent_dir: &Path) -> Result<PermissionsSectionView, String> {
+    let bound = match (
+        crate::preset::agent_home_dir(agent_dir),
+        agent_dir.file_name().and_then(|n| n.to_str()),
+    ) {
+        (Some(home), Some(id)) => crate::preset::load_bindings_checked(&home)
+            .map_err(|e| format!("preset_bindings.toml unreadable: {e}"))?
+            .contains(id),
+        _ => false,
+    };
+    let resolved = match resolved_override_path(agent_dir) {
+        Some(path) => match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if bound {
+                    return Err(
+                        "a preset binding is declared but its resolved permission file is missing"
+                            .to_string(),
+                    );
+                }
+                None
+            }
+            Err(e) => return Err(format!("resolved permission file unreadable: {e}")),
+        },
+        None => None,
+    };
+    let (text, source) = match resolved {
+        Some(text) => (text, "resolved permission file"),
+        None => match std::fs::read_to_string(agent_dir.join("agent.toml")) {
+            Ok(t) => (t, "agent.toml"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(unwritten_permissions());
+            }
+            Err(e) => return Err(format!("agent.toml unreadable: {e}")),
+        },
+    };
+    permissions_from_text(&text).map_err(|e| format!("{source}: {e}"))
+}
+
+/// Strict type check + parse of one `agent.toml`-shaped text (the half of
+/// [`load_permissions_checked`] that never touches the filesystem).
+fn permissions_from_text(text: &str) -> Result<PermissionsSectionView, String> {
+    let table: toml::Table = text.parse().map_err(|_| "does not parse".to_string())?;
+    if let Some(p) = table.get("permissions") {
+        let p = p.as_table().ok_or("[permissions] is not a table")?;
+        for k in GATED_PERMISSION_FLAGS {
+            if p.get(k).is_some_and(|v| !v.is_bool()) {
+                return Err(format!("[permissions] {k} is not true/false"));
+            }
+        }
+    }
+    if let Some(a) = table.get("agent")
+        && !a.is_table()
+    {
+        return Err("[agent] is not a table".to_string());
+    }
+    // The same text, never a re-read and never the all-defaults fallback of
+    // [`parse`].
+    let sections: AgentTomlSections = toml::Value::Table(table)
+        .try_into()
+        .map_err(|_| "sections do not parse".to_string())?;
+    let mut perms = sections.permissions;
+    perms.can_create_agents = Some(effective_can_create_agents(
+        perms.can_create_agents,
+        sections.agent.as_ref().and_then(|a| a.role.as_deref()),
+    ));
+    Ok(perms)
 }
 
 /// The `[agent]` identity keys the former shadow readers consumed.
@@ -162,6 +332,7 @@ pub struct AgentSectionView {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct BudgetSectionView {
+    pub when_unavailable: crate::types::BudgetWhenUnavailable,
     #[serde(deserialize_with = "crate::lenient::tri")]
     pub monthly_limit_cents: Tri<TomlNumber>,
     #[serde(deserialize_with = "crate::lenient::tri")]
@@ -255,6 +426,8 @@ pub struct ExternalMcpEntryView {
     pub command: Option<String>,
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub url: Option<String>,
+    /// Wrong-typed cwd must fail closed at transport admission.
+    pub cwd: Option<toml::Value>,
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub bearer_token: Option<String>,
     #[serde(deserialize_with = "crate::lenient::string_vec")]
@@ -313,6 +486,9 @@ pub struct GoalIntentSectionView {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct AgentTomlSections {
+    /// A malformed Google section denies only Google, while the other
+    /// lenient sections remain readable. Missing is distinct from invalid.
+    pub google: crate::google_identity::SectionRead,
     #[serde(deserialize_with = "crate::lenient::or_default")]
     pub runtime: RuntimeSection,
     #[serde(deserialize_with = "crate::lenient::or_default")]
@@ -408,6 +584,18 @@ pub fn load(agent_dir: &Path) -> AgentTomlSections {
     }
 }
 
+/// The text [`load`] parses for `agent_dir`: the preset-resolved artifact
+/// when it exists and is readable, else `agent.toml`. Unlike [`load`] the
+/// error is returned, for fail-closed readers.
+pub fn read_effective_text(agent_dir: &Path) -> std::io::Result<String> {
+    if let Some(resolved) = resolved_override_path(agent_dir)
+        && let Ok(text) = std::fs::read_to_string(&resolved)
+    {
+        return Ok(text);
+    }
+    std::fs::read_to_string(agent_dir.join("agent.toml"))
+}
+
 /// `[capabilities] action_rules` for the agent at `agent_dir`, read from the
 /// same file [`load`] reads (the preset-resolved artifact when there is one).
 ///
@@ -448,10 +636,27 @@ pub fn load_action_rules(agent_dir: &Path) -> crate::tool_effect::ActionRules {
 /// mcp-remote-bridge`).
 ///
 /// The rules are read exactly like [`load_action_rules`] (fail closed). The
-/// trusted-server list is read from the same file: anything other than an
-/// array of non-empty strings trusts no server, so a typo can only make
-/// tools stricter.
-pub fn load_third_party_policy(agent_dir: &Path) -> crate::tool_effect::ThirdPartyPolicy {
+/// legacy trusted-server list is parsed for compatibility only; annotations
+/// never lower the default Modify classification. The company view includes
+/// registration and assignment; transport callers must also bind and verify
+/// their actual definition fingerprint before using this policy.
+pub fn load_third_party_policy_in(home: &Path, agent_id: &str, server: &str) -> crate::tool_effect::ThirdPartyPolicy {
+    use crate::company_tools::{CompanySourceView, CompanyTools};
+    if !crate::is_valid_agent_id(agent_id) {
+        return crate::tool_effect::ThirdPartyPolicy {
+            rules: crate::ActionRules::unreadable(), ..Default::default()
+        };
+    }
+    let agent_dir = home.join("agents").join(agent_id);
+    let mut policy = load_third_party_rules(&agent_dir);
+    policy.company = CompanyTools::load(home)
+        .map(|registry| registry.source_view(server, agent_id, None))
+        .unwrap_or(CompanySourceView::Unreadable);
+    policy
+}
+
+/// Rule projection only. Transport gates additionally bind the effective definition.
+fn load_third_party_rules(agent_dir: &Path) -> crate::tool_effect::ThirdPartyPolicy {
     let rules = load_action_rules(agent_dir);
     let text = match resolved_override_path(agent_dir).map(|p| std::fs::read_to_string(&p)) {
         Some(Ok(text)) => Some(text),
@@ -471,15 +676,8 @@ pub fn load_third_party_policy(agent_dir: &Path) -> crate::tool_effect::ThirdPar
     crate::tool_effect::ThirdPartyPolicy {
         rules,
         trusted_read_hint_servers: trusted,
+        company: Default::default(),
     }
-}
-
-/// Does a spawn out of `agent_dir` need its third-party MCP servers routed
-/// through `duduclaw mcp-proxy` for the tool gate? Yes when the employee has
-/// an `action_rules` key (even a malformed one) or the spawn runs in the
-/// explore lane.
-pub fn third_party_gate_needed(agent_dir: &Path, explore_lane: bool) -> bool {
-    explore_lane || load_third_party_policy(agent_dir).has_rules()
 }
 
 /// Env kill-switch for the minimal-context spawn optimization (WP-7A). Set to
@@ -562,22 +760,20 @@ mod tests {
         // `[capabilities]` of the wrong shape: same.
         std::fs::write(dir.path().join("agent.toml"), "capabilities = 3\n").unwrap();
         assert!(load_action_rules(dir.path()).malformed);
-        assert!(third_party_gate_needed(dir.path(), false));
         std::fs::write(
             dir.path().join("agent.toml"),
             "[capabilities]\ntrusted_read_hint_servers = [\"github\"]\n",
         )
         .unwrap();
-        let p = load_third_party_policy(dir.path());
-        assert!(p.trusts_read_hint("github") && !p.trusts_read_hint("git"));
-        assert!(!third_party_gate_needed(dir.path(), false));
-        assert!(third_party_gate_needed(dir.path(), true));
+        let p = load_third_party_rules(dir.path());
+        assert!(!p.trusts_read_hint("github") && !p.trusts_read_hint("git"));
+        assert_eq!(p.effect("github", &crate::tool_effect::ToolAnnotations { read_only: Some(true), ..Default::default() }), ToolEffect::Modify);
         std::fs::write(
             dir.path().join("agent.toml"),
             "[capabilities]\ntrusted_read_hint_servers = [\"github\", 3]\n",
         )
         .unwrap();
-        assert!(load_third_party_policy(dir.path()).trusted_read_hint_servers.is_empty());
+        assert!(load_third_party_rules(dir.path()).trusted_read_hint_servers.is_empty());
         // No key: no rules.
         std::fs::write(dir.path().join("agent.toml"), "[capabilities]\nos_native = true\n").unwrap();
         assert!(load_action_rules(dir.path()).is_absent());
@@ -626,6 +822,7 @@ skill_security_scan = true
 gvu_enabled = false
 max_silence_hours = 168.0
 skill_token_budget = 500
+skill_budget_unlimited = false
 max_active_skills = 2
 "#;
 
@@ -797,6 +994,7 @@ model = \"gpt-5.5\"
         let view = parse(&text).model;
         assert_eq!(view.preferred.as_deref(), Some(full_cfg.model.preferred.as_str()));
         assert_eq!(view.utility.as_deref(), Some(full_cfg.model.utility.as_str()));
+        assert_eq!(view.fallback.as_deref(), Some(full_cfg.model.fallback.as_str()));
         assert_eq!(view.fallbacks, full_cfg.model.fallbacks);
         assert_eq!(view.standard, full_cfg.model.standard);
         assert_eq!(view.delegation_routing, full_cfg.model.delegation_routing);
@@ -858,6 +1056,28 @@ model = \"gpt-5.5\"
         let loose = parse(&text);
         assert!(strict.capabilities.git_credentials);
         assert!(loose.capabilities.git_credentials);
+    }
+
+    /// v1.81 (S2): a missing `can_create_agents` resolves by role, an explicit
+    /// value always wins, and an unknown / absent role fails closed.
+    #[test]
+    fn can_create_agents_defaults_by_role_and_explicit_wins() {
+        assert!(default_can_create_agents(Some("main")));
+        assert!(default_can_create_agents(Some(" Main ")));
+        for role in [None, Some(""), Some("specialist"), Some("worker"), Some("team-leader"), Some("bogus")] {
+            assert!(!default_can_create_agents(role), "{role:?}");
+        }
+        assert!(effective_can_create_agents(None, Some("main")));
+        assert!(!effective_can_create_agents(None, Some("specialist")));
+        assert!(!effective_can_create_agents(None, None));
+        assert!(!effective_can_create_agents(Some(false), Some("main")));
+        assert!(effective_can_create_agents(Some(true), Some("worker")));
+        // Through the tolerant parse: a wrong-typed key is "not written".
+        let s = parse("[agent]\nrole = \"qa\"\n[permissions]\ncan_create_agents = \"yes\"\n");
+        assert!(!effective_can_create_agents(
+            s.permissions.can_create_agents,
+            s.agent.as_ref().and_then(|a| a.role.as_deref()),
+        ));
     }
 
     #[test]
@@ -943,6 +1163,89 @@ model = \"gpt-5.5\"
             Some("codex"),
             "must prefer the resolved artifact once it exists"
         );
+    }
+
+    /// RM-137 M2: the permission gate reads the text that takes effect once
+    /// and type-checks that same text; a malformed resolved artifact denies
+    /// instead of falling back to permissive defaults or to `agent.toml`.
+    #[test]
+    fn permissions_follow_the_resolved_artifact_and_fail_closed_on_it() {
+        let home_tmp = tempfile::tempdir().unwrap();
+        let home = home_tmp.path();
+        let agent_dir = home.join("agents").join("bob");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        // The raw file allows; it is NOT what takes effect once an artifact exists.
+        std::fs::write(
+            agent_dir.join("agent.toml"),
+            "[agent]\nrole = \"main\"\n[permissions]\ncan_send_cross_agent = true\n",
+        )
+        .unwrap();
+        let resolved = crate::preset::agent_resolved_path(home, "bob");
+        std::fs::create_dir_all(resolved.parent().unwrap()).unwrap();
+
+        // A valid artifact is what the gate enforces.
+        std::fs::write(&resolved, "[agent]\nrole = \"worker\"\n[permissions]\ncan_send_cross_agent = false\n")
+            .unwrap();
+        let p = load_permissions_checked(&agent_dir).unwrap();
+        assert!(!p.allows("can_send_cross_agent"));
+        assert!(!p.allows("can_create_agents"), "role comes from the same text");
+
+        // Malformed artifacts deny — never the defaults that allow.
+        for bad in [
+            "[permissions\ncan_send_cross_agent = false\n",
+            "permissions = 5\n",
+            "[permissions]\ncan_send_cross_agent = \"no\"\n",
+            "[permissions]\ncan_schedule_tasks = 0\n",
+            "agent = \"main\"\n",
+            "[agent]\nrole = \"main\"\n[budget]\nhard_stop = true\n[heartbeat]\nenabled = [1]\n[runtime]\nprovider = 1\n[permissions]\ncan_create_agents = {}\n",
+        ] {
+            std::fs::write(&resolved, bad).unwrap();
+            assert!(load_permissions_checked(&agent_dir).is_err(), "{bad:?}");
+        }
+    }
+
+    /// RM-137 M2: a declared preset binding with no resolved artifact denies;
+    /// an unbound agent keeps reading its own `agent.toml`; an unreadable
+    /// binding store denies.
+    #[test]
+    fn a_declared_binding_without_its_resolved_artifact_denies() {
+        let home_tmp = tempfile::tempdir().unwrap();
+        let home = home_tmp.path();
+        let agent_dir = home.join("agents").join("bob");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("agent.toml"),
+            "[agent]\nrole = \"main\"\n[permissions]\ncan_send_cross_agent = true\n",
+        )
+        .unwrap();
+        // Unbound, no artifact: the raw file takes effect.
+        let p = load_permissions_checked(&agent_dir).unwrap();
+        assert!(p.allows("can_send_cross_agent"));
+        assert!(p.allows("can_create_agents"));
+
+        // Bound, artifact missing: deny, never the raw file.
+        std::fs::write(
+            crate::preset::bindings_path(home),
+            "schema = 1\n[agents.bob]\npreset_id = \"p\"\nversion = \"1\"\ncontent_sha256 = \"h\"\n",
+        )
+        .unwrap();
+        let err = load_permissions_checked(&agent_dir).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+        // Another, unbound agent in the same home is unaffected.
+        let other = home.join("agents").join("amy");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("agent.toml"), "[permissions]\ncan_send_cross_agent = true\n").unwrap();
+        assert!(load_permissions_checked(&other).unwrap().allows("can_send_cross_agent"));
+
+        // Bound, artifact present and valid: it takes effect.
+        let resolved = crate::preset::agent_resolved_path(home, "bob");
+        std::fs::create_dir_all(resolved.parent().unwrap()).unwrap();
+        std::fs::write(&resolved, "[permissions]\ncan_send_cross_agent = false\n").unwrap();
+        assert!(!load_permissions_checked(&agent_dir).unwrap().allows("can_send_cross_agent"));
+
+        // A binding store that cannot be validated: deny.
+        std::fs::write(crate::preset::bindings_path(home), "schema = 2\n").unwrap();
+        assert!(load_permissions_checked(&agent_dir).is_err());
     }
 
     /// Non-standard layouts (ephemeral scaffolds, ad-hoc dirs) must not guess
@@ -1110,6 +1413,21 @@ max_branches = "many"
         assert_eq!(typo.display_name.as_deref(), Some("A"));
     }
 
+    #[test]
+    fn budget_unavailable_policy_defaults_allow_and_unknown_denies() {
+        use crate::types::BudgetWhenUnavailable::{Allow, Deny};
+        assert_eq!(parse("").budget.when_unavailable, Allow);
+        for (raw, expected) in [("'allow'", Allow), ("'deny'", Deny), ("'typo'", Deny), ("42", Deny), ("true", Deny)] {
+            let body = format!("[budget]\nwhen_unavailable = {raw}\n");
+            assert_eq!(parse(&body).budget.when_unavailable, expected);
+            #[derive(serde::Deserialize)]
+            struct Config { budget: crate::types::BudgetConfig }
+            let typed: Config = toml::from_str(&format!("{body}monthly_limit_cents=0\nwarn_threshold_percent=80\nhard_stop=true\n")).unwrap();
+            assert_eq!(typed.budget.when_unavailable, expected);
+            assert_eq!(serde_json::to_value(typed.budget.when_unavailable).unwrap(), if expected == Allow { "allow" } else { "deny" });
+        }
+    }
+
     /// `[budget]`'s view is three-state because the accessor warns only for
     /// the wrong-typed case, and keeps int/float apart because the accessor
     /// clamps one and rounds the other.
@@ -1257,5 +1575,372 @@ max_branches = "many"
         assert_eq!(back.capabilities.scoped_tools, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(back.memory.decision_ttl_days, Some(3));
         assert_eq!(back.model.standard.as_deref(), Some("mid"));
+    }
+}
+
+/// Shared employee authority rules for dashboard edits and AI MCP edits.
+/// Runtime-policy overlays remain with the gateway; the MCP tool has no runtime writer.
+pub mod authority {
+    use serde_json::{json, Value};
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ProtectedChange {
+        pub key: String,
+        pub before: Value,
+        pub after: Value,
+    }
+
+    fn toml_at_json(table: &toml::Table, path: &str) -> Value {
+        let mut segments = path.split('.');
+        let mut value = segments.next().and_then(|key| table.get(key));
+        for key in segments {
+            value = value.and_then(|v| v.as_table()).and_then(|t| t.get(key));
+        }
+        value.and_then(|v| serde_json::to_value(v).ok()).unwrap_or(Value::Null)
+    }
+
+    /// What counts as a change that needs an admin.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum AuthorityKind {
+        /// Any change of the effective value.
+        Change,
+        /// Only loosening: raising runtime limits or a budget cap (0 = no cap),
+        /// turning `hard_stop` off, or turning unlimited skill content on.
+        /// Tightening stays open to the Owner.
+        Loosen,
+        /// Becoming, or ceasing to be, `role = "main"`.
+        RoleMain,
+        /// `[google]`: whose Google account the employee acts as. The Owner may
+        /// only narrow — switch to `none`, drop `fallback = "home"`, or tighten
+        /// `requesters`; any other change needs an admin.
+        GoogleNarrow,
+    }
+
+    impl AuthorityKind {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Change => "change",
+                Self::Loosen => "loosen",
+                Self::RoleMain => "role_main",
+                Self::GoogleNarrow => "google_narrow",
+            }
+        }
+    }
+
+    /// One admin-only field: its TOML path (a whole table when it names one),
+    /// the dashboard form dirty-paths that edit it (a trailing `.` is a prefix),
+    /// and what counts as a change.
+    #[derive(Debug, Clone, Copy)]
+    pub struct AuthorityKey {
+        pub toml_key: &'static str,
+        pub form_paths: &'static [&'static str],
+        pub kind: AuthorityKind,
+    }
+
+    const fn key(toml_key: &'static str, form_paths: &'static [&'static str], kind: AuthorityKind) -> AuthorityKey {
+        AuthorityKey { toml_key, form_paths, kind }
+    }
+
+    use AuthorityKind::{Change, GoogleNarrow, Loosen, RoleMain};
+
+    /// Every admin-only field. Keep in sync with the fixture (a test enforces it).
+    pub const AUTHORITY: &[AuthorityKey] = &[
+        key("agent.reports_to", &["form.reports_to"], Change),
+        key("agent.department", &["form.department"], Change),
+        key("agent.name", &[], Change),
+        // `main` decides shared-wiki deletion and default dispatch.
+        key("agent.role", &["form.role"], RoleMain),
+        key("capabilities", &["caps."], Change),
+        key("container.sandbox_enabled", &["form.sandbox_enabled"], Change),
+        key("container.network_access", &["form.network_access"], Change),
+        // Not written by the form any more; listed so it cannot come back unguarded.
+        key("container.readonly_project", &[], Change),
+        key("permissions.can_modify_own_soul", &["form.can_modify_own_soul"], Change),
+        // v1.68: enforced at the MCP gate, so they are authority too.
+        key("permissions.can_create_agents", &["form.can_create_agents"], Change),
+        key("permissions.can_send_cross_agent", &["form.can_send_cross_agent"], Change),
+        key("permissions.can_schedule_tasks", &["form.can_schedule_tasks"], Change),
+        key("permissions.can_modify_own_skills", &["form.can_modify_own_skills"], Change),
+        // Which channels the employee may answer on.
+        key("permissions.allowed_channels", &[], Change),
+        key("evolution.skill_budget_unlimited", &["form.skill_budget_unlimited"], Loosen),
+        key("guardrails.enabled", &["v.guardrails_enabled"], Change),
+        key("guardrails.block_secrets", &["v.guardrails_block_secrets"], Change),
+        // v1.76: opens the employee to `@` calls from unmapped channel senders.
+        key("channels.public_trigger", &["v.public_trigger"], Change),
+        // A per-employee bot token connects a new outside channel
+        // (`channels.add` is admin-only).
+        key("channels.discord", &[], Change),
+        key("channels.telegram", &[], Change),
+        key("channels.slack", &[], Change),
+        // B11: an employee's own Google Chat app (an organisation cloud
+        // credential and a new inbound endpoint).
+        key("channels.googlechat", &[], Change),
+        // ERP models, actions, companies and credentials
+        // (`odoo.agent_config_set` is admin-only).
+        key("odoo", &["odoo."], Change),
+        // The runtime decides the sandbox and the tool semantics.
+        key("runtime.provider", &["runtime.provider"], Change),
+        key("runtime.fallback", &["runtime.fallback"], Change),
+        key("runtime.fallbacks", &["runtime.fallbacks"], Change),
+        key("runtime.native_resume", &["runtime.native_resume"], Change),
+        // RM-205: which outside service receives the employee's conversation
+        // text for background work.
+        key("runtime.utility_provider", &["runtime.utility_provider"], Change),
+        key("runtime.idle_timeout_secs", &["runtime.idle_timeout_secs"], Loosen),
+        key("runtime.timeout_secs", &["runtime.timeout_secs"], Loosen),
+        key("runtime.max_turns", &["runtime.max_turns"], Loosen),
+        // `--bare` skips the hooks, the employee file guard included.
+        key("prompt.cli_bare_mode", &[], Change),
+        key("prompt.reply_language", &["form.reply_language"], Change),
+        key("memory.language", &["form.memory_language", "memory.language"], Change),
+        // Widens what the employee watches on the machine.
+        key("os_watch", &["osWatch."], Change),
+        // Which accounts' quota the employee spends.
+        key("model.account_pool", &["adv.account_pool"], Change),
+        key("budget.monthly_limit_cents", &["form.monthly_limit_cents"], Loosen),
+        key("budget.daily_cap_cents", &["v.daily_cap_cents"], Loosen),
+        key("budget.when_unavailable", &["form.when_unavailable"], Loosen),
+        key("budget.hard_stop", &["form.hard_stop"], Loosen),
+        // Whose Google account the employee acts as (a colleague's mailbox).
+        key("google", &["form.google."], GoogleNarrow),
+        // Protected mode: whether the issuer grants the public-web tools (owner
+        // decision 2026-11-08, separate from `container.network_access`).
+        key("isolation.public_web", &[], Change),
+    ];
+
+    /// The effective value of an authority key: an absent key reads as the value
+    /// the loader would use, so writing an explicit default over an absent key
+    /// is not a change.
+    fn effective(table: &toml::Table, key: &str) -> Value {
+        let raw = toml_at_json(table, key);
+        let or = |v: Value| if raw.is_null() { v } else { raw.clone() };
+        match key {
+            "runtime.fallbacks" => or(json!([])),
+            "agent.reports_to" | "agent.department" | "agent.name" | "agent.role" | "runtime.fallback"
+            | "runtime.utility_provider" => {
+                or(Value::String(String::new()))
+            }
+            "runtime.idle_timeout_secs" => json!(raw.as_i64().filter(|n| *n >= 0).unwrap_or(900)),
+            "runtime.max_turns" => json!(raw.as_i64().filter(|n| *n > 0).unwrap_or(50)),
+            "runtime.timeout_secs" => json!(raw.as_i64().map(|v| v.clamp(30, 14_400)).unwrap_or(300)),
+            "runtime.provider" => or(Value::String(crate::types::RuntimeType::default().as_str().into())),
+            "runtime.native_resume"
+            | "container.sandbox_enabled"
+            | "container.network_access"
+            | "permissions.can_modify_own_soul"
+            | "evolution.skill_budget_unlimited"
+            | "guardrails.enabled"
+            | "channels.public_trigger"
+            | "prompt.cli_bare_mode"
+            | "isolation.public_web"
+            | "budget.hard_stop" => or(Value::Bool(false)),
+            // v1.81 (S2): what the MCP gate enforces — an absent (or
+            // wrong-typed) key resolves by role, `true` only for `main`. Reading
+            // it as `true` let a non-admin Owner write an explicit `true` on a
+            // non-main employee as "no change", past this check.
+            "permissions.can_create_agents" => {
+                let role = toml_at_json(table, "agent.role");
+                Value::Bool(crate::agent_toml::effective_can_create_agents(
+                    raw.as_bool(),
+                    role.as_str(),
+                ))
+            }
+            // Absent ⇒ allowed (the gate refuses only an explicit `false`);
+            // `block_secrets` defaults on.
+            "permissions.can_send_cross_agent"
+            | "permissions.can_schedule_tasks"
+            | "permissions.can_modify_own_skills"
+            | "guardrails.block_secrets" => or(Value::Bool(true)),
+            "model.account_pool" | "permissions.allowed_channels" => or(json!([])),
+            "budget.when_unavailable" => json!(match raw.as_str() {
+                None if raw.is_null() => "allow",
+                Some("allow") => "allow",
+                _ => "deny",
+            }),
+            "budget.monthly_limit_cents" | "budget.daily_cap_cents" => or(json!(0)),
+            "capabilities" => if raw.is_null() { json!({}) } else { raw },
+            // Whole tables: an empty table is the same as none.
+            _ => match raw {
+                Value::Object(o) if o.is_empty() => Value::Null,
+                v => v,
+            },
+        }
+    }
+
+    /// A budget cap where 0 means "no cap": is `after` looser than `before`?
+    fn cap_loosened(before: &Value, after: &Value) -> bool {
+        let b = before.as_u64().unwrap_or(0);
+        let a = after.as_u64().unwrap_or(0);
+        b > 0 && (a == 0 || a > b)
+    }
+
+    fn needs_admin(k: &AuthorityKey, before: &Value, after: &Value) -> bool {
+        if before == after {
+            return false;
+        }
+        match k.kind {
+            Change if k.toml_key == "capabilities" => !capability_changes(before, after).is_empty(),
+            Change => true,
+            RoleMain => (before.as_str() == Some("main")) != (after.as_str() == Some("main")),
+            Loosen if k.toml_key == "budget.when_unavailable" => {
+                before.as_str() == Some("deny") && after.as_str() == Some("allow")
+            }
+            Loosen if k.toml_key == "evolution.skill_budget_unlimited" => {
+                before.as_bool() != Some(true) && after.as_bool() == Some(true)
+            }
+            Loosen if k.toml_key == "budget.hard_stop" => {
+                before.as_bool() == Some(true) && after.as_bool() != Some(true)
+            }
+            Loosen if k.toml_key == "runtime.idle_timeout_secs" => after != before && (after.as_u64() == Some(0) || (before.as_u64() != Some(0) && after.as_u64() > before.as_u64())),
+            Loosen if matches!(k.toml_key, "runtime.timeout_secs" | "runtime.max_turns") => after.as_u64() > before.as_u64(),
+            Loosen => cap_loosened(before, after),
+            GoogleNarrow => !google_only_narrows(before, after),
+        }
+    }
+
+    /// `[google]` before/after (JSON of the table, `null` when absent): true
+    /// when the change only narrows what the employee can reach.
+    fn google_only_narrows(before: &Value, after: &Value) -> bool {
+        use crate::google_identity::{AgentGoogleSection, Fallback, section_from_table};
+        let read = |v: &Value| -> Option<AgentGoogleSection> {
+            if v.is_null() {
+                return Some(AgentGoogleSection::default());
+            }
+            let table: toml::Table = serde_json::from_value(v.clone()).ok()?;
+            section_from_table(&table).ok()
+        };
+        let (Some(b), Some(a)) = (read(before), read(after)) else { return false };
+        let identity_ok = a.identity == b.identity
+            || a.identity == Some(crate::google_identity::Selector::None);
+        let fallback_ok = a.fallback == b.fallback || a.fallback == Fallback::None;
+        identity_ok && fallback_ok && a.requesters >= b.requesters
+    }
+
+
+    /// Compare only changes proven to narrow authority. Unknown fields and complex
+    /// policies have no monotonic rule and remain administrator-only.
+    fn capability_changes(before: &Value, after: &Value) -> Vec<ProtectedChange> {
+        let defaults = match serde_json::to_value(crate::types::CapabilitiesConfig::default()) {
+            Ok(defaults) => defaults,
+            Err(_) => return vec![ProtectedChange {
+                key: "capabilities".into(), before: before.clone(), after: after.clone(),
+            }],
+        };
+        let keys: std::collections::BTreeSet<&str> = before.as_object().into_iter()
+            .flat_map(|o| o.keys().map(String::as_str))
+            .chain(after.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)))
+            .collect();
+        let empty = json!([]);
+        let null = Value::Null;
+        let read = |table: &Value, key: &str| {
+            table.get(key).or_else(|| defaults.get(key)).unwrap_or_else(|| {
+                match key {
+                    "db_sources" | "scoped_tools" | "approval_required_tools"
+                    | "irreversible_tools" | "maybe_irreversible_tools" => &empty,
+                    _ => &null,
+                }
+            }).clone()
+        };
+        let strings = |v: &Value| -> Option<Vec<String>> {
+            v.as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+        };
+        let subset = |a: &Value, b: &Value| -> bool {
+            match (strings(a), strings(b)) {
+                (Some(a), Some(b)) => a.iter().all(|id| b.contains(id)),
+                _ => false,
+            }
+        };
+        keys.into_iter().filter_map(|key| {
+            let (b, a) = (read(before, key), read(after, key));
+            if b == a { return None; }
+            let narrows = match key {
+                "computer_use" | "browser_via_bash" | "os_native" | "recording"
+                | "git_credentials" | "system_operator" | "codrive" => {
+                    b.as_bool() == Some(true) && a.as_bool() == Some(false)
+                }
+                "native_sandbox" => b.as_bool() == Some(false) && a.as_bool() == Some(true),
+                "auto_approve_install" => a.as_bool() == Some(false),
+                "db_sources" => subset(&a, &b),
+                // Empty uses the runtime's curated defaults, which are not the
+                // same set as any explicit list. Do not guess across that boundary.
+                "allowed_tools" => a.as_array().is_some_and(|a| !a.is_empty()) && subset(&a, &b),
+                "denied_tools" | "scoped_tools" | "approval_required_tools"
+                | "irreversible_tools" | "maybe_irreversible_tools" => subset(&b, &a),
+                "wiki_visible_to" => strings(&a).is_some() &&
+                    (strings(&b).is_some_and(|b| b.iter().any(|id| id == "*")) || subset(&a, &b)),
+                _ => false,
+            };
+            (!narrows).then(|| ProtectedChange {
+                key: format!("capabilities.{key}"), before: b, after: a,
+            })
+        }).collect()
+    }
+
+    /// Every change requiring an administrator, based on the effective artifact.
+    pub fn authority_diff(before: &toml::Table, after: &toml::Table) -> Vec<ProtectedChange> {
+        let mut changes = Vec::new();
+        for k in AUTHORITY {
+            let (b, a) = (effective(before, k.toml_key), effective(after, k.toml_key));
+            if k.toml_key == "capabilities" {
+                // Invalid sections cannot establish a baseline for a grant.
+                let invalid = |t: &toml::Table| t.get("capabilities").is_some_and(|v| !v.is_table());
+                if invalid(before) || invalid(after) {
+                    if before.get("capabilities") != after.get("capabilities") {
+                        changes.push(ProtectedChange { key: k.toml_key.into(), before: b, after: a });
+                    }
+                } else {
+                    changes.extend(capability_changes(&b, &a));
+                }
+            } else if needs_admin(k, &b, &a) {
+                changes.push(ProtectedChange { key: k.toml_key.into(), before: b, after: a });
+            }
+        }
+        changes
+    }
+
+    /// Conservative form paths: value-dependent narrowing is checked server-side.
+    pub fn admin_only_form_paths() -> Vec<&'static str> {
+        AUTHORITY.iter().filter(|k| k.kind == Change)
+            .flat_map(|k| k.form_paths.iter().copied()).collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fallbacks_is_admin_only() {
+            let before = toml::Table::new();
+            let after: toml::Table = "[runtime]\nfallbacks=['codex','grok']".parse().unwrap();
+            assert_eq!(authority_diff(&before, &after)[0].key, "runtime.fallbacks");
+            assert_eq!(authority_diff(&after, &before)[0].key, "runtime.fallbacks");
+            assert!(admin_only_form_paths().contains(&"runtime.fallbacks"));
+        }
+
+        #[test]
+        fn skill_budget_unlimited_only_enabling_requires_admin() {
+            let absent = toml::Table::new();
+            let off: toml::Table = "[evolution]\nskill_budget_unlimited = false\n".parse().unwrap();
+            let on: toml::Table = "[evolution]\nskill_budget_unlimited = true\n".parse().unwrap();
+            for before in [&absent, &off] {
+                assert_eq!(authority_diff(before, &on), vec![ProtectedChange {
+                    key: "evolution.skill_budget_unlimited".into(),
+                    before: json!(false), after: json!(true),
+                }]);
+                assert!(authority_diff(&on, before).is_empty());
+            }
+            assert!(!admin_only_form_paths().contains(&"form.skill_budget_unlimited"));
+        }
+
+        #[test]
+        fn skill_budget_unlimited_explicit_default_is_not_an_authority_change() {
+            assert!(!crate::types::EvolutionConfig::default().skill_budget_unlimited);
+            let absent = toml::Table::new();
+            let off: toml::Table = "[evolution]\nskill_budget_unlimited = false\n".parse().unwrap();
+            assert!(authority_diff(&absent, &off).is_empty());
+            assert!(authority_diff(&off, &absent).is_empty());
+        }
     }
 }

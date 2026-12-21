@@ -14,14 +14,14 @@ pub(crate) async fn handle_create_reminder(
 ) -> Value {
     use duduclaw_gateway::reminder_scheduler::{
         AppendResult, MAX_FUTURE_DAYS, MAX_MESSAGE_LEN, MAX_PROMPT_LEN, MAX_REMINDERS_PER_AGENT,
-        Reminder, ReminderMode, ReminderStatus, append_reminder_checked, is_valid_discord_chat_id,
+        Reminder, ReminderMode, ReminderStatus, append_reminder_checked_admitted, is_valid_discord_chat_id,
         parse_time_spec,
     };
 
     let time_str = params.get("time").and_then(|v| v.as_str()).unwrap_or("");
     let message = params.get("message").and_then(|v| v.as_str()).unwrap_or("");
-    let channel = params.get("channel").and_then(|v| v.as_str()).unwrap_or("");
-    let chat_id = params.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
+    let supplied_channel = params.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+    let supplied_chat = params.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
     let mode_str = params
         .get("mode")
         .and_then(|v| v.as_str())
@@ -32,17 +32,45 @@ pub(crate) async fn handle_create_reminder(
         .and_then(|v| v.as_str())
         .unwrap_or(actor.id());
 
-    if time_str.is_empty() || channel.is_empty() || chat_id.is_empty() {
-        return serde_json::json!({
-            "content": [{"type": "text", "text": "Error: time, channel, and chat_id are required"}],
-            "isError": true
-        });
+    // RM-124: a WebChat conversation is never a model-supplied target.
+    if let Err(message) = duduclaw_gateway::scheduled_webchat::refuse_supplied_target(
+        Some(supplied_channel), Some(supplied_chat), None,
+    ) {
+        return tool_error(message);
     }
 
     // Validate agent_id format
     if !duduclaw_core::is_valid_agent_id(agent_id) {
         return serde_json::json!({
             "content": [{"type": "text", "text": "Error: invalid agent_id format"}],
+            "isError": true
+        });
+    }
+
+    let executor = if agent_id == "default" {
+        resolve_main_agent_name(home_dir).await
+    } else { agent_id.to_string() };
+    // H1/H2: the default destination, the stored origin and its proof all
+    // come from the gateway's live turn context — never the process env.
+    let context = turn_context(home_dir, actor.agent(), &executor).await;
+    let target = match resolve_turn_notify_target(
+        &serde_json::json!({"notify_channel": supplied_channel, "notify_chat_id": supplied_chat}),
+        actor.agent(), &executor, context.as_ref(),
+    ) {
+        Ok(target) => target,
+        Err(message) => return tool_error(&message),
+    };
+    // The stored origin (channel or WebChat) and the opaque id of its
+    // gateway proof record; the gateway re-verifies the record at send.
+    let origin = stored_origin(context.as_ref(), &target);
+    let webchat_origin = target.delivery() == Delivery::OriginWebchat;
+    let channel = target.channel.as_deref().unwrap_or("");
+    let chat_id = target.chat.as_deref().unwrap_or("");
+
+    if time_str.is_empty() || channel.is_empty() || chat_id.is_empty() {
+        return serde_json::json!({
+            "content": [{"type": "text", "text": "Error: time, channel, and chat_id are required \
+                (in a supported conversation channel/chat_id may be omitted: the reminder then reports back to the conversation this was created from)"}],
             "isError": true
         });
     }
@@ -61,6 +89,15 @@ pub(crate) async fn handle_create_reminder(
         "agent_callback" => ReminderMode::AgentCallback,
         _ => ReminderMode::Direct,
     };
+
+    let principal = host_on_behalf_of(home_dir, actor.id());
+    if mode == ReminderMode::AgentCallback {
+        if let Err(reason) = duduclaw_gateway::on_behalf_of::access::check_main_target(
+            home_dir, principal.as_deref(), agent_id,
+        ).await {
+            return tool_error(&reason);
+        }
+    }
 
     // Validate: direct mode needs message, agent_callback needs prompt
     if mode == ReminderMode::Direct && message.is_empty() {
@@ -94,11 +131,12 @@ pub(crate) async fn handle_create_reminder(
 
     // Validate channel — every bot-pushable channel `reminder_scheduler::
     // send_channel_message` can actually deliver to via the unified
-    // `channel_sender` factory (BUG-2 fix). WebChat is deliberately excluded:
-    // it's a session-scoped WebSocket connection with no persistent bot
-    // identity a detached scheduler can push into later (see
-    // `reminder_scheduler::resolve_channel_target`'s doc comment).
-    if !matches!(
+    // `channel_sender` factory (BUG-2 fix). WebChat has no bot identity a
+    // detached scheduler can push into, so it is accepted ONLY as the
+    // gateway-attested origin above (RM-124): the reminder is then appended
+    // to that conversation's history at fire time, after an ownership
+    // re-check, instead of being sent.
+    if !webchat_origin && !matches!(
         channel,
         "telegram"
             | "line"
@@ -156,7 +194,7 @@ pub(crate) async fn handle_create_reminder(
 
     let reminder = Reminder {
         id: uuid::Uuid::new_v4().to_string(),
-        agent_id: agent_id.to_string(),
+        agent_id: executor.clone(),
         trigger_at,
         channel: channel.to_string(),
         chat_id: chat_id.to_string(),
@@ -170,18 +208,29 @@ pub(crate) async fn handle_create_reminder(
         status: ReminderStatus::Pending,
         created_at: Some(chrono::Utc::now().to_rfc3339()),
         error: None,
+        // B11: set in a conversation that came through an employee's own
+        // bot / app ⇒ delivered through the same one.
+        sender_agent: turn_reply_sender(context.as_ref(), channel, chat_id).or_else(|| (channel == "googlechat").then(|| executor.clone())),
+        notify_origin: origin.as_ref().map(|(recipient, _)| recipient.clone()),
+        notify_origin_proof: origin.map(|(_, proof)| proof),
+        on_behalf_of: principal,
+        isolation_bound: false, // The append boundary stamps the verified host scope.
     };
 
     let id = reminder.id.clone();
-    let trigger_display = trigger_at.to_rfc3339();
 
-    // Atomic count-check + append (no TOCTOU race)
-    match append_reminder_checked(home_dir, &reminder, MAX_REMINDERS_PER_AGENT).await {
-        Ok(AppendResult::Ok) => serde_json::json!({
-            "content": [{"type": "text", "text": format!(
-                "Reminder created (id: {id}, trigger: {trigger_display}, channel: {channel})"
-            )}]
-        }),
+    let admission = match admit_background_caller(home_dir, actor, "create_reminder").await {
+        Ok(guard) => guard,
+        Err(reason) => return tool_error(&reason),
+    };
+    // Atomic count-check + append, with the lease owned by the blocking writer.
+    match append_reminder_checked_admitted(
+        home_dir, &reminder, MAX_REMINDERS_PER_AGENT, admission,
+    ).await {
+        Ok(AppendResult::Ok) => created_reminder_receipt(
+            home_dir, &id, trigger_at, channel, webchat_origin,
+            supplied_channel.is_empty() && supplied_chat.is_empty(),
+        ),
         Ok(AppendResult::LimitReached(count)) => serde_json::json!({
             "content": [{"type": "text", "text": format!(
                 "Error: agent '{agent_id}' has {count} pending reminders (max {MAX_REMINDERS_PER_AGENT})"
@@ -192,6 +241,60 @@ pub(crate) async fn handle_create_reminder(
             "content": [{"type": "text", "text": format!("Error: failed to save reminder: {e}")}],
             "isError": true
         }),
+    }
+}
+
+fn created_reminder_receipt(
+    home: &Path,
+    id: &str,
+    trigger_at: chrono::DateTime<chrono::Utc>,
+    channel: &str,
+    webchat_origin: bool,
+    original_conversation: bool,
+) -> Value {
+    let trigger_display = duduclaw_core::company_timezone::format_local(
+        &duduclaw_core::company_timezone::read(home), trigger_at, "%Y-%m-%d %H:%M",
+    );
+    let trigger_instant = trigger_at.to_rfc3339();
+    if webchat_origin {
+        serde_json::json!({
+            "content": [{"type": "text", "text": format!(
+                "Reminder created (id: {id}, trigger: {trigger_instant}, channel: webchat). 提醒時間：{trigger_display}。 \
+                 提醒會在時間到時回到這個 WebChat 對話，不會即時推播；重新開啟此對話即可查看。\
+                 It will be posted back to this WebChat conversation. There is no live push; reopen this conversation to see it."
+            )}]
+        })
+    } else {
+        serde_json::json!({
+            "content": [{"type": "text", "text": format!(
+                "Reminder created (id: {id}, trigger: {trigger_instant}, channel: {channel}). 提醒時間：{trigger_display}。提醒會傳送到 {} 的{}對話。",
+                duduclaw_gateway::decision_notify::channel_display_name(channel),
+                if original_conversation { "原本這個" } else { "指定" }
+            )}]
+        })
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn reminder_receipt_shows_company_local_time_and_preserves_instant() {
+        let home = tempfile::tempdir().unwrap();
+        let at = "2026-12-01T01:00:00Z".parse().unwrap();
+        for (config, display) in [
+            ("[general]\ncompany_timezone = 'Asia/Taipei'\n", "2026-12-01 09:00 CST"),
+            ("", "2026-12-01 01:00 UTC"),
+        ] {
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            for webchat in [false, true] {
+                let result = created_reminder_receipt(home.path(), "reminder-id", at, "line", webchat, true);
+                let text = result["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains(display), "{text}");
+                assert!(text.contains("id: reminder-id, trigger: 2026-12-01T01:00:00+00:00"), "{text}");
+            }
+        }
     }
 }
 
@@ -211,6 +314,10 @@ pub(crate) async fn handle_list_reminders(params: &Value, home_dir: &Path, defau
 
     let reminders = list_reminders(home_dir, status, agent_id).await;
 
+    render_reminders(&reminders)
+}
+
+pub(crate) fn render_reminders(reminders: &[duduclaw_gateway::reminder_scheduler::Reminder]) -> Value {
     let entries: Vec<serde_json::Value> = reminders
         .iter()
         .map(|r| {
@@ -222,6 +329,7 @@ pub(crate) async fn handle_list_reminders(params: &Value, home_dir: &Path, defau
                 "message": r.message,
                 "mode": r.mode,
                 "status": r.status,
+                "error": r.error,
                 "agent_id": r.agent_id,
             })
         })

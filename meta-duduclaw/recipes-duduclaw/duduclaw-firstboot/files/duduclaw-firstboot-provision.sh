@@ -217,7 +217,7 @@ fi
 # now sets HOME=/data/duduclaw (duduclaw-ab-update's 20-home.conf drop-in),
 # so EVERY vendor AI CLI the gateway spawns writes its OAuth/refresh tokens
 # and API keys straight into this directory -- ~/.claude/.credentials.json,
-# ~/.codex/auth.json, ~/.gemini/oauth_creds.json, ~/.qwen, ~/.kimi,
+# ~/.codex/auth.json, ~/.qwen, ~/.kimi,
 # ~/.copilot, ~/.config/opencode/auth.json, ~/.grok/auth.json,
 # ~/.local/share/cursor-agent. A world-readable parent directory means
 # duduclaw-kiosk (the only other real local account on this image) can read

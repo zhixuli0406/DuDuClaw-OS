@@ -14,8 +14,11 @@ pub(crate) enum FailureReason {
     /// Claude CLI reported "Not logged in" / authentication failure.
     /// Distinct from BinaryMissing (binary exists, just not authenticated).
     AuthFailed,
-    /// 30-minute hard timeout tripped.
+    /// The runtime execution time limit was reached.
     Timeout,
+    MaxTurns,
+    TimeoutTotal,
+    TimeoutNoProgress,
     /// Subprocess failed to spawn or exited non-zero without recognizable cause.
     SpawnError,
     /// CLI returned empty output after trimming.
@@ -51,7 +54,10 @@ impl FailureReason {
             Self::RateLimited => "rate_limited",
             Self::Billing => "billing",
             Self::AuthFailed => "auth_failed",
-            Self::Timeout => "timeout",
+            Self::Timeout => "timeout_total",
+            Self::MaxTurns => "max_turns",
+            Self::TimeoutTotal => "timeout_total",
+            Self::TimeoutNoProgress => "timeout_no_progress",
             Self::SpawnError => "spawn_error",
             Self::EmptyResponse => "empty_response",
             Self::NoAccounts => "no_accounts",
@@ -113,3 +119,47 @@ pub(super) fn conversation_outcome_evidence(
     }
 }
 
+
+// Transport adapters consume a typed terminal outcome, never diagnostic text.
+tokio::task_local! {
+    static FAILURE_OBSERVER: std::sync::Arc<std::sync::Mutex<Option<super::TurnFailureReason>>>;
+}
+
+pub(crate) async fn track_failure_reason<F: std::future::Future>(work: F) -> (F::Output, Option<super::TurnFailureReason>) {
+    let failed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let result = FAILURE_OBSERVER.scope(failed.clone(), work).await;
+    let reason = *failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    (result, reason)
+}
+
+pub(crate) async fn track_failure<F: std::future::Future>(work: F) -> (F::Output, bool) {
+    let (result, reason) = track_failure_reason(work).await;
+    (result, reason.is_some())
+}
+
+pub(super) fn mark_turn_failure(reason: super::TurnFailureReason) {
+    let _ = FAILURE_OBSERVER.try_with(|failed| {
+        *failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+    });
+}
+
+pub(super) fn mark_runtime_failure() {
+    mark_turn_failure(super::TurnFailureReason::Unknown);
+}
+
+#[cfg(test)]
+mod observer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runtime_failure_signal_is_scoped_without_changing_the_reply() {
+        let (reply, failed) = track_failure(async {
+            mark_runtime_failure();
+            "existing user-facing failure"
+        }).await;
+        assert!(failed);
+        assert_eq!(reply, "existing user-facing failure");
+        let (_, failed) = track_failure(async { "ordinary reply" }).await;
+        assert!(!failed);
+    }
+}

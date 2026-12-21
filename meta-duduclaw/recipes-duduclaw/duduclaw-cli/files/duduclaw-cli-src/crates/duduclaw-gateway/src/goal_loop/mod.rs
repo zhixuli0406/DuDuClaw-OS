@@ -74,6 +74,7 @@ pub mod signals;
 pub mod state;
 /// Goal decomposition + plan-first ("想一想") planner (D4 / I-1c).
 pub mod plan;
+pub mod plan_review;
 /// WP-G2: per-criterion acceptance ledger (`## 驗收帳本` + `<criteria_status>`).
 pub mod criteria_ledger;
 
@@ -110,6 +111,34 @@ use futures_util::FutureExt as _;
 /// counts as a denial (ApprovalBroker fail-closed) ⇒ the goal is aborted.
 const KICKOFF_TTL_SECS: i64 = 3600;
 
+tokio::task_local! {
+    /// Team role calls share one outer round; they still emit their agent turns.
+    pub(crate) static TEAM_LIVE_ROUND: bool;
+}
+
+/// Runtime boundary for a goal round, separate from queue admission and review.
+/// Drop closes the round on ordinary completion, error or future cancellation.
+pub(crate) struct LiveRuntimeRound {
+    home: PathBuf,
+    agent_id: String,
+    task_id: String,
+}
+
+impl LiveRuntimeRound {
+    pub(crate) fn start(home: &Path, agent_id: &str, task_id: &str) -> Self {
+        crate::dashboard_feedback::emit_live(home, "goal.round_started",
+            serde_json::json!({ "agent_id": agent_id, "task_id": task_id }));
+        Self { home: home.to_path_buf(), agent_id: agent_id.into(), task_id: task_id.into() }
+    }
+}
+
+impl Drop for LiveRuntimeRound {
+    fn drop(&mut self) {
+        crate::dashboard_feedback::emit_live(&self.home, "goal.round_finished",
+            serde_json::json!({ "agent_id": self.agent_id, "task_id": self.task_id }));
+    }
+}
+
 // ── Driver internals (audit O6, 2026-09-29) — the driver body was split
 //    into one file per phase for size only; every path below is re-exported
 //    so `goal_loop::…` callers are unchanged. ──
@@ -131,6 +160,7 @@ pub use config::{
     baseline_boundary, effective_risk_boundary, pause_inflight_on_restart, review_wip_limit,
 };
 pub(crate) use config::{DeadlineHit, derive_goal_kind, no_progress_minutes, resolve_deadline_hit};
+pub(crate) use config::{CHAT_ASSIGN_WINDOW_MINUTES, chat_assign_caps};
 // `enqueue_goal_work` keeps its `goal_loop::` path (it is `pub(crate)`), but the
 // only caller today is the test module, so the binding is test-gated to stay
 // warning-free in a release build.
@@ -332,8 +362,13 @@ pub struct GoalLoopDriver {
     kickoff: Mutex<HashMap<String, ApprovalId>>,
     /// needs_human goal tasks already pushed to a channel this process life, so
     /// the reconciler does not re-notify every tick. Pruned to the live
-    /// needs_human set each pass.
+    /// needs_human set each pass. RM-192 B6: backed by persistent
+    /// per-episode markers in the activity table (`goal_loop/escalate.rs`),
+    /// so a restart does not re-notify a still-pending task.
     notified_needs_human: Mutex<HashSet<String>>,
+    /// RM-192 B6: whether this driver life already closed the markers of
+    /// tasks that left `needs_human` while no driver was watching.
+    needs_human_swept: std::sync::atomic::AtomicBool,
     /// Operator-level goal tasks already announced as skipped (dedup).
     operator_skipped: Mutex<HashSet<String>>,
     /// P5 outer progress board dedup: task_id → last progress phase key pushed
@@ -416,3 +451,6 @@ const NOTIFY_PUSH_MAX_RETRIES: u32 = 3;
 /// RFC-27: concurrency-gate class label for goal dispatch. Scopes the in-flight
 /// lease budget so a future second consumer cannot starve the goal budget.
 const CONCURRENCY_CLASS_GOAL: &str = "goal";
+
+#[cfg(test)]
+pub(crate) use dispatch::assert_entry_refusal_tick;

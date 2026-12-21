@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::IntoResponse,
 };
 use serde_json::Value;
@@ -21,6 +21,9 @@ pub(crate) struct CapturedRequest {
     pub path: String,
     pub authorization: Option<String>,
     pub body: Value,
+    pub method: String,
+    pub content_type: Option<String>,
+    pub raw_body: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -59,7 +62,8 @@ pub(crate) fn register_local_route(token: &str, origin: &str) -> LocalProviderRo
         Some("127.0.0.1" | "localhost" | "[::1]")
     ));
     assert!(matches!(parsed.scheme(), "http" | "https"));
-    assert!(token.starts_with("p0-test-"));
+    // Synthetic tokens only; Telegram-shaped ones (`<id>:p0-test-…`) too.
+    assert!(token.starts_with("p0-test-") || token.contains(":p0-test-"));
     assert!(
         routes()
             .lock()
@@ -132,6 +136,7 @@ impl Drop for TestChannelProvider {
 async fn capture(
     State(state): State<FixtureState>,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> impl IntoResponse {
@@ -142,6 +147,9 @@ async fn capture(
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned),
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        method: method.as_str().to_owned(),
+        content_type: headers.get("content-type").and_then(|v| v.to_str().ok()).map(str::to_owned),
+        raw_body: bytes.to_vec(),
     });
     let value = loop {
         let queued = {
@@ -175,5 +183,11 @@ async fn capture(
         .and_then(|v| v.as_u64())
         .map(|s| s as u16)
         .unwrap_or_else(|| state.status.load(Ordering::SeqCst));
-    (StatusCode::from_u16(status).unwrap(), Json(value))
+    let delay = value.as_object_mut().and_then(|o| o.remove("__delay_millis"))
+        .and_then(|v| v.as_u64()).unwrap_or(0);
+    if delay > 0 { tokio::time::sleep(std::time::Duration::from_millis(delay)).await; }
+    if let Some(raw) = value.as_object_mut().and_then(|o| o.remove("__raw")).and_then(|v| v.as_str().map(str::to_owned)) {
+        return (StatusCode::from_u16(status).unwrap(), raw).into_response();
+    }
+    (StatusCode::from_u16(status).unwrap(), Json(value)).into_response()
 }

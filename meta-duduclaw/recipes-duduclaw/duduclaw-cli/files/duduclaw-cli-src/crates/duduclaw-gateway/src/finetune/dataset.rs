@@ -358,6 +358,13 @@ pub fn preference_row(p: &PreferencePair, format: DatasetFormat) -> Option<Value
     })
 }
 
+/// Last boundary shared by every training format and row source.
+fn serialize_training_row(mut row: Value) -> String {
+    duduclaw_redaction::token::mask_json_tokens_for_display(&mut row);
+    duduclaw_security::credential_detect::mask_json(&mut row);
+    row.to_string()
+}
+
 /// Every SFT row for one build, as JSONL lines.
 pub fn build_sft_lines(
     conversations: &[ConversationRecord],
@@ -371,7 +378,7 @@ pub fn build_sft_lines(
             DatasetFormat::Alpaca => alpaca_row_from_conversation(c),
         };
         if let Some(v) = row {
-            lines.push(v.to_string());
+            lines.push(serialize_training_row(v));
         }
     }
     for t in tasks {
@@ -380,7 +387,7 @@ pub fn build_sft_lines(
             DatasetFormat::Alpaca => alpaca_row_from_task(t),
         };
         if let Some(v) = row {
-            lines.push(v.to_string());
+            lines.push(serialize_training_row(v));
         }
     }
     lines
@@ -391,7 +398,7 @@ pub fn build_preference_lines(pairs: &[PreferencePair], format: DatasetFormat) -
     pairs
         .iter()
         .filter_map(|p| preference_row(p, format))
-        .map(|v| v.to_string())
+        .map(serialize_training_row)
         .collect()
 }
 
@@ -493,7 +500,7 @@ pub fn collect_conversations(
     for (id, agent_id, last_active, system) in heads {
         let turns: Vec<(String, String)> = msgs
             .query_map([&id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((r.get::<_, String>(0)?, duduclaw_redaction::token::mask_tokens_for_display(&r.get::<_, String>(1)?)))
             })
             .map_err(|e| io_err(sessions_db, e))?
             .filter_map(std::result::Result::ok)
@@ -551,8 +558,18 @@ pub fn collect_approvals(
     approvals_db: &Path,
     sources: &DatasetSources,
 ) -> Result<Vec<ApprovalRecord>> {
+    #[cfg(not(windows))]
     let Some(conn) = open_ro(approvals_db)? else {
         return Ok(Vec::new());
+    };
+    #[cfg(windows)]
+    let conn = {
+        let home = duduclaw_core::private_sqlite::database_home(approvals_db)
+            .ok_or_else(|| io_err(approvals_db, std::io::Error::other("authority database is outside secure-db")))?;
+        if !duduclaw_core::private_sqlite::approval_store_status(home).exists()
+            .map_err(|e| io_err(approvals_db, std::io::Error::other(e)))? { return Ok(Vec::new()); }
+        crate::review_evidence::audience::readonly_db(approvals_db)
+            .map_err(|e| io_err(approvals_db, std::io::Error::other(e)))?
     };
     let mut stmt = conn
         .prepare(
@@ -644,10 +661,12 @@ pub fn collect_review_pairs(
         .filter(|(_, _, _, agent, ts, _, _, _)| {
             sources.matches_agent(agent) && sources.after_since(ts)
         })
-        .filter_map(|(id, title, desc, agent, ts, acc_excerpt, summary, rejected)| {
-            let chosen = accepted_text(acc_excerpt.as_deref(), summary.as_deref())?;
-            Some((id, title, desc, agent, ts, chosen, rejected))
-        })
+        .filter_map(
+            |(id, title, desc, agent, ts, acc_excerpt, summary, rejected)| {
+                let chosen = accepted_text(acc_excerpt.as_deref(), summary.as_deref())?;
+                Some((id, title, desc, agent, ts, chosen, rejected))
+            },
+        )
         .map(|(_, title, desc, _, _, chosen, rejected)| PreferencePair {
             source: "task_review".to_string(),
             prompt: if field_ok(&desc) {
@@ -825,10 +844,20 @@ pub fn dataset_info_json(format: DatasetFormat, has_preference: bool) -> Value {
 /// `train.jsonl` (+ `preference.jsonl`, `dataset_info.json`, `meta.json`)
 /// under `<home>/finetune/datasets/<id>/`.
 ///
-/// Nothing leaves the machine here, so this is NOT behind the privacy gate:
-/// building is local curation. Export and remote training are the gated
-/// steps.
+/// Local curation still requires explicit generalized-training lineage at the
+/// public boundary. The private inner builder exists only for focused tests.
 pub fn build(
+    home: &Path,
+    id: &str,
+    sources: DatasetSources,
+    format_raw: &str,
+    preference_pairs: bool,
+) -> Result<DatasetMeta> {
+    super::require_generalized_training_lineage()?;
+    build_inner(home, id, sources, format_raw, preference_pairs)
+}
+
+pub(super) fn build_inner(
     home: &Path,
     id: &str,
     sources: DatasetSources,
@@ -847,7 +876,7 @@ pub fn build(
         Vec::new()
     };
     let approvals = if sources.include_approvals {
-        collect_approvals(&home.join("approvals.db"), &sources)?
+        collect_approvals(&duduclaw_core::private_sqlite::approvals_db_path(&home), &sources)?
     } else {
         Vec::new()
     };
@@ -951,6 +980,11 @@ pub fn preview(home: &Path, id: &str, n: usize) -> Result<Value> {
 /// built files. **Privacy-gated**: naming the path is the first step of
 /// moving customer data off this machine.
 pub fn export(home: &Path, id: &str, acknowledged: bool) -> Result<Value> {
+    super::require_generalized_training_lineage()?;
+    export_inner(home, id, acknowledged)
+}
+
+fn export_inner(home: &Path, id: &str, acknowledged: bool) -> Result<Value> {
     require_data_leaves_device_ack(acknowledged, "匯出資料集")?;
     let meta = read_meta(home, id)?;
     let dir = dataset_dir(home, id)?;
@@ -1006,6 +1040,78 @@ mod tests {
             result_summary: result.into(),
             assigned_to: "finance".into(),
             completed_at: "2026-09-02T00:00:00Z".into(),
+        }
+    }
+
+    // Written for F1; not run (the review task prohibits builds/tests).
+    #[test]
+    fn training_line_sinks_mask_conversations_tasks_and_preferences() {
+        let conversation = conv(&[("user", "password: fixture-user"),
+            ("assistant", "password: fixture-reply")]);
+        let task = task("task", "password: fixture-task");
+        let pair = PreferencePair {
+            source: "approval".into(), prompt: "password: fixture-prompt".into(),
+            chosen: "password: fixture-chosen".into(), rejected: "password: fixture-rejected".into(),
+        };
+        for format in [DatasetFormat::ShareGpt, DatasetFormat::Alpaca] {
+            let mut lines = build_sft_lines(&[conversation.clone()], &[task.clone()], format);
+            lines.extend(build_preference_lines(&[pair.clone()], format));
+            assert_eq!(lines.len(), 3);
+            for line in lines {
+                assert!(!line.contains("fixture-"));
+                assert!(serde_json::from_str::<Value>(&line).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn vault_tokens_masked_in_every_training_string_field() {
+        const TOKEN: &str = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
+        let mut conversation = conv(&[("user", TOKEN), ("assistant", TOKEN),
+            ("user", TOKEN), ("assistant", TOKEN)]);
+        conversation.system = Some(TOKEN.into()); // pinned_instructions
+        let mut task = task("task", TOKEN);
+        task.title = TOKEN.into();
+        task.description = TOKEN.into();
+        let pair = PreferencePair {
+            source: TOKEN.into(), prompt: TOKEN.into(),
+            chosen: format!("chosen {TOKEN}"), rejected: format!("rejected {TOKEN}"),
+        };
+        fn inject_every_string(value: &mut Value) {
+            match value {
+                Value::String(s) => s.push_str(TOKEN),
+                Value::Array(a) => a.iter_mut().for_each(inject_every_string),
+                Value::Object(o) => o.values_mut().for_each(inject_every_string),
+                _ => {}
+            }
+        }
+        fn assert_every_string_masked(value: &Value) {
+            match value {
+                Value::String(s) => {
+                    assert!(!s.contains(TOKEN));
+                    assert!(s.contains("〔已遮蔽·EMAIL〕"));
+                }
+                Value::Array(a) => a.iter().for_each(assert_every_string_masked),
+                Value::Object(o) => o.values().for_each(assert_every_string_masked),
+                _ => {}
+            }
+        }
+        for format in [DatasetFormat::ShareGpt, DatasetFormat::Alpaca] {
+            let mut lines = build_sft_lines(&[conversation.clone()], &[task.clone()], format);
+            lines.extend(build_preference_lines(&[pair.clone()], format));
+            assert_eq!(lines.len(), 3);
+            for line in &lines {
+                assert!(!line.contains(TOKEN));
+                assert!(line.contains("〔已遮蔽·EMAIL〕"));
+            }
+            // Also cover empty/static string fields and nested role/history
+            // fields at the actual final serializer, not just known inputs.
+            for line in lines {
+                let mut row: Value = serde_json::from_str(&line).unwrap();
+                inject_every_string(&mut row);
+                let serialized = serialize_training_row(row);
+                assert_every_string_masked(&serde_json::from_str(&serialized).unwrap());
+            }
         }
     }
 
@@ -1444,7 +1550,11 @@ mod tests {
     }
 
     fn seed_approvals(path: &Path) {
+        #[cfg(not(windows))]
         let c = Connection::open(path).unwrap();
+        #[cfg(windows)]
+        let c = crate::approval::open_private_sqlite(
+            duduclaw_core::private_sqlite::database_home(path).unwrap(), "approvals.db", "test").unwrap().0;
         c.execute_batch(
             "CREATE TABLE approvals (id TEXT PRIMARY KEY, agent_id TEXT, action_kind TEXT,
                  summary TEXT, payload TEXT, status TEXT, created_at TEXT, decided_at TEXT);
@@ -1461,7 +1571,7 @@ mod tests {
     #[test]
     fn collect_approvals_skips_pending_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("approvals.db");
+        let db = duduclaw_core::private_sqlite::approvals_db_path(dir.path());
         seed_approvals(&db);
         let out = collect_approvals(&db, &DatasetSources::default()).unwrap();
         assert_eq!(out.len(), 2);
@@ -1476,10 +1586,10 @@ mod tests {
         let home = home.path();
         seed_sessions(&home.join("sessions.db"));
         seed_tasks(&home.join("tasks.db"));
-        seed_approvals(&home.join("approvals.db"));
+        seed_approvals(&duduclaw_core::private_sqlite::approvals_db_path(home));
 
         let meta = create(home, "值班紀錄", "sharegpt").unwrap();
-        let built = build(
+        let built = build_inner(
             home,
             &meta.id,
             DatasetSources {
@@ -1526,7 +1636,8 @@ mod tests {
         let home = home.path();
         seed_sessions(&home.join("sessions.db"));
         let meta = create(home, "只做 SFT", "alpaca").unwrap();
-        let built = build(home, &meta.id, DatasetSources::default(), "alpaca", false).unwrap();
+        let built =
+            build_inner(home, &meta.id, DatasetSources::default(), "alpaca", false).unwrap();
         assert_eq!(built.counts.preference_rows, 0);
         assert!(
             !dataset_dir(home, &meta.id)
@@ -1545,16 +1656,16 @@ mod tests {
 
         // Gate first: no acknowledgement, no path — even before we check
         // whether the dataset was built.
-        let err = export(home, &meta.id, false).unwrap_err();
+        let err = export_inner(home, &meta.id, false).unwrap_err();
         assert_eq!(err.code(), "data_leaves_device_not_acknowledged");
 
         // Acknowledged but never built → an honest not-found, not a path to
         // a file that does not exist.
-        let err = export(home, &meta.id, true).unwrap_err();
+        let err = export_inner(home, &meta.id, true).unwrap_err();
         assert_eq!(err.code(), "not_found");
 
-        build(home, &meta.id, DatasetSources::default(), "sharegpt", false).unwrap();
-        let out = export(home, &meta.id, true).unwrap();
+        build_inner(home, &meta.id, DatasetSources::default(), "sharegpt", false).unwrap();
+        let out = export_inner(home, &meta.id, true).unwrap();
         assert!(out["path"].as_str().unwrap().ends_with("train.jsonl"));
         assert!(
             out["files"]
@@ -1563,6 +1674,24 @@ mod tests {
                 .iter()
                 .any(|f| f["name"] == "train.jsonl")
         );
+    }
+
+    #[test]
+    fn public_build_and_export_fail_before_touching_storage_without_lineage() {
+        let home = tempfile::tempdir().unwrap();
+        let root = super::super::finetune_root(home.path());
+        let build_error = build(
+            home.path(),
+            "missing",
+            DatasetSources::default(),
+            "sharegpt",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(build_error.code(), "google_workspace_lineage_unavailable");
+        let export_error = export(home.path(), "missing", true).unwrap_err();
+        assert_eq!(export_error.code(), "google_workspace_lineage_unavailable");
+        assert!(!root.exists());
     }
 
     #[test]

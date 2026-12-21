@@ -6,11 +6,9 @@ use super::*;
 impl MethodHandler {
     // ── Google credential paths (admin only) ────────────────────────────────
     //
-    // Three ways to authorize the same nineteen Google tools; see
-    // `docs/guides/google-no-oauth-client.md`. The OAuth path has its own
-    // connect flow (`mcp.oauth.*`); these three RPCs cover the two that are
-    // pure configuration — service-account delegation and the Apps Script
-    // bridge — so operators do not have to hand-edit `config.toml`.
+    // OAuth and domain delegation use the native REST tools. Apps Script
+    // supports eight actions across Gmail, Calendar and Sheets. The setup
+    // guide is docs/guides/google-setup.md.
     //
     // The stored secret is NEVER returned. `get` reports only whether one is
     // set; a UI that needs to change it collects a new one.
@@ -24,7 +22,58 @@ impl MethodHandler {
     /// OAuth / credential save, so the Google tab was visible to everyone
     /// while the tools behind it refused every call on a stock install. The
     /// page now reads the flag and offers this.
-    pub(crate) async fn handle_google_integration_set(&self, params: Value) -> WsFrame {
+    pub(crate) async fn handle_google_integration_set(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        // RM-152 M4: opt-in Google-account-derived Chat sender recognition.
+        // Admin only (dispatch `require_admin!`), written through the same
+        // `config_commit` path, and a real change is a security audit event.
+        if let Some(value) = params.get(crate::googlechat_identity::DERIVATION_KEY) {
+            let Some(enabled) = value.as_bool() else {
+                return WsFrame::error_response("", "Google Chat 身分比對設定必須是布林值。");
+            };
+            if params.get("enabled").is_some() || params.get("chat_read").is_some() || params.get("chat_send").is_some() {
+                return WsFrame::error_response("", "請分別更新 Google 整合、Chat 讀取與 Chat 身分比對設定。");
+            }
+            return match crate::googlechat_identity::set_derivation_enabled(&self.home_dir, enabled) {
+                Ok(changed) => {
+                    if changed {
+                        duduclaw_security::audit::log_config_changed(
+                            &self.home_dir,
+                            &ctx.email,
+                            &format!("{:?}", ctx.role).to_lowercase(),
+                            &[format!("google.chat_identity_from_account set to {enabled}")],
+                        );
+                        crate::security_autopilot::emit_config_changed();
+                        info!(enabled, "google.integration.set updated [google] chat_identity_from_account");
+                    }
+                    WsFrame::ok_response("", json!({"chat_identity_from_account": enabled, "changed": changed}))
+                }
+                Err(error) => WsFrame::error_response("", &error),
+            };
+        }
+        if let Some(value) = params.get("chat_send") {
+            let Some(enabled) = value.as_bool() else {
+                return WsFrame::error_response("", "Google Chat 傳送設定必須是布林值。");
+            };
+            if params.get("enabled").is_some() || params.get("chat_read").is_some() {
+                return WsFrame::error_response("", "請分別更新 Google 整合與 Chat 傳送設定。");
+            }
+            return match crate::google_workspace::set_chat_send_enabled(&self.home_dir, enabled) {
+                Ok(changed) => WsFrame::ok_response("", json!({"chat_send": enabled, "changed": changed})),
+                Err(error) => WsFrame::error_response("", &error),
+            };
+        }
+        if let Some(value) = params.get("chat_read") {
+            let Some(enabled) = value.as_bool() else {
+                return WsFrame::error_response("", "Google Chat 讀取設定必須是布林值。");
+            };
+            if params.get("enabled").is_some() {
+                return WsFrame::error_response("", "請分別更新 Google 整合與 Chat 讀取設定。");
+            }
+            return match crate::google_workspace::set_chat_read_enabled(&self.home_dir, enabled) {
+                Ok(changed) => WsFrame::ok_response("", json!({"chat_read": enabled, "changed": changed})),
+                Err(error) => WsFrame::error_response("", &error),
+            };
+        }
         let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) else {
             return WsFrame::error_response("", "Missing boolean 'enabled' parameter");
         };
@@ -69,18 +118,21 @@ impl MethodHandler {
             Err(e) => (false, String::new(), e.to_string()),
         };
 
-        // The effective path, resolved the same way a real tool call would.
-        let effective = match crate::google_workspace::resolve_backend(&self.home_dir).await {
-            Ok(crate::google_workspace::GoogleBackend::Direct(_)) => "direct",
-            Ok(crate::google_workspace::GoogleBackend::AppsScript(_)) => "apps_script",
-            Err(_) => "none",
-        };
+        let effective = crate::google_workspace::selected_path(&self.home_dir)
+            .unwrap_or_else(|_| "none".into());
 
         WsFrame::ok_response(
             "",
             json!({
                 "integration_enabled":
                     crate::google_workspace::integration_enabled(&self.home_dir),
+                "chat_read": crate::google_workspace::chat_read_enabled(&self.home_dir),
+                "chat_send": crate::google_workspace::chat_send_enabled(&self.home_dir),
+                // Display only, not a gate: an unreadable or malformed setting
+                // shows as off here, while every gate treats it as an error and
+                // fails closed (`googlechat_identity::derivation_enabled`).
+                "chat_identity_from_account":
+                    crate::googlechat_identity::derivation_enabled(&self.home_dir).unwrap_or(false),
                 "effective": effective,
                 "service_account": {
                     "configured": sa_configured,
@@ -98,33 +150,48 @@ impl MethodHandler {
         )
     }
 
-    /// Write (or clear) one Google credential section.
-    ///
-    /// `mode` selects exactly one path and REMOVES the other's section, so the
-    /// configured path and the effective path can never disagree — a silent
-    /// leftover section is the kind of thing an operator only discovers when a
-    /// tool call authorizes as the wrong identity. `mode: "none"` clears both.
+    /// Select one effective Google path. Alternative configuration sections
+    /// are removed after explicit replacement confirmation; OAuth tokens stay
+    /// stored until the separate revoke action.
     pub(crate) async fn handle_google_credentials_set(&self, params: Value) -> WsFrame {
         let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("");
-        if !matches!(mode, "service_account" | "apps_script" | "none") {
+        if !matches!(mode, "oauth" | "service_account" | "apps_script" | "none") {
             return WsFrame::error_response(
                 "",
-                "mode must be 'service_account', 'apps_script' or 'none'",
+                "mode must be 'oauth', 'service_account', 'apps_script' or 'none'",
             );
         }
 
         let config_path = self.home_dir.join("config.toml");
-        let mut table = self.read_config_table(&config_path).await;
+        let original=match super::config_commit::read_text_or_empty(&config_path) {Ok(raw)=>raw,Err(e)=>return WsFrame::error_response("",&format!("Failed to write config.toml: {e}"))};
+        let config_expected_hash=super::config_commit::content_hash(&original);
+        let mut table = match original.parse::<toml::Table>() {
+            Ok(table) => table,
+            Err(_) => return WsFrame::error_response("", "config_invalid"),
+        };
+        let previous = match crate::google_workspace::selected_path(&self.home_dir) {
+            Ok(path) => path,
+            Err(_) => return WsFrame::error_response("", "config_invalid"),
+        };
+        if previous != "none" && previous != mode && params.get("replace_confirmed").and_then(Value::as_bool) != Some(true) {
+            return WsFrame::error_response("", "credential_path_confirmation_required");
+        }
         let mut integrations = table
             .get("integrations")
             .and_then(|v| v.as_table())
             .cloned()
             .unwrap_or_default();
 
-        // Both alternatives are mutually exclusive with each other; start from
-        // a clean slate and re-add only the selected one.
-        integrations.remove("google_service_account");
-        integrations.remove("google_apps_script");
+        // OAuth selection is staged: only a successful callback may activate
+        // it. In particular, an old retained token must not become effective.
+        if mode != "oauth" {
+            integrations.remove("google_service_account");
+            integrations.remove("google_apps_script");
+            integrations.insert("google_credential_path".into(), toml::Value::String(mode.into()));
+        }
+        if let Some(testing) = params.get("testing").and_then(Value::as_bool) {
+            integrations.insert("google_oauth_testing".into(), toml::Value::Boolean(testing));
+        }
 
         match mode {
             "service_account" => {
@@ -220,17 +287,38 @@ impl MethodHandler {
         // the same write so the tools this credential unlocks actually reach
         // agents, instead of requiring a manual `google_workspace = true`
         // config.toml edit that nothing pointed to except a warning banner.
-        // Clearing credentials (mode "none") leaves the gate untouched: the
-        // OAuth-vault path may still be in use.
-        if mode != "none" {
+        // Clearing the selected path leaves the gate untouched; retained OAuth
+        // credentials stay stored but cannot authorize tools until reselected.
+        if !matches!(mode, "none" | "oauth") {
             integrations.insert("google_workspace".into(), toml::Value::Boolean(true));
         }
 
         table.insert("integrations".into(), toml::Value::Table(integrations));
-        if let Err(e) = self.write_config_table(&config_path, &table).await {
+        if mode != "none" {
+            if let Err(e) = crate::disconnect_forget::connections::mark_connecting(&self.home_dir, "google:home") {
+                return WsFrame::error_response("", &e);
+            }
+        }
+        if let Err(e) = self.write_config_table_snapshot(&config_path,config_expected_hash,&table).await {
             return WsFrame::error_response("", &format!("Failed to write config.toml: {e}"));
         }
-        WsFrame::ok_response("", json!({ "ok": true, "mode": mode }))
+        let disconnecting = mode == "none" && previous != "none";
+        let forget_memories = if disconnecting {
+            crate::disconnect_forget::after_disconnect(
+                &self.home_dir,
+                "google:home",
+                "Google",
+                params.get("forget_memories").and_then(Value::as_bool).unwrap_or(true),
+            ).await
+        } else {
+            json!({"status":"skipped"})
+        };
+        WsFrame::ok_response("", json!({
+            "ok": true,
+            "mode": mode,
+            "staged": mode == "oauth" && previous != "oauth",
+            "forget_memories": forget_memories,
+        }))
     }
 
     /// Live-test the configured credential path: mint a token (service account)
@@ -238,14 +326,18 @@ impl MethodHandler {
     /// actually do, not merely that the fields parse.
     pub(crate) async fn handle_google_credentials_test(&self) -> WsFrame {
         match crate::google_workspace::resolve_backend(&self.home_dir).await {
-            Ok(crate::google_workspace::GoogleBackend::Direct(_)) => WsFrame::ok_response(
-                "",
-                json!({
-                    "ok": true,
-                    "path": "direct",
-                    "detail": "取得存取權杖成功，19 個工具皆可用。",
-                }),
-            ),
+            Ok(crate::google_workspace::GoogleBackend::Direct(token)) => {
+                let scopes = if matches!(crate::google_workspace::selected_path(&self.home_dir).as_deref(), Ok("service_account")) {
+                    crate::google_workspace::REQUIRED_SCOPES.iter().map(|s| s.to_string()).collect()
+                } else {
+                    crate::mcp_oauth::get_stored_token(&self.home_dir, "google").map(|t| t.scopes).unwrap_or_default()
+                };
+                let services = crate::google_workspace::probe_services(&token, &scopes).await;
+                let complete = services.iter().all(|p| p.ok && p.verified);
+                let partial = !complete && services.iter().all(|p| p.ok);
+                let account = services.iter().find_map(|p| p.account.as_deref());
+                WsFrame::ok_response("", json!({ "ok": complete, "result": if complete { "complete" } else if partial { "partial" } else { "failed" }, "path": "direct", "account": account, "detail": "service_probe_results", "services": services }))
+            }
             Ok(crate::google_workspace::GoogleBackend::AppsScript(cfg)) => {
                 match crate::google_apps_script::call(
                     &cfg,
@@ -260,7 +352,7 @@ impl MethodHandler {
                             "ok": true,
                             "path": "apps_script",
                             "account": v.get("account").and_then(|a| a.as_str()).unwrap_or(""),
-                            "detail": "橋接連線成功，支援 Gmail／行事曆／Sheets。",
+                            "detail": "bridge_connected",
                         }),
                     ),
                     Err(e) => WsFrame::error_response("", &e.to_string()),
@@ -282,9 +374,9 @@ impl MethodHandler {
         // Connection state, not access-token freshness: a Google access token
         // expires every hour, and reporting that as "not connected" is what made
         // a working integration look like it had lost its credentials. A token
-        // with a refresh token attached is connected; the refresh happens on the
-        // next call. Only an expired token with nothing to refresh from needs
-        // the user to authorize again.
+        // with a refresh token attached stays connected until refresh reports
+        // invalid_grant. That token-bound diagnostic requires reconnection.
+        let diagnostics = if provider_id == "google" { mcp_oauth::google_setup_status(&self.home_dir) } else { json!({}) };
         let token = mcp_oauth::get_stored_token(&self.home_dir, provider_id);
         match token {
             Some(t) => {
@@ -293,7 +385,12 @@ impl MethodHandler {
                 WsFrame::ok_response(
                     "",
                     json!({
-                        "authenticated": !expired || can_refresh,
+                        "authenticated": (!expired || can_refresh) && diagnostics["needs_reconnect"] != true,
+                        "needs_reconnect": diagnostics["needs_reconnect"],
+                        "error_code": diagnostics["error_code"],
+                        "testing": diagnostics["testing"],
+                        "testing_warning": diagnostics["testing_warning"],
+                        "connected_at": diagnostics["connected_at"],
                         "access_token_valid": !expired,
                         "can_refresh": can_refresh,
                         "expires_at": t.expires_at,
@@ -305,6 +402,10 @@ impl MethodHandler {
                 "",
                 json!({
                     "authenticated": false,
+                    "needs_reconnect": diagnostics["needs_reconnect"],
+                    "error_code": diagnostics["error_code"],
+                    "testing": diagnostics["testing"],
+                    "testing_warning": diagnostics["testing_warning"],
                     "access_token_valid": false,
                     "can_refresh": false,
                 }),
@@ -335,7 +436,11 @@ impl MethodHandler {
         match mcp_oauth::remove_token(&self.home_dir, provider_id) {
             Ok(()) => {
                 info!(provider = %provider_id, "MCP OAuth token revoked");
-                WsFrame::ok_response("", json!({ "success": true }))
+                let forget_memories = if provider_id == "google" {
+                    crate::disconnect_forget::after_disconnect(&self.home_dir, "google:home", "Google",
+                        params.get("forget_memories").and_then(Value::as_bool).unwrap_or(true)).await
+                } else { json!({"status":"skipped","message":"此 OAuth 供應商沒有連線歸屬標記。"}) };
+                WsFrame::ok_response("", json!({ "success": true, "forget_memories":forget_memories }))
             }
             Err(e) => WsFrame::error_response("", &e),
         }

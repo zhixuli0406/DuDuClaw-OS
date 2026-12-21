@@ -27,7 +27,27 @@ use super::*;
 
 use toml_edit::{DocumentMut, Item, Table as EditTable, Value as EditValue};
 
-use super::config_commit::{RAW_SECRET_MASK, commit_text_locked, content_hash, read_text_or_empty, write_backup};
+use super::config_commit::{RAW_SECRET_MASK, commit_text_locked_with_guard, content_hash, read_text_or_empty, write_backup};
+
+/// Why a `config.raw.set` call failed: a plain message (validation, stale
+/// hash, write error) or a ready structured frame (the subscription-risk
+/// refusal, which carries its own `code`).
+enum RawSetError {
+    Message(String),
+    Frame(WsFrame),
+}
+
+impl From<String> for RawSetError {
+    fn from(e: String) -> Self {
+        Self::Message(e)
+    }
+}
+
+impl From<&str> for RawSetError {
+    fn from(e: &str) -> Self {
+        Self::Message(e.to_string())
+    }
+}
 
 /// Largest raw file the editor accepts (the real files are a few KB).
 const MAX_RAW_BYTES: usize = 1024 * 1024;
@@ -36,7 +56,7 @@ const MAX_RAW_BYTES: usize = 1024 * 1024;
 const SECRET_CONTAINERS: &[&str] = &["headers", "otlp_headers", "env"];
 
 /// Tables hidden from the editor because their keys are secrets.
-const HIDDEN_SECTIONS: &[&str] = &["mcp_keys"];
+const HIDDEN_SECTIONS: &[&str] = &["mcp_keys", "skill_trust"];
 
 /// `config.toml` sections read once at boot (a raw edit needs a restart).
 const CONFIG_BOOT_SECTIONS: &[&str] = &[
@@ -424,6 +444,9 @@ pub(crate) fn restore_raw_toml_ctx(submitted: &str, stored: &str, ctx: &mut Rest
     };
     for s in HIDDEN_SECTIONS {
         if doc.get(s).is_some() {
+            if *s == "skill_trust" {
+                return Err("請到「AI 團隊」頁的「自家技能來源」變更自動放行清單。".into());
+            }
             return Err(format!("[{s}] is managed on its own page and cannot be edited here"));
         }
     }
@@ -448,6 +471,46 @@ fn parse_error(text: &str, e: &toml_edit::TomlError) -> String {
         })
         .unwrap_or((0, 0));
     format!("TOML parse error at line {line}, column {col}: {}", e.message())
+}
+
+/// Credential replacement belongs to the gateway-owned credential RPC. Check
+/// the submitted representation before restoring masks, so even a ciphertext
+/// copied from elsewhere cannot be injected through the raw editor.
+fn prepare_google_stt_credential_edit(submitted: &str) -> Result<String, String> {
+    let mut doc: DocumentMut = submitted.parse().map_err(|e: toml_edit::TomlError| {
+        // Preserve useful locations without echoing secret-bearing input.
+        let offset = e.span().map_or(0, |span| span.start.min(submitted.len()));
+        let before = &submitted[..offset];
+        format!("Invalid config TOML at line {}, column {}",
+            before.matches('\n').count() + 1,
+            before.rsplit('\n').next().map_or(1, |line| line.chars().count() + 1))
+    })?;
+    if let Some(section) = doc.get_mut("transcription_credentials") {
+        let section = section.as_table_like_mut()
+            .ok_or("[transcription_credentials] must be a table")?;
+        for key in ["google_stt_key", "google_stt_key_enc"] {
+            let Some(value) = section.get(key) else { continue };
+            match value.as_str() {
+                Some(RAW_SECRET_MASK) => {}
+                Some("") => { section.remove(key); }
+                _ => return Err("Google STT credentials can only be kept masked or cleared here; use Meeting transcription settings to replace them".into()),
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Clearing an old plaintext value must not copy it into a new backup.
+/// Existing backups are left untouched; this only sanitizes the new backup.
+fn google_stt_safe_backup(stored: &str) -> Result<String, String> {
+    let mut doc: DocumentMut = stored.parse()
+        .map_err(|_| "The stored config does not parse".to_string())?;
+    if let Some(section) = doc.get_mut("transcription_credentials").and_then(Item::as_table_like_mut) {
+        if section.remove("google_stt_key").is_some() {
+            return Ok(doc.to_string());
+        }
+    }
+    Ok(stored.to_string())
 }
 
 /// An agent's `[permissions]` edited here is an operator decision: add the
@@ -475,6 +538,30 @@ fn mark_permissions_if_edited(new_text: &str, stored: &str) -> Result<String, St
 /// Validate a `config.toml` with the section validators the gateway itself
 /// applies when it reads each section.
 pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
+    duduclaw_agent::account_rotator::configured_timezone(table)?;
+    if let Some(security) = table.get("security") {
+        let security = security.as_table().ok_or("[security] must be a table")?;
+        if security.get("mail_requester_approval").is_some_and(|v| !v.is_bool()) {
+            return Err("security.mail_requester_approval must be a boolean".into());
+        }
+    }
+    if let Some(people)=table.get("people") {
+        let people=people.as_table().ok_or("[people] must be a table")?;
+        if people.get("manager_team_history").is_some_and(|v|!v.is_bool()) {return Err("people.manager_team_history must be a boolean".into());}
+        if people.get("bound_history_privacy").is_some_and(|v|!v.is_bool()) {return Err("people.bound_history_privacy must be a boolean".into());}
+    }
+    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"), ("people", "member_threads"),
+        ("dashboard", "task_webchat_writeback")] {
+        if let Some(value) = table.get(section) {
+            let values = value.as_table().ok_or_else(|| format!("[{section}] must be a table"))?;
+            if values.get(key).is_some_and(|v| !v.is_bool()) {
+                return Err(format!("{section}.{key} must be a boolean"));
+            }
+        }
+    }
+    // RM-173: conversation retention. The reader treats an invalid purge value
+    // as "never purge"; refuse it here so the editor never saves a silent no-op.
+    crate::session_retention::validate_table(table)?;
     crate::task_sandbox::settings::parse(table).map_err(|e| format!("[container.sandbox]: {e}"))?;
     if table.contains_key("computer_use") {
         crate::computer_use_image::parse(table).map_err(|e| format!("[computer_use]: {e}"))?;
@@ -530,6 +617,12 @@ pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
     if let Some(err) = db.errors.first() {
         return Err(format!("[db_sources.{}]: {}", err.name, err.message));
     }
+    // RM-039: the gate falls back to the defaults on an invalid section (fail
+    // closed), so a typo would silently re-enable categories the admin
+    // unticked — refuse it at write time instead.
+    if table.contains_key(crate::memory_privacy::SECTION) {
+        crate::memory_privacy::MemoryPrivacyConfig::from_table(table)?;
+    }
     Ok(())
 }
 
@@ -548,7 +641,12 @@ fn de_location(text: &str, e: &toml::de::Error) -> String {
 }
 
 /// Validate `text` as the given file kind. Returns the parsed table.
+#[cfg(test)]
 pub(crate) fn validate_raw(file: &RawFile, text: &str) -> Result<toml::Table, String> {
+    validate_raw_with_stored(file, text, None)
+}
+
+fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Table>) -> Result<toml::Table, String> {
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
         let (line, col) = e
             .span()
@@ -564,8 +662,27 @@ pub(crate) fn validate_raw(file: &RawFile, text: &str) -> Result<toml::Table, St
     })?;
     match file {
         RawFile::Config => {
-            super::config_schema::check_config_types(text, &table)?;
+            super::org_chart_settings_rpc::refuse_scope_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::redaction_consistency_rpc::refuse_raw_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            crate::approval::confirm_policy::refuse_subtable_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::standing_send_rpc::refuse_subtable_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::self_create_admin_rpc::refuse_settings_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::chat_admin_settings_rpc::refuse_subtable_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::config_schema::check_config_types_with_stored(text, &table, stored)?;
             validate_config_table(&table)?;
+            duduclaw_inference::transcription::config::TranscriptionConfig::from_toml(text)?;
+            if let Some(credentials) = table.get("transcription_credentials") {
+                let credentials = credentials.as_table().ok_or("[transcription_credentials] must be a table")?;
+                if credentials.contains_key("google_stt_key") {
+                    return Err("Plaintext Google STT credentials cannot be saved; clear the field and use Meeting transcription settings".into());
+                }
+            }
         }
         RawFile::Inference => {
             let cfg: duduclaw_inference::config::InferenceConfig = toml::Value::Table(table.clone())
@@ -589,10 +706,22 @@ pub(crate) fn validate_raw(file: &RawFile, text: &str) -> Result<toml::Table, St
 }
 
 /// Keys that name a command, a binary or an outbound path. Changing any of
-/// them is audited as `config_protected_key_changed`; the two operator-only
-/// executables are refused here outright (terminal only).
-const RAW_REFUSED_KEYS: &[&str] = &["dispatch.judge_command", "evolution.eval_binary"];
+/// them is audited as `config_protected_key_changed`. Operator executables
+/// and the gateway-owned registry marker cannot be changed in the raw editor.
+const RAW_REFUSED_KEYS: &[&str] = &[
+    "dispatch.judge_command", "evolution.eval_binary", "company_tools.registry_initialized",
+];
 const RAW_CONFIG_SENSITIVE_KEYS: &[&str] = &[
+    "knowledge.owner_self_add",
+    "people.manager_team_history",
+    "people.bound_history_privacy",
+    "people.own_channel_history",
+    "people.member_threads",
+    "thinking.persist",
+    "dashboard.task_webchat_writeback",
+    // RM-173: conversation retention (purge deletes content irreversibly).
+    "sessions.archive_after_days",
+    "sessions.purge_after_days",
     "container.sandbox.when_unavailable",
     "container.sandbox.script_when_unavailable",
     "tick.allow_command_sources",
@@ -604,6 +733,7 @@ const RAW_INFERENCE_SENSITIVE_KEYS: &[&str] = &[
     "llamafile.extra_args",
     "llamafile.host",
     "router.ucci_observations",
+    "voice.tts_command",
 ];
 
 /// `(key, before, after)` for every sensitive key that changed; `Err` for a
@@ -625,6 +755,9 @@ pub(crate) fn sensitive_key_changes(
         RawFile::Config => {
             for key in RAW_REFUSED_KEYS {
                 if toml_at_json(before, key) != toml_at_json(after, key) {
+                    if *key == "company_tools.registry_initialized" {
+                        return Err("公司工具初始化標記由系統管理，不能從原始設定編輯器修改。".into());
+                    }
                     return Err(format!(
                         "`{key}` names an executable and can only be changed from the operator terminal (edit config.toml directly)"
                     ));
@@ -678,6 +811,265 @@ pub(crate) fn changed_sections(before: &toml::Table, after: &toml::Table) -> Vec
     keys.into_iter().filter(|k| before.get(*k) != after.get(*k)).cloned().collect()
 }
 
+/// The cloud-embedding disclosure record is written only by the disclosure
+/// dialog (`knowledge.embedding.select` with `acknowledge_disclosure`), so it
+/// always names who agreed to which vendor and host. The raw editor may
+/// remove it (that only narrows: cloud embedding stops), never add or
+/// change it.
+pub(crate) const DISCLOSURE_ACK_PATH: &str = "knowledge.embedding.cloud_disclosure_ack";
+
+pub(crate) fn refuse_disclosure_ack_edit(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    let new = super::config_commit::toml_at(after, DISCLOSURE_ACK_PATH);
+    if new.is_some() && new != super::config_commit::toml_at(before, DISCLOSURE_ACK_PATH) {
+        return Err(
+            "[knowledge.embedding] cloud_disclosure_ack cannot be edited here; choose the cloud provider in Settings → Knowledge base search, which records the acknowledgement"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Drive write consent is issued only by the dedicated Admin dialog.
+/// Removing the complete section is the only permitted raw edit.
+pub(crate) fn refuse_drive_write_edit(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    // Table-only lookup cannot inspect consent hidden in arrays or other shapes.
+    if after.get("google").is_some_and(|google| !google.is_table())
+        && after.get("google") != before.get("google")
+    {
+        return Err("設定中的 google 區段格式不正確，沒有變更設定。".into());
+    }
+    let new = super::config_commit::toml_at(after, "google.drive_write");
+    if new.is_some() && new != super::config_commit::toml_at(before, "google.drive_write") {
+        return Err("請到 Google 整合設定頁調整雲端硬碟寫入權限。".into());
+    }
+    Ok(())
+}
+
+const MEMBER_KEY_WIDENING_REFUSED: &str = "本人金鑰的開放範圍只能在「外部系統存取」頁確認風險後變更。";
+
+/// Generic writers may only narrow the creation policy, never produce consent.
+pub(crate) fn refuse_member_key_widening_edit(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    use super::config_commit::toml_at;
+    if after.get("member_api_keys").is_some_and(|value| !value.is_table())
+        && after.get("member_api_keys") != before.get("member_api_keys") {
+        return Err(MEMBER_KEY_WIDENING_REFUSED.into());
+    }
+    if toml_at(after, "member_api_keys.allow_conversation_content").and_then(toml::Value::as_bool) == Some(true)
+        && toml_at(before, "member_api_keys.allow_conversation_content").and_then(toml::Value::as_bool) != Some(true) {
+        return Err(MEMBER_KEY_WIDENING_REFUSED.into());
+    }
+    let new = match toml_at(after, "member_api_keys.allow_mcp_scopes") {
+        None => return Ok(()), // Removing the key/section is always narrowing.
+        Some(toml::Value::Array(values)) => values.iter().map(|value|
+            value.as_str().ok_or_else(|| MEMBER_KEY_WIDENING_REFUSED.to_owned())).collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(MEMBER_KEY_WIDENING_REFUSED.into()),
+    };
+    // An invalid old list grants nothing; replacing it with an empty list is safe.
+    let old = toml_at(before, "member_api_keys.allow_mcp_scopes").and_then(toml::Value::as_array)
+        .and_then(|values| values.iter().map(toml::Value::as_str).collect::<Option<Vec<_>>>())
+        .unwrap_or_default();
+    if new.iter().any(|scope| !old.contains(scope)) { return Err(MEMBER_KEY_WIDENING_REFUSED.into()); }
+    Ok(())
+}
+
+const ODOO_WIDENING_REFUSED: &str = "這項 Odoo 權限設定只能在 Odoo 設定頁確認風險後變更。";
+const ODOO_AGENT_WIDENING_REFUSED: &str = "這位 AI 員工的 Odoo 權限只能在該 AI 員工的編輯頁確認風險後變更。";
+
+/// Compare raw acknowledgements (never normalized policy) and effective refusals.
+/// Missing refusal lists inherit the defaults, including on section removal.
+pub(crate) fn refuse_odoo_widening_edit(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    use super::config_commit::toml_at;
+    for table in [before, after] {
+        for section in ["odoo_access", "odoo"] {
+            if table.get(section).is_some_and(|value| !value.is_table()) {
+                return Err(ODOO_WIDENING_REFUSED.into());
+            }
+        }
+    }
+    let mode = toml_at(after, "odoo_access.permission_mode");
+    let ack = toml_at(after, "odoo_access.permission_mode_ack");
+    if (mode.and_then(toml::Value::as_str) == Some("follow_odoo_account")
+        && mode != toml_at(before, "odoo_access.permission_mode"))
+        || (ack.is_some() && ack != toml_at(before, "odoo_access.permission_mode_ack"))
+        || (toml_at(after, "odoo.member_credentials").and_then(toml::Value::as_bool) == Some(true)
+            && toml_at(before, "odoo.member_credentials").and_then(toml::Value::as_bool) != Some(true))
+    {
+        return Err(ODOO_WIDENING_REFUSED.into());
+    }
+    fn refusals(table: &toml::Table) -> Result<Vec<&str>, String> {
+        match super::config_commit::toml_at(table, "odoo_access.always_refuse") {
+            None => Ok(duduclaw_odoo::access_policy::DEFAULT_ALWAYS_REFUSE.to_vec()),
+            Some(toml::Value::Array(values)) => values.iter().map(|value|
+                value.as_str().ok_or_else(|| ODOO_WIDENING_REFUSED.to_owned())).collect(),
+            Some(_) => Err(ODOO_WIDENING_REFUSED.into()),
+        }
+    }
+    let old = refusals(before)?;
+    let new = refusals(after)?;
+    if old.iter().any(|entry| !new.contains(entry)) {
+        return Err(ODOO_WIDENING_REFUSED.into());
+    }
+    Ok(())
+}
+
+/// Generic agent raw/profile writers always refuse widening. Only the dedicated
+/// `odoo.agent_access_set` profile adapter can change these two keys after live
+/// Admin verification, risk acknowledgement and write-ahead audit.
+pub(crate) fn refuse_odoo_agent_widening_edit(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    use super::config_commit::toml_at;
+    use duduclaw_odoo::access_policy::PermissionOverride;
+    for table in [before, after] {
+        if table.get("odoo").is_some_and(|value| !value.is_table()) {
+            return Err(ODOO_AGENT_WIDENING_REFUSED.into());
+        }
+    }
+    let override_mode = |table: &toml::Table| -> Result<PermissionOverride, String> {
+        let value = toml_at(table, "odoo.permission_override");
+        if value.is_some_and(|value| !value.is_str()) {
+            return Err(ODOO_AGENT_WIDENING_REFUSED.into());
+        }
+        Ok(PermissionOverride::from_config(value.and_then(toml::Value::as_str)))
+    };
+    if (toml_at(after, "odoo.act_as_requester").and_then(toml::Value::as_bool) == Some(true)
+        && toml_at(before, "odoo.act_as_requester").and_then(toml::Value::as_bool) != Some(true))
+        || (override_mode(after)?.restriction_rank() < override_mode(before)?.restriction_rank())
+    {
+        return Err(ODOO_AGENT_WIDENING_REFUSED.into());
+    }
+    Ok(())
+}
+
+/// Reject widening params even when a generic RPC would otherwise ignore them.
+/// Project only protected keys; nested and dotted spellings share the same guard.
+pub(crate) fn refuse_odoo_widening_params(home: &Path, params: &Value) -> Result<(), String> {
+    const KEYS: &[&str] = &["odoo_access.permission_mode", "odoo_access.permission_mode_ack",
+        "odoo_access.always_refuse", "odoo.member_credentials"];
+    fn collect<'a>(value: &'a Value, path: &str, edits: &mut Vec<(String, &'a Value)>) {
+        let related = |key: &str, prefix: &str| key == prefix
+            || key.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'));
+        if !path.is_empty() && !KEYS.iter().any(|key| related(key, path) || related(path, key)) {
+            return;
+        }
+        if !path.is_empty() && (KEYS.contains(&path) || !value.is_object()) {
+            edits.push((path.to_owned(), value));
+        } else if let Some(object) = value.as_object() {
+            for (key, value) in object {
+                let next = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                collect(value, &next, edits);
+            }
+        }
+    }
+    let mut edits = Vec::new();
+    collect(params, "", &mut edits);
+    if edits.is_empty() { return Ok(()); }
+    let raw = super::config_commit::read_text_or_empty(&home.join("config.toml"))
+        .map_err(|_| ODOO_WIDENING_REFUSED.to_owned())?;
+    let before: toml::Table = raw.parse().map_err(|_| ODOO_WIDENING_REFUSED.to_owned())?;
+    let mut after = before.clone();
+    for (path, value) in edits {
+        let mut parts: Vec<_> = path.split('.').collect();
+        let key = parts.pop().ok_or(ODOO_WIDENING_REFUSED)?;
+        let section = super::config_commit::table_at_mut(&mut after, &parts)
+            .map_err(|_| ODOO_WIDENING_REFUSED.to_owned())?;
+        if value.is_null() {
+            section.remove(key);
+        } else {
+            section.insert(key.into(), toml::Value::try_from(value)
+                .map_err(|_| ODOO_WIDENING_REFUSED.to_owned())?);
+        }
+    }
+    refuse_odoo_widening_edit(&before, &after)
+}
+
+/// Reject nested and dotted policy widening even if the generic writer ignores it.
+pub(crate) fn refuse_member_key_widening_params(home: &Path, params: &Value) -> Result<(), String> {
+    const KEYS: &[&str] = &["member_api_keys.allow_conversation_content", "member_api_keys.allow_mcp_scopes"];
+    fn collect<'a>(value: &'a Value, path: &str, edits: &mut Vec<(String, &'a Value)>) {
+        let related = |key: &str, prefix: &str| key == prefix
+            || key.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'));
+        if !path.is_empty() && !KEYS.iter().any(|key| related(key, path) || related(path, key)) {
+            return;
+        }
+        if !path.is_empty() && (KEYS.contains(&path) || !value.is_object()) {
+            edits.push((path.to_owned(), value));
+        } else if let Some(object) = value.as_object() {
+            for (key, value) in object {
+                let next = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                collect(value, &next, edits);
+            }
+        }
+    }
+    let mut edits = Vec::new();
+    collect(params, "", &mut edits);
+    if edits.is_empty() { return Ok(()); }
+    let raw = std::fs::read_to_string(home.join("config.toml"))
+        .map_err(|_| MEMBER_KEY_WIDENING_REFUSED.to_owned())?;
+    let before: toml::Table = raw.parse().map_err(|_| MEMBER_KEY_WIDENING_REFUSED.to_owned())?;
+    let mut after = before.clone();
+    for (path, value) in edits {
+        let mut parts: Vec<_> = path.split('.').collect();
+        let key = parts.pop().ok_or(MEMBER_KEY_WIDENING_REFUSED)?;
+        let section = super::config_commit::table_at_mut(&mut after, &parts)
+            .map_err(|_| MEMBER_KEY_WIDENING_REFUSED.to_owned())?;
+        if value.is_null() {
+            section.remove(key);
+        } else {
+            section.insert(key.into(), toml::Value::try_from(value)
+                .map_err(|_| MEMBER_KEY_WIDENING_REFUSED.to_owned())?);
+        }
+    }
+    refuse_member_key_widening_edit(&before, &after)
+}
+
+/// Generic settings RPCs must not silently accept a misplaced consent edit.
+pub(crate) fn refuse_drive_write_params(params: &Value) -> Result<(), String> {
+    let forbidden = params.as_object().is_some_and(|object| object.keys().any(|key| {
+        let parts: Vec<_> = key.split('.').collect();
+        matches!(parts.as_slice(), ["google", "drive_write", ..] | ["drive_write", ..])
+    })) || params.get("google").and_then(Value::as_object).is_some_and(|object| {
+        object.keys().any(|key| key.split('.').next() == Some("drive_write"))
+    });
+    if forbidden { return Err("請到 Google 整合設定頁調整雲端硬碟寫入權限。".into()); }
+    Ok(())
+}
+
+/// RM-027 round 3: a raw `agent.toml` save that changes the org pair must
+/// not carry along a field the admin left alone while that field differs
+/// from the authority (the mirror drifted — possibly tampered by the
+/// employee). Returns the zh-TW refusal, or `None` when every unchanged
+/// field already equals the authority.
+pub(crate) fn raw_org_drift(
+    before: &duduclaw_core::OrgEntry,
+    after: &duduclaw_core::OrgEntry,
+    authority: &duduclaw_core::OrgEntry,
+) -> Option<String> {
+    let shown = |v: &str| if v.is_empty() { "（無）".to_string() } else { format!("「{}」", duduclaw_core::truncate_chars(v, 64)) };
+    let mut drifted: Vec<String> = Vec::new();
+    if before.reports_to == after.reports_to && after.reports_to != authority.reports_to {
+        drifted.push(format!(
+            "主管 reports_to：agent.toml 是{}，組織權威資料是{}",
+            shown(&after.reports_to),
+            shown(&authority.reports_to)
+        ));
+    }
+    if before.department == after.department && after.department != authority.department {
+        drifted.push(format!(
+            "部門 department：agent.toml 是{}，組織權威資料是{}",
+            shown(&after.department),
+            shown(&authority.department)
+        ));
+    }
+    if drifted.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "這位 AI 員工的 agent.toml 和組織權威資料（org.toml）不一致（{}），而這次的修改沒有要變更它。\
+         為了不把未經確認的值寫進權威資料，這次沒有儲存。請先處理不一致：在這次編輯中把它改成權威資料的值、\
+         在組織圖重新套用這位 AI 員工的位置，或由管理員在終端機執行 `duduclaw org sync` 採用 agent.toml 的值，然後再試。",
+        drifted.join("；")
+    ))
+}
+
 fn key_changed(before: &toml::Table, after: &toml::Table, path: &str) -> bool {
     super::config_commit::toml_at(before, path) != super::config_commit::toml_at(after, path)
 }
@@ -689,7 +1081,8 @@ pub(crate) fn protected_changed(file: &RawFile, before: &toml::Table, after: &to
         RawFile::Inference => false,
         RawFile::Agent(_) => {
             sections.iter().any(|s| s == "agent" || s == "capabilities")
-                || ["container.sandbox_enabled", "container.network_access", "permissions.can_modify_own_soul"]
+                || ["container.sandbox_enabled", "container.network_access", "permissions.can_modify_own_soul",
+                    "isolation.public_web"]
                     .iter()
                     .any(|p| key_changed(before, after, p))
         }
@@ -768,18 +1161,19 @@ impl MethodHandler {
     pub(crate) async fn handle_config_raw_set(&self, params: Value, ctx: &UserContext) -> WsFrame {
         match self.config_raw_set_inner(&params, ctx).await {
             Ok(v) => WsFrame::ok_response("", v),
-            Err(e) => WsFrame::error_response("", &e),
+            Err(RawSetError::Message(e)) => WsFrame::error_response("", &e),
+            Err(RawSetError::Frame(frame)) => frame,
         }
     }
 
-    async fn config_raw_set_inner(&self, params: &Value, ctx: &UserContext) -> Result<Value, String> {
+    async fn config_raw_set_inner(&self, params: &Value, ctx: &UserContext) -> Result<Value, RawSetError> {
         let file = params.get("file").and_then(|v| v.as_str()).unwrap_or("");
         let submitted = params
             .get("content")
             .and_then(|v| v.as_str())
             .ok_or("`content` (the TOML text) is required")?;
         if submitted.len() > MAX_RAW_BYTES {
-            return Err(format!("content is larger than {MAX_RAW_BYTES} bytes"));
+            return Err(format!("content is larger than {MAX_RAW_BYTES} bytes").into());
         }
         let (kind, path) = self.resolve_raw_file(file)?;
         let stored = read_text_or_empty(&path)?;
@@ -791,22 +1185,89 @@ impl MethodHandler {
             .and_then(|v| v.as_str())
             .ok_or("`base_hash` (the `hash` returned by config.raw.get) is required")?;
         if base != stored_hash {
-            return Err(format!("{file} changed since it was opened — reload and try again"));
+            return Err(format!("{file} changed since it was opened — reload and try again").into());
         }
+        let prepared;
+        let submitted = if matches!(kind, RawFile::Config) {
+            prepared = prepare_google_stt_credential_edit(submitted)?;
+            prepared.as_str()
+        } else {
+            submitted
+        };
         let mut rctx = RestoreCtx::default();
         let mut new_text = restore_raw_toml_ctx(submitted, &stored, &mut rctx)?;
         if matches!(kind, RawFile::Agent(_)) {
             new_text = mark_permissions_if_edited(&new_text, &stored).map_err(|e| rctx.scrub(&e))?;
         }
         // Every validation message is scrubbed of restored secrets.
-        let after = validate_raw(&kind, &new_text).map_err(|e| rctx.scrub(&e))?;
         let before: toml::Table = stored.parse().unwrap_or_default();
+        let mut after = validate_raw_with_stored(&kind, &new_text, Some(&before)).map_err(|e| rctx.scrub(&e))?;
+        let delegation_roles_added = if matches!(kind, RawFile::Config) {
+            let (before_roles, _) = duduclaw_core::delegation_policy::delegation_config_from_table(&before).resolve_overrides();
+            let (after_roles, _) = duduclaw_core::delegation_policy::delegation_config_from_table(&after).resolve_overrides();
+            super::delegation_rpc::require_delegation_role_ack(&before_roles.unrestricted_roles, &after_roles.unrestricted_roles,
+                params.get("acknowledge_risk").and_then(Value::as_bool) == Some(true))?
+        } else { Vec::new() };
+        let admin_ai_changed = if matches!(kind, RawFile::Config) {
+            let changed = super::admin_ai_rpc::prepare_admin_ai_change(&before, &mut after,
+                params.get("acknowledge_risk").and_then(Value::as_bool) == Some(true), &ctx.user_id)?;
+            if changed { new_text = super::config_commit::render_preserving(&new_text, &after)?; }
+            changed
+        } else { false };
+        if matches!(kind, RawFile::Agent(_)) {
+            if let Some(value) = super::config_commit::toml_at(&after, "runtime.timeout_secs") {
+                let max = crate::runtime_config::TimeoutPolicy::load(&self.home_dir).max_secs;
+                if !value.as_integer().is_some_and(|n| (30..=max as i64).contains(&n)) {
+                    return Err(format!("[runtime] timeout_secs must be an integer between 30 and {max} (global ceiling)").into());
+                }
+            }
+        }
+        if matches!(kind, RawFile::Config) {
+            crate::mfa::refuse_policy_change(&stored, &new_text)?;
+        }
         crate::product_policy::validate_write(&self.home_dir, &path, &stored, &new_text)?;
         let sensitive = sensitive_key_changes(&kind, &before, &after)?;
         if let RawFile::Agent(id) = &kind {
             let name_before = super::config_commit::toml_at(&before, "agent.name");
             if name_before.is_some() && name_before != super::config_commit::toml_at(&after, "agent.name") {
-                return Err(format!("[agent] name cannot be changed here (it is the employee id `{id}`)"));
+                return Err(format!("[agent] name cannot be changed here (it is the employee id `{id}`)").into());
+            }
+        }
+        if matches!(kind, RawFile::Config) {
+            refuse_disclosure_ack_edit(&before, &after)?;
+            crate::google_signin::config::refuse_google_signin_widening(&before, &after)?;
+            refuse_drive_write_edit(&before, &after)?;
+            refuse_odoo_widening_edit(&before, &after)?;
+            refuse_member_key_widening_edit(&before, &after)?;
+        }
+        if matches!(kind, RawFile::Agent(_)) {
+            refuse_odoo_agent_widening_edit(&before, &after)?;
+        }
+        // B11 L3: the raw editor follows the same one-bot / one-app rule as
+        // the dashboard bind, under the same lock.
+        let _bind = crate::agent_channels::binding_lock().await;
+        if let RawFile::Agent(id) = &kind
+            && let Some(msg) = crate::agent_channels::conflicts::raw_agent_edit_conflict(
+                &self.home_dir,
+                &self.registry,
+                id,
+                &before,
+                &after,
+            )
+            .await
+        {
+            return Err(msg.into());
+        }
+        if matches!(kind, RawFile::Config) {
+            let project = |t: &toml::Table| {
+                super::config_commit::toml_at(t, "channels.googlechat_project_number")
+                    .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            };
+            if let Some(p) = project(&after).filter(|p| !p.is_empty() && Some(p) != project(&before).as_ref())
+                && let Some(msg) =
+                    crate::agent_channels::conflicts::shared_project_conflict(&self.registry, &p).await
+            {
+                return Err(msg.into());
             }
         }
         let sections = changed_sections(&before, &after);
@@ -826,20 +1287,155 @@ impl MethodHandler {
                 "hash": stored_hash,
             }));
         }
+        // A raw edit that adds a subscription (oauth) account needs the same
+        // risk acknowledgment as `accounts.add` type `oauth`
+        // (`subscription_risk_gate`). Checked before anything is written.
+        if matches!(kind, RawFile::Config) {
+            let added = crate::subscription_risk_gate::new_oauth_accounts(&before, &after);
+            crate::subscription_risk_gate::require_acceptance_for_new_accounts(
+                &self.home_dir,
+                params,
+                ctx,
+                &added,
+            )
+            .map_err(RawSetError::Frame)?;
+        }
         let protected = protected_changed(&kind, &before, &after, &sections);
+        if matches!(kind,RawFile::Config) && key_changed(&before,&after,"people.manager_team_history") {
+            if let Some(db)=self.user_db.read().await.as_ref() {
+                crate::team_oversight::observe_window(&self.home_dir,db,&ctx.user_id)?;
+            }
+        }
 
-        let backup = if stored.is_empty() {
-            None
-        } else {
-            Some(write_backup(&path, &stored, chrono::Utc::now().timestamp())?)
+        // RM-027: a raw edit that moves `[agent] reports_to` / `department`
+        // is an org change like `agents.update`'s — same global org lock,
+        // same whole-tree rule (existence, self, cycle) against the
+        // authority re-read inside the lock, authority committed BEFORE the
+        // agent.toml mirror, and a refused/failed write puts it back. A
+        // validation failure refuses the raw save. An edit that leaves the
+        // pair as it was is not an org write and never touches the authority.
+        let org_pair = |t: &toml::Table| {
+            let get = |p: &str| {
+                super::config_commit::toml_at(t, p).and_then(|v| v.as_str()).unwrap_or("").to_string()
+            };
+            duduclaw_core::OrgEntry::new(get("agent.reports_to"), get("agent.department"))
         };
-        {
+        let mut org_lock = None;
+        let mut org_prewrite: Option<(Option<duduclaw_core::OrgEntry>, duduclaw_core::OrgEntry)> = None;
+        if let RawFile::Agent(id) = &kind {
+            let (org_before, org_after) = (org_pair(&before), org_pair(&after));
+            if org_before != org_after {
+                let lock = super::org_change_rpc::lock_org(&self.home_dir).await?;
+                let store = lock.load().map_err(|e| e.to_string())?;
+                let reports_to_changed = org_before.reports_to != org_after.reports_to;
+                // RM-027 round 3: the file being edited is the (tamperable)
+                // mirror. A field the admin did not change must already
+                // equal the authority, or saving would promote the mirror's
+                // value into the authority: refuse and ask for an explicit
+                // drift resolution instead.
+                let authority = duduclaw_core::org_change::effective_in(&store, &self.home_dir, id).unwrap_or_default();
+                if let Some(drift) = raw_org_drift(&org_before, &org_after, &authority) {
+                    return Err(drift.into());
+                }
+                duduclaw_core::org_change::validate_org_change_in(
+                    &store,
+                    &self.home_dir,
+                    id,
+                    reports_to_changed.then_some(org_after.reports_to.as_str()),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                let prior = store.get(id).cloned();
+                lock.upsert(id, org_after.clone()).map_err(|e| e.to_string())?;
+                org_prewrite = Some((prior, org_after));
+                org_lock = Some(lock);
+            }
+        }
+
+        let mut backup = None;
+        if let RawFile::Agent(id) = &kind {
+            // agent.toml goes through the profile file writer (version kept
+            // outside the employee directory, `agent_file_changed` audit).
+            let text = new_text.clone();
+            // RM-027 round 5: while the global org lock is held, the
+            // agent.toml lock wait is bounded — a stuck writer turns into a
+            // refused save (authority put back below), never a pinned org lock.
+            let lock_wait = org_lock.as_ref().map(|_| crate::org_change_approval::mirror_lock_wait(&self.home_dir));
+            let committed = crate::agent_files::writer::commit_within(
+                &self.registry,
+                crate::agent_files::writer::Commit {
+                    home: &self.home_dir,
+                    agent_id: id,
+                    key: crate::agent_files::FileKey::AgentToml,
+                    expected_hash: Some(&stored_hash),
+                    meta: crate::agent_files::writer::CommitMeta::new(&ctx.user_id, "config.raw"),
+                    baseline: crate::agent_files::writer::Baseline::Accept,
+                },
+                move |_| Ok(text),
+                || {
+                    super::system_update_config::require_live_admin_at_commit(&self.home_dir, ctx)?;
+                    // The writer holds the profile lock and lifecycle barrier here.
+                    // A drain timeout must neither create nor prune raw backups.
+                    if !stored.is_empty() {
+                        backup = Some(write_backup(&path, &stored, chrono::Utc::now().timestamp())?);
+                    }
+                    Ok(())
+                },
+                lock_wait,
+            )
+            .await
+            .map_err(|e| rctx.scrub(&e.message()));
+            if let Err(e) = committed {
+                // The mirror was not written: put the authority back.
+                if let (Some(lock), Some((prior, _))) = (&org_lock, &org_prewrite)
+                    && let Err(re) = lock.restore(id, prior.clone())
+                {
+                    return Err(format!(
+                        "{e}（另外，組織權威資料沒有還原成功：{re}；請管理員在組織圖確認這位 AI 員工的位置）"
+                    )
+                    .into());
+                }
+                return Err(e.into());
+            }
+        } else {
+            let backup_text = if stored.is_empty() {
+                None
+            } else if matches!(kind, RawFile::Config) {
+                Some(google_stt_safe_backup(&stored)?)
+            } else {
+                Some(stored.clone())
+            };
             let (p, h, t) = (path.clone(), stored_hash.clone(), new_text.clone());
-            tokio::task::spawn_blocking(move || commit_text_locked(&p, &h, &t))
+            let home = self.home_dir.clone();
+            let actor = ctx.clone();
+            backup = tokio::task::spawn_blocking(move || {
+                let mut backup = None;
+                commit_text_locked_with_guard(&p, &h, &t, || {
+                    super::system_update_config::require_live_admin_at_commit(&home, &actor)?;
+                    // Authorization and the file CAS precede backup creation/pruning.
+                    if let Some(text) = backup_text {
+                        backup = Some(write_backup(&p, &text, chrono::Utc::now().timestamp())?);
+                    }
+                    Ok(())
+                })?;
+                Ok::<_, String>(backup)
+            })
                 .await
                 .map_err(|e| format!("write task failed: {e}"))??;
         }
 
+        if matches!(kind, RawFile::Config) && before.get("delegation") != after.get("delegation") {
+            crate::security_autopilot::audit_and_emit(&self.home_dir,
+                &duduclaw_security::audit::AuditEvent::new("delegation_config_changed", "dashboard",
+                    duduclaw_security::audit::Severity::Warning,
+                    super::delegation_rpc::delegation_audit_details(ctx,
+                        json!(before.get("delegation")), json!(after.get("delegation")), &delegation_roles_added)));
+        }
+        if admin_ai_changed {
+            super::admin_ai_rpc::audit_admin_ai_toggle(&self.home_dir, &ctx.user_id, &before, &after);
+        }
+        // Committed (authority first, then mirror): release the org lock.
+        drop(org_lock);
         let backup_name = backup
             .as_ref()
             .and_then(|b| b.file_name())
@@ -879,9 +1475,34 @@ impl MethodHandler {
                 ),
             );
         }
+        if matches!(kind, RawFile::Config)
+            && key_changed(&before, &after, "dashboard.employee_tasks")
+            && super::config_commit::toml_at(&after, "dashboard.employee_tasks").is_some()
+        {
+            crate::security_autopilot::audit_and_emit(
+                &self.home_dir,
+                &duduclaw_security::audit::AuditEvent::new(
+                    "config_value_deprecated",
+                    ctx.user_id.as_str(),
+                    duduclaw_security::audit::Severity::Warning,
+                    json!({
+                        "key": "dashboard.employee_tasks", "replacement": "dashboard.task_entries",
+                        "deprecated_since": "1.87.0", "removal_version": "1.89.0",
+                        "before": super::config_commit::toml_at_json(&before, "dashboard.employee_tasks"),
+                        "after": super::config_commit::toml_at_json(&after, "dashboard.employee_tasks"),
+                        "user_id": ctx.user_id, "source": "config.raw.set",
+                    }),
+                ),
+            );
+        }
         crate::security_autopilot::emit_config_changed();
 
         let (hot_reloaded, restart_required) = self.apply_raw_reloads(&kind, &before, &after, &sections).await;
+        if matches!(kind,RawFile::Config) && key_changed(&before,&after,"people.manager_team_history") {
+            if let Some(db)=self.user_db.read().await.as_ref() {
+                crate::team_oversight::observe_window(&self.home_dir,db,&ctx.user_id)?;
+            }
+        }
         info!(file = kind.kind(), ?sections, ?restart_required, "config.raw.set completed");
         Ok(json!({
             "success": true,
@@ -909,7 +1530,20 @@ impl MethodHandler {
         match kind {
             RawFile::Config => {
                 for s in CONFIG_BOOT_SECTIONS {
-                    if has(s) {
+                    // These channel settings are read at send time. Removing
+                    // only these keys must leave boot-time settings identical.
+                    let send_time_only = if *s == "channels" && has("channels") {
+                        let mut b = before.get("channels").and_then(toml::Value::as_table).cloned().unwrap_or_default();
+                        let mut a = after.get("channels").and_then(toml::Value::as_table).cloned().unwrap_or_default();
+                        for key in ["telegram_table_format", "googlechat_file_delivery", "googlechat_file_folder_id", "googlechat_file_share_with_requester"] {
+                            b.remove(key);
+                            a.remove(key);
+                        }
+                        b == a
+                    } else {
+                        false
+                    };
+                    if has(s) && !send_time_only {
                         restart.push((*s).to_string());
                     }
                 }
@@ -929,7 +1563,11 @@ impl MethodHandler {
                 if key_changed(before, after, "goal_loop.resume_on_restart") {
                     restart.push("goal_loop.resume_on_restart".into());
                 }
-                if has("rotation") || has("accounts") || has("account_loading") || has("api") {
+                // The upload route's body cap is sized from it at boot.
+                if key_changed(before, after, "knowledge.max_source_bytes") {
+                    restart.push("knowledge.max_source_bytes".into());
+                }
+                if has("rotation") || has("accounts") || has("account_loading") || has("account_budget") || has("api") {
                     crate::claude_runner::invalidate_rotator_cache().await;
                     hot.push("rotation".into());
                 }
@@ -966,9 +1604,8 @@ impl MethodHandler {
                 hot.push("inference".into());
             }
             RawFile::Agent(id) => {
-                if has("agent") {
-                    self.sync_org_after_raw_edit(id, before, after);
-                }
+                // The org pair was committed to the authority inside the org
+                // lock before the mirror (see `config_raw_set_inner`).
                 let rescanned = self.registry.write().await.scan().await.is_ok();
                 if rescanned {
                     hot.push("registry".into());
@@ -998,28 +1635,324 @@ impl MethodHandler {
         (hot, restart)
     }
 
-    /// A raw edit of `[agent] reports_to` / `department` moves the employee in
-    /// the org authority too (same rule as `agents.update`: only when changed).
-    fn sync_org_after_raw_edit(&self, id: &str, before: &toml::Table, after: &toml::Table) {
-        if !key_changed(before, after, "agent.reports_to") && !key_changed(before, after, "agent.department") {
-            return;
-        }
-        let get = |p: &str| {
-            super::config_commit::toml_at(after, p)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-        let entry = duduclaw_core::OrgEntry::new(get("agent.reports_to"), get("agent.department"));
-        if let Err(e) = duduclaw_core::org_store::upsert(&self.home_dir, id, entry) {
-            warn!(agent = %id, error = %e, "org.toml upsert failed after config.raw.set");
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_editor_refuses_company_tools_registry_initialized_changes() {
+        let parse = |text: &str| text.parse::<toml::Table>().unwrap();
+        let empty = parse("");
+        let initialized = parse("[company_tools]\nregistry_initialized = true");
+        let dotted = parse("company_tools.registry_initialized = true");
+        for after in ["", "[company_tools]\nregistry_initialized = false",
+            "company_tools.registry_initialized = false", "company_tools = {}",
+            "company_tools = 'invalid'", "[company_tools]\nregistry_initialized = 'true'"] {
+            assert!(sensitive_key_changes(&RawFile::Config, &initialized, &parse(after)).is_err());
+        }
+        assert!(sensitive_key_changes(&RawFile::Config, &empty, &initialized).is_err());
+        assert!(sensitive_key_changes(&RawFile::Config, &initialized, &dotted).is_ok());
+        let unrelated = parse("[company_tools]\nregistry_initialized = true\nnew_server_default = 'ask'");
+        assert!(sensitive_key_changes(&RawFile::Config, &initialized, &unrelated).is_ok());
+    }
+
+    #[tokio::test]
+    async fn employee_tasks_raw_write_audits_deprecation() {
+        let home = tempfile::tempdir().unwrap();
+        let _users = UserDb::new(&home.path().join("users.db")).unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let mut original = String::new();
+        for value in [true, false] {
+            let content = format!("[dashboard]\nemployee_tasks = {value}\n");
+            let frame = handler.handle_config_raw_set(json!({
+                "file": "config", "content": content, "base_hash": content_hash(&original),
+            }), &UserContext::admin_fallback()).await;
+            assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+            original = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        }
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        let rows: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let deprecated: Vec<_> = rows.iter().filter(|row| row["event_type"] == "config_value_deprecated").collect();
+        assert_eq!(deprecated.len(), 2);
+        assert!(audit.contains("dashboard.task_entries"));
+        assert!(audit.contains("1.89.0"));
+    }
+
+    #[test]
+    fn account_budget_timezone_raw_validation() {
+        for settings in ["", "[account_budget]", "[account_budget]\ntimezone = 'Asia/Taipei'", "[account_budget]\ntimezone = 'America/New_York'"] {
+            let text = format!("{settings}\n[[accounts]]\nid = 'existing'\nprovider = 'openai'\n");
+            let table = validate_raw(&RawFile::Config, &text).unwrap();
+            assert!(table["accounts"].is_array());
+        }
+        for text in ["account_budget = 42", "[[account_budget]]\ntimezone = 'Asia/Taipei'",
+            "[account_budget]\ntimezone = 'Mars/Olympus'", "[account_budget]\ntimezone = 42",
+            "[account_budget]\ntimezone = true", "[account_budget]\ntimezone = []"] {
+            assert!(validate_raw(&RawFile::Config, text).is_err(), "{text}");
+            assert!(validate_config_table(&text.parse().unwrap()).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn dashboard_relaxations_raw_editor_validates_and_audits() {
+        let empty = toml::Table::new();
+        for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"), ("people", "member_threads"),
+            ("dashboard", "task_webchat_writeback")] {
+            for value in ["true", "false"] {
+                let table = format!("[{section}]\n{key}={value}\n").parse::<toml::Table>().unwrap();
+                validate_config_table(&table).unwrap();
+                let changes = sensitive_key_changes(&RawFile::Config, &empty, &table).unwrap();
+                assert!(changes.iter().any(|(path, _, _)| path == &format!("{section}.{key}")));
+            }
+            for value in ["'true'", "1", "[]"] {
+                let table = format!("[{section}]\n{key}={value}\n").parse::<toml::Table>().unwrap();
+                assert!(validate_config_table(&table).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn member_key_guard_refuses_widening_and_malformed_scopes() {
+        let parse = |text: &str| text.parse::<toml::Table>().unwrap();
+        for after in ["member_api_keys=[]", "[member_api_keys]\nallow_conversation_content=true",
+            "[member_api_keys]\nallow_mcp_scopes=['tasks:read']",
+            "[member_api_keys]\nallow_mcp_scopes='tasks:read'",
+            "[member_api_keys]\nallow_mcp_scopes=[1]"] {
+            assert_eq!(refuse_member_key_widening_edit(&parse(""), &parse(after)).unwrap_err(), MEMBER_KEY_WIDENING_REFUSED);
+        }
+        let before = parse("[member_api_keys]\nallow_conversation_content=true\nallow_mcp_scopes=['tasks:read','odoo:read']");
+        for after in ["", "[member_api_keys]", "[member_api_keys]\nallow_conversation_content=false",
+            "[member_api_keys]\nallow_mcp_scopes=['tasks:read']"] {
+            assert!(refuse_member_key_widening_edit(&before, &parse(after)).is_ok());
+        }
+        assert!(refuse_member_key_widening_edit(&before, &before).is_ok());
+        assert!(refuse_member_key_widening_edit(&parse("member_api_keys=[]"), &parse("member_api_keys=[]")).is_ok());
+        assert!(refuse_member_key_widening_edit(&parse("[member_api_keys]\nallow_mcp_scopes=[1]"), &parse("")).is_ok());
+    }
+
+
+    #[tokio::test]
+    async fn raw_delegation_role_addition_requires_acknowledgement() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let original = "[delegation]\npolicy='none'\nunrestricted_roles=['employee']\n";
+        std::fs::write(&path, original).unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let params = json!({"file": "config", "base_hash": content_hash(original),
+            "content": "[delegation]\npolicy='none'\nunrestricted_roles=['admin','employee']\n"});
+        let response = handler.handle_config_raw_set(params, &UserContext::admin_fallback()).await;
+        assert!(matches!(&response, WsFrame::Response { ok: false, .. }), "{response:?}");
+        assert!(serde_json::to_string(&response).unwrap().contains("新增不受委派範圍限制的角色前，請先確認風險。"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let rows = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap_or_default();
+        assert!(!rows.lines().map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .any(|v| v["event_type"] == "delegation_config_changed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn config_raw_lifecycle_timeout_leaves_backups_and_profile_unchanged() {
+        use duduclaw_core::autonomy_gate::{admit, AutonomyPath};
+        let home = tempfile::tempdir().unwrap();
+        let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let created = handler.handle_agents_create_as(
+            json!({"name": "a1", "display_name": "A1"}), Some(&UserContext::admin_fallback()),
+        ).await;
+        assert!(matches!(created, WsFrame::Response { ok: true, .. }), "{created:?}");
+        let path = home.path().join("agents/a1/agent.toml");
+        let original = std::fs::read_to_string(&path).unwrap();
+        // Fill the retention window so an early backup would also prune a file.
+        for n in 0..super::super::config_commit::RAW_BACKUPS_KEPT {
+            write_backup(&path, &format!("backup {n}"), n as i64).unwrap();
+        }
+        let snapshot = || {
+            let mut entries: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("agent.toml.bak-"))
+                .map(|p| (p.file_name().unwrap().to_os_string(), std::fs::read(&p).unwrap()))
+                .collect();
+            entries.sort();
+            entries
+        };
+        let before = snapshot();
+        let mut table: toml::Table = original.parse().unwrap();
+        table.get_mut("agent").unwrap().as_table_mut().unwrap()
+            .insert("status".into(), toml::Value::String("archived".into()));
+        let edited = super::super::config_commit::render_preserving(&original, &table).unwrap();
+        let shared = admit(home.path(), "a1", AutonomyPath::Background).await.unwrap();
+        // Exercise the real 30-second barrier timeout, not a simulated error.
+        let response = handler.handle_config_raw_set(json!({
+            "file": "agent:a1", "base_hash": content_hash(&original), "content": edited,
+        }), &UserContext::admin_fallback()).await;
+        assert!(matches!(&response, WsFrame::Response { ok: false, .. }), "{response:?}");
+        assert!(serde_json::to_string(&response).unwrap().contains("admission_wait_timeout"), "{response:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(snapshot(), before);
+        drop(shared);
+        // A later successful save must still create a backup of the old bytes.
+        let response = handler.handle_config_raw_set(json!({
+            "file": "agent:a1", "base_hash": content_hash(&original), "content": edited,
+        }), &UserContext::admin_fallback()).await;
+        assert!(matches!(response, WsFrame::Response { ok: true, .. }), "{response:?}");
+        let after = snapshot();
+        assert_eq!(after.len(), before.len());
+        assert_ne!(after, before);
+        assert!(after.iter().any(|(_, bytes)| bytes == original.as_bytes()));
+    }
+
+    #[test]
+    fn raw_google_stt_credentials_accept_only_masks_or_clear() {
+        for field in ["google_stt_key", "google_stt_key_enc"] {
+            for value in ["'private-key-canary'", "'copied-ciphertext'", "42", "[]", "{}"] {
+                let submitted = format!("[transcription_credentials]\n{field}={value}");
+                let error = prepare_google_stt_credential_edit(&submitted).unwrap_err();
+                assert!(!error.contains("private-key-canary"));
+                assert!(!error.contains("copied-ciphertext"));
+            }
+            assert!(prepare_google_stt_credential_edit(&format!(
+                "transcription_credentials={{ {field}='private-key-canary' }}"
+            )).is_err());
+            let cleared = prepare_google_stt_credential_edit(&format!(
+                "[transcription_credentials]\n{field}=''"
+            )).unwrap();
+            assert!(!cleared.contains(field));
+        }
+        let stored = "[transcription_credentials]\ngoogle_stt_key_enc='existing-ciphertext'";
+        let (masked, _, _) = mask_raw_toml(stored).unwrap();
+        let prepared = prepare_google_stt_credential_edit(&masked).unwrap();
+        let restored = restore_raw_toml(&prepared, stored).unwrap();
+        assert!(restored.contains("existing-ciphertext"));
+        assert!(validate_raw(&RawFile::Config, &restored).is_ok());
+        assert!(restore_raw_toml(&prepared, "").is_err());
+        assert!(prepare_google_stt_credential_edit(stored).is_err(), "even an existing raw ciphertext must be masked");
+        let plaintext = "[transcription_credentials]\ngoogle_stt_key='private-key-canary'";
+        assert!(validate_raw(&RawFile::Config, plaintext).is_err());
+        assert!(!google_stt_safe_backup(plaintext).unwrap().contains("private-key-canary"));
+    }
+
+    #[test]
+    fn raw_transcription_validation_rejects_invalid_policy() {
+        for text in [
+            "[transcription]\nengine='typo'",
+            "[transcription]\nmax_bytes=0",
+            "[transcription]\nmax_concurrent_jobs=3",
+            "[transcription]\nengine='google_stt'",
+            "[transcription]\nengine='google_stt'\n[transcription.google_stt]\nproject_id='project-a'\nbucket='meeting-audio'\nlocation='evil.test'",
+            "[transcription]\nengine='google_stt'\n[transcription.google_stt]\nproject_id='project-a'\nbucket='meeting-audio'\ndiarization=true",
+        ] {
+            assert!(validate_raw(&RawFile::Config, text).is_err(), "{text}");
+        }
+        assert!(validate_raw(&RawFile::Config,
+            "[transcription]\nengine='google_stt'\n[transcription.google_stt]\nproject_id='project-a'\nbucket='meeting-audio'"
+        ).is_ok());
+    }
+
+    #[tokio::test]
+    async fn raw_google_stt_injection_never_writes_or_creates_backups() {
+        let home = tempfile::tempdir().unwrap();
+        let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let path = home.path().join("config.toml");
+        let original = "[transcription_credentials]\ngoogle_stt_key_enc='existing-ciphertext'\n";
+        std::fs::write(&path, original).unwrap();
+        for field in ["google_stt_key", "google_stt_key_enc"] {
+            let response = handler.handle_config_raw_set(json!({
+                "file": "config", "base_hash": content_hash(original),
+                "content": format!("[transcription_credentials]\n{field}='private-key-canary'"),
+            }), &UserContext::admin_fallback()).await;
+            assert!(matches!(response, WsFrame::Response { ok: false, .. }));
+            assert!(!serde_json::to_string(&response).unwrap().contains("private-key-canary"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert!(!std::fs::read_dir(home.path()).unwrap().any(|e| {
+                e.unwrap().file_name().to_string_lossy().starts_with("config.toml.bak-")
+            }));
+        }
+        let response = handler.handle_config_raw_set(json!({
+            "file": "config", "base_hash": content_hash(original),
+            "content": "[transcription_credentials]\ngoogle_stt_key_enc='«set»'",
+        }), &UserContext::admin_fallback()).await;
+        assert!(matches!(response, WsFrame::Response { ok: true, .. }), "{response:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let response = handler.handle_config_raw_set(json!({
+            "file": "config", "base_hash": content_hash(original),
+            "content": "[transcription_credentials]\ngoogle_stt_key_enc=''",
+        }), &UserContext::admin_fallback()).await;
+        assert!(matches!(response, WsFrame::Response { ok: true, .. }), "{response:?}");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("google_stt_key_enc"));
+    }
+
+    #[tokio::test]
+    async fn raw_clearing_legacy_google_stt_plaintext_sanitizes_new_backup() {
+        let home = tempfile::tempdir().unwrap();
+        let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let path = home.path().join("config.toml");
+        let original = "[transcription_credentials]\ngoogle_stt_key='legacy-private-key-canary'\n";
+        std::fs::write(&path, original).unwrap();
+        let response = handler.handle_config_raw_set(json!({
+            "file": "config", "base_hash": content_hash(original),
+            "content": "[transcription_credentials]\ngoogle_stt_key=''",
+        }), &UserContext::admin_fallback()).await;
+        assert!(matches!(response, WsFrame::Response { ok: true, .. }), "{response:?}");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("legacy-private-key-canary"));
+        let backups: Vec<_> = std::fs::read_dir(home.path()).unwrap().map(Result::unwrap)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("config.toml.bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert!(!std::fs::read_to_string(backups[0].path()).unwrap().contains("legacy-private-key-canary"));
+    }
+
+    #[test]
+    fn bound_history_transition_key_is_boolean_and_security_audited() {
+        for value in ["true","false"] {
+            let table=format!("[people]\nbound_history_privacy={value}").parse::<toml::Table>().unwrap();
+            assert!(validate_config_table(&table).is_ok());
+        }
+        let bad="[people]\nbound_history_privacy='false'".parse::<toml::Table>().unwrap();
+        assert!(validate_config_table(&bad).is_err());
+        assert!(RAW_CONFIG_SENSITIVE_KEYS.contains(&"people.bound_history_privacy"));
+    }
+
+    #[test]
+    fn rm173_retention_keys_are_range_checked_and_security_audited() {
+        let ok = "[sessions]\narchive_after_days = 0\npurge_after_days = 3650\n".parse::<toml::Table>().unwrap();
+        assert!(validate_config_table(&ok).is_ok());
+        for bad in [
+            "[sessions]\npurge_after_days = 3651\n",
+            "[sessions]\narchive_after_days = -1\n",
+            "[sessions]\npurge_after_days = '30'\n",
+        ] {
+            assert!(validate_config_table(&bad.parse::<toml::Table>().unwrap()).is_err(), "{bad}");
+        }
+        for key in ["sessions.archive_after_days", "sessions.purge_after_days"] {
+            assert!(RAW_CONFIG_SENSITIVE_KEYS.contains(&key));
+        }
+        let before = "[sessions]\npurge_after_days = 0\n".parse::<toml::Table>().unwrap();
+        let after = "[sessions]\npurge_after_days = 30\n".parse::<toml::Table>().unwrap();
+        let changes = sensitive_key_changes(&RawFile::Config, &before, &after).unwrap();
+        assert!(changes.iter().any(|(k, _, a)| k == "sessions.purge_after_days" && *a == json!(30)));
+    }
+
+    #[test]
+    fn memory_privacy_section_is_validated_on_write() {
+        let ok = "[memory_privacy]\nexcluded_categories = [\"health\", \"salary\"]\n"
+            .parse::<toml::Table>()
+            .unwrap();
+        assert!(validate_config_table(&ok).is_ok());
+        let unknown = "[memory_privacy]\nexcluded_categories = [\"religion\"]\n"
+            .parse::<toml::Table>()
+            .unwrap();
+        let e = validate_config_table(&unknown).unwrap_err();
+        assert!(e.contains("memory_privacy") && e.contains("religion"), "{e}");
+        let custom = "[memory_privacy]\nexcluded_categories = [\"religion\"]\n\
+                      [memory_privacy.custom_keywords]\nreligion = [\"宗教\"]\n"
+            .parse::<toml::Table>()
+            .unwrap();
+        assert!(validate_config_table(&custom).is_ok());
+    }
+
 
     const SAMPLE: &str = r#"# operator comment
 [gateway]
@@ -1060,6 +1993,41 @@ client_id = "x"
         assert!(masked.contains("bind = \"127.0.0.1\""));
         assert_eq!(hidden, vec!["mcp_keys".to_string()]);
         assert!(paths.contains(&"accounts[id=a2].api_key_enc".to_string()), "{paths:?}");
+    }
+
+    /// What `agent_files.get` shows a Viewer of `agent.toml`: every
+    /// credential an employee file can hold is masked.
+    #[test]
+    fn agent_toml_secrets_are_masked() {
+        let agent = r#"
+[agent]
+name = "a1"
+
+[channels.discord]
+bot_token = "PLAIN-DISCORD-TOKEN"
+bot_token_enc = "ENC-DISCORD"
+
+[channels.telegram]
+bot_token_enc = "ENC-TELEGRAM"
+
+[channels.slack]
+app_token = "xapp-PLAIN"
+bot_token = "xoxb-PLAIN"
+
+[odoo]
+url = "https://user:odoo-pass@erp.example.com"
+api_key = "ODOO-API-KEY"
+password_enc = "ENC-ODOO-PW"
+username = "bot"
+
+[container.env]
+OPENAI_API_KEY = "sk-env-secret"
+"#;
+        let (masked, _, _) = mask_raw_toml(agent).unwrap();
+        for secret in ["PLAIN-DISCORD-TOKEN", "ENC-DISCORD", "ENC-TELEGRAM", "xapp-PLAIN", "xoxb-PLAIN", "odoo-pass", "ODOO-API-KEY", "ENC-ODOO-PW", "sk-env-secret"] {
+            assert!(!masked.contains(secret), "{secret} leaked:\n{masked}");
+        }
+        assert!(masked.contains("username = \"bot\""), "non-secret kept");
     }
 
     #[test]
@@ -1103,6 +2071,92 @@ client_id = "x"
         assert!(err.contains("line 2"), "{err}");
         let err = validate_raw(&RawFile::Config, "a = 1\nb = \n").unwrap_err();
         assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn config_raw_refuses_user_supplied_settings_changes() {
+        let empty = toml::Table::new();
+        let text = "[redaction.tool_egress.db_select]\nrestore_args='user_supplied'\nrestore_form='original'\n";
+        let stored: toml::Table = text.parse().unwrap();
+        assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config, "", Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &text.replace("original", "normalized"), Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &text.replace("user_supplied", "restore"), Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &format!("log_level='debug'\n{text}"), Some(&stored)).is_ok());
+        let invalid = "[redaction.tool_egress.third_party]\nrestore_args='user_supplied'\n";
+        assert!(validate_raw_with_stored(&RawFile::Config, invalid, Some(&empty)).is_err());
+    }
+
+    #[test]
+    fn raw_editor_cannot_write_redaction_consistency() {
+        let empty = toml::Table::new();
+        let stored: toml::Table = "[redaction.consistency]\nscope='employee'".parse().unwrap();
+        for text in ["[redaction.consistency]\nscope='organization'",
+            "redaction.consistency.categories=['EMAIL']", "[redaction.consistency]\n", ""] {
+            if !text.is_empty() {
+                assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&stored)).is_err());
+        }
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            "log_level='debug'\n[redaction.consistency]\nscope='employee'", Some(&stored)).is_ok());
+    }
+
+    #[test]
+    fn raw_editor_cannot_change_org_chart_member_scope() {
+        for before in ["", "[org_chart]\nmember_scope='own'", "[org_chart]\nmember_scope='company'"] {
+            let stored: toml::Table = before.parse().unwrap();
+            for after in ["", "[org_chart]\nmember_scope='own'", "[org_chart]\nmember_scope='company'"] {
+                if before == after { continue; }
+                assert!(validate_raw_with_stored(&RawFile::Config, after, Some(&stored)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config,
+                &format!("log_level='debug'\n{before}"), Some(&stored)).is_ok());
+        }
+    }
+
+    #[test]
+    fn raw_editor_cannot_write_confirm_policy() {
+        let empty = toml::Table::new();
+        let stored: toml::Table = "[approval.confirm_policy]\nmail_external='approver'".parse().unwrap();
+        for text in ["[approval.confirm_policy]\nmail_external='owner'",
+            "[approval.confirm_policy.agents.alice]\nmail_external='owner'",
+            "approval.confirm_policy.mail_external='owner'", ""] {
+            if !text.is_empty() {
+                assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&stored)).is_err());
+        }
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            "log_level='debug'\n[approval.confirm_policy]\nmail_external='approver'", Some(&stored)).is_ok());
+    }
+
+    #[test]
+    fn raw_editor_cannot_enable_chat_admin() {
+        let empty = toml::Table::new();
+        let off: toml::Table = "[approval.chat_admin]\nenabled=false".parse().unwrap();
+        let on = "[approval.chat_admin]\nenabled=true";
+        for before in [&empty, &off] {
+            assert!(validate_raw_with_stored(&RawFile::Config, on, Some(before)).is_err());
+        }
+        assert!(validate_raw_with_stored(&RawFile::Config, "", Some(&off)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            "[approval.chat_admin]\nenabled=false\ncard_valid_hours=1", Some(&off)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            "[approval]\nskill_ttl_days=8\n[approval.chat_admin]\nenabled=false", Some(&off)).is_ok());
+    }
+
+    #[test]
+    fn mail_requester_approval_raw_config_requires_boolean() {
+        for raw in ["[security]\nmail_requester_approval='true'", "[security]\nmail_requester_approval=1", "security=false"] {
+            assert!(validate_raw(&RawFile::Config, raw).is_err());
+        }
+        for raw in ["[security]\nmail_requester_approval=true", "[security]\nmail_requester_approval=false"] {
+            assert!(validate_raw(&RawFile::Config, raw).is_ok());
+        }
     }
 
     #[test]

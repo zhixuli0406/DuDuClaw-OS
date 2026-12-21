@@ -59,13 +59,17 @@ impl MethodHandler {
     /// Params (all optional, partial update): `{ enabled, vault_ttl_hours,
     /// purge_after_expire_days, profiles[], sources{user_input|tool_results|
     /// system_prompt|sub_agent|cron_context = on|off|selective|inherit},
-    /// tool_egress{<tool>: {restore_args: restore|passthrough|deny, audit_reveal}
+    /// tool_egress{<tool>: {restore_args: restore|passthrough|deny|user_supplied,
+    /// restore_form: original|normalized, audit_reveal}
     /// | null}, field_rules{<id>: <db_field|json_path rule> | null},
     /// data_file_guard: on|read_only|off }`.
     /// Response: `{ success, changes[], applied, warning }`.
     pub(crate) async fn handle_redaction_update(&self, params: Value) -> WsFrame {
         let config_path = self.home_dir.join("config.toml");
-        let mut table = self.read_config_table(&config_path).await;
+        let (mut table, config_snapshot) = match self.read_toml_write_snapshot(&config_path).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => return WsFrame::error_response("", &e),
+        };
         let mut changes = match apply_redaction_to_table(&mut table, &params) {
             Ok(c) => c,
             Err(e) => return WsFrame::error_response("", &e),
@@ -90,7 +94,7 @@ impl MethodHandler {
         {
             return WsFrame::error_response("", &format!("規則試編失敗，未寫入：{e}"));
         }
-        if let Err(e) = self.atomic_write_toml(&config_path, &table).await {
+        if let Err(e) = self.atomic_write_toml_snapshot(&config_path, &table, config_snapshot).await {
             return WsFrame::error_response("", &e);
         }
 
@@ -113,9 +117,9 @@ impl MethodHandler {
     ///
     /// §12 recovery: a successful rebuild clears the poison state (and
     /// announces it once); a failure while poisoned keeps it, refreshing the
-    /// reason so the banner names the *current* cause. A failure while NOT
-    /// poisoned does not newly poison — the live manager is untouched and the
-    /// caller's response already carries the warning.
+    /// reason so the banner names the *current* cause. An existing healthy
+    /// manager remains active on rebuild failure; without one, failure poisons
+    /// every source instead of leaving the old Disabled state in effect.
     pub(crate) async fn apply_redaction_hot_reload(&self, table: &toml::Table) -> (bool, Option<String>) {
         let parsed: Option<duduclaw_redaction::RedactionConfig> =
             toml::to_string(table).ok().and_then(|s| {
@@ -130,6 +134,9 @@ impl MethodHandler {
         let mut recovered = false;
         let (applied, warning) = match parsed {
             Some(rcfg) if rcfg.enabled => {
+                if self.get_redaction_manager().await.is_none() {
+                    crate::redaction_sources::set_current(&self.home_dir, crate::redaction_sources::RedactionState::Poisoned);
+                }
                 match crate::redaction_integration::build_manager_from_home(&self.home_dir, rcfg) {
                     Ok(m) => {
                         info!(rules = m.engine().rule_count(), "redaction hot-reloaded");
@@ -142,7 +149,7 @@ impl MethodHandler {
                     }
                     Err(e) => {
                         warn!(error = %e, "redaction config saved but hot reload FAILED — live pipeline unchanged");
-                        if was_poisoned.is_some() {
+                        if was_poisoned.is_some() || self.get_redaction_manager().await.is_none() {
                             self.set_redaction_poison(Some(RedactionPoison::new(
                                 crate::redaction_integration::poison_reason(e.to_string()),
                             )))
@@ -165,10 +172,10 @@ impl MethodHandler {
                 }
                 (true, None)
             }
-            None => (
-                false,
-                Some("設定已儲存，但無法解析新設定以即時套用，請重啟 gateway".to_string()),
-            ),
+            None => {
+                self.set_redaction_poison(Some(RedactionPoison::new("saved redaction config unavailable"))).await;
+                (false, Some("設定已儲存，但無法解析新設定以即時套用，請重啟 gateway".to_string()))
+            },
         };
 
         if recovered {
@@ -197,11 +204,11 @@ impl MethodHandler {
         name: &str,
     ) -> Result<(bool, Option<String>), String> {
         let config_path = self.home_dir.join("config.toml");
-        let mut table = self.read_config_table(&config_path).await;
+        let (mut table, config_snapshot) = self.read_toml_write_snapshot(&config_path).await?;
         if crate::redaction_custom_rules::profile_path(&self.home_dir, name).exists()
             && crate::redaction_custom_rules::ensure_profile_listed(&mut table, name)
         {
-            self.atomic_write_toml(&config_path, &table).await?;
+            self.atomic_write_toml_snapshot(&config_path, &table, config_snapshot).await?;
         }
         Ok(self.apply_redaction_hot_reload(&table).await)
     }
@@ -458,9 +465,12 @@ impl MethodHandler {
             Err(e) => return WsFrame::error_response("", &e),
         };
         let config_path = self.home_dir.join("config.toml");
-        let mut table = self.read_config_table(&config_path).await;
+        let (mut table, config_snapshot) = match self.read_toml_write_snapshot(&config_path).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => return WsFrame::error_response("", &e),
+        };
         if crate::redaction_custom_rules::unlist_profile(&mut table, name)
-            && let Err(e) = self.atomic_write_toml(&config_path, &table).await
+            && let Err(e) = self.atomic_write_toml_snapshot(&config_path, &table, config_snapshot).await
         {
             return WsFrame::error_response("", &e);
         }

@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::dept_grants::{DeptGrantView, GrantAction, GrantGroup, department_grant_allows, record_grant_use};
 
 impl MethodHandler {
     // ── Analytics ────────────────────────────────────────────
@@ -42,8 +43,8 @@ impl MethodHandler {
                         .unwrap_or(0);
                     // 2026-07 MED: exclude hide/undo tombstones so the
                     // dashboard counts match runs.list / runs.get. Older
-                    // DBs without the columns fall back to plain counts
-                    // (never silently 0).
+                    // DBs without undone_at fall back to hidden-filtered counts;
+                    // unreadable visibility fails closed.
                     let msgs: i64 = conn
                         .query_row(
                             "SELECT COUNT(*) FROM session_messages sm
@@ -57,7 +58,7 @@ impl MethodHandler {
                             rusqlite::Error::SqliteFailure(..) => conn.query_row(
                                 "SELECT COUNT(*) FROM session_messages sm
                                  JOIN sessions s ON sm.session_id = s.id
-                                 WHERE s.last_active >= ?1",
+                                 WHERE s.last_active >= ?1 AND COALESCE(sm.hidden, 0) = 0",
                                 params![cutoff],
                                 |r| r.get(0),
                             ),
@@ -78,7 +79,7 @@ impl MethodHandler {
                             rusqlite::Error::SqliteFailure(..) => conn.query_row(
                                 "SELECT COUNT(*) FROM session_messages sm
                                  JOIN sessions s ON sm.session_id = s.id
-                                 WHERE s.last_active >= ?1 AND sm.role = 'assistant'",
+                                 WHERE s.last_active >= ?1 AND sm.role = 'assistant' AND COALESCE(sm.hidden, 0) = 0",
                                 params![cutoff],
                                 |r| r.get(0),
                             ),
@@ -327,7 +328,7 @@ impl MethodHandler {
         }
     }
 
-    pub(crate) async fn handle_heartbeat_trigger(&self, params: Value) -> WsFrame {
+    pub(crate) async fn handle_heartbeat_trigger(&self, params: Value, ctx: &UserContext) -> WsFrame {
         let agent_id = params
             .get("agent_id")
             .and_then(|v| v.as_str())
@@ -336,11 +337,22 @@ impl MethodHandler {
             return WsFrame::error_response("", "agent_id is required");
         }
 
+        let grant_only = if let Err(reason) = require_heartbeat_operation(ctx, agent_id) {
+            let view = DeptGrantView::load(self, ctx).await;
+            if !department_grant_allows(&view, agent_id, GrantGroup::Schedules, GrantAction::RunNow) {
+                return WsFrame::error_response("", &reason);
+            }
+            true
+        } else { false };
+        if let Err(frame) = self.deny_main_for_non_admin(ctx, agent_id).await { return frame; }
         let hb = self.heartbeat.read().await;
         match hb.as_ref() {
             Some(scheduler) => {
                 let triggered = scheduler.trigger(agent_id).await;
                 if triggered {
+                    if grant_only {
+                        record_grant_use(self, ctx, agent_id, GrantGroup::Schedules, GrantAction::RunNow, "heartbeat.trigger").await;
+                    }
                     WsFrame::ok_response(
                         "",
                         json!({
@@ -393,4 +405,11 @@ impl MethodHandler {
             }),
         )
     }
+}
+
+/// Operation scope is deliberately separate from visibility and team calling.
+/// The dispatch chokepoint supplies a live context; lookup failures deny there.
+fn require_heartbeat_operation(ctx: &UserContext, agent_id: &str) -> Result<(), String> {
+    if ctx.is_admin() { return Ok(()); }
+    duduclaw_auth::acl::require_agent_access(ctx, agent_id, AccessLevel::Operator)
 }

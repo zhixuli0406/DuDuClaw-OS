@@ -26,7 +26,17 @@ impl MethodHandler {
             .map(|p| {
                 let token = mcp_oauth::get_stored_token(&self.home_dir, &p.provider_id);
                 let stored = mcp_oauth::get_client_config(&self.home_dir, &p.provider_id);
-                Self::oauth_provider_entry(p, token, stored)
+                let mut entry = Self::oauth_provider_entry(p, token, stored);
+                if p.provider_id == "google" {
+                    let diagnostics = mcp_oauth::google_setup_status(&self.home_dir);
+                    if diagnostics["needs_reconnect"] == true {
+                        entry["status"] = json!("needs_reconnect");
+                        entry["token_status"] = json!("needs_reconnect");
+                    }
+                    entry["needs_reconnect"] = diagnostics["needs_reconnect"].clone();
+                    entry["testing_warning"] = diagnostics["testing_warning"].clone();
+                }
+                entry
             })
             .collect();
 
@@ -109,7 +119,7 @@ impl MethodHandler {
     }
 
     /// Start an OAuth flow: generate PKCE, store pending state, return auth URL.
-    pub(crate) async fn handle_mcp_oauth_start(&self, params: Value) -> WsFrame {
+    pub(crate) async fn handle_mcp_oauth_start(&self, params: Value, ctx: &UserContext) -> WsFrame {
         use crate::mcp_oauth;
 
         let provider_id = match params.get("provider_id").and_then(|v| v.as_str()) {
@@ -117,6 +127,33 @@ impl MethodHandler {
             None => return WsFrame::error_response("", "provider_id is required"),
         };
 
+        if provider_id == "google" {
+            if params
+                .get("acknowledge_google_data")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                return WsFrame::error_response(
+                    "",
+                    "請先閱讀並確認 Google 資料的存取、分享、保存與刪除說明。",
+                );
+            }
+            return match start_google_home_rpc(
+                &self.home_dir,
+                &params,
+                &ctx.user_id,
+                &self.mcp_oauth_pending,
+            )
+            .await
+            {
+                Ok(payload) => WsFrame::ok_response("", payload),
+                Err(_) => WsFrame::error_response("", "Google 連結未完成，請重新從控制台開始。"),
+            };
+        }
+        let _grant_lease = match crate::google_personal::grants::acquire(&self.home_dir).await {
+            Ok(lease) => lease,
+            Err(message) => return WsFrame::error_response("", &message),
+        };
         let client_id = params
             .get("client_id")
             .and_then(|v| v.as_str())
@@ -128,8 +165,13 @@ impl MethodHandler {
             .unwrap_or("")
             .to_string();
 
-        // Find the built-in provider or create a custom one
-        let redirect_uri = mcp_oauth::redirect_uri(&self.home_dir);
+        // Find the built-in provider or create a custom one. RM-129: the
+        // callback follows `[dashboard] public_url` (sub-path included) when
+        // set; an invalid public_url refuses the start (fail closed).
+        let redirect_uri = match mcp_oauth::try_redirect_uri(&self.home_dir) {
+            Ok(uri) => uri,
+            Err(e) => return WsFrame::error_response("", &e.to_string()),
+        };
         let mut config = mcp_oauth::builtin_providers(&redirect_uri)
             .into_iter()
             .find(|p| p.provider_id == provider_id)
@@ -197,6 +239,19 @@ impl MethodHandler {
             );
         }
 
+        if crate::google_oauth_policy::is_google_oauth_route(
+            &provider_id,
+            "",
+            &config.auth_url,
+            &config.token_url,
+            &config.scopes,
+        ) {
+            return WsFrame::error_response(
+                "",
+                "Google OAuth 只能使用「整合 → Google」的專用連線流程。",
+            );
+        }
+
         // Persist client credentials so the token can be refreshed later without
         // re-prompting the user (secret encrypted at rest). See mcp_oauth.
         if let Err(e) = mcp_oauth::upsert_client_config(
@@ -221,12 +276,9 @@ impl MethodHandler {
         let auth_url = mcp_oauth::build_auth_url(&config, &state, &code_challenge);
 
         // Store pending
-        let pending = mcp_oauth::PendingOAuth {
-            provider_id: provider_id.clone(),
-            state: state.clone(),
-            code_verifier,
-            config,
-            created_at: std::time::Instant::now(),
+        let pending = match mcp_oauth::PendingOAuth::other(config, code_verifier) {
+            Ok(p) => p,
+            Err(message) => return WsFrame::error_response("", &message),
         };
 
         {
@@ -247,3 +299,34 @@ impl MethodHandler {
         )
     }
 }
+
+/// Actual Google handler pipeline, shared with the host/RAM-lock tests.
+async fn start_google_home_rpc(
+    home: &std::path::Path,
+    params: &Value,
+    actor: &str,
+    pending: &tokio::sync::RwLock<
+        std::collections::HashMap<String, crate::mcp_oauth::PendingOAuth>,
+    >,
+) -> crate::mcp_oauth::home_store::Result<Value> {
+    use crate::mcp_oauth::{home_lifecycle as flow, home_store::Error};
+    fn text<'a>(params: &'a Value, key: &str) -> std::result::Result<Option<&'a str>, Error> {
+        match params.get(key) {
+            None => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            _ => Err(Error::Invalid),
+        }
+    }
+    let input = flow::GoogleHomeStartInput::new(
+        text(params, "client_id")?,
+        text(params, "client_secret")?,
+        actor,
+    )?;
+    let captured = flow::capture_google_home_start(home, input)?;
+    let started = flow::begin_google_home_authorization(home, captured).await?;
+    let (url, state) = crate::mcp_oauth::insert_google_start(home, started, pending).await?;
+    Ok(json!({"auth_url":url,"state":state}))
+}
+#[cfg(test)]
+#[path = "mcp_oauth_home_tests.rs"]
+mod home_tests;

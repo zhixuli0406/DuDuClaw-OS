@@ -15,22 +15,6 @@ use duduclaw_memory::SqliteMemoryEngine;
 use super::report::Report;
 use super::*;
 
-fn build_semantic_entry(agent_id: &str, content: &str, platform: Platform) -> MemoryEntry {
-    MemoryEntry {
-        id: uuid::Uuid::new_v4().to_string(),
-        agent_id: agent_id.to_string(),
-        content: content.to_string(),
-        timestamp: chrono::Utc::now(),
-        tags: vec![format!("imported-from-{}", platform.as_str())],
-        embedding: None,
-        layer: MemoryLayer::Semantic,
-        importance: 5.0,
-        access_count: 0,
-        last_accessed: None,
-        source_event: format!("migrate-from-{}", platform.as_str()),
-    }
-}
-
 /// Open the shared memory engine (only meaningful in `--apply` mode).
 pub(super) fn open_memory(ctx: &Ctx) -> Option<SqliteMemoryEngine> {
     if !ctx.apply {
@@ -39,61 +23,8 @@ pub(super) fn open_memory(ctx: &Ctx) -> Option<SqliteMemoryEngine> {
     SqliteMemoryEngine::new(&ctx.home.join("memory.db")).ok()
 }
 
-/// Import a set of `facts` as Semantic memory entries for `agent_id`.
-/// Reports one roll-up line per source label.
-pub(super) async fn import_facts(
-    engine: Option<&SqliteMemoryEngine>,
-    ctx: &Ctx,
-    report: &mut Report,
-    agent_id: &str,
-    label: &str,
-    facts: &[String],
-    source_id: &str,
-) {
-    if facts.is_empty() {
-        return;
-    }
-    if !ctx.apply {
-        report.imported("memory", &format!("{label} ({} 筆)", facts.len()));
-        return;
-    }
-    let Some(eng) = engine else {
-        report.skipped("memory", label, "開啟 memory.db 失敗");
-        return;
-    };
-    let mut ok = 0usize;
-    let now = chrono::Utc::now();
-    // H-3 / N8: the file is identified by its canonical path and each record
-    // by its content, so the same file re-imported (reordered, touched) stays
-    // forgotten. A copy at another path is a different source.
-    let canonical_id = duduclaw_memory::lineage::canonical_import_id(source_id);
-    for f in facts.iter() {
-        let entry = build_semantic_entry(agent_id, f, ctx.platform);
-        // WP1: migrated facts carry the `import` origin (ceiling 0.7).
-        let meta = duduclaw_memory::TemporalMeta {
-            origin: Some("import".to_string()),
-            ..Default::default()
-        };
-        // P2-B: an imported record's source is its file and its content.
-        let prov = duduclaw_memory::lineage::Provenance::source(
-            duduclaw_memory::SourceRef::import_item(&canonical_id, f.as_bytes(), now),
-        );
-        if eng.store_temporal(agent_id, entry, meta, prov).await.is_ok() {
-            ok += 1;
-        }
-    }
-    if ok == facts.len() {
-        report.imported("memory", &format!("{label} ({ok} 筆)"));
-    } else if ok > 0 {
-        report.partial("memory", label, format!("{ok}/{} 筆寫入成功", facts.len()));
-    } else {
-        report.skipped("memory", label, "全部寫入失敗");
-    }
-}
-
 /// Store one SPO-tagged Semantic memory fact with full temporal metadata
-/// (WP-9A — `claude-code` memory-shard / session-summary imports; the plain
-/// `import_facts` bag-of-strings helper above has no room for a triple).
+/// (WP-9A — `claude-code` memory-shard / session-summary imports).
 ///
 /// Two invariants are enforced here, not left to the caller:
 /// - `meta.origin` is unconditionally forced to `"import"` (ceiling 0.7) —
@@ -328,28 +259,19 @@ pub(super) fn plan_api_key(
 }
 
 /// Read config.toml into a mutable table (empty table if the file is absent).
-pub(super) fn read_config_table(home: &Path) -> toml::value::Table {
-    let path = home.join("config.toml");
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|c| c.parse::<toml::Table>().ok())
-        .unwrap_or_default()
+pub(super) fn read_config_table(home:&Path)->(toml::value::Table,String) {
+    let raw=std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
+    use sha2::Digest as _;
+    let hash=hex::encode(sha2::Sha256::digest(raw.as_bytes()));
+    (raw.parse::<toml::Table>().unwrap_or_default(),hash)
 }
-
-/// Persist a config.toml table (atomic temp + rename).
-pub(super) fn write_config_table(home: &Path, table: &toml::value::Table) -> Result<()> {
-    let path = home.join("config.toml");
-    let tmp = home.join("config.toml.migrate.tmp");
-    let content = toml::to_string_pretty(table)
-        .map_err(|e| DuDuClawError::Config(format!("序列化 config.toml 失敗: {e}")))?;
-    std::fs::create_dir_all(home).ok();
-    std::fs::write(&tmp, content)
-        .map_err(|e| DuDuClawError::Io(std::io::Error::other(format!("寫入暫存檔失敗: {e}"))))?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        DuDuClawError::Io(std::io::Error::other(format!("覆寫 config.toml 失敗: {e}")))
-    })?;
-    Ok(())
+/// Persist only the exact snapshot the import plan read; dry-run callers do
+/// not invoke this helper. No migration-generated source stamp is trusted.
+pub(super) fn write_config_table(home:&Path,table:&toml::value::Table,expected_hash:&str)->Result<()> {
+    let content=toml::to_string_pretty(table).map_err(|e|DuDuClawError::Config(format!("序列化 config.toml 失敗: {e}")))?;
+    duduclaw_core::config::create_home_dir(home)?;
+    duduclaw_gateway::commit_config_rendered(home,expected_hash,|_|Ok(content))
+        .map_err(|e|DuDuClawError::Io(std::io::Error::other(format!("覆寫 config.toml 失敗: {e}"))))
 }
 
 /// Scaffold an imported agent directory, honouring conflict/rename policy.
@@ -420,8 +342,8 @@ pub(super) async fn scaffold_agent(
     }
 }
 
-/// Copy + install skill directories after running each SKILL.md through the
-/// prompt-injection scanner. A flagged skill is NOT installed (SKIPPED-security).
+/// Preflight and mask every bounded UTF-8 file before installing a skill.
+/// A flagged SKILL.md or any read/masking failure refuses the whole skill.
 pub(super) fn install_skills(
     ctx: &Ctx,
     report: &mut Report,
@@ -433,10 +355,17 @@ pub(super) fn install_skills(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unknown-skill".to_string());
-        let skill_md = sd.join("SKILL.md");
-        let content = match std::fs::read_to_string(&skill_md) {
-            Ok(c) => c,
+        let files = match masked_skill_files(sd) {
+            Ok(files) => files,
             Err(_) => {
+                report.skipped("skill", &name, "讀取或憑證遮罩失敗，未匯入");
+                continue;
+            }
+        };
+        let content = match files.iter().find(|(path, _, _)| path == Path::new("SKILL.md"))
+            .and_then(|(_, bytes, _)| std::str::from_utf8(bytes).ok()) {
+            Some(content) => content,
+            None => {
                 report.skipped("skill", &name, "找不到或無法讀取 SKILL.md");
                 continue;
             }
@@ -444,7 +373,7 @@ pub(super) fn install_skills(
 
         // Fail-closed injection scan (duduclaw-security, 6 rule categories).
         let scan = duduclaw_security::input_guard::scan_input(
-            &content,
+            content,
             duduclaw_security::input_guard::DEFAULT_BLOCK_THRESHOLD,
         );
         if scan.blocked {
@@ -470,11 +399,71 @@ pub(super) fn install_skills(
             .join(agent_id)
             .join("SKILLS")
             .join(&name);
-        match copy_dir_recursive(sd, &dest) {
+        let copied = files.iter().try_for_each(|(path, bytes, permissions)| {
+            let target = dest.join(path);
+            std::fs::create_dir_all(target.parent().unwrap())?;
+            std::fs::write(&target, bytes)?;
+            std::fs::set_permissions(target, permissions.clone())
+        });
+        match copied {
             Ok(()) => report.imported("skill", &name),
             Err(e) => report.skipped("skill", &name, format!("複製失敗: {e}")),
         }
     }
+}
+
+/// Bound reads even if a source grows after its metadata was checked.
+fn read_bounded_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let limit = crate::expert::agent_config::md::MAX_TEXT_BYTES;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(std::io::Error::other("來源不是一般檔案或超過大小限制"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("來源超過大小限制"));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn read_masked_text(path: &Path) -> std::io::Result<String> {
+    let text = String::from_utf8(read_bounded_file(path)?)
+        .map_err(|_| std::io::Error::other("來源不是 UTF-8 文字"))?;
+    duduclaw_security::credential_detect::mask_document(&text)
+        .map_err(|_| std::io::Error::other("憑證遮罩失敗，未匯入"))
+}
+
+fn masked_skill_files(root: &Path) -> std::io::Result<Vec<(PathBuf, Vec<u8>, std::fs::Permissions)>> {
+    fn collect(root: &Path, dir: &Path, files: &mut Vec<(PathBuf, Vec<u8>, std::fs::Permissions)>) -> std::io::Result<()> {
+        if !std::fs::symlink_metadata(dir)?.is_dir() {
+            return Err(std::io::Error::other("技能來源不是目錄"));
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                collect(root, &path, files)?;
+            } else if kind.is_file() {
+                let bytes = read_bounded_file(&path)?;
+                let bytes = match std::str::from_utf8(&bytes) {
+                    Ok(text) => duduclaw_security::credential_detect::mask_document(text)
+                        .map_err(|_| std::io::Error::other("憑證遮罩失敗，未匯入"))?.into_bytes(),
+                    Err(_) => bytes,
+                };
+                let relative = path.strip_prefix(root)
+                    .map_err(|_| std::io::Error::other("技能來源路徑無效"))?;
+                files.push((relative.to_path_buf(), bytes, std::fs::metadata(&path)?.permissions()));
+            }
+            // Preserve the existing refusal to traverse links or special files.
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    collect(root, root, &mut files)?;
+    Ok(files)
 }
 
 /// Archive verbatim source files/dirs into `imported/<platform>/raw/<label>`.
@@ -501,18 +490,55 @@ pub(super) fn archive_raw(ctx: &Ctx, report: &mut Report, entries: &[(String, Pa
     }
 }
 
-/// Copy `src` file(s) into the agent's `memory/` dir for fidelity.
-pub(super) fn copy_into_agent_memory(ctx: &Ctx, agent_id: &str, src: &Path) -> std::io::Result<()> {
-    if !ctx.apply || !src.exists() {
-        return Ok(());
+/// Fill IDENTITY.md / INSTRUCTIONS.md / the wiki pages (USER, TOOLS,
+/// HEARTBEAT) / memory facts of a freshly scaffolded agent through the same
+/// slot writer `duduclaw pack install` uses. Before this, the persona files
+/// were copied into `agents/<id>/memory/`, where nothing reads them.
+/// Memory lineage points at the original files under `source_root`, so
+/// `duduclaw memory forget-source --session import:<file>` revokes them.
+pub(super) async fn write_persona_slots(
+    ctx: &Ctx,
+    report: &mut Report,
+    agent_id: &str,
+    draft: &crate::expert::agent_config::ir::AgentDraft,
+    source_root: &Path,
+) {
+    // Lineage on the original files: forget-source accepts `import:<path>`.
+    let prefix = format!("{}/", source_root.display());
+    let slot_ctx = crate::expert::agent_config::slots::SlotCtx {
+        home: &ctx.home,
+        agent_id,
+        dry_run: !ctx.apply,
+        lineage_prefix: &prefix,
+        format_code: ctx.platform.as_str(),
+        apply_identity_fields: true,
+    };
+    for o in crate::expert::agent_config::slots::write_slots(&slot_ctx, draft).await {
+        report.absorb(&o);
     }
-    let name = src
-        .file_name()
-        .map(|n| n.to_owned())
-        .unwrap_or_else(|| std::ffi::OsString::from("imported.md"));
-    let dest_dir = ctx.home.join("agents").join(agent_id).join("memory");
-    std::fs::create_dir_all(&dest_dir)?;
-    std::fs::copy(src, dest_dir.join(name)).map(|_| ())
+}
+
+/// SOUL.md text after the fail-closed injection scan: `None` (default
+/// persona) and a SKIPPED line when it is refused.
+pub(super) fn scanned_soul(report: &mut Report, agent: &str, soul: Option<String>) -> Option<String> {
+    let soul = soul?;
+    let scan = duduclaw_security::input_guard::scan_input(
+        &soul,
+        duduclaw_security::input_guard::DEFAULT_BLOCK_THRESHOLD,
+    );
+    if scan.blocked {
+        report.skipped(
+            "soul",
+            agent,
+            format!(
+                "security: 偵測到注入風險 (risk {}, 規則 {})，改用預設人格",
+                scan.risk_score,
+                scan.matched_rules.join("/")
+            ),
+        );
+        return None;
+    }
+    Some(soul)
 }
 
 /// Recursively copy a directory tree.
@@ -621,7 +647,67 @@ pub(super) fn import_wiki_page(
 
 #[cfg(test)]
 mod copy_dir_tests {
-    use super::copy_dir_recursive;
+    use super::*;
+
+    #[test]
+    fn skill_files_are_masked_before_writing() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir(src.path().join("references")).unwrap();
+        std::fs::write(src.path().join("SKILL.md"), "A simple skill.").unwrap();
+        std::fs::write(src.path().join("references/notes.md"), "password: hunter2").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(src.path().join("references/notes.md"),
+                std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let home = tempfile::tempdir().unwrap();
+        let ctx = Ctx { home: home.path().to_path_buf(), platform: Platform::OpenClaw,
+            apply: true, confirm_profile: None, rename: false, agent: None, redact: true };
+        let mut report = Report::new("openclaw", "source", true);
+        install_skills(&ctx, &mut report, "alice", &[src.path().to_path_buf()]);
+        assert!(matches!(report.items[0].status, super::super::report::Status::Imported));
+        let name = src.path().file_name().unwrap();
+        let installed = home.path().join("agents/alice/SKILLS").join(name);
+        let text = std::fs::read_to_string(installed.join("references/notes.md")).unwrap();
+        assert!(!text.contains("hunter2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(installed.join("references/notes.md"))
+                .unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(std::fs::read_to_string(src.path().join("references/notes.md")).unwrap(),
+            "password: hunter2");
+    }
+
+    #[test]
+    fn masking_failure_refuses_the_skill_before_any_copy() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("SKILL.md"), "A simple skill.").unwrap();
+        std::fs::write(src.path().join("notes.md"),
+            duduclaw_security::credential_detect::UNAVAILABLE_MASK).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let ctx = Ctx { home: home.path().to_path_buf(), platform: Platform::OpenClaw,
+            apply: true, confirm_profile: None, rename: false, agent: None, redact: true };
+        let mut report = Report::new("openclaw", "source", true);
+        install_skills(&ctx, &mut report, "alice", &[src.path().to_path_buf()]);
+        assert!(matches!(report.items[0].status, super::super::report::Status::Skipped(_)));
+        assert!(!home.path().join("agents").exists());
+    }
+
+    #[test]
+    fn company_text_is_bounded_utf8_and_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("COMPANY.md");
+        std::fs::write(&path, "password: hunter2").unwrap();
+        assert!(!read_masked_text(&path).unwrap().contains("hunter2"));
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_masked_text(&path).is_err());
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(crate::expert::agent_config::md::MAX_TEXT_BYTES + 1).unwrap();
+        assert!(read_masked_text(&path).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

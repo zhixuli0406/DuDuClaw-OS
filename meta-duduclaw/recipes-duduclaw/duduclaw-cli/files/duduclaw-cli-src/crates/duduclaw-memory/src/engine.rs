@@ -14,6 +14,8 @@ use duduclaw_core::error::{DuDuClawError, Result};
 use duduclaw_core::traits::MemoryEngine;
 use duduclaw_core::types::{MemoryEntry, TimeWindow};
 
+use crate::novelty_gate::NOVELTY_REJECTED_PREFIX;
+
 /// A lightweight cross-session key fact (P2 Key-Fact Accumulator).
 ///
 /// Replaces MemGPT's 6,500-token Core Memory with <200 tokens of key facts.
@@ -573,13 +575,74 @@ fn map_temporal_record(r: &rusqlite::Row) -> rusqlite::Result<TemporalRecord> {
     })
 }
 
+/// Busy handler installed on every file-backed memory connection before any
+/// other statement runs.
+const OPEN_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Extra attempts for the WAL switch and the schema transaction when SQLite
+/// still reports BUSY (the journal-mode switch never waits; a transaction can
+/// outlast the busy handler on a loaded host).
+const OPEN_BUSY_RETRIES: u32 = 8;
+
+/// SQLITE_BUSY / SQLITE_LOCKED (any extended code).
+fn is_sqlite_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(f.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Same check for an error already turned into text by a schema helper.
+fn is_busy_message(msg: &str) -> bool {
+    msg.contains("database is locked") || msg.contains("database is busy")
+        || msg.contains("database table is locked")
+}
+
+/// 20 ms doubling to 640 ms, plus up to 30 ms of jitter so racing openers do
+/// not retry in lockstep.
+fn busy_backoff(attempt: u32) {
+    let base = 20u64 << attempt.min(5);
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos() ^ std::process::id()) % 30)
+        .unwrap_or(0);
+    std::thread::sleep(std::time::Duration::from_millis(base + jitter));
+}
+
+/// A failed schema-init attempt, and whether it is worth retrying.
+struct InitError {
+    error: DuDuClawError,
+    busy: bool,
+}
+
+impl InitError {
+    fn sqlite(e: rusqlite::Error) -> Self {
+        Self { busy: is_sqlite_busy(&e), error: DuDuClawError::Memory(e.to_string()) }
+    }
+
+    fn memory(e: DuDuClawError) -> Self {
+        Self { busy: is_busy_message(&e.to_string()), error: e }
+    }
+}
+
 impl SqliteMemoryEngine {
     /// Open (or create) a database at `db_path` and initialise tables.
     pub fn new(db_path: &Path) -> Result<Self> {
         let conn =
             Connection::open(db_path).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+        // The busy handler goes on FIRST, as its own call: several processes
+        // (two `duduclaw mcp-server` children, the gateway) open this file at
+        // once. The old `"PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;"`
+        // batch stopped at a BUSY journal-mode switch, so the timeout was never
+        // set and every schema statement after it failed at once with
+        // "database is locked".
+        conn.busy_timeout(OPEN_BUSY_TIMEOUT)
+            .map_err(|e| DuDuClawError::Memory(format!("busy_timeout: {e}")))?;
+        Self::enable_wal(&conn, db_path);
         Self::init_tables(&conn)?;
+        crate::display_index::initialize(&conn)?;
+        // F6fb item 2: every write carrying a label goes through the gate.
+        crate::label_gate::install_on_engine(&conn).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         info!(?db_path, "SQLite memory engine initialised");
         Ok(Self {
             conn: Mutex::new(conn),
@@ -604,6 +667,8 @@ impl SqliteMemoryEngine {
         let conn =
             Connection::open_in_memory().map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         Self::init_tables(&conn)?;
+        crate::display_index::initialize(&conn)?;
+        crate::label_gate::install_on_engine(&conn).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         info!("SQLite in-memory memory engine initialised");
         Ok(Self {
             conn: Mutex::new(conn),
@@ -767,22 +832,26 @@ impl SqliteMemoryEngine {
         content: &str,
     ) -> Option<crate::novelty_gate::NoveltyRejection> {
         let conn = self.conn.lock().await;
-        self.check_novelty_with_conn(&conn, agent_id, layer, content)
+        self.check_novelty_with_conn(&conn, agent_id, layer, content, RowScope::All)
     }
 
     /// Synchronous variant used internally by write paths that already hold
     /// the connection lock (`store` / `store_temporal`) — avoids a
     /// self-deadlock on the same `tokio::sync::Mutex`.
+    ///
+    /// v1.84.0: `scope` limits the candidates to the rows the writing
+    /// conversation may see ([`RowScope::All`] = every row, as before).
     fn check_novelty_with_conn(
         &self,
         conn: &Connection,
         agent_id: &str,
         layer: duduclaw_core::types::MemoryLayer,
         content: &str,
+        scope: RowScope<'_>,
     ) -> Option<crate::novelty_gate::NoveltyRejection> {
         let embedder = self.embedder.as_ref()?;
         let now_rfc = Utc::now().to_rfc3339();
-        match crate::novelty_gate::check_novelty(
+        match crate::novelty_gate::check_novelty_scoped(
             conn,
             agent_id,
             layer.as_str(),
@@ -790,6 +859,7 @@ impl SqliteMemoryEngine {
             embedder.as_ref(),
             &self.novelty_gate,
             &now_rfc,
+            scope,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -808,6 +878,7 @@ impl SqliteMemoryEngine {
             None => return Ok(0),
         };
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let now_rfc = Utc::now().to_rfc3339();
         let mut stmt = conn
             .prepare(
@@ -923,7 +994,7 @@ impl SqliteMemoryEngine {
         // cached (opt-in + embedder attached). Failure-tolerant (warn + skip).
         if self.retrieval_weights.graph_embed_seed {
             if let Some(embedder) = self.embedder.clone() {
-                self.ensure_entity_embeddings(conn, &graph, agent_id, embedder.as_ref());
+                self.ensure_entity_embeddings(conn, &graph, agent_id, embedder.as_ref())?;
             }
         }
 
@@ -947,6 +1018,40 @@ impl SqliteMemoryEngine {
             }
         }
         Ok(result)
+    }
+
+    /// [`graph_rank_cached`](Self::graph_rank_cached) for the rows of `scope`
+    /// (v1.84.0). [`RowScope::All`] is exactly the cached employee-wide graph.
+    /// In a conversation the graph is built (never cached — the cache holds
+    /// the employee-wide graph) from the triples that conversation may see,
+    /// so seeds, edges and PPR mass come from visible rows only: another
+    /// conversation's triple can neither add a path to a visible row nor
+    /// change the order of two visible rows. The alias map is not row data
+    /// (explicit `add_entity_alias` calls) and is used as before.
+    fn graph_rank_scoped(
+        &self,
+        conn: &Connection,
+        agent_id: &str,
+        query: &str,
+        now_rfc: &str,
+        scope: RowScope<'_>,
+    ) -> Result<Option<Vec<(String, f64)>>> {
+        if !scope.is_scoped() {
+            return self.graph_rank_cached(conn, agent_id, query, now_rfc);
+        }
+        let triples =
+            crate::graph_rank::load_agent_graph_triples_scoped(conn, agent_id, now_rfc, scope)?;
+        if triples.is_empty() {
+            return Ok(None);
+        }
+        let aliases = crate::graph_rank::load_alias_map(conn, agent_id)?;
+        let graph = crate::graph_rank::TripleGraph::from_graph_triples(&triples, &aliases);
+        if self.retrieval_weights.graph_embed_seed {
+            if let Some(embedder) = self.embedder.clone() {
+                self.ensure_entity_embeddings(conn, &graph, agent_id, embedder.as_ref())?;
+            }
+        }
+        self.rank_from_graph(conn, &graph, agent_id, query, now_rfc)
     }
 
     /// Run seeding + PPR + ranking over an already-built graph (D3.1 shared by
@@ -996,9 +1101,10 @@ impl SqliteMemoryEngine {
         graph: &crate::graph_rank::TripleGraph,
         agent_id: &str,
         embedder: &dyn crate::vector::EmbeddingProvider,
-    ) {
+    ) -> Result<()> {
         let model = embedder.id();
         for name in graph.entity_names() {
+            crate::isolation_io::verify()?;
             let exists: bool = conn
                 .query_row(
                     "SELECT 1 FROM entity_embedding
@@ -1015,13 +1121,15 @@ impl SqliteMemoryEngine {
             match embedder.embed(name) {
                 Ok(vec) if !vec.iter().all(|x| *x == 0.0) => {
                     let blob = crate::vector::encode_vec(&vec);
-                    if let Err(e) = conn.execute(
-                        "INSERT OR REPLACE INTO entity_embedding
-                            (agent_id, entity, model, vec) VALUES (?1, ?2, ?3, ?4)",
-                        params![agent_id, name, model, blob],
-                    ) {
-                        warn!(agent_id, entity = %name, "entity embed store failed: {e}");
-                    }
+                    crate::isolation_io::verify()?;
+                    Self::in_immediate_txn(conn, || {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO entity_embedding
+                                (agent_id, entity, model, vec) VALUES (?1, ?2, ?3, ?4)",
+                            params![agent_id, name, model, blob],
+                        ).map_err(|e| DuDuClawError::Memory(format!("entity embedding: {e}")))?;
+                        Ok(())
+                    })?;
                 }
                 Ok(_) => {} // empty/zero vector — nothing useful to store
                 Err(e) => {
@@ -1029,6 +1137,7 @@ impl SqliteMemoryEngine {
                 }
             }
         }
+        Ok(())
     }
 
     /// D3.4 — entity node indices whose stored embedding is nearest the query
@@ -1102,6 +1211,7 @@ impl SqliteMemoryEngine {
             ));
         }
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         // Flatten: resolve canonical's own canonical (one level is enough since
         // the table is always kept flat by this same rule).
         if let Some(deeper) = conn
@@ -1121,13 +1231,17 @@ impl SqliteMemoryEngine {
             ));
         }
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO entity_alias (agent_id, canonical, alias, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(agent_id, alias) DO UPDATE SET canonical = excluded.canonical",
-            params![agent_id, canonical_n, alias_n, now],
-        )
-        .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        Self::in_immediate_txn(&conn, || {
+            crate::isolation_io::verify()?;
+            conn.execute(
+                "INSERT INTO entity_alias (agent_id, canonical, alias, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(agent_id, alias) DO UPDATE SET canonical = excluded.canonical",
+                params![agent_id, canonical_n, alias_n, now],
+            )
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            Ok(())
+        })?;
         drop(conn);
         self.bump_graph_generation(agent_id);
         Ok(())
@@ -1141,12 +1255,14 @@ impl SqliteMemoryEngine {
             return Ok(false);
         }
         let conn = self.conn.lock().await;
-        let n = conn
-            .execute(
+        crate::isolation_io::verify()?;
+        let n = Self::in_immediate_txn(&conn, || {
+            conn.execute(
                 "DELETE FROM entity_alias WHERE agent_id = ?1 AND alias = ?2",
                 params![agent_id, alias_n],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+        })?;
         drop(conn);
         if n > 0 {
             self.bump_graph_generation(agent_id);
@@ -1158,6 +1274,7 @@ impl SqliteMemoryEngine {
     /// canonical then alias for deterministic output (D3.2).
     pub async fn list_entity_aliases(&self, agent_id: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let mut stmt = conn
             .prepare(
                 "SELECT canonical, alias FROM entity_alias WHERE agent_id = ?1
@@ -1185,6 +1302,7 @@ impl SqliteMemoryEngine {
     pub async fn export_graph(&self, agent_id: &str, limit: usize) -> Result<GraphExport> {
         let limit = limit.max(1);
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let now_rfc = Utc::now().to_rfc3339();
         let aliases = crate::graph_rank::load_alias_map(&conn, agent_id)?;
 
@@ -1306,6 +1424,7 @@ impl SqliteMemoryEngine {
         limit: usize,
     ) -> Result<(Vec<MemoryEntry>, Vec<MemoryEntry>)> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let query = |negate: bool| -> Result<Vec<MemoryEntry>> {
             let sql = format!(
                 "SELECT {cols} FROM memories AS m \
@@ -1336,6 +1455,7 @@ impl SqliteMemoryEngine {
     /// Return up to `limit` most-recent memory entries for `agent_id`, newest first.
     pub async fn list_recent(&self, agent_id: &str, limit: usize) -> Result<Vec<MemoryEntry>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let sql = format!(
             "SELECT {} FROM memories AS m WHERE m.agent_id = ?1 AND m.quarantined = 0 \
              ORDER BY m.timestamp DESC LIMIT ?2",
@@ -1367,6 +1487,7 @@ impl SqliteMemoryEngine {
         memory_id: &str,
     ) -> Result<Option<MemoryEntry>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let sql = format!(
             "SELECT {} FROM memories AS m WHERE m.id = ?1 AND m.agent_id = ?2 LIMIT 1",
             Self::SELECT_COLS
@@ -1388,25 +1509,34 @@ impl SqliteMemoryEngine {
     /// Fetch one row by id with the same agent-isolation + temporal-validity
     /// filters as `search()`. Used to materialize graph-only candidates
     /// (HippoRAG-lite) while the caller already holds the connection lock.
+    ///
+    /// v1.84.0: `scope` also applies the conversation visibility rule.
     fn fetch_valid_entry(
         conn: &Connection,
         agent_id: &str,
         memory_id: &str,
         now_rfc: &str,
+        scope: RowScope<'_>,
     ) -> Result<Option<MemoryEntry>> {
         let sql = format!(
             "SELECT {cols} FROM memories AS m
              WHERE m.id = ?1 AND m.agent_id = ?2
                AND (m.valid_until IS NULL OR m.valid_until > ?3)
-               AND m.quarantined = 0
+               AND m.quarantined = 0{visible}
              LIMIT 1",
-            cols = Self::SELECT_COLS
+            cols = Self::SELECT_COLS,
+            visible = scope.and_visible("m", "?4"),
         );
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let session = scope.session();
+        let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&memory_id, &agent_id, &now_rfc];
+        if scope.is_scoped() {
+            bound.push(&session);
+        }
         let mut rows = stmt
-            .query_map(params![memory_id, agent_id, now_rfc], Self::row_to_entry)
+            .query_map(bound.as_slice(), Self::row_to_entry)
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         match rows.next() {
             Some(row) => Ok(Some(row.map_err(|e| DuDuClawError::Memory(e.to_string()))?)),
@@ -1449,6 +1579,7 @@ impl SqliteMemoryEngine {
             ));
         }
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         // Build a "?,?,?" placeholder list for the IN clause (one per id).
         let placeholders = std::iter::repeat("?")
             .take(ids.len())
@@ -1492,6 +1623,7 @@ impl SqliteMemoryEngine {
         memory_id: &str,
     ) -> Result<Option<serde_json::Value>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let mut stmt = conn
             .prepare("SELECT metadata FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1")
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
@@ -1532,6 +1664,7 @@ impl SqliteMemoryEngine {
             return Ok(Vec::new());
         }
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let mut stmt = conn
             .prepare(
                 "SELECT superseded_by FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1",
@@ -1564,8 +1697,8 @@ impl SqliteMemoryEngine {
     /// revised row until the next full re-index. Playbook selection never
     /// goes through FTS (`list_valid_by_source_event` reads the `memories`
     /// table directly), so this has no effect on playbook injection — it
-    /// only matters for an operator manually searching memory and finding an
-    /// outdated snippet for a revised entry. Returns `Ok(true)` when a row
+    /// only affects those raw search APIs. The masked display index is refreshed
+    /// in the same transaction as this update. Returns `Ok(true)` when a row
     /// was updated, `Ok(false)` when the id does not exist or belongs to
     /// another agent.
     pub async fn update_content(
@@ -1575,12 +1708,16 @@ impl SqliteMemoryEngine {
         content: &str,
     ) -> Result<bool> {
         let conn = self.conn.lock().await;
-        let n = conn
-            .execute(
+        crate::isolation_io::verify()?;
+        let n = Self::in_immediate_txn(&conn, || {
+            let n = conn.execute(
                 "UPDATE memories SET content = ?1 WHERE id = ?2 AND agent_id = ?3",
-                params![content, memory_id, agent_id],
+                params![duduclaw_security::credential_detect::mask(content), memory_id, agent_id],
             )
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            if n > 0 { crate::display_index::sync_row(&conn, memory_id)?; }
+            Ok(n)
+        })?;
         Ok(n > 0)
     }
 
@@ -1594,13 +1731,18 @@ impl SqliteMemoryEngine {
         memory_id: &str,
         metadata: &serde_json::Value,
     ) -> Result<bool> {
+        let mut metadata = metadata.clone();
+        duduclaw_security::credential_detect::mask_json(&mut metadata);
         let conn = self.conn.lock().await;
-        let n = conn
+        crate::isolation_io::verify()?;
+        let n = Self::in_immediate_txn(&conn, || {
+            conn
             .execute(
                 "UPDATE memories SET metadata = ?1 WHERE id = ?2 AND agent_id = ?3",
                 params![metadata.to_string(), memory_id, agent_id],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+        })?;
         Ok(n > 0)
     }
 
@@ -1615,22 +1757,45 @@ impl SqliteMemoryEngine {
         source_event: &str,
         limit: usize,
     ) -> Result<Vec<(MemoryEntry, serde_json::Value)>> {
+        self.list_valid_by_source_event_scoped(agent_id, source_event, limit, RowScope::All)
+            .await
+    }
+
+    /// [`list_valid_by_source_event`](Self::list_valid_by_source_event) over
+    /// the rows of `scope` only (v1.84.0; the rule is part of the query, so
+    /// `limit` counts visible rows).
+    pub async fn list_valid_by_source_event_scoped(
+        &self,
+        agent_id: &str,
+        source_event: &str,
+        limit: usize,
+        scope: RowScope<'_>,
+    ) -> Result<Vec<(MemoryEntry, serde_json::Value)>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let now_rfc = Utc::now().to_rfc3339();
         let sql = format!(
             "SELECT {cols}, m.metadata FROM memories AS m
              WHERE m.agent_id = ?1 AND m.source_event = ?2
                AND (m.valid_until IS NULL OR m.valid_until > ?3)
-               AND m.quarantined = 0
+               AND m.quarantined = 0{visible}
              ORDER BY m.timestamp DESC LIMIT ?4",
-            cols = Self::SELECT_COLS
+            cols = Self::SELECT_COLS,
+            visible = scope.and_visible("m", "?5"),
         );
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let limit_i64 = limit as i64;
+        let session = scope.session();
+        let mut bound: Vec<&dyn rusqlite::ToSql> =
+            vec![&agent_id, &source_event, &now_rfc, &limit_i64];
+        if scope.is_scoped() {
+            bound.push(&session);
+        }
         let rows = stmt
             .query_map(
-                params![agent_id, source_event, now_rfc, limit as i64],
+                bound.as_slice(),
                 |row| {
                     let entry = Self::row_to_entry(row)?;
                     let raw: String = row.get(10)?;
@@ -1660,6 +1825,7 @@ impl SqliteMemoryEngine {
         tag: &str,
     ) -> Result<bool> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let existing: Option<String> = {
             let mut stmt = conn
                 .prepare("SELECT tags FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1")
@@ -1681,12 +1847,14 @@ impl SqliteMemoryEngine {
         }
         let new_tags =
             serde_json::to_string(&tags).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-        let n = conn
+        let n = Self::in_immediate_txn(&conn, || {
+            conn
             .execute(
                 "UPDATE memories SET importance = ?1, tags = ?2 WHERE id = ?3 AND agent_id = ?4",
                 params![importance, new_tags, memory_id, agent_id],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+        })?;
         Ok(n > 0)
     }
 
@@ -1698,6 +1866,7 @@ impl SqliteMemoryEngine {
     /// no-op-is-not-an-error contract; WP2 Janus probation-tag graduation).
     pub async fn remove_tag(&self, agent_id: &str, memory_id: &str, tag: &str) -> Result<bool> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let existing: Option<String> = {
             let mut stmt = conn
                 .prepare("SELECT tags FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1")
@@ -1721,12 +1890,14 @@ impl SqliteMemoryEngine {
         }
         let new_tags =
             serde_json::to_string(&tags).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-        let n = conn
+        let n = Self::in_immediate_txn(&conn, || {
+            conn
             .execute(
                 "UPDATE memories SET tags = ?1 WHERE id = ?2 AND agent_id = ?3",
                 params![new_tags, memory_id, agent_id],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+        })?;
         Ok(n > 0)
     }
 
@@ -1747,6 +1918,7 @@ impl SqliteMemoryEngine {
     pub async fn forget(&self, agent_id: &str, memory_id: &str) -> Result<bool> {
         let bumped = {
             let conn = self.conn.lock().await;
+            crate::isolation_io::verify()?;
 
             // The archive table is created lazily by `run_decay`; a database
             // that has never decayed does not have it yet. Create it with the
@@ -1767,6 +1939,9 @@ impl SqliteMemoryEngine {
                 )",
             )
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            // F6fb2 item 2: a lazily created archive gets the writer-gate
+            // triggers before its first write.
+            crate::label_gate::refresh_on_engine(&conn).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
 
             // Ownership check up front so a cross-agent id never reaches the
             // archive INSERT (which would leak another agent's content into
@@ -1790,7 +1965,10 @@ impl SqliteMemoryEngine {
                 .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
 
             let apply = || -> std::result::Result<bool, String> {
-                conn.execute(
+                crate::isolation_io::verify().map_err(|e| e.to_string())?;
+                // F6fb2: the archive copy of a row deleted below is a move
+                // (narrowing), admitted on a refused label for this label only.
+                crate::label_gate::narrowing_write(crate::label_gate::NarrowingWrite::ArchiveMove, Some(agent_id), || conn.execute(
                     "INSERT OR IGNORE INTO memories_archive
                          (id, agent_id, content, timestamp, tags, layer,
                           importance, access_count, last_accessed, source_event)
@@ -1798,7 +1976,7 @@ impl SqliteMemoryEngine {
                             importance, access_count, last_accessed, source_event
                      FROM memories WHERE id = ?1 AND agent_id = ?2",
                     params![memory_id, agent_id],
-                )
+                ))
                 .map_err(|e| format!("archive INSERT failed: {e}"))?;
 
                 conn.execute(
@@ -1813,6 +1991,7 @@ impl SqliteMemoryEngine {
                         params![memory_id, agent_id],
                     )
                     .map_err(|e| format!("memories DELETE failed: {e}"))?;
+                crate::isolation_io::verify().map_err(|e| e.to_string())?;
                 Ok(n > 0)
             };
 
@@ -1910,10 +2089,71 @@ impl SqliteMemoryEngine {
         meta: TemporalMeta,
         provenance: crate::lineage::Provenance,
     ) -> Result<crate::supersession_guard::TemporalWriteOutcome> {
+        self.store_temporal_outcome_checked(agent_id, entry, meta, provenance, crate::isolation_io::verify).await
+    }
+
+    /// Adapter-supplied live authority check after the awaited connection lock,
+    /// after BEGIN, and immediately before COMMIT. A refusal rolls back the
+    /// complete temporal/lineage write. The ordinary API keeps its old behavior.
+    pub async fn store_temporal_outcome_checked(
+        &self,
+        agent_id: &str,
+        entry: MemoryEntry,
+        meta: TemporalMeta,
+        provenance: crate::lineage::Provenance,
+        verify: impl Fn() -> Result<()>,
+    ) -> Result<crate::supersession_guard::TemporalWriteOutcome> {
+        self.store_temporal_outcome_checked_for(agent_id, entry, meta, provenance, None, verify)
+            .await
+    }
+
+    /// v1.84.0: [`store_temporal_outcome`](Self::store_temporal_outcome) made
+    /// for a reader of `reader` (the caller's own read scope, e.g. an MCP
+    /// tool on a channel turn). `None` = judge the write's conversation from
+    /// its lineage (every other caller). With `Some(scope)` the near-duplicate
+    /// gate, and for a write that is not explicitly stored also supersession,
+    /// reaffirmation and the trust guard, only consider rows of `scope`.
+    pub async fn store_temporal_outcome_for(
+        &self,
+        agent_id: &str,
+        entry: MemoryEntry,
+        meta: TemporalMeta,
+        provenance: crate::lineage::Provenance,
+        reader: Option<RowScope<'_>>,
+    ) -> Result<crate::supersession_guard::TemporalWriteOutcome> {
+        self.store_temporal_outcome_checked_for(
+            agent_id,
+            entry,
+            meta,
+            provenance,
+            reader,
+            crate::isolation_io::verify,
+        )
+        .await
+    }
+
+    /// [`store_temporal_outcome_checked`](Self::store_temporal_outcome_checked)
+    /// with the reader scope of [`store_temporal_outcome_for`](Self::store_temporal_outcome_for).
+    pub async fn store_temporal_outcome_checked_for(
+        &self,
+        agent_id: &str,
+        entry: MemoryEntry,
+        meta: TemporalMeta,
+        provenance: crate::lineage::Provenance,
+        reader: Option<RowScope<'_>>,
+        verify: impl Fn() -> Result<()>,
+    ) -> Result<crate::supersession_guard::TemporalWriteOutcome> {
         self.hooks.fire_publish(crate::lineage::HookPoint::BeforeTxn);
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
+        crate::label_gate::check(&conn, agent_id)?; // F6h writer gate
+        verify()?;
         Self::in_immediate_txn(&conn, || {
-            self.store_temporal_locked(&conn, agent_id, entry, meta, &provenance)
+            verify()?;
+            let outcome =
+                self.store_temporal_locked_for(&conn, agent_id, entry, meta, &provenance, reader)?;
+            verify()?;
+            Ok(outcome)
         })
     }
 
@@ -1970,9 +2210,13 @@ impl SqliteMemoryEngine {
     /// long-lived connection is never left inside an open transaction (which
     /// would make every later `BEGIN` fail).
     fn in_immediate_txn<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        crate::isolation_io::verify()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-        match f() {
+        match crate::isolation_io::verify().and_then(|()| f()).and_then(|value| {
+            crate::isolation_io::verify()?;
+            Ok(value)
+        }) {
             Ok(v) => match conn.execute_batch("COMMIT") {
                 Ok(()) => Ok(v),
                 Err(e) => {
@@ -1990,25 +2234,38 @@ impl SqliteMemoryEngine {
     /// Load the currently valid rows (`valid_until IS NULL`) for one triple,
     /// newest world-time first — quarantined rows included (flagged), held
     /// claims never (they carry no triple).
+    ///
+    /// v1.84.0: `scope` keeps only the rows the writing conversation may see
+    /// ([`RowScope::All`] = every row): a host-derived write of one
+    /// conversation neither expires, reaffirms nor is refused by another
+    /// conversation's row.
     fn load_active_triple(
         conn: &Connection,
         agent_id: &str,
         subject: &str,
         predicate: &str,
+        scope: RowScope<'_>,
     ) -> Result<Vec<ActiveTriple>> {
+        let sql = format!(
+            "SELECT id, object, content, metadata, access_count,
+                    COALESCE(valid_from, timestamp), origin, origin_trust,
+                    quarantined
+             FROM memories
+             WHERE agent_id = ?1 AND subject = ?2 AND predicate = ?3
+               AND valid_until IS NULL{visible}
+             ORDER BY COALESCE(valid_from, timestamp) DESC, created_at DESC, id DESC",
+            visible = scope.and_visible("memories", "?4"),
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT id, object, content, metadata, access_count,
-                        COALESCE(valid_from, timestamp), origin, origin_trust,
-                        quarantined
-                 FROM memories
-                 WHERE agent_id = ?1 AND subject = ?2 AND predicate = ?3
-                   AND valid_until IS NULL
-                 ORDER BY COALESCE(valid_from, timestamp) DESC, created_at DESC, id DESC",
-            )
+            .prepare(&sql)
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let session = scope.session();
+        let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&agent_id, &subject, &predicate];
+        if scope.is_scoped() {
+            bound.push(&session);
+        }
         let rows = stmt
-            .query_map(params![agent_id, subject, predicate], |r| {
+            .query_map(bound.as_slice(), |r| {
                 Ok(ActiveTriple {
                     id: r.get(0)?,
                     object: r.get(1)?,
@@ -2080,7 +2337,23 @@ impl SqliteMemoryEngine {
         meta: TemporalMeta,
         provenance: &crate::lineage::Provenance,
     ) -> Result<crate::supersession_guard::TemporalWriteOutcome> {
+        self.store_temporal_locked_for(conn, agent_id, entry, meta, provenance, None)
+    }
+
+    /// [`store_temporal_locked`](Self::store_temporal_locked) with the
+    /// reader scope of [`store_temporal_outcome_for`](Self::store_temporal_outcome_for).
+    fn store_temporal_locked_for(
+        &self,
+        conn: &Connection,
+        agent_id: &str,
+        entry: MemoryEntry,
+        meta: TemporalMeta,
+        provenance: &crate::lineage::Provenance,
+        reader: Option<RowScope<'_>>,
+    ) -> Result<crate::supersession_guard::TemporalWriteOutcome> {
         use crate::supersession_guard::TemporalWriteOutcome;
+        let entry = mask_memory_entry(entry);
+        let meta = mask_temporal_meta(meta);
         // M1 moat-gate: reject once the Cloud paid-tier quota is hit. No-op when
         // unlimited (quota 0). Runs before any write so a rejection loses nothing.
         self.enforce_quota(conn)?;
@@ -2092,6 +2365,27 @@ impl SqliteMemoryEngine {
             Err(refusal) => return Ok(TemporalWriteOutcome::Fenced(refusal)),
         };
         self.hooks.fire_publish(crate::lineage::HookPoint::AfterFenceCheck);
+
+        // ── v1.84.0: the conversation this write belongs to ────────────────
+        // Judged from its own lineage exactly as a reader judges a row. The
+        // near-duplicate gate only compares against rows that conversation
+        // may see; a host-derived (not explicitly stored) write also only
+        // supersedes / reaffirms / is refused by such rows, so a write of
+        // conversation A never expires conversation B's value. Explicitly
+        // stored writes ([`EXPLICIT_SOURCE_EVENTS`]) and writes without one
+        // conversation (system producers, dispatch runs, imports, rows
+        // derived from several conversations) keep employee-wide semantics.
+        // A caller that knows its own read scope (`reader`) decides instead.
+        let write_conversation = conversation_scope::conversation_of_lineage(&lineage);
+        let novelty_scope = reader.unwrap_or(match write_conversation.as_deref() {
+            Some(session) => RowScope::Conversation(Some(session)),
+            None => RowScope::All,
+        });
+        let supersede_scope = if is_explicitly_stored(&entry.source_event) {
+            RowScope::All
+        } else {
+            novelty_scope
+        };
 
         let now = Utc::now();
         let now_str = now.to_rfc3339();
@@ -2174,7 +2468,7 @@ impl SqliteMemoryEngine {
             // access_count + world-time start), newest world-time first. We need
             // object/content to decide reaffirm-vs-supersede and valid_from to
             // decide the out-of-order (historical) insert.
-            let active = Self::load_active_triple(conn, agent_id, subj, pred)?;
+            let active = Self::load_active_triple(conn, agent_id, subj, pred, supersede_scope)?;
 
             if meta.quarantined {
                 if self.supersession_trust_guard {
@@ -2366,9 +2660,13 @@ impl SqliteMemoryEngine {
             && entry.layer == duduclaw_core::types::MemoryLayer::Semantic
             && (meta.subject.is_none() || meta.predicate.is_none())
         {
-            if let Some(rejection) =
-                self.check_novelty_with_conn(&conn, agent_id, entry.layer.clone(), &entry.content)
-            {
+            if let Some(rejection) = self.check_novelty_with_conn(
+                conn,
+                agent_id,
+                entry.layer.clone(),
+                &entry.content,
+                novelty_scope,
+            ) {
                 self.novelty_rejections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 warn!(
                     agent_id,
@@ -2379,7 +2677,7 @@ impl SqliteMemoryEngine {
                     "B1 novelty gate rejected temporal write: {rejection}"
                 );
                 return Err(DuDuClawError::Memory(format!(
-                    "novelty gate rejected write: {rejection}"
+                    "{NOVELTY_REJECTED_PREFIX}: {rejection}"
                 )));
             }
         }
@@ -2415,6 +2713,7 @@ impl SqliteMemoryEngine {
         )
         .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
 
+        crate::display_index::sync_row(conn, &entry.id)?;
         crate::lineage::db::insert_origins(
             conn,
             crate::lineage::db::STORE_MEMORIES,
@@ -2455,6 +2754,7 @@ impl SqliteMemoryEngine {
     /// not found for this agent. Used by the approval flow / tests.
     pub async fn is_quarantined(&self, agent_id: &str, memory_id: &str) -> Result<Option<bool>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         conn.query_row(
             "SELECT quarantined FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1",
             params![memory_id, agent_id],
@@ -2500,6 +2800,7 @@ impl SqliteMemoryEngine {
             ));
         }
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         for id in ids {
             // Per-row transaction: a failure leaves earlier rows applied and
             // this one untouched; a retry skips applied rows and re-reports
@@ -2601,7 +2902,7 @@ impl SqliteMemoryEngine {
             return Ok(());
         };
 
-        let active = Self::load_active_triple(conn, agent_id, &subj, &pred)?;
+        let active = Self::load_active_triple(conn, agent_id, &subj, &pred, RowScope::All)?;
         let clean: Vec<&ActiveTriple> = active.iter().filter(|r| !r.quarantined).collect();
 
         // Already current with the same value → reaffirm it.
@@ -2744,6 +3045,7 @@ impl SqliteMemoryEngine {
         }
         let now_str = Utc::now().to_rfc3339();
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let placeholders = std::iter::repeat("?")
             .take(ids.len())
             .collect::<Vec<_>>()
@@ -2762,9 +3064,11 @@ impl SqliteMemoryEngine {
         for id in ids {
             bind.push(id);
         }
-        let n = conn
+        let n = Self::in_immediate_txn(&conn, || {
+            conn
             .execute(&sql, bind.as_slice())
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+        })?;
         drop(conn);
         if n > 0 {
             // D3.1: rejected rows were expired (dropped from the valid set).
@@ -2842,6 +3146,7 @@ impl SqliteMemoryEngine {
     ) -> Result<Option<crate::supersession_guard::HeldClaim>> {
         self.hooks.fire_publish(crate::lineage::HookPoint::BeforeTxn);
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         Self::in_immediate_txn(&conn, || {
             self.hold_locked(&conn, agent_id, entry, meta, &provenance, admit)
         })
@@ -2856,6 +3161,27 @@ impl SqliteMemoryEngine {
         provenance: &crate::lineage::Provenance,
         admit: &mut (dyn FnMut() -> bool + Send),
     ) -> Result<Option<crate::supersession_guard::HeldClaim>> {
+        let entry = mask_memory_entry(entry);
+        let meta = mask_temporal_meta(meta);
+        // v1.84.0: the write's lineage and reader scope come first. The
+        // pending-duplicate lookup and the fact a held claim conflicts with
+        // both see only the rows the writing conversation may see — the same
+        // rows the write it replaces was refused by (`store_temporal_locked`).
+        // A non-explicit claim of conversation B therefore never folds into
+        // conversation A's pending held claim (B gets its own held row with
+        // B's lineage, and its own review item).
+        let derived = meta.derived_from.clone().unwrap_or_default();
+        let lineage = crate::lineage::db::resolve(conn, agent_id, provenance, &derived)?;
+        let write_conversation = match &lineage {
+            Ok(rows) if !is_explicitly_stored(&entry.source_event) => {
+                conversation_scope::conversation_of_lineage(rows)
+            }
+            _ => None,
+        };
+        let scope = match write_conversation.as_deref() {
+            Some(session) => RowScope::Conversation(Some(session)),
+            None => RowScope::All,
+        };
         let mut conflicts_with: Option<String> = None;
         if let (Some(subject), Some(predicate)) = (meta.subject.as_deref(), meta.predicate.as_deref()) {
             if let Some(id) = Self::find_pending_held_claim_locked(
@@ -2864,6 +3190,7 @@ impl SqliteMemoryEngine {
                 subject,
                 predicate,
                 meta.object.as_deref(),
+                scope,
             )? {
                 self.held_claim_repeats
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2874,13 +3201,12 @@ impl SqliteMemoryEngine {
                 );
                 return Ok(Some(crate::supersession_guard::HeldClaim { id, newly_held: false }));
             }
-            let active = Self::load_active_triple(conn, agent_id, subject, predicate)?;
+            let active = Self::load_active_triple(conn, agent_id, subject, predicate, scope)?;
             conflicts_with = Self::strongest_clean_id(&active);
         }
         // L3: a claim the source fence refuses must not use a review slot.
         // The fence itself is applied again (and counted) by the write below.
-        let derived = meta.derived_from.clone().unwrap_or_default();
-        let fenced = crate::lineage::db::resolve(conn, agent_id, provenance, &derived)?.is_err();
+        let fenced = lineage.is_err();
         if !fenced && !admit() {
             return Ok(None);
         }
@@ -2943,30 +3269,40 @@ impl SqliteMemoryEngine {
         object: Option<&str>,
     ) -> Result<Option<String>> {
         let conn = self.conn.lock().await;
-        Self::find_pending_held_claim_locked(&conn, agent_id, subject, predicate, object)
+        crate::isolation_io::verify()?;
+        Self::find_pending_held_claim_locked(&conn, agent_id, subject, predicate, object, RowScope::All)
     }
 
+    /// v1.84.0: `scope` keeps only the held rows a reader serving the
+    /// writing conversation may see ([`RowScope::All`] = every held row of
+    /// the employee), with the same SQL predicate as every scoped read.
     fn find_pending_held_claim_locked(
         conn: &Connection,
         agent_id: &str,
         subject: &str,
         predicate: &str,
         object: Option<&str>,
+        scope: RowScope<'_>,
     ) -> Result<Option<String>> {
-        conn.query_row(
+        let sql = format!(
             "SELECT id FROM memories
              WHERE agent_id = ?1 AND quarantined = 1 AND valid_until IS NULL
                AND json_valid(metadata)
                AND json_extract(metadata, '$.held_claim.subject') = ?2
                AND json_extract(metadata, '$.held_claim.predicate') = ?3
-               AND json_extract(metadata, '$.held_claim.object') IS ?4
+               AND json_extract(metadata, '$.held_claim.object') IS ?4{visible}
              ORDER BY timestamp ASC
              LIMIT 1",
-            params![agent_id, subject, predicate, object],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|e| DuDuClawError::Memory(e.to_string()))
+            visible = scope.and_visible("memories", "?5"),
+        );
+        let session = scope.session();
+        let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&agent_id, &subject, &predicate, &object];
+        if scope.is_scoped() {
+            bound.push(&session);
+        }
+        conn.query_row(&sql, bound.as_slice(), |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
     }
 
     /// Everything a review card for a held claim shows, read from the held row
@@ -2981,6 +3317,7 @@ impl SqliteMemoryEngine {
         id: &str,
     ) -> Result<Option<crate::supersession_guard::HeldClaimView>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let row: Option<(String, Option<String>)> = conn
             .query_row(
                 "SELECT content, metadata FROM memories
@@ -3104,6 +3441,7 @@ impl SqliteMemoryEngine {
     ) -> Result<crate::supersession_guard::PromotionReport> {
         let mut report = crate::supersession_guard::PromotionReport::default();
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         for (held_id, digest) in ids {
             let mut one = crate::supersession_guard::PromotionReport::default();
             Self::in_immediate_txn(&conn, || {
@@ -3188,7 +3526,8 @@ impl SqliteMemoryEngine {
         let still_current = digest_matches && match claim.get("conflicts_with") {
             None => false,
             Some(v) => {
-                let active = Self::load_active_triple(conn, agent_id, &subject, &predicate)?;
+                let active =
+                    Self::load_active_triple(conn, agent_id, &subject, &predicate, RowScope::All)?;
                 match v.as_str() {
                     Some(id) => active.iter().any(|r| !r.quarantined && r.id == id),
                     None => v.is_null() && active.iter().all(|r| r.quarantined),
@@ -3272,6 +3611,7 @@ impl SqliteMemoryEngine {
         let cutoff = older_than.to_rfc3339();
         let now_str = Utc::now().to_rfc3339();
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let candidates: Vec<(String, String)> = {
             let mut stmt = conn
                 .prepare(
@@ -3319,6 +3659,7 @@ impl SqliteMemoryEngine {
     /// `None` when the id is not found for this agent.
     pub async fn get_origin_trust(&self, agent_id: &str, memory_id: &str) -> Result<Option<f64>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         conn.query_row(
             "SELECT origin_trust FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1",
             params![memory_id, agent_id],
@@ -3334,6 +3675,7 @@ impl SqliteMemoryEngine {
     /// stamp at least "unattributed").
     pub async fn get_origin(&self, agent_id: &str, memory_id: &str) -> Result<Option<Option<String>>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         conn.query_row(
             "SELECT origin FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1",
             params![memory_id, agent_id],
@@ -3352,6 +3694,7 @@ impl SqliteMemoryEngine {
         predicate: &str,
     ) -> Result<Vec<TemporalRecord>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, content, valid_from, valid_until, superseded_by, supersedes, confidence,
@@ -3382,23 +3725,47 @@ impl SqliteMemoryEngine {
         predicate: &str,
         at: DateTime<Utc>,
     ) -> Result<Option<TemporalRecord>> {
+        self.get_at_scoped(agent_id, subject, predicate, at, RowScope::All).await
+    }
+
+    /// [`get_at`](Self::get_at) over the rows of `scope` only (v1.84.0): in a
+    /// conversation, the newest value valid at `at` among the rows that
+    /// conversation may see — another conversation's newer row neither masks
+    /// it nor is returned. The visibility rule is part of the query, so
+    /// `LIMIT 1` picks among visible rows.
+    pub async fn get_at_scoped(
+        &self,
+        agent_id: &str,
+        subject: &str,
+        predicate: &str,
+        at: DateTime<Utc>,
+        scope: RowScope<'_>,
+    ) -> Result<Option<TemporalRecord>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let at_str = at.to_rfc3339();
+        let sql = format!(
+            "SELECT id, content, valid_from, valid_until, superseded_by, supersedes, confidence,
+                    COALESCE(ingested_at, created_at, timestamp),
+                    invalidated_by_event, invalidated_at, metadata
+             FROM memories
+             WHERE agent_id = ?1 AND subject = ?2 AND predicate = ?3
+               AND COALESCE(valid_from, timestamp) <= ?4
+               AND (valid_until IS NULL OR valid_until > ?4){visible}
+             ORDER BY COALESCE(valid_from, timestamp) DESC
+             LIMIT 1",
+            visible = scope.and_visible("memories", "?5"),
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT id, content, valid_from, valid_until, superseded_by, supersedes, confidence,
-                        COALESCE(ingested_at, created_at, timestamp),
-                        invalidated_by_event, invalidated_at, metadata
-                 FROM memories
-                 WHERE agent_id = ?1 AND subject = ?2 AND predicate = ?3
-                   AND COALESCE(valid_from, timestamp) <= ?4
-                   AND (valid_until IS NULL OR valid_until > ?4)
-                 ORDER BY COALESCE(valid_from, timestamp) DESC
-                 LIMIT 1",
-            )
+            .prepare(&sql)
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let session = scope.session();
+        let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&agent_id, &subject, &predicate, &at_str];
+        if scope.is_scoped() {
+            bound.push(&session);
+        }
         let mut rows = stmt
-            .query_map(params![agent_id, subject, predicate, at_str], map_temporal_record)
+            .query_map(bound.as_slice(), map_temporal_record)
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         match rows.next() {
             Some(r) => Ok(Some(r.map_err(|e| DuDuClawError::Memory(e.to_string()))?)),
@@ -3427,91 +3794,97 @@ impl SqliteMemoryEngine {
         since: Option<DateTime<Utc>>,
     ) -> Result<u64> {
         let conn = self.conn.lock().await;
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let since_str = since.map(|t| t.to_rfc3339());
+        crate::isolation_io::verify()?;
+        let count = Self::in_immediate_txn(&conn, || {
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let since_str = since.map(|t| t.to_rfc3339());
 
-        // ── 1. Collect the currently-valid rows to expire (exact origin match). ──
-        // `datetime()` normalizes both rfc3339 (ingested_at/timestamp) and the
-        // SQLite "YYYY-MM-DD HH:MM:SS" default of `created_at` so the `since`
-        // comparison is representation-agnostic.
-        let target_ids: Vec<String> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id FROM memories
-                     WHERE agent_id = ?1 AND origin = ?2 AND valid_until IS NULL
-                       AND (?3 IS NULL
-                            OR datetime(COALESCE(ingested_at, created_at, timestamp))
-                               >= datetime(?3))",
-                )
-                .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![agent_id, origin, since_str], |r| r.get::<_, String>(0))
-                .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-            let mut v = Vec::new();
-            for r in rows {
-                v.push(r.map_err(|e| DuDuClawError::Memory(e.to_string()))?);
+            // ── 1. Collect the currently-valid rows to expire (exact origin match). ──
+            // `datetime()` normalizes both rfc3339 (ingested_at/timestamp) and the
+            // SQLite "YYYY-MM-DD HH:MM:SS" default of `created_at` so the `since`
+            // comparison is representation-agnostic.
+            let target_ids: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id FROM memories
+                         WHERE agent_id = ?1 AND origin = ?2 AND valid_until IS NULL
+                           AND (?3 IS NULL
+                                OR datetime(COALESCE(ingested_at, created_at, timestamp))
+                                   >= datetime(?3))",
+                    )
+                    .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![agent_id, origin, since_str], |r| r.get::<_, String>(0))
+                    .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r.map_err(|e| DuDuClawError::Memory(e.to_string()))?);
+                }
+                v
+            };
+
+            if target_ids.is_empty() {
+                return Ok(0);
             }
-            v
-        };
 
-        if target_ids.is_empty() {
-            return Ok(0);
-        }
+            // ── 2. Expire them (single UPDATE mirroring the SELECT predicate). ──
+            crate::isolation_io::verify()?;
+            conn.execute(
+                "UPDATE memories
+                 SET valid_until = ?1, invalidated_by_event = 'origin_purge', invalidated_at = ?1
+                 WHERE agent_id = ?2 AND origin = ?3 AND valid_until IS NULL
+                   AND (?4 IS NULL
+                        OR datetime(COALESCE(ingested_at, created_at, timestamp))
+                           >= datetime(?4))",
+                params![now_str, agent_id, origin, since_str],
+            )
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
 
-        // ── 2. Expire them (single UPDATE mirroring the SELECT predicate). ──
-        conn.execute(
-            "UPDATE memories
-             SET valid_until = ?1, invalidated_by_event = 'origin_purge', invalidated_at = ?1
-             WHERE agent_id = ?2 AND origin = ?3 AND valid_until IS NULL
-               AND (?4 IS NULL
-                    OR datetime(COALESCE(ingested_at, created_at, timestamp))
-                       >= datetime(?4))",
-            params![now_str, agent_id, origin, since_str],
-        )
-        .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-
-        // ── 3. Cascade: any row deriving from a purged id gets trust ≤ 0.1. ──
-        let purged: std::collections::HashSet<&str> =
-            target_ids.iter().map(|s| s.as_str()).collect();
-        let candidates: Vec<(String, f64, String)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, origin_trust, derived_from FROM memories
-                     WHERE agent_id = ?1 AND derived_from IS NOT NULL",
-                )
-                .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![agent_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<f64>>(1)?.unwrap_or(1.0),
-                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    ))
-                })
-                .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-            let mut v = Vec::new();
-            for r in rows {
-                v.push(r.map_err(|e| DuDuClawError::Memory(e.to_string()))?);
+            // ── 3. Cascade: any row deriving from a purged id gets trust ≤ 0.1. ──
+            let purged: std::collections::HashSet<&str> =
+                target_ids.iter().map(|s| s.as_str()).collect();
+            let candidates: Vec<(String, f64, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, origin_trust, derived_from FROM memories
+                         WHERE agent_id = ?1 AND derived_from IS NOT NULL",
+                    )
+                    .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![agent_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<f64>>(1)?.unwrap_or(1.0),
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        ))
+                    })
+                    .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r.map_err(|e| DuDuClawError::Memory(e.to_string()))?);
+                }
+                v
+            };
+            for (id, trust, derived_json) in candidates {
+                if trust <= 0.1 {
+                    continue; // already at/below the floor — nothing to lower
+                }
+                let cites_purged = serde_json::from_str::<Vec<String>>(&derived_json)
+                    .map(|ids| ids.iter().any(|s| purged.contains(s.as_str())))
+                    .unwrap_or(false);
+                if cites_purged {
+                    crate::isolation_io::verify()?;
+                    conn.execute(
+                        "UPDATE memories SET origin_trust = ?1 WHERE id = ?2 AND agent_id = ?3",
+                        params![trust.min(0.1), id, agent_id],
+                    )
+                    .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+                }
             }
-            v
-        };
-        for (id, trust, derived_json) in candidates {
-            if trust <= 0.1 {
-                continue; // already at/below the floor — nothing to lower
-            }
-            let cites_purged = serde_json::from_str::<Vec<String>>(&derived_json)
-                .map(|ids| ids.iter().any(|s| purged.contains(s.as_str())))
-                .unwrap_or(false);
-            if cites_purged {
-                conn.execute(
-                    "UPDATE memories SET origin_trust = ?1 WHERE id = ?2 AND agent_id = ?3",
-                    params![trust.min(0.1), id, agent_id],
-                )
-                .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-            }
-        }
 
+            Ok(target_ids.len() as u64)
+        })?;
         drop(conn);
         // D3.1: expired rows + lowered-trust derivatives changed the graph.
         self.bump_graph_generation(agent_id);
@@ -3519,10 +3892,10 @@ impl SqliteMemoryEngine {
         info!(
             agent_id,
             origin,
-            expired = target_ids.len(),
+            expired = count,
             "invalidate_by_origin"
         );
-        Ok(target_ids.len() as u64)
+        Ok(count)
     }
 
     /// Resolve the `(subject, predicate)` triple keys for a single memory id
@@ -3536,6 +3909,7 @@ impl SqliteMemoryEngine {
         memory_id: &str,
     ) -> Result<Option<(String, String)>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         conn.query_row(
             "SELECT subject, predicate FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1",
             params![memory_id, agent_id],
@@ -3575,15 +3949,18 @@ impl SqliteMemoryEngine {
             return Ok(0);
         }
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let now = Utc::now().to_rfc3339();
-        let n = conn
+        let n = Self::in_immediate_txn(&conn, || {
+            conn
             .execute(
                 "UPDATE memories
                  SET valid_until = ?1, invalidated_by_event = ?2, invalidated_at = ?1
                  WHERE agent_id = ?3 AND subject = ?4 AND valid_until IS NULL",
                 params![now, reason, agent_id, subject],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+        })?;
         drop(conn);
         if n > 0 {
             // Dropping a valid triple invalidates any cached graph snapshot.
@@ -3596,6 +3973,7 @@ impl SqliteMemoryEngine {
     /// (F2b helper). Matches against the JSON-encoded `tags` column.
     pub async fn count_active_with_tag(&self, agent_id: &str, tag: &str) -> Result<u32> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let like = format!("%\"{}\"%", tag.replace('"', ""));
         let n: u32 = conn
             .query_row(
@@ -3627,21 +4005,83 @@ impl SqliteMemoryEngine {
         agent_id: &str,
         limit: usize,
     ) -> Result<Vec<DecisionView>> {
+        self.open_decisions(agent_id, None, limit).await
+    }
+
+    /// Like [`list_open_decisions`](Self::list_open_decisions), but only the
+    /// decisions recorded in conversation `session_id`: the status row's
+    /// `metadata.session_id` (written by the decision-capture layer) must equal
+    /// it. Fail-closed: a row without a recorded session, and an empty
+    /// `session_id`, never match.
+    pub async fn list_open_decisions_in_session(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DecisionView>> {
+        if session_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.open_decisions(agent_id, Some(session_id), limit).await
+    }
+
+    /// Whether `decision_id` (without the `decision:` prefix) is an open
+    /// decision recorded in conversation `session_id`: the same rule as
+    /// [`list_open_decisions_in_session`](Self::list_open_decisions_in_session),
+    /// for one id (v1.83.0, MCP `decision_resolve`). Fail-closed: an empty
+    /// `session_id` never matches.
+    pub async fn is_open_decision_in_session(
+        &self,
+        agent_id: &str,
+        decision_id: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        if session_id.is_empty() {
+            return Ok(false);
+        }
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
+        let subject = format!("decision:{decision_id}");
+        conn.query_row(
+            "SELECT 1 FROM memories
+             WHERE agent_id = ?1 AND subject = ?2 AND predicate = 'status' AND object = 'open'
+               AND valid_until IS NULL
+               AND (CASE WHEN json_valid(metadata)
+                    THEN json_extract(metadata, '$.session_id') END) = ?3
+             LIMIT 1",
+            params![agent_id, subject, session_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|hit| hit.is_some())
+        .map_err(|e| DuDuClawError::Memory(e.to_string()))
+    }
+
+    async fn open_decisions(
+        &self,
+        agent_id: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DecisionView>> {
+        let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
 
         // Subjects with a currently-valid status=open row, newest first.
+        // `?3 IS NULL` = agent-wide listing; otherwise same conversation only.
         let subjects: Vec<(String, Option<String>)> = {
             let mut stmt = conn
                 .prepare(
                     "SELECT subject, valid_from FROM memories
                      WHERE agent_id = ?1 AND predicate = 'status' AND object = 'open'
                        AND valid_until IS NULL AND subject LIKE 'decision:%'
+                       AND (?3 IS NULL OR (CASE WHEN json_valid(metadata)
+                            THEN json_extract(metadata, '$.session_id') END) = ?3)
                      ORDER BY COALESCE(valid_from, timestamp) DESC, created_at DESC
                      LIMIT ?2",
                 )
                 .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
             let rows = stmt
-                .query_map(params![agent_id, limit as i64], |r| {
+                .query_map(params![agent_id, limit as i64, session_id], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
                 })
                 .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
@@ -3669,6 +4109,7 @@ impl SqliteMemoryEngine {
         decision_id: &str,
     ) -> Result<Option<DecisionView>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let subject = format!("decision:{decision_id}");
         Self::read_decision_view(&conn, agent_id, &subject, None)
     }
@@ -3681,6 +4122,7 @@ impl SqliteMemoryEngine {
         decision_id: &str,
     ) -> Result<Option<String>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let subject = format!("decision:{decision_id}");
         let status: Option<String> = conn
             .query_row(
@@ -3704,15 +4146,20 @@ impl SqliteMemoryEngine {
         decision_id: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let subject = format!("decision:{decision_id}");
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE memories SET valid_until = ?1
-             WHERE agent_id = ?2 AND subject = ?3 AND predicate != 'status'
-               AND valid_until IS NULL",
-            params![now, agent_id, subject],
-        )
-        .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        Self::in_immediate_txn(&conn, || {
+            crate::isolation_io::verify()?;
+            conn.execute(
+                "UPDATE memories SET valid_until = ?1
+                 WHERE agent_id = ?2 AND subject = ?3 AND predicate != 'status'
+                   AND valid_until IS NULL",
+                params![now, agent_id, subject],
+            )
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            Ok(())
+        })?;
         drop(conn);
         self.bump_graph_generation(agent_id); // D3.1: decision triples expired
         Ok(())
@@ -3728,10 +4175,12 @@ impl SqliteMemoryEngine {
             return Ok(0);
         }
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let now = Utc::now();
         let cutoff = (now - chrono::Duration::days(ttl_days)).to_rfc3339();
         let now_str = now.to_rfc3339();
-        let n = conn
+        let n = Self::in_immediate_txn(&conn, || {
+            conn
             .execute(
                 "UPDATE memories SET valid_until = ?1
                  WHERE agent_id = ?2 AND valid_until IS NULL AND subject LIKE 'decision:%'
@@ -3743,7 +4192,8 @@ impl SqliteMemoryEngine {
                    )",
                 params![now_str, agent_id, cutoff],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+        })?;
         drop(conn);
         if n > 0 {
             self.bump_graph_generation(agent_id); // D3.1: stale decisions expired
@@ -3757,15 +4207,17 @@ impl SqliteMemoryEngine {
     /// was closed), `false` if nothing matched.
     pub async fn dismiss_decision(&self, agent_id: &str, decision_id: &str) -> Result<bool> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let subject = format!("decision:{decision_id}");
         let now = Utc::now().to_rfc3339();
-        let n = conn
-            .execute(
+        let n = Self::in_immediate_txn(&conn, || {
+            conn.execute(
                 "UPDATE memories SET valid_until = ?1
                  WHERE agent_id = ?2 AND subject = ?3 AND valid_until IS NULL",
                 params![now, agent_id, subject],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+        })?;
         drop(conn);
         if n > 0 {
             self.bump_graph_generation(agent_id); // D3.1: decision triples closed
@@ -3864,6 +4316,7 @@ impl SqliteMemoryEngine {
     /// Ids of the currently valid, non-quarantined rows of one subject.
     async fn valid_row_ids_for_subject(&self, agent_id: &str, subject: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM memories
@@ -3953,6 +4406,253 @@ impl SqliteMemoryEngine {
         }))
     }
 
+    /// `MemoryEngine::search` over the rows of `scope` only (v1.84.0).
+    ///
+    /// With [`RowScope::All`] this is exactly the trait's `search`. With a
+    /// conversation the visibility rule is part of the FTS query (so the
+    /// candidate `LIMIT` counts rows this conversation may see — other
+    /// conversations' rows can no longer crowd its own out), and every
+    /// graph / vector append is fetched through the same rule; appends stop
+    /// at `MAX_GRAPH_APPENDS` visible rows. The graph (seeds, edges, PPR) is
+    /// built from visible triples only ([`graph_rank_scoped`](Self::graph_rank_scoped))
+    /// and the vector KNN candidate set and cut-off count visible rows only
+    /// (`vector::vector_knn_scoped`), so another conversation's rows cannot
+    /// re-order this conversation's results.
+    pub async fn search_scoped(
+        &self,
+        agent_id: &str,
+        query: &str,
+        limit: usize,
+        scope: RowScope<'_>,
+    ) -> Result<Vec<MemoryEntry>> {
+        let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
+
+        // Sanitize FTS5 query: strip ALL special characters and operators (BE-H2).
+        // Then wrap as a phrase query to prevent boolean operators (AND/OR/NOT/NEAR).
+        let cleaned: String = query
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'' | ':' | '^' | '{' | '}' | '*' | '(' | ')'))
+            .take(500)
+            .collect();
+        let sanitized_query = format!("\"{}\"", cleaned.replace('"', ""));
+        if cleaned.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Use FTS5 MATCH to find relevant memory ids, then join back for full rows.
+        // Retrieve more candidates than needed for post-retrieval re-ranking by importance.
+        let fetch_limit = (limit * 4).max(20);
+        // RFC3339 "now" bound as a param (see search_layer for rationale): default
+        // search returns only currently-valid memories (F1 temporal filter).
+        let now_rfc = Utc::now().to_rfc3339();
+        let sql = format!(
+            "SELECT {cols}
+             FROM memories_fts AS f
+             JOIN memories AS m ON m.id = f.memory_id
+             WHERE f.memories_fts MATCH ?1
+               AND f.agent_id = ?2
+               AND (m.valid_until IS NULL OR m.valid_until > ?3)
+               AND m.quarantined = 0{visible}
+             ORDER BY rank
+             LIMIT ?4",
+            cols = Self::SELECT_COLS,
+            visible = scope.and_visible("m", "?5"),
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+
+        let fetch_i64 = fetch_limit as i64;
+        let session = scope.session();
+        let mut bound: Vec<&dyn rusqlite::ToSql> =
+            vec![&sanitized_query, &agent_id, &now_rfc, &fetch_i64];
+        if scope.is_scoped() {
+            bound.push(&session);
+        }
+        let rows = stmt
+            .query_map(bound.as_slice(), Self::row_to_entry)
+            .map_err(|e| {
+                // Don't leak schema details — return generic error (BE-H2)
+                tracing::warn!("FTS5 search error: {e}");
+                DuDuClawError::Memory("Search query error — please simplify your query".to_string())
+            })?;
+
+        let mut candidates = Vec::new();
+        for row in rows {
+            let entry = row.map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            candidates.push(entry);
+        }
+
+        // An append is attempted for at most MAX_GRAPH_APPENDS candidates
+        // employee-wide (unchanged); in a conversation the cap counts the
+        // rows actually appended, so hidden candidates cannot use it up.
+        let append_cap = crate::graph_rank::MAX_GRAPH_APPENDS;
+        let keep_trying = |tried: usize, added: usize| {
+            added < append_cap && (scope.is_scoped() || tried < append_cap)
+        };
+
+        // ── HippoRAG-lite graph ranking (arXiv:2405.14831, zero LLM cost) ──
+        // Fail-safe: zero triples (cheap COUNT gate), a query seeding no graph
+        // entity, or any error all yield `None`, leaving the FTS-only result
+        // byte-identical to before.
+        let graph_ranked = match self.graph_rank_scoped(&conn, agent_id, query, &now_rfc, scope) {
+            Ok(ranked) => ranked,
+            Err(e) => {
+                tracing::warn!("graph ranking skipped: {e}");
+                None
+            }
+        };
+
+        // Post-retrieval re-ranking by recency + importance + FTS position.
+        // Generative Agents (arXiv 2304.03442) three-dimensional weighting.
+        let now = Utc::now();
+        let w = &self.retrieval_weights;
+        let mut scored: Vec<(f64, MemoryEntry)> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(rank_pos, entry)| {
+                let fts_rank = 1.0 / (1.0 + rank_pos as f64);
+                let score = Self::base_relevance_score(&entry, now, w) + w.w_fts * fts_rank;
+                (score, entry)
+            })
+            .collect();
+
+        // Blend graph mass into FTS candidates and append graph-only hits.
+        if let Some(ranked) = &graph_ranked {
+            let ppr: std::collections::HashMap<&str, f64> =
+                ranked.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+            let fts_ids: std::collections::HashSet<String> =
+                scored.iter().map(|(_, e)| e.id.clone()).collect();
+
+            for (score, entry) in scored.iter_mut() {
+                if let Some(g) = ppr.get(entry.id.as_str()) {
+                    *score += w.w_graph * g;
+                }
+            }
+
+            // Up to MAX_GRAPH_APPENDS memories FTS missed but PPR ranked in
+            // its top TOP_GRAPH_CANDIDATES — fetched with the same agent
+            // isolation + temporal validity (+ conversation) filters as the
+            // FTS query.
+            let appends = ranked
+                .iter()
+                .take(crate::graph_rank::TOP_GRAPH_CANDIDATES)
+                .filter(|(id, _)| !fts_ids.contains(id));
+            let (mut tried, mut added) = (0usize, 0usize);
+            for (id, g) in appends {
+                if !keep_trying(tried, added) {
+                    break;
+                }
+                tried += 1;
+                if let Some(entry) = Self::fetch_valid_entry(&conn, agent_id, id, &now_rfc, scope)? {
+                    let score = Self::base_relevance_score(&entry, now, w) + w.w_graph * g;
+                    scored.push((score, entry));
+                    added += 1;
+                }
+            }
+        }
+
+        // ── Semantic vector signal (w_vec) ──
+        // Fail-safe identical to the graph path: no embedder attached, no
+        // matching embedded rows, or an empty query embedding all yield `None`,
+        // leaving the FTS/graph ranking byte-identical. Cosine is computed ONLY
+        // against same-model vectors (vector_knn enforces `embedding_model`), so
+        // switching embedders never mixes incompatible spaces.
+        if let Some(embedder) = &self.embedder {
+            if let Ok(qvec) = embedder.embed(query) {
+                let knn = crate::vector::vector_knn_scoped(
+                    &conn,
+                    agent_id,
+                    &qvec,
+                    embedder.id(),
+                    &now_rfc,
+                    fetch_limit,
+                    scope,
+                )
+                .unwrap_or(None);
+                if let Some(hits) = knn {
+                    let vmap: std::collections::HashMap<&str, f32> =
+                        hits.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+                    let present: std::collections::HashSet<String> =
+                        scored.iter().map(|(_, e)| e.id.clone()).collect();
+                    // Blend into existing candidates.
+                    for (score, entry) in scored.iter_mut() {
+                        if let Some(sim) = vmap.get(entry.id.as_str()) {
+                            *score += w.w_vec * (*sim as f64);
+                        }
+                    }
+                    // Append up to MAX_GRAPH_APPENDS vector-only recall hits FTS
+                    // (and graph) missed — same agent/temporal (+ conversation)
+                    // isolation as the KNN query.
+                    let appends = hits.iter().filter(|(id, _)| !present.contains(id));
+                    let (mut tried, mut added) = (0usize, 0usize);
+                    for (id, sim) in appends {
+                        if !keep_trying(tried, added) {
+                            break;
+                        }
+                        tried += 1;
+                        if let Some(entry) =
+                            Self::fetch_valid_entry(&conn, agent_id, id, &now_rfc, scope)?
+                        {
+                            let score = Self::base_relevance_score(&entry, now, w)
+                                + w.w_vec * (*sim as f64);
+                            scored.push((score, entry));
+                            added += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // P2-1 / D2: let origin-trust participate in the ranking (I8,
+        // PoisonedRAG 2402.07867). Each score is multiplied by
+        // `(1 - w_trust) + w_trust * origin_trust`, a soft weighting rather than
+        // the old full multiply — a fully-trusted fact (`origin_trust = 1.0`,
+        // the default for every existing row) is unchanged, so behaviour
+        // degrades to the pre-D2 path for legacy data; only distilled/channel
+        // facts with trust < 1.0 are gently pushed down. A multiplier, not a
+        // filter, so nothing is silently hidden — a low-trust fact can still
+        // surface if little else competes.
+        let w_trust = w.w_trust.clamp(0.0, 1.0);
+        for (score, entry) in scored.iter_mut() {
+            let trust: f64 = conn
+                .query_row(
+                    "SELECT origin_trust FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1",
+                    params![entry.id, agent_id],
+                    |r| r.get::<_, f64>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            *score *= (1.0 - w_trust) + w_trust * trust;
+        }
+
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let results: Vec<MemoryEntry> = scored.into_iter().take(limit).map(|(_, e)| e).collect();
+
+        // Update access_count for returned results (within same lock, but after stmt is dropped)
+        let result_ids: Vec<String> = results.iter().map(|e| e.id.clone()).collect();
+        let now_str = now.to_rfc3339();
+        // stmt is already dropped here (it went out of scope after query_map)
+        if !result_ids.is_empty() {
+            Self::in_immediate_txn(&conn, || {
+                for id in &result_ids {
+                    crate::isolation_io::verify()?;
+                    conn.execute(
+                        "UPDATE memories SET access_count = access_count + 1, last_accessed = ?1 WHERE id = ?2",
+                        params![now_str, id],
+                    ).map_err(|e| DuDuClawError::Memory(format!("update memory access: {e}")))?;
+                }
+                Ok(())
+            })?;
+        }
+
+        Ok(results)
+    }
+
     /// Search memories filtered by cognitive layer.
     ///
     /// Same as `search()` but restricted to a specific layer (episodic/semantic).
@@ -3963,7 +4663,22 @@ impl SqliteMemoryEngine {
         layer: &duduclaw_core::types::MemoryLayer,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
+        self.search_layer_scoped(agent_id, query, layer, limit, RowScope::All).await
+    }
+
+    /// [`search_layer`](Self::search_layer) over the rows of `scope` only
+    /// (v1.84.0): the visibility rule is part of the query, so `limit` counts
+    /// rows this conversation may see.
+    pub async fn search_layer_scoped(
+        &self,
+        agent_id: &str,
+        query: &str,
+        layer: &duduclaw_core::types::MemoryLayer,
+        limit: usize,
+        scope: RowScope<'_>,
+    ) -> Result<Vec<MemoryEntry>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
 
         let cleaned: String = query
             .chars()
@@ -3986,17 +4701,26 @@ impl SqliteMemoryEngine {
                AND f.agent_id = ?2
                AND m.layer = ?3
                AND (m.valid_until IS NULL OR m.valid_until > ?4)
-               AND m.quarantined = 0
+               AND m.quarantined = 0{visible}
              ORDER BY rank
              LIMIT ?5",
-            cols = Self::SELECT_COLS
+            cols = Self::SELECT_COLS,
+            visible = scope.and_visible("m", "?6"),
         );
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
 
+        let layer_str = layer.as_str();
+        let limit_i64 = limit as i64;
+        let session = scope.session();
+        let mut bound: Vec<&dyn rusqlite::ToSql> =
+            vec![&sanitized_query, &agent_id, &layer_str, &now_rfc, &limit_i64];
+        if scope.is_scoped() {
+            bound.push(&session);
+        }
         let rows = stmt
-            .query_map(params![sanitized_query, agent_id, layer.as_str(), now_rfc, limit as i64], Self::row_to_entry)
+            .query_map(bound.as_slice(), Self::row_to_entry)
             .map_err(|e| {
                 tracing::warn!("FTS5 layer search error: {e}");
                 DuDuClawError::Memory("Search query error".to_string())
@@ -4019,7 +4743,25 @@ impl SqliteMemoryEngine {
         topic: &str,
         limit: usize,
     ) -> Result<Vec<String>> {
+        Ok(self
+            .search_successful_conversation_rows(agent_id, topic, Some(limit))
+            .await?
+            .into_iter()
+            .map(|(_, content)| content)
+            .collect())
+    }
+
+    /// [`Self::search_successful_conversations`] as `(id, content)`, newest
+    /// first. `limit = None` returns every match (v1.83.0: a reader serving
+    /// one conversation drops other conversations' rows before it limits).
+    pub async fn search_successful_conversation_rows(
+        &self,
+        agent_id: &str,
+        topic: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
 
         let cleaned: String = topic
             .chars()
@@ -4031,7 +4773,7 @@ impl SqliteMemoryEngine {
         }
         let sanitized_query = format!("\"{}\"", cleaned.replace('"', ""));
 
-        let sql = "SELECT m.content
+        let sql = "SELECT m.id, m.content
              FROM memories_fts AS f
              JOIN memories AS m ON m.id = f.memory_id
              WHERE f.memories_fts MATCH ?1
@@ -4046,9 +4788,11 @@ impl SqliteMemoryEngine {
             .prepare(sql)
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
 
+        // SQLite: a negative LIMIT means no limit.
+        let limit = limit.map_or(-1, |n| n as i64);
         let rows = stmt
-            .query_map(params![sanitized_query, agent_id, limit as i64], |row| {
-                row.get::<_, String>(0)
+            .query_map(params![sanitized_query, agent_id, limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|e| {
                 tracing::warn!("FTS5 synthesis search error: {e}");
@@ -4122,7 +4866,66 @@ impl SqliteMemoryEngine {
         }
     }
 
+    /// Switch the file to WAL, retrying while another connection holds a
+    /// lock. SQLite's journal-mode change takes its lock without calling the
+    /// busy handler, so `busy_timeout` alone does not cover it. A file that
+    /// stays in rollback mode still works (with a busy handler set), so a
+    /// final failure is logged and opening continues.
+    fn enable_wal(conn: &Connection, db_path: &Path) {
+        for attempt in 0..=OPEN_BUSY_RETRIES {
+            match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+                Ok(mode) => {
+                    if !mode.eq_ignore_ascii_case("wal") {
+                        warn!(?db_path, %mode, "memory DB did not switch to WAL");
+                    }
+                    return;
+                }
+                Err(e) if is_sqlite_busy(&e) && attempt < OPEN_BUSY_RETRIES => {
+                    busy_backoff(attempt);
+                }
+                Err(e) => {
+                    warn!(?db_path, error = %e, "memory DB: could not enable WAL");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Create / migrate the schema. Runs as one `BEGIN IMMEDIATE`
+    /// transaction so processes opening the same file at once take turns:
+    /// the write lock is taken up front (waiting via the busy handler), the
+    /// "already migrated?" checks inside are read under that lock, and no
+    /// opener sees half a migration. A BUSY result is retried a bounded
+    /// number of times with backoff; any other error fails the open.
     fn init_tables(conn: &Connection) -> Result<()> {
+        let mut attempt = 0;
+        loop {
+            match Self::init_tables_once(conn) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.busy && attempt < OPEN_BUSY_RETRIES => {
+                    warn!(attempt, error = %e.error, "memory schema init busy — retrying");
+                    busy_backoff(attempt);
+                    attempt += 1;
+                }
+                Err(e) => return Err(e.error),
+            }
+        }
+    }
+
+    fn init_tables_once(conn: &Connection) -> std::result::Result<(), InitError> {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(InitError::sqlite)?;
+        if let Err(e) = Self::create_schema(conn) {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(InitError::memory(e));
+        }
+        if let Err(e) = conn.execute_batch("COMMIT") {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(InitError::sqlite(e));
+        }
+        Ok(())
+    }
+
+    fn create_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS memories (
@@ -4182,13 +4985,14 @@ impl SqliteMemoryEngine {
         )
         .map_err(|e| DuDuClawError::Memory(format!("key_facts table: {e}")))?;
 
-        // FTS5 for key facts — separate virtual table for fact search
-        let _ = conn.execute_batch(
+        // FTS5 for key facts — separate virtual table for fact search.
+        conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS key_facts_fts USING fts5(
                 fact,
                 tokenize='unicode61'
             );",
-        );
+        ).map_err(|e| DuDuClawError::Memory(format!("key_facts FTS schema: {e}")))?;
+        crate::secure_delete::enable_fts(conn, &["memories_fts", "key_facts_fts"])?;
 
         // Migration: add cognitive memory columns to existing databases (idempotent).
         // Each ALTER is run individually so that "duplicate column" errors on one
@@ -4267,6 +5071,14 @@ impl SqliteMemoryEngine {
                  ON memories(agent_id, valid_until);",
         )
         .map_err(|e| DuDuClawError::Memory(format!("temporal index: {e}")))?;
+        // RM-039 「我的記憶」: rows about a person across every namespace,
+        // newest first with a `(timestamp, id)` keyset cursor
+        // (`list_current_by_subjects`). Without it every page is a full scan.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_memories_subject_ts
+                 ON memories(subject, timestamp DESC, id DESC);",
+        )
+        .map_err(|e| DuDuClawError::Memory(format!("subject index: {e}")))?;
 
         // ── D3.2 entity alias table ──────────────────────────────────────────
         // Maps a surface form (`alias`) to a canonical entity string per agent,
@@ -4303,6 +5115,10 @@ impl SqliteMemoryEngine {
 
         // ── P2-B source lineage, tombstones, forget plans (2026-10) ──────────
         crate::lineage::db::init_schema(conn)?;
+
+        // ── v1.84.0: channel-qualified profile subjects (one-time, flagged
+        // in `memory_meta`, inside this schema transaction) ──────────────────
+        profile_subjects::migrate(conn)?;
 
         Ok(())
     }
@@ -4366,7 +5182,10 @@ impl SqliteMemoryEngine {
 #[async_trait]
 impl MemoryEngine for SqliteMemoryEngine {
     async fn store(&self, agent_id: &str, entry: MemoryEntry) -> Result<()> {
+        let entry = mask_memory_entry(entry);
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
+        crate::label_gate::check(&conn, agent_id)?; // F6h writer gate
         // M1 moat-gate: reject once the Cloud paid-tier quota is hit. No-op when
         // unlimited (quota 0). Runs before any write so a rejection loses nothing.
         self.enforce_quota(&conn)?;
@@ -4377,9 +5196,13 @@ impl MemoryEngine for SqliteMemoryEngine {
         // never be blocked here. No-op (see `check_novelty_with_conn`) when
         // no embedder is attached or the gate is disabled.
         if entry.layer == duduclaw_core::types::MemoryLayer::Semantic {
-            if let Some(rejection) =
-                self.check_novelty_with_conn(&conn, agent_id, entry.layer.clone(), &entry.content)
-            {
+            if let Some(rejection) = self.check_novelty_with_conn(
+                &conn,
+                agent_id,
+                entry.layer.clone(),
+                &entry.content,
+                RowScope::All,
+            ) {
                 self.novelty_rejections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 warn!(
                     agent_id,
@@ -4390,7 +5213,7 @@ impl MemoryEngine for SqliteMemoryEngine {
                     "B1 novelty gate rejected write: {rejection}"
                 );
                 return Err(DuDuClawError::Memory(format!(
-                    "novelty gate rejected write: {rejection}"
+                    "{NOVELTY_REJECTED_PREFIX}: {rejection}"
                 )));
             }
         }
@@ -4427,6 +5250,7 @@ impl MemoryEngine for SqliteMemoryEngine {
                 params![entry.content, agent_id, entry.id],
             )
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            crate::display_index::sync_row(&conn, &entry.id)?;
             crate::lineage::db::insert_origins(
                 &conn,
                 crate::lineage::db::STORE_MEMORIES,
@@ -4448,203 +5272,14 @@ impl MemoryEngine for SqliteMemoryEngine {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
-        let conn = self.conn.lock().await;
-
-        // Sanitize FTS5 query: strip ALL special characters and operators (BE-H2).
-        // Then wrap as a phrase query to prevent boolean operators (AND/OR/NOT/NEAR).
-        let cleaned: String = query
-            .chars()
-            .filter(|c| !matches!(c, '"' | '\'' | ':' | '^' | '{' | '}' | '*' | '(' | ')'))
-            .take(500)
-            .collect();
-        let sanitized_query = format!("\"{}\"", cleaned.replace('"', ""));
-        if cleaned.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Use FTS5 MATCH to find relevant memory ids, then join back for full rows.
-        // Retrieve more candidates than needed for post-retrieval re-ranking by importance.
-        let fetch_limit = (limit * 4).max(20);
-        // RFC3339 "now" bound as a param (see search_layer for rationale): default
-        // search returns only currently-valid memories (F1 temporal filter).
-        let now_rfc = Utc::now().to_rfc3339();
-        let sql = format!(
-            "SELECT {cols}
-             FROM memories_fts AS f
-             JOIN memories AS m ON m.id = f.memory_id
-             WHERE f.memories_fts MATCH ?1
-               AND f.agent_id = ?2
-               AND (m.valid_until IS NULL OR m.valid_until > ?3)
-               AND m.quarantined = 0
-             ORDER BY rank
-             LIMIT ?4",
-            cols = Self::SELECT_COLS
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-
-        let rows = stmt
-            .query_map(params![sanitized_query, agent_id, now_rfc, fetch_limit as i64], Self::row_to_entry)
-            .map_err(|e| {
-                // Don't leak schema details — return generic error (BE-H2)
-                tracing::warn!("FTS5 search error: {e}");
-                DuDuClawError::Memory("Search query error — please simplify your query".to_string())
-            })?;
-
-        let mut candidates = Vec::new();
-        for row in rows {
-            let entry = row.map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-            candidates.push(entry);
-        }
-
-        // ── HippoRAG-lite graph ranking (arXiv:2405.14831, zero LLM cost) ──
-        // Fail-safe: zero triples (cheap COUNT gate), a query seeding no graph
-        // entity, or any error all yield `None`, leaving the FTS-only result
-        // byte-identical to before.
-        let graph_ranked = match self.graph_rank_cached(&conn, agent_id, query, &now_rfc) {
-            Ok(ranked) => ranked,
-            Err(e) => {
-                tracing::warn!("graph ranking skipped: {e}");
-                None
-            }
-        };
-
-        // Post-retrieval re-ranking by recency + importance + FTS position.
-        // Generative Agents (arXiv 2304.03442) three-dimensional weighting.
-        let now = Utc::now();
-        let w = &self.retrieval_weights;
-        let mut scored: Vec<(f64, MemoryEntry)> = candidates
-            .into_iter()
-            .enumerate()
-            .map(|(rank_pos, entry)| {
-                let fts_rank = 1.0 / (1.0 + rank_pos as f64);
-                let score = Self::base_relevance_score(&entry, now, w) + w.w_fts * fts_rank;
-                (score, entry)
-            })
-            .collect();
-
-        // Blend graph mass into FTS candidates and append graph-only hits.
-        if let Some(ranked) = &graph_ranked {
-            let ppr: std::collections::HashMap<&str, f64> =
-                ranked.iter().map(|(id, s)| (id.as_str(), *s)).collect();
-            let fts_ids: std::collections::HashSet<String> =
-                scored.iter().map(|(_, e)| e.id.clone()).collect();
-
-            for (score, entry) in scored.iter_mut() {
-                if let Some(g) = ppr.get(entry.id.as_str()) {
-                    *score += w.w_graph * g;
-                }
-            }
-
-            // Up to MAX_GRAPH_APPENDS memories FTS missed but PPR ranked in
-            // its top TOP_GRAPH_CANDIDATES — fetched with the same agent
-            // isolation + temporal validity filters as the FTS query.
-            let appends = ranked
-                .iter()
-                .take(crate::graph_rank::TOP_GRAPH_CANDIDATES)
-                .filter(|(id, _)| !fts_ids.contains(id))
-                .take(crate::graph_rank::MAX_GRAPH_APPENDS);
-            for (id, g) in appends {
-                if let Some(entry) = Self::fetch_valid_entry(&conn, agent_id, id, &now_rfc)? {
-                    let score = Self::base_relevance_score(&entry, now, w) + w.w_graph * g;
-                    scored.push((score, entry));
-                }
-            }
-        }
-
-        // ── Semantic vector signal (w_vec) ──
-        // Fail-safe identical to the graph path: no embedder attached, no
-        // matching embedded rows, or an empty query embedding all yield `None`,
-        // leaving the FTS/graph ranking byte-identical. Cosine is computed ONLY
-        // against same-model vectors (vector_knn enforces `embedding_model`), so
-        // switching embedders never mixes incompatible spaces.
-        if let Some(embedder) = &self.embedder {
-            if let Ok(qvec) = embedder.embed(query) {
-                let knn = crate::vector::vector_knn(
-                    &conn,
-                    agent_id,
-                    &qvec,
-                    embedder.id(),
-                    &now_rfc,
-                    fetch_limit,
-                )
-                .unwrap_or(None);
-                if let Some(hits) = knn {
-                    let vmap: std::collections::HashMap<&str, f32> =
-                        hits.iter().map(|(id, s)| (id.as_str(), *s)).collect();
-                    let present: std::collections::HashSet<String> =
-                        scored.iter().map(|(_, e)| e.id.clone()).collect();
-                    // Blend into existing candidates.
-                    for (score, entry) in scored.iter_mut() {
-                        if let Some(sim) = vmap.get(entry.id.as_str()) {
-                            *score += w.w_vec * (*sim as f64);
-                        }
-                    }
-                    // Append up to MAX_GRAPH_APPENDS vector-only recall hits FTS
-                    // (and graph) missed — same agent/temporal isolation as the
-                    // KNN query.
-                    let appends = hits
-                        .iter()
-                        .filter(|(id, _)| !present.contains(id))
-                        .take(crate::graph_rank::MAX_GRAPH_APPENDS);
-                    for (id, sim) in appends {
-                        if let Some(entry) = Self::fetch_valid_entry(&conn, agent_id, id, &now_rfc)? {
-                            let score = Self::base_relevance_score(&entry, now, w)
-                                + w.w_vec * (*sim as f64);
-                            scored.push((score, entry));
-                        }
-                    }
-                }
-            }
-        }
-
-        // P2-1 / D2: let origin-trust participate in the ranking (I8,
-        // PoisonedRAG 2402.07867). Each score is multiplied by
-        // `(1 - w_trust) + w_trust * origin_trust`, a soft weighting rather than
-        // the old full multiply — a fully-trusted fact (`origin_trust = 1.0`,
-        // the default for every existing row) is unchanged, so behaviour
-        // degrades to the pre-D2 path for legacy data; only distilled/channel
-        // facts with trust < 1.0 are gently pushed down. A multiplier, not a
-        // filter, so nothing is silently hidden — a low-trust fact can still
-        // surface if little else competes.
-        let w_trust = w.w_trust.clamp(0.0, 1.0);
-        for (score, entry) in scored.iter_mut() {
-            let trust: f64 = conn
-                .query_row(
-                    "SELECT origin_trust FROM memories WHERE id = ?1 AND agent_id = ?2 LIMIT 1",
-                    params![entry.id, agent_id],
-                    |r| r.get::<_, f64>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
-            *score *= (1.0 - w_trust) + w_trust * trust;
-        }
-
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let results: Vec<MemoryEntry> = scored.into_iter().take(limit).map(|(_, e)| e).collect();
-
-        // Update access_count for returned results (within same lock, but after stmt is dropped)
-        let result_ids: Vec<String> = results.iter().map(|e| e.id.clone()).collect();
-        let now_str = now.to_rfc3339();
-        // stmt is already dropped here (it went out of scope after query_map)
-        for id in &result_ids {
-            let _ = conn.execute(
-                "UPDATE memories SET access_count = access_count + 1, last_accessed = ?1 WHERE id = ?2",
-                params![now_str, id],
-            );
-        }
-
-        Ok(results)
+        self.search_scoped(agent_id, query, limit, RowScope::All).await
     }
 
     async fn summarize(&self, agent_id: &str, window: TimeWindow) -> Result<String> {
         // --- Phase 1: fetch entries while holding the lock ---
         let (raw, header) = {
             let conn = self.conn.lock().await;
+            crate::isolation_io::verify()?;
 
             let start_str = window.start.to_rfc3339();
             let end_str = window.end.to_rfc3339();
@@ -4711,6 +5346,18 @@ impl MemoryEngine for SqliteMemoryEngine {
 
 /// Call the `claude` CLI to produce a narrative summary of raw memory entries.
 /// Returns an empty string on any failure so callers can fall back to raw text.
+fn summary_command(claude: &str, prompt: &str, api_key: &str) -> tokio::process::Command {
+    let mut cmd = duduclaw_core::platform::async_command_for(claude);
+    cmd.args(["-p", prompt, "--model", "claude-haiku-4-5", "--output-format", "text"]);
+    cmd.env("ANTHROPIC_API_KEY", api_key);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    cmd.kill_on_drop(true);
+
+    cmd
+}
+
 async fn call_claude_summarize(raw_memories: &str) -> String {
     let api_key = match std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty()) {
         Some(k) => k,
@@ -4734,15 +5381,16 @@ async fn call_claude_summarize(raw_memories: &str) -> String {
          <memory_entries>\n{escaped_memories}\n</memory_entries>"
     );
 
-    let mut cmd = duduclaw_core::platform::async_command_for(&claude);
-    cmd.args(["-p", &prompt, "--model", "claude-haiku-4-5", "--output-format", "text"]);
-    cmd.env("ANTHROPIC_API_KEY", &api_key);
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
-    cmd.kill_on_drop(true);
+    let mut cmd = summary_command(&claude, &prompt, &api_key);
 
-    match tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output()).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(60),
+        async {
+            duduclaw_core::execution_gate::with_runtime(
+                duduclaw_core::execution_gate::RuntimeKind::Claude,
+                duduclaw_core::execution_gate::spawn(&mut cmd,
+                duduclaw_core::execution_gate::ExecutionClass::Judge)).await?
+                .wait_with_output().await
+        }).await {
         Ok(Ok(out)) if out.status.success() => {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         }
@@ -4750,6 +5398,25 @@ async fn call_claude_summarize(raw_memories: &str) -> String {
     }
 }
 
+
+// Credentials never enter memory, its FTS index, or embeddings, even when
+// a caller bypasses conversation distillation. Mask before deriving features.
+fn mask_memory_entry(mut entry: MemoryEntry) -> MemoryEntry {
+    let masked = duduclaw_security::credential_detect::mask(&entry.content);
+    if masked != entry.content { entry.embedding = None; }
+    entry.content = masked;
+    entry.tags = entry.tags.into_iter().map(|s| duduclaw_security::credential_detect::mask(&s)).collect();
+    entry.source_event = duduclaw_security::credential_detect::mask(&entry.source_event);
+    entry
+}
+
+fn mask_temporal_meta(mut meta: TemporalMeta) -> TemporalMeta {
+    for value in [&mut meta.subject, &mut meta.predicate, &mut meta.object, &mut meta.source_event] {
+        if let Some(text) = value { *text = duduclaw_security::credential_detect::mask(text); }
+    }
+    if let Some(value) = &mut meta.metadata { duduclaw_security::credential_detect::mask_json(value); }
+    meta
+}
 
 // ── Key-Fact Accumulator (P2) ──────────────────────────────────
 
@@ -4791,8 +5458,11 @@ impl SqliteMemoryEngine {
         source_session: &str,
         provenance: crate::lineage::Provenance,
     ) -> Result<crate::lineage::FactWriteOutcome> {
+        let fact = duduclaw_security::credential_detect::mask(fact);
         self.hooks.fire_publish(crate::lineage::HookPoint::BeforeTxn);
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
+        crate::label_gate::check(&conn, agent_id)?; // F6h writer gate
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
@@ -4828,6 +5498,7 @@ impl SqliteMemoryEngine {
     /// Get the most recent key facts for an agent.
     pub async fn get_recent_facts(&self, agent_id: &str, limit: u32) -> Result<Vec<KeyFact>> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, agent_id, fact, channel, chat_id, source_session, timestamp, access_count
@@ -4876,6 +5547,7 @@ impl SqliteMemoryEngine {
         let sanitized_query = format!("\"{}\"", cleaned.replace('"', ""));
 
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
 
         // FTS5 search with agent_id filter via JOIN
         let mut stmt = conn
@@ -4921,9 +5593,88 @@ impl SqliteMemoryEngine {
         Ok(facts)
     }
 
+    /// [`search_facts`](Self::search_facts) limited to ONE conversation: only
+    /// rows whose `channel`, `chat_id` and `source_session` all equal the
+    /// given (non-empty) values — in the full-text path AND the recency
+    /// fallback. Fail-closed: an empty scope value returns nothing, and a row
+    /// with an empty/NULL `channel`, `chat_id` or `source_session` never
+    /// matches.
+    pub async fn search_facts_in_chat(
+        &self,
+        agent_id: &str,
+        channel: &str,
+        chat_id: &str,
+        source_session: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<KeyFact>> {
+        if channel.is_empty() || chat_id.is_empty() || source_session.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Same FTS5 sanitization as `search_facts` (HC8).
+        let cleaned: String = query
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'' | ':' | '^' | '{' | '}' | '*' | '(' | ')'))
+            .take(500)
+            .collect();
+        let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
+        let read = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Vec<KeyFact>> {
+            let mut stmt = conn
+                .prepare(sql)
+                .map_err(|e| DuDuClawError::Memory(format!("search_facts_in_chat prepare: {e}")))?;
+            let rows = stmt
+                .query_map(p, |row| {
+                    Ok(KeyFact {
+                        id: row.get(0)?,
+                        agent_id: row.get(1)?,
+                        fact: row.get(2)?,
+                        channel: row.get(3)?,
+                        chat_id: row.get(4)?,
+                        source_session: row.get(5)?,
+                        timestamp: row.get(6)?,
+                        access_count: row.get(7)?,
+                    })
+                })
+                .map_err(|e| DuDuClawError::Memory(format!("search_facts_in_chat query: {e}")))?;
+            let mut facts = Vec::new();
+            for row in rows {
+                facts.push(row.map_err(|e| DuDuClawError::Memory(e.to_string()))?);
+            }
+            Ok(facts)
+        };
+        let mut facts = Vec::new();
+        if !cleaned.trim().is_empty() {
+            let sanitized_query = format!("\"{}\"", cleaned.replace('"', ""));
+            facts = read(
+                "SELECT k.id, k.agent_id, k.fact, k.channel, k.chat_id, k.source_session, k.timestamp, k.access_count
+                 FROM key_facts k
+                 JOIN key_facts_fts f ON f.rowid = k.rowid
+                 WHERE k.agent_id = ?1 AND k.channel = ?2 AND k.chat_id = ?3 AND k.source_session = ?4
+                   AND key_facts_fts MATCH ?5
+                 ORDER BY rank
+                 LIMIT ?6",
+                params![agent_id, channel, chat_id, source_session, sanitized_query, limit],
+            )?;
+        }
+        // Recency fallback — within the same conversation only.
+        if facts.is_empty() {
+            facts = read(
+                "SELECT k.id, k.agent_id, k.fact, k.channel, k.chat_id, k.source_session, k.timestamp, k.access_count
+                 FROM key_facts k
+                 WHERE k.agent_id = ?1 AND k.channel = ?2 AND k.chat_id = ?3 AND k.source_session = ?4
+                 ORDER BY k.timestamp DESC
+                 LIMIT ?5",
+                params![agent_id, channel, chat_id, source_session, limit],
+            )?;
+        }
+        Ok(facts)
+    }
+
     /// Count total key facts for an agent.
     pub async fn count_facts(&self, agent_id: &str) -> Result<u64> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM key_facts WHERE agent_id = ?1",
@@ -4937,24 +5688,30 @@ impl SqliteMemoryEngine {
     /// Bump access count for a fact (used during deduplication).
     pub async fn bump_fact_access(&self, fact_id: &str) -> Result<()> {
         let conn = self.conn.lock().await;
-        conn.execute(
-            "UPDATE key_facts SET access_count = access_count + 1 WHERE id = ?1",
-            params![fact_id],
-        )
-        .map_err(|e| DuDuClawError::Memory(format!("bump_fact_access: {e}")))?;
-        Ok(())
+        crate::isolation_io::verify()?;
+        Self::in_immediate_txn(&conn, || {
+            conn.execute(
+                "UPDATE key_facts SET access_count = access_count + 1 WHERE id = ?1",
+                params![fact_id],
+            )
+            .map_err(|e| DuDuClawError::Memory(format!("bump_fact_access: {e}")))?;
+            Ok(())
+        })
     }
 
     /// Purge stale facts older than `max_age_days` with `access_count < min_access`.
     pub async fn purge_stale_facts(&self, agent_id: &str, max_age_days: u32, min_access: u32) -> Result<u64> {
         let conn = self.conn.lock().await;
+        crate::isolation_io::verify()?;
         let cutoff = (Utc::now() - chrono::Duration::days(max_age_days as i64)).to_rfc3339();
-        let count = conn
+        let count = Self::in_immediate_txn(&conn, || {
+            conn
             .execute(
                 "DELETE FROM key_facts WHERE agent_id = ?1 AND timestamp < ?2 AND access_count < ?3",
                 params![agent_id, cutoff, min_access],
             )
-            .map_err(|e| DuDuClawError::Memory(format!("purge_stale_facts: {e}")))?;
+            .map_err(|e| DuDuClawError::Memory(format!("purge_stale_facts: {e}")))
+        })?;
         Ok(count as u64)
     }
 }
@@ -4973,14 +5730,156 @@ pub fn word_jaccard(a: &str, b: &str) -> f64 {
     if union == 0 { 0.0 } else { intersection as f64 / union as f64 }
 }
 
+mod script_conversion;
+mod display_search;
+#[cfg(test)]
+mod display_index_tests;
+pub use script_conversion::ScriptConversionReport;
 mod namespace_migration;
 pub use namespace_migration::{MigrationDisposition, NamespaceRow, OnRefused};
 
 pub mod forget_source;
 
+pub mod subject_listing;
+pub use subject_listing::{SubjectFact, SubjectTripleForgetReport};
+
+mod profile_subjects;
+
+pub mod conversation_scope;
+pub use conversation_scope::{
+    conversation_key, is_explicitly_stored, provenance_conversation, visible_to_conversation_sql,
+    RowScope, EXPLICIT_SOURCE_EVENTS,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn released_repro_1_cross_chat_fallback() {
+        let engine = SqliteMemoryEngine::in_memory().unwrap();
+        for i in 0..4 {
+            let id = engine.store_fact(
+                "shared-agent", &format!("Alice orchard fact {i}"), "telegram",
+                "private-alice", "session-alice", crate::lineage::Provenance::test_only(),
+            ).await.unwrap();
+            // Explicit timestamps make the recency cutoff independent of clock resolution.
+            engine.conn.lock().await.execute(
+                "UPDATE key_facts SET timestamp = ?1 WHERE id = ?2",
+                params![format!("2026-01-0{}T00:00:00Z", i + 1), id],
+            ).unwrap();
+        }
+        // A legacy / unscoped row (no conversation identity) must never be returned.
+        for (ch, cid, sess) in [("", "", ""), ("", "private-bob", "session-bob"), ("telegram", "", "session-bob")] {
+            engine.store_fact("shared-agent", "Unscoped orchard fact", ch, cid, sess,
+                crate::lineage::Provenance::test_only()).await.unwrap();
+        }
+        // Regression (v1.83.0): Bob's private turn — no FTS match, so the
+        // recency fallback runs, but only inside Bob's own conversation.
+        let hits = engine.search_facts_in_chat("shared-agent", "telegram", "private-bob",
+            "session-bob", "Bob unmatchedquartz", 3).await.unwrap();
+        assert!(hits.is_empty(), "Alice's facts leaked into Bob's conversation: {hits:?}");
+        let hits = engine.search_facts_in_chat("shared-agent", "telegram", "private-bob",
+            "session-bob", "orchard", 3).await.unwrap();
+        assert!(hits.is_empty(), "matching query leaked across conversations: {hits:?}");
+        // An empty scope fails closed.
+        assert!(engine.search_facts_in_chat("shared-agent", "", "", "", "orchard", 3).await.unwrap().is_empty());
+        // Alice's own conversation still gets her newest facts via the fallback.
+        let hits = engine.search_facts_in_chat("shared-agent", "telegram", "private-alice",
+            "session-alice", "Alice unmatchedquartz", 3).await.unwrap();
+        assert_eq!(hits.iter().map(|f| f.fact.as_str()).collect::<Vec<_>>(),
+            vec!["Alice orchard fact 3", "Alice orchard fact 2", "Alice orchard fact 1"]);
+        assert!(hits.iter().all(|f| f.chat_id == "private-alice" && f.source_session == "session-alice"));
+    }
+
+    #[tokio::test]
+    async fn released_repro_1_cross_chat_fts_match() {
+        let engine = SqliteMemoryEngine::in_memory().unwrap();
+        let id = engine.store_fact(
+            "shared-agent", "Alice uniqueorchid preference", "telegram", "private-alice",
+            "session-alice", crate::lineage::Provenance::test_only(),
+        ).await.unwrap();
+        engine.conn.lock().await.execute(
+            "UPDATE key_facts SET timestamp = '2000-01-01T00:00:00Z' WHERE id = ?1",
+            params![id],
+        ).unwrap();
+        engine.store_fact("shared-agent", "Unrelated newest fact", "telegram", "private-alice",
+            "session-alice", crate::lineage::Provenance::test_only()).await.unwrap();
+        // A row with no conversation identity that also matches the query.
+        engine.store_fact("shared-agent", "Legacy uniqueorchid note", "", "", "",
+            crate::lineage::Provenance::test_only()).await.unwrap();
+        // A recency fallback with limit 1 would return the unrelated fact instead.
+        assert_ne!(engine.get_recent_facts("shared-agent", 1).await.unwrap()[0].id, id);
+        // Regression (v1.83.0): a matching query from Bob's conversation gets nothing.
+        let hits = engine.search_facts_in_chat("shared-agent", "telegram", "private-bob",
+            "session-bob", "uniqueorchid", 1).await.unwrap();
+        assert!(hits.is_empty(), "Alice's fact leaked into Bob's conversation: {hits:?}");
+        // Alice's own conversation still gets the FTS match (not the newer unrelated fact,
+        // not the unscoped legacy row).
+        let hits = engine.search_facts_in_chat("shared-agent", "telegram", "private-alice",
+            "session-alice", "uniqueorchid", 3).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id);
+        assert_eq!(hits[0].fact, "Alice uniqueorchid preference");
+        assert_eq!(hits[0].chat_id, "private-alice");
+        assert_eq!(hits[0].source_session, "session-alice");
+        assert!(engine.search_facts_in_chat("other-agent", "telegram", "private-alice",
+            "session-alice", "uniqueorchid", 3).await.unwrap().is_empty());
+    }
+
+    /// Regression: two `duduclaw mcp-server` children opening one fresh
+    /// `memory.db` at once — one died with "database is locked" because the
+    /// WAL switch failed BUSY before `busy_timeout` was set. Every concurrent
+    /// opener of a fresh file must now succeed and see one consistent schema.
+    #[test]
+    fn concurrent_open_of_fresh_db_all_succeed() {
+        const OPENERS: usize = 8;
+        for round in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = std::sync::Arc::new(dir.path().join(format!("memory-{round}.db")));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(OPENERS));
+            let handles: Vec<_> = (0..OPENERS)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        SqliteMemoryEngine::new(&path).map(|_| ()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for (i, h) in handles.into_iter().enumerate() {
+                let res = h.join().expect("opener thread panicked");
+                assert!(res.is_ok(), "round {round} opener {i} failed: {res:?}");
+            }
+            let conn = Connection::open(path.as_path()).unwrap();
+            let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            let ids: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memory_meta WHERE key = 'db_instance_id'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ids, 1, "exactly one instance id across racing openers");
+        }
+    }
+
+    // Security regression; not run (owner forbids builds).
+    #[tokio::test]
+    async fn memory_sinks_mask_content_triples_metadata_and_facts() {
+        let engine = SqliteMemoryEngine::in_memory().unwrap();
+        let entry = make_entry("a", "password: fixture-content", vec!["token: fixture-tag".into()]);
+        let meta = TemporalMeta { subject: Some("account".into()), predicate: Some("setting".into()),
+            object: Some("密碼：fixture-object".into()), metadata: Some(serde_json::json!({"detail":"password: fixture-meta"})), ..Default::default() };
+        engine.store_temporal("a", entry, meta, crate::lineage::Provenance::test_only()).await.unwrap();
+        engine.store_fact("a", "password: fixture-fact", "test", "chat", "session", crate::lineage::Provenance::test_only()).await.unwrap();
+        let conn = engine.conn.lock().await;
+        let stored: String = conn.query_row("SELECT content || tags || object || metadata FROM memories LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(!stored.contains("fixture-"));
+        let fact: String = conn.query_row("SELECT fact FROM key_facts LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(!fact.contains("fixture-fact"));
+        let fts: String = conn.query_row("SELECT content FROM memories_fts LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(!fts.contains("fixture-content"));
+    }
+
     use chrono::{Duration, Utc};
     use uuid::Uuid;
 
@@ -4998,6 +5897,94 @@ mod tests {
             last_accessed: None,
             source_event: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn checked_temporal_write_revoked_while_waiting_for_mutex_writes_nothing() {
+        use std::{future::Future, sync::atomic::{AtomicBool, Ordering}, task::Poll};
+        let engine = SqliteMemoryEngine::in_memory().unwrap();
+        let active = AtomicBool::new(true);
+        let held = engine.conn.lock().await;
+        let write = engine.store_temporal_outcome_checked("isolated", make_entry("isolated", "blocked", vec![]),
+            TemporalMeta::default(), crate::lineage::Provenance::test_only(), || {
+                if active.load(Ordering::SeqCst) { Ok(()) }
+                else { Err(DuDuClawError::Memory("capability revoked".into())) }
+            });
+        tokio::pin!(write);
+        std::future::poll_fn(|cx| {
+            assert!(write.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        active.store(false, Ordering::SeqCst);
+        drop(held);
+        assert!(write.await.is_err());
+        let conn = engine.conn.lock().await;
+        let count: i64 = conn.query_row("SELECT count(*) FROM memories", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn checked_temporal_write_rolls_back_if_authority_changes_inside_transaction() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let engine = SqliteMemoryEngine::in_memory().unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        let revoke = active.clone();
+        engine.set_publish_hook(Some(Arc::new(move |point| {
+            if point == crate::lineage::HookPoint::AfterFenceCheck { revoke.store(false, Ordering::SeqCst); }
+        })));
+        let result = engine.store_temporal_outcome_checked("isolated", make_entry("isolated", "must roll back", vec![]),
+            TemporalMeta::default(), crate::lineage::Provenance::test_only(), || {
+                if active.load(Ordering::SeqCst) { Ok(()) }
+                else { Err(DuDuClawError::Memory("capability revoked".into())) }
+            }).await;
+        assert!(result.is_err());
+        let conn = engine.conn.lock().await;
+        for table in ["memories", "memory_origins"] {
+            let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0, "{table} was committed after revocation");
+        }
+        assert!(conn.is_autocommit(), "refusal must leave the connection usable");
+        drop(conn);
+        engine.set_publish_hook(None);
+        engine.store_temporal_outcome("host", make_entry("host", "ordinary writes still work", vec![]),
+            TemporalMeta::default(), crate::lineage::Provenance::test_only()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_profile_write_rolls_back_lineage_on_mid_transaction_revoke() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let engine = SqliteMemoryEngine::in_memory().unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let revoke = live.clone();
+        engine.set_publish_hook(Some(Arc::new(move |point| {
+            if point == crate::lineage::HookPoint::AfterFenceCheck { revoke.store(false, Ordering::SeqCst); }
+        })));
+        let result = duduclaw_mcp_boundary::io_authority::scope(crate::isolation_io::test_context(live),
+            crate::user_profile::record_trait_outcome(&engine, "isolated", "owner", "likes", "tea",
+                crate::origin::USER_PROFILE.name, 0.6, crate::lineage::Provenance::test_only())).await;
+        assert!(result.is_err());
+        let conn = engine.conn.lock().await;
+        for table in ["memories", "memory_origins"] {
+            let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+        assert!(conn.is_autocommit());
+    }
+
+    #[tokio::test]
+    async fn scoped_alias_wait_rechecks_live_authority() {
+        use std::{future::Future, sync::{Arc, atomic::{AtomicBool, Ordering}}, task::Poll};
+        let engine = SqliteMemoryEngine::in_memory().unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let held = engine.conn.lock().await;
+        let write = duduclaw_mcp_boundary::io_authority::scope(crate::isolation_io::test_context(live.clone()),
+            engine.add_entity_alias("isolated", "canonical", "alias"));
+        tokio::pin!(write);
+        std::future::poll_fn(|cx| { assert!(write.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        live.store(false, Ordering::SeqCst);
+        drop(held);
+        assert!(write.await.is_err());
+        assert!(engine.list_entity_aliases("isolated").await.unwrap().is_empty());
     }
 
     // ── WP15: user memories vs. system learning signals ──────────────────
@@ -7272,5 +8259,20 @@ mod tests {
 
         // Owner does see it.
         assert_eq!(engine.superseded_fact_ids(owner, &[a.clone()]).await.unwrap(), vec![a]);
+    }
+}
+
+#[cfg(test)]
+mod execution_backend_equivalence_tests {
+    #[tokio::test]
+    async fn memory_judge_backend_command_matches_legacy_argv_env_cwd() {
+        let command = super::summary_command("claude", "prompt $HOME;\n繁體中文", "fixture-secret");
+        let mut legacy = duduclaw_core::platform::async_command_for("claude");
+        legacy.args(["-p", "prompt $HOME;\n繁體中文", "--model", "claude-haiku-4-5", "--output-format", "text"])
+            .env("ANTHROPIC_API_KEY", "fixture-secret")
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()).kill_on_drop(true);
+        assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(),
+            duduclaw_core::execution_gate::command_snapshot(&legacy));
     }
 }

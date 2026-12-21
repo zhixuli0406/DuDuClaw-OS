@@ -219,6 +219,13 @@ fn tool_catalog_covers_all_advertised_tools() {
             .map(|e| e.name.to_string())
             .collect();
     for tool in super::tools() {
+        if duduclaw_core::mcp_person_tools::person_tool(tool.name).is_some_and(|person|
+            person.executes_in == duduclaw_core::mcp_person_tools::PersonToolHost::Gateway) {
+            // Only gateway-hosted person tools are absent from the employee picker.
+            // Personal Odoo tools share the employee schemas and catalog entries.
+            assert!(!catalog.contains(tool.name), "{}", tool.name);
+            continue;
+        }
         assert!(
             catalog.contains(tool.name),
             "advertised tool `{}` is missing from builtin_tool_catalog — add it \
@@ -420,25 +427,159 @@ async fn internal_tools_list_allowlist_shows_only_allowed() {
 #[tokio::test(flavor = "current_thread")]
 async fn role_member_tools_list_uses_ephemeral_capabilities() {
     use serde_json::json;
+    // A real role member uses the shared key in a verified employee process.
+    // Isolate process-wide identity from other tests, as round_parent_tests does.
+    const CHILD: &str = "DUDUCLAW_TEST_ROLE_MEMBER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mcp::wiki_namespace_tests::part1::role_member_tools_list_uses_ephemeral_capabilities", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env(duduclaw_core::ENV_AGENT_ID, "eph-planner-123456")
+            .env_remove(duduclaw_core::ENV_LANE)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    // RM-137 (soft identity mode): `team_handoff` is listed only for a role
+    // member whose identity is token-verified. The child sets the id but no
+    // token, so as it stands it is not verified …
+    {
+        let home = tmp_home_for_tools_list();
+        let member = "eph-planner-123456";
+        write_role_member_fixture(home.path(), member);
+        let mut principal =
+            internal_principal_named(duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID);
+        principal.scopes.insert(crate::mcp_auth::Scope::Admin);
+        let listed = super::handle_tools_list_for_agent(&json!(0), &principal, home.path(), member).await;
+        assert!(!names_of(&listed).contains(&"team_handoff".to_string()), "unverified: {listed}");
+    }
+    // … and the rest runs as the verified member a real spawn is.
+    crate::mcp::with_token_verified_caller("eph-planner-123456", role_member_tools_list_verified()).await;
+}
+
+/// The role member scaffold [`role_member_tools_list_uses_ephemeral_capabilities`]
+/// lists for: `[team_member]` + `ephemeral.toml` + org row under `parent`.
+fn write_role_member_fixture(home: &std::path::Path, member: &str) {
+    let dir = home.join("agents/.ephemeral").join(member);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("agent.toml"),
+        "[agent]\nstatus = \"active\"\nreports_to = 'parent'\n[team_member]\nrole = 'planner'\ntask_id = 'task-round'\nround = 1\nparent = 'parent'\n[capabilities]\nallowed_tools = [\"team_handoff\"]\n",
+    )
+    .unwrap();
+    let parent_dir = home.join("agents/parent");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::write(parent_dir.join("agent.toml"), "[agent]\nstatus = 'active'\n").unwrap();
+    std::fs::write(
+        dir.join("ephemeral.toml"),
+        "parent = 'parent'\ntier = 'standard'\ncreated_at = '2026-10-29T00:00:00Z'\nexpires_at = '2026-10-30T00:00:00Z'\n",
+    )
+    .unwrap();
+    duduclaw_core::org_store::with_org_lock(home, |org| {
+        duduclaw_core::org_store::upsert(org, member, duduclaw_core::org_store::OrgEntry::new("parent", ""))
+    }).unwrap();
+}
+
+async fn role_member_tools_list_verified() {
+    use serde_json::json;
     let home = tmp_home_for_tools_list();
     let member = "eph-planner-123456";
     let dir = home.path().join("agents/.ephemeral").join(member);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("agent.toml"),
-        "[capabilities]\nallowed_tools = [\"team_handoff\"]\n",
+        "[agent]\nstatus = \"active\"\nreports_to = 'parent'\n[team_member]\nrole = 'planner'\ntask_id = 'task-round'\nround = 1\nparent = 'parent'\n[capabilities]\nallowed_tools = [\"team_handoff\"]\n",
     )
     .unwrap();
-    let principal =
+    let parent_dir = home.path().join("agents/parent");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::write(parent_dir.join("agent.toml"), "[agent]\nstatus = 'active'\n").unwrap();
+    let metadata = "parent = 'parent'\ntier = 'standard'\ncreated_at = '2026-10-29T00:00:00Z'\nexpires_at = '2026-10-30T00:00:00Z'\n";
+    std::fs::write(dir.join("ephemeral.toml"), metadata).unwrap();
+    duduclaw_core::org_store::with_org_lock(home.path(), |org| {
+        duduclaw_core::org_store::upsert(org, member, duduclaw_core::org_store::OrgEntry::new("parent", ""))
+    }).unwrap();
+    let mut principal =
         internal_principal_named(duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID);
+    principal.scopes.insert(crate::mcp_auth::Scope::Admin);
+    let actor = super::record_actor_for(home.path(), &principal.client_id, member);
+    assert_eq!(actor, super::RecordActor::Agent(member));
+    assert!(super::check_background_caller(home.path(), actor, "team_handoff").is_ok());
     let listed = super::handle_tools_list_for_agent(&json!(1), &principal, home.path(), member).await;
     assert_eq!(names_of(&listed), vec!["team_handoff"]);
+
+    for paused_identity in [member, "parent"] {
+        duduclaw_core::autonomy_gate::set_pause(home.path(), Some(paused_identity), "test", "operator").unwrap();
+        assert!(super::check_background_caller(home.path(), actor, "team_handoff").is_err());
+        let paused = super::handle_tools_list_for_agent(&json!(4), &principal, home.path(), member).await;
+        assert!(names_of(&paused).is_empty());
+        duduclaw_core::autonomy_gate::resume(home.path(), Some(paused_identity)).unwrap();
+        assert!(super::check_background_caller(home.path(), actor, "team_handoff").is_ok());
+        let resumed = super::handle_tools_list_for_agent(&json!(5), &principal, home.path(), member).await;
+        assert_eq!(names_of(&resumed), vec!["team_handoff"]);
+    }
+
+    std::fs::remove_file(parent_dir.join("agent.toml")).unwrap();
+    assert!(super::check_background_caller(home.path(), actor, "team_handoff").is_err());
+    assert!(names_of(&super::handle_tools_list_for_agent(&json!(6), &principal, home.path(), member).await).is_empty());
+    std::fs::write(parent_dir.join("agent.toml"), "[agent]\nstatus = 'active'\n").unwrap();
+    for corrupt_metadata in ["invalid [", "parent = 'parent'"] {
+        std::fs::write(dir.join("ephemeral.toml"), corrupt_metadata).unwrap();
+        assert!(super::check_background_caller(home.path(), actor, "team_handoff").is_err());
+        assert!(names_of(&super::handle_tools_list_for_agent(&json!(7), &principal, home.path(), member).await).is_empty());
+    }
+    std::fs::write(dir.join("ephemeral.toml"), metadata.replace("parent = 'parent'", &format!("parent = '{member}'"))).unwrap();
+    // Authority writers refuse a self-report (RM-027 round 3)…
+    assert!(duduclaw_core::org_store::with_org_lock(home.path(), |org| {
+        duduclaw_core::org_store::upsert(org, member, duduclaw_core::org_store::OrgEntry::new(member, ""))
+    }).is_err());
+    // …so plant the legacy / hand-edited self-loop directly: still refused.
+    let org_path = duduclaw_core::org_store::org_store_path(home.path());
+    let row = format!("[agents.{member}]\nreports_to = \"parent\"\n");
+    let raw = std::fs::read_to_string(&org_path).unwrap();
+    assert!(raw.contains(&row), "{raw}");
+    std::fs::write(&org_path, raw.replace(&row, &format!("[agents.{member}]\nreports_to = \"{member}\"\n"))).unwrap();
+    assert!(super::check_background_caller(home.path(), actor, "team_handoff").is_err());
+    assert!(names_of(&super::handle_tools_list_for_agent(&json!(8), &principal, home.path(), member).await).is_empty());
+    std::fs::write(dir.join("ephemeral.toml"), metadata).unwrap();
+    duduclaw_core::org_store::with_org_lock(home.path(), |org| {
+        duduclaw_core::org_store::upsert(org, member, duduclaw_core::org_store::OrgEntry::new("parent", ""))
+    }).unwrap();
+
+    // RM-103 S3 (Daybreak round 2 #1): an inherited wildcard `scoped_tools`
+    // entry is kept whole. Only the verified member's exact intrinsic is
+    // listed without a grant; every other covered tool stays hidden.
+    let member_toml = |scoped: &str| {
+        format!(
+            "[agent]\nstatus = \"active\"\nreports_to = 'parent'\n[team_member]\nrole = 'planner'\ntask_id = 'task-round'\nround = 1\nparent = 'parent'\n[capabilities]\nallowed_tools = [\"team_handoff\", \"memory_search\"]\nscoped_tools = [{scoped}]\n"
+        )
+    };
+    std::fs::write(dir.join("agent.toml"), member_toml("")).unwrap();
+    let unscoped = names_of(&super::handle_tools_list_for_agent(&json!(9), &principal, home.path(), member).await);
+    assert!(unscoped.contains(&"memory_search".to_string()), "{unscoped:?}");
+    assert!(unscoped.contains(&"team_handoff".to_string()), "{unscoped:?}");
+    for scoped in ["\"*\"", "\"mcp__duduclaw__*\"", "\"team_*\", \"memory_search\"", "\"team_handoff\", \"memory_*\""] {
+        std::fs::write(dir.join("agent.toml"), member_toml(scoped)).unwrap();
+        let listed = names_of(&super::handle_tools_list_for_agent(&json!(10), &principal, home.path(), member).await);
+        assert_eq!(listed, vec!["team_handoff"], "{scoped}");
+        // Not a verified role member: the intrinsic is scoped like any tool.
+        std::fs::write(
+            dir.join("agent.toml"),
+            member_toml(scoped).replace("[team_member]", "[not_a_member]"),
+        )
+        .unwrap();
+        let plain = names_of(&super::handle_tools_list_for_agent(&json!(11), &principal, home.path(), member).await);
+        assert!(!plain.contains(&"team_handoff".to_string()), "{scoped}: {plain:?}");
+        assert!(!plain.contains(&"memory_search".to_string()), "{scoped}: {plain:?}");
+    }
 
     // Syntactically valid TOML with a wrong capability type must match
     // the dispatch gate's stricter policy-only parse and expose nothing.
     std::fs::write(
         dir.join("agent.toml"),
-        "[capabilities]\nos_native = \"invalid-boolean\"\n",
+        "[agent]\nstatus = \"active\"\n[capabilities]\nos_native = \"invalid-boolean\"\n",
     )
     .unwrap();
     let malformed =
@@ -644,4 +785,47 @@ async fn audit_trail_query_denied_without_admin_scope() {
         text.contains("Admin scope"),
         "error message must reference the required scope; got: {text}"
     );
+}
+
+/// `wiki_share` must only publish pages from the caller's own wiki: a
+/// traversal, an absolute path or a symlink out of the wiki is refused and
+/// nothing reaches the shared wiki.
+#[tokio::test(flavor = "current_thread")]
+async fn wiki_share_refuses_paths_outside_the_own_wiki() {
+    let tmp = TempDir::new();
+    let agent = "alice";
+    create_agent_dir(tmp.path(), agent);
+    let wiki_dir = resolve_wiki_dir(tmp.path(), agent).unwrap();
+    std::fs::create_dir_all(wiki_dir.join("notes")).unwrap();
+    std::fs::write(
+        wiki_dir.join("notes/ok.md"),
+        "---\ntitle: Ok\n---\nshareable body",
+    )
+    .unwrap();
+    let secret = tmp.path().join("agents").join(agent).join("SECRET.md");
+    std::fs::write(&secret, "do not publish").unwrap();
+
+    let share = |path: &str| serde_json::json!({ "page_path": path });
+    for bad in ["../SECRET.md", "notes/../../SECRET.md", secret.to_str().unwrap()] {
+        let r = handle_wiki_share(&share(bad), tmp.path(), agent).await;
+        assert_eq!(r["isError"], true, "{bad} must be refused: {r}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, wiki_dir.join("notes/link.md")).unwrap();
+        let r = handle_wiki_share(&share("notes/link.md"), tmp.path(), agent).await;
+        assert_eq!(r["isError"], true, "a symlink out of the wiki must be refused: {r}");
+    }
+    let shared = tmp.path().join("shared").join("wiki").join("sources");
+    let leaked = std::fs::read_dir(&shared)
+        .map(|d| d.flatten().any(|e| {
+            std::fs::read_to_string(e.path()).is_ok_and(|c| c.contains("do not publish"))
+        }))
+        .unwrap_or(false);
+    assert!(!leaked, "nothing from outside the wiki may reach the shared wiki");
+
+    let r = handle_wiki_share(&share("notes/ok.md"), tmp.path(), agent).await;
+    assert_ne!(r["isError"], true, "an own page is still shared: {r}");
+    let missing = handle_wiki_share(&share("notes/none.md"), tmp.path(), agent).await;
+    assert!(missing.to_string().contains("Page not found"), "{missing}");
 }

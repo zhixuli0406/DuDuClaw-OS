@@ -34,7 +34,11 @@ use duduclaw_license::{generate_fingerprint, License, PublicKeyRegistry, SignedC
 
 /// A throwaway Ed25519 issuer keypair, trusted under key id "v2".
 fn issuer_pair() -> ([u8; 32], PublicKeyRegistry) {
-    let signing = SigningKey::generate(&mut OsRng);
+    let signing = {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+        SigningKey::from_bytes(&seed)
+    };
     let seed = signing.to_bytes();
     let registry =
         PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes().to_vec());
@@ -243,7 +247,7 @@ fn rate_limiter_trips_after_max() {
 }
 
 #[tokio::test]
-async fn branding_sign_endpoint_is_removed_even_from_issuer_instances() {
+async fn local_branding_sign_endpoint_stays_removed_with_read_only_distributor_brand() {
     use axum::{body::Body, http::{Request, StatusCode}};
     use tower::ServiceExt;
     let home = tempfile::tempdir().unwrap();

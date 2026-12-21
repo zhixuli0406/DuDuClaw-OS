@@ -10,7 +10,7 @@
 //!   both directions), `[agent] department` (same-department lateral rule) and
 //!   `[agent] name` (the registry id the whitelist resolves against).
 //! - `<home>/config.toml` → `[delegation] policy` / `allow` whitelist and
-//!   `[acp] trusted` (which widens the trusted-sender list).
+//!   `[acp] trusted` (which widens the trusted-sender list), and `[admin_ai]`.
 //!
 //! …and on two things that decide *who the caller is* and *whether this guard
 //! runs at all*:
@@ -71,19 +71,24 @@
 //! every message string are unchanged by that split.
 
 mod bash_cmd;
+mod bash_egress;
 mod bash_lane;
 mod bash_parse;
 mod matcher;
 mod operator_cmd;
+mod own_auto_wiki;
 mod real_path;
+
+pub use bash_egress::{approvable_egress_command, bash_egress_command};
+pub use own_auto_wiki::check_own_auto_wiki_write;
 
 pub use operator_cmd::{
     bash_invokes_operator_command, bash_operator_command_decision, OperatorCommand,
-    MCP_KEY_COMMANDS,
+    MCP_KEY_COMMANDS, EGRESS_LEASE_COMMANDS,
 };
 pub use real_path::resolve_real_path;
 use real_path::with_real_path;
-mod rules;
+pub(crate) mod rules;
 
 pub use rules::{
     AGENT_CAPABILITY_SECTION, AGENT_EDITABLE_SECTIONS, AGENT_ORG_FIELDS, AGENT_SECURITY_KEYS,
@@ -208,9 +213,12 @@ fn protected_toml_write(
         }
     };
 
-    // Brand-new file: no prior organisational state to protect.
-    let Some(existing) = existing else {
-        return GuardDecision::AllowedAgentWrite;
+    // Employees cannot create a Home config that enables frozen settings.
+    // Treat an absent Home config as an empty table for the same field diff.
+    let existing = match existing {
+        Some(existing) => existing,
+        None if agent_caller && kind == ProtectedTomlKind::HomeConfigToml => "",
+        None => return GuardDecision::AllowedAgentWrite,
     };
 
     let old_table = match existing.parse::<toml::Table>() {
@@ -280,8 +288,15 @@ pub fn classify_identity_surface(file_path: &Path, home: &Path) -> Option<Protec
     let file_name = file_path.file_name()?.to_str()?;
     let normalized = lexical_normalize(file_path);
 
-    if file_name.eq_ignore_ascii_case(crate::identity_token::IDENTITY_KEY_FILE) {
-        let expected = lexical_normalize(&home.join(crate::identity_token::IDENTITY_KEY_FILE));
+    // RM-166 round 2: the gateway-owned identity-transition record rides
+    // along (`<home>` exactly): only the gateway writes it.
+    if [crate::identity_token::IDENTITY_KEY_FILE,
+        crate::identity_token::IDENTITY_INITIALIZED_FILE,
+        crate::identity_token::IDENTITY_LOCK_FILE,
+        crate::identity_token::IDENTITY_TRANSITION_FILE]
+        .iter().any(|name| file_name.eq_ignore_ascii_case(name))
+    {
+        let expected = lexical_normalize(&home.join(file_name));
         return match components_after_ci(&normalized, &expected) {
             Some(rest) if rest.is_empty() => Some(ProtectedSurface::IdentityKey),
             _ => None,
@@ -301,6 +316,39 @@ pub fn classify_identity_surface(file_path: &Path, home: &Path) -> Option<Protec
             let expected = lexical_normalize(&home.join(basename));
             return match components_after_ci(&normalized, &expected) {
                 Some(rest) if rest.is_empty() => Some(ProtectedSurface::OrgStore),
+                _ => None,
+            };
+        }
+    }
+
+    // RM-027 — the global org mutation lock (`<home>/locks/org-mutation*`,
+    // the advisory lock file and anything beside it) and everything under
+    // `<home>/org_change_journal/`. Holding the lock would stall every org
+    // change; the journal is what the approval replays. Same surface as
+    // `org.toml`: refused outright for every caller.
+    // RM-149 round 2: the seat admission lock (`<home>/locks/
+    // agent-seat-admission*`) likewise — holding it would stall every
+    // employee create / restore.
+    let locks_dir = lexical_normalize(&home.join("locks"));
+    if let Some(rest) = components_after_ci(&normalized, &locks_dir)
+        && let [name] = rest.as_slice()
+        && [crate::org_store::ORG_MUTATION_LOCK, crate::agent_seats::SEAT_ADMISSION_LOCK]
+            .iter()
+            .any(|lock| name.to_ascii_lowercase().starts_with(lock))
+    {
+        return Some(ProtectedSurface::OrgStore);
+    }
+    let journal_dir = lexical_normalize(&home.join(crate::org_store::ORG_CHANGE_JOURNAL_DIR));
+    // `Some(_)` includes the directory itself (rename / delete), not only files.
+    if components_after_ci(&normalized, &journal_dir).is_some() {
+        return Some(ProtectedSurface::OrgStore);
+    }
+
+    for basename in [crate::autonomy_gate::STATE_FILE, crate::autonomy_gate::INIT_FILE, crate::autonomy_gate::ADMISSION_LOCK_FILE, "autonomy_pause.json.lock"] {
+        if file_name.eq_ignore_ascii_case(basename) {
+            let expected = lexical_normalize(&home.join(basename));
+            return match components_after_ci(&normalized, &expected) {
+                Some(rest) if rest.is_empty() => Some(ProtectedSurface::AutonomyPause),
                 _ => None,
             };
         }
@@ -417,6 +465,9 @@ pub fn check_identity_surface_write_as(
     };
 
     match surface {
+        ProtectedSurface::AutonomyPause => blocked(
+            "自主工作暫停狀態只能由具權限的管理者透過 autonomy RPC 調整。".to_string(),
+        ),
         ProtectedSurface::IdentityKey => blocked(
             "identity.key 是身分簽章金鑰，覆寫它等同關閉或接管身分驗證；它只由 DuDuClaw 本身產生。"
                 .to_string(),
@@ -493,7 +544,7 @@ const MCP_JSON_EMPLOYEE_REFUSAL: &str = "AI 員工不能修改自己目錄裡的
 
 /// Why an employee may not write its CLI configuration directories.
 const RUNTIME_CONFIG_EMPLOYEE_REFUSAL: &str = "AI 員工不能修改自己目錄下的 CLI 設定（任何一層的 \
-    .claude/、.claude.json、.mcp.json，以及最上層的 .codex/、.gemini/、.grok/、.agents/）：\
+    .claude/、.claude.json、.mcp.json，以及最上層的 .codex/、.gemini/、.grok/、.agents/、.cursor/）：\
     裡面的設定、hook、自訂指令與子代理會在 CLI 於該目錄啟動時被載入，等同可以執行指令。\
     放在員工目錄裡的專案也一樣：專案的 .claude/ 可以讀，不能寫。需要調整請找管理者。";
 
@@ -741,6 +792,42 @@ fn own_contract_at(file_path: &Path, home: &Path, caller_id: &String) -> GuardDe
     } else {
         // A foreign agent's CONTRACT.toml is already blocked by
         // `check_caller_scope`, which runs first in the hook pipeline.
+        GuardDecision::NotAgentFile
+    }
+}
+
+/// Instructions lock — block an agent-identified caller from writing its OWN
+/// `INSTRUCTIONS.md`, `IDENTITY.md` or `USER.md` via Write/Edit/MultiEdit. Same shape and reasoning as
+/// [`check_own_contract_write`]: the file is operator-managed instructions
+/// that every prompt loads, so there is no opt-in flag.
+pub fn check_own_instructions_write(
+    file_path: &Path,
+    home: &Path,
+    caller: &HookCaller,
+) -> GuardDecision {
+    let HookCaller::Agent(caller_id) = caller else {
+        return GuardDecision::NotAgentFile;
+    };
+    with_real_path(file_path, home, |p, h| own_instructions_at(p, h, caller_id))
+}
+
+fn own_instructions_at(file_path: &Path, home: &Path, caller_id: &str) -> GuardDecision {
+    match file_path.file_name().and_then(|n| n.to_str()) {
+        Some(n) if ["INSTRUCTIONS.md", "IDENTITY.md", "USER.md"]
+            .iter().any(|file| n.eq_ignore_ascii_case(file)) => {}
+        _ => return GuardDecision::NotAgentFile,
+    }
+    let normalized = lexical_normalize(file_path);
+    let Some(owner) = owning_agent_dir(&normalized, home) else {
+        return GuardDecision::NotAgentFile;
+    };
+    if owner.eq_ignore_ascii_case(caller_id) {
+        GuardDecision::BlockedOwnInstructionsWrite {
+            caller: caller_id.to_string(),
+            attempted_path: normalized,
+        }
+    } else {
+        // A foreign agent's file is already blocked by `check_caller_scope`.
         GuardDecision::NotAgentFile
     }
 }

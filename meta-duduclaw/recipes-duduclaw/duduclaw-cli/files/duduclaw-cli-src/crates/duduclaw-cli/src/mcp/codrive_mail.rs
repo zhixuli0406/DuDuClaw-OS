@@ -33,7 +33,7 @@ pub(crate) async fn handle_codrive_run(args: &Value, home_dir: &Path, default_ag
             Err(e) => return tool_error(&format!("script does not match the expected shape: {e}")),
         };
 
-    let caller_agent_id = resolve_audit_agent(|| default_agent.to_string());
+    let caller_agent_id = current_authorizing_agent(home_dir, default_agent);
     let requested_agent = args.get("agent").and_then(|v| v.as_str());
     let agent_id = match duduclaw_gateway::codrive::resolve_run_identity(
         home_dir,
@@ -80,7 +80,7 @@ pub(crate) async fn handle_codrive_run(args: &Value, home_dir: &Path, default_ag
 /// wider convention for read tools); a capability refusal is, exactly like
 /// `codrive_run`'s.
 pub(crate) async fn handle_codrive_status(home_dir: &Path, default_agent: &str) -> Value {
-    let caller_agent_id = resolve_audit_agent(|| default_agent.to_string());
+    let caller_agent_id = current_authorizing_agent(home_dir, default_agent);
     match duduclaw_gateway::codrive::resolve_run_identity(home_dir, &caller_agent_id, None) {
         Ok(_) => {}
         Err(duduclaw_gateway::codrive::RunIdentityError::InvalidAgentId) => {
@@ -182,12 +182,14 @@ pub(crate) async fn handle_mail_list(args: &Value, home_dir: &Path, default_agen
         .unwrap_or(20);
 
     let home = home_dir.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || {
-        duduclaw_gateway::mail::list_inbox(&home, Some(&target), include_archived, limit)
-    })
+    let authority = duduclaw_mcp_boundary::io_authority::capture();
+    let result = tokio::task::spawn_blocking(move || authority.run(|| {
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
+        Ok::<_, String>(duduclaw_gateway::mail::list_inbox(&home, Some(&target), include_archived, limit))
+    }))
     .await;
     match result {
-        Ok(items) => {
+        Ok(Ok(items)) => {
             // Bodies are deliberately NOT included in the list view: a listing
             // is navigation, and shipping every body would both blow the
             // context budget and splash untrusted text across a tool result
@@ -195,10 +197,11 @@ pub(crate) async fn handle_mail_list(args: &Value, home_dir: &Path, default_agen
             let rows: Vec<Value> = items
                 .iter()
                 .map(|m| {
+                    let subject = duduclaw_security::one_time_credential::strip_one_time_credentials(&m.subject);
                     serde_json::json!({
                         "mail_id": m.mail_id,
                         "from": m.from,
-                        "subject": m.subject,
+                        "subject": subject.text,
                         "received_at": m.received_at,
                         "source": m.source,
                         "read": m.read,
@@ -210,6 +213,7 @@ pub(crate) async fn handle_mail_list(args: &Value, home_dir: &Path, default_agen
                 .collect();
             tool_text(&serde_json::json!({ "count": rows.len(), "messages": rows }).to_string())
         }
+        Ok(Err(e)) => tool_error(&e),
         Err(e) => tool_error(&format!("mail_list join error: {e}")),
     }
 }
@@ -234,7 +238,9 @@ pub(crate) async fn handle_mail_read(args: &Value, home_dir: &Path, default_agen
 
     let home = home_dir.to_path_buf();
     let reader = default_agent.to_string();
-    let result = tokio::task::spawn_blocking(move || {
+    let authority = duduclaw_mcp_boundary::io_authority::capture();
+    let result = tokio::task::spawn_blocking(move || authority.run(|| {
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
         let Some(item) = duduclaw_gateway::mail::get_inbox_item(&home, &mail_id) else {
             return Err(format!("找不到這封信：{mail_id}"));
         };
@@ -244,9 +250,9 @@ pub(crate) async fn handle_mail_read(args: &Value, home_dir: &Path, default_agen
         if !item.agent_id.is_empty() && item.agent_id != target {
             return Err("這封信不屬於你可以讀取的信箱。".to_string());
         }
-        duduclaw_gateway::mail::mark_read(&home, &mail_id, &reader);
+        duduclaw_gateway::mail::mark_read_checked(&home, &mail_id, &reader)?;
         Ok(item)
-    })
+    }))
     .await;
 
     match result {
@@ -254,7 +260,7 @@ pub(crate) async fn handle_mail_read(args: &Value, home_dir: &Path, default_agen
             &serde_json::json!({
                 "mail_id": item.mail_id,
                 "from": item.from,
-                "subject": item.subject,
+                "subject": duduclaw_security::one_time_credential::strip_one_time_credentials(&item.subject).text,
                 "received_at": item.received_at,
                 "source": item.source,
                 "flagged": item.suspicious,
@@ -274,7 +280,7 @@ pub(crate) async fn handle_mail_read(args: &Value, home_dir: &Path, default_agen
 pub(crate) async fn handle_mail_send(args: &Value, home_dir: &Path, default_agent: &str) -> Value {
     let cfg = match mail_enabled_or_error(home_dir) {
         Ok(c) => c,
-        Err(e) => return tool_error(&e),
+        Err(e) => return super::egress_gate::pre_dispatch_error(&e),
     };
     let to = args
         .get("to")
@@ -300,7 +306,7 @@ pub(crate) async fn handle_mail_send(args: &Value, home_dir: &Path, default_agen
 
     // 空內容保護 + recipient shape/allowlist, before anything is persisted.
     if let Err(e) = duduclaw_gateway::mail::validate_outbound(&cfg, &to, &subject, &body) {
-        return tool_error(&e);
+        return super::egress_gate::pre_dispatch_error(&e);
     }
 
     let broker = match duduclaw_gateway::approval::ApprovalBroker::open(home_dir) {
@@ -341,8 +347,9 @@ pub(crate) async fn handle_mail_send(args: &Value, home_dir: &Path, default_agen
     let agent = default_agent.to_string();
     let approval_str = approval_id.as_str().to_string();
     let (to_c, subj_c, body_c, reply_c) = (to.clone(), subject.clone(), body, in_reply_to);
-    let mail_id = tokio::task::spawn_blocking(move || {
-        duduclaw_gateway::mail::record_outbox_draft(
+    let authority = duduclaw_mcp_boundary::io_authority::capture();
+    let mail_id = tokio::task::spawn_blocking(move || authority.run(|| {
+        duduclaw_gateway::mail::record_outbox_draft_checked(
             &home,
             &cfg,
             &agent,
@@ -352,10 +359,11 @@ pub(crate) async fn handle_mail_send(args: &Value, home_dir: &Path, default_agen
             &approval_str,
             reply_c.as_deref(),
         )
-    })
+    }))
     .await;
     let mail_id = match mail_id {
-        Ok(id) => id,
+        Ok(Ok(id)) => id,
+        Ok(Err(e)) => return tool_error(&format!("mail_send refused: {e}")),
         Err(e) => return tool_error(&format!("mail_send join error: {e}")),
     };
 
@@ -373,9 +381,14 @@ pub(crate) async fn handle_mail_send(args: &Value, home_dir: &Path, default_agen
                 serde_json::json!(duduclaw_core::truncate_chars(&to, 120)),
             ),
             ("state", serde_json::json!("pending_confirmation")),
+            ("sent", serde_json::json!(false)),
         ],
     );
 
+    let in_chat = crate::mcp_isolation_identity::var(duduclaw_core::ENV_REPLY_CHANNEL)
+        .ok().and_then(|s| s.split(':').next().map(str::to_owned))
+        .is_some_and(|channel| duduclaw_gateway::approval::supports_text_decisions(&channel));
+    let confirmation_hint = duduclaw_gateway::approval::pending_confirmation_hint(in_chat);
     tool_text(
         &serde_json::json!({
             "sent": false,
@@ -383,7 +396,7 @@ pub(crate) async fn handle_mail_send(args: &Value, home_dir: &Path, default_agen
             "mail_id": mail_id,
             "approval_id": approval_id.as_str(),
             "message": format!(
-                "這封信【還沒有寄出】。已排入待確認寄件匣，等人在儀表板（或通道的確認按鈕）按下確認才會寄出；\
+                "這封信【還沒有寄出】。已排入待確認寄件匣。{confirmation_hint}\
                  逾時未確認會自動取消。回報時請說「已排入待確認」，不要說已寄出。收件者：{}",
                 duduclaw_core::truncate_chars(to.trim(), 120)
             ),

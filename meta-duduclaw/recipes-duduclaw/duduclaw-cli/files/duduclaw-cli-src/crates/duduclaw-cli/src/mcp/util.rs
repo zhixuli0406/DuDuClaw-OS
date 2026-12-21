@@ -1,31 +1,5 @@
 use super::*;
 
-/// Detect the host system's IANA timezone name (e.g. `"Asia/Taipei"`,
-/// `"America/New_York"`, `"UTC"`).
-///
-/// Uses `iana_time_zone::get_timezone()` which reads `/etc/localtime` on
-/// Unix / the registry on Windows. Validated against `chrono-tz` so we
-/// never return a name the scheduler would reject — defensive because
-/// `iana-time-zone` is allowed to surface historical aliases that
-/// `chrono-tz`'s database has dropped.
-///
-/// Returns `None` when the host has no discoverable TZ (extremely rare
-/// on real machines — typical in minimal Docker images with no
-/// `/etc/localtime`). Callers should fall back to UTC.
-///
-/// Used so a cron schedule created without `cron_timezone` is evaluated in
-/// the host's local zone rather than silently in UTC.
-pub(crate) fn detect_local_timezone() -> Option<String> {
-    let name = iana_time_zone::get_timezone().ok()?;
-    // Round-trip through chrono-tz so we only ever hand back names the
-    // scheduler's `duduclaw_core::parse_timezone` will accept.
-    if duduclaw_core::parse_timezone(&name).is_some() {
-        Some(name)
-    } else {
-        None
-    }
-}
-
 /// Validate agent ID is safe for filesystem paths (no traversal).
 ///
 /// WP-4I (2026-08): this hand-rolled copy had drifted from its two siblings
@@ -38,20 +12,6 @@ pub(crate) fn detect_local_timezone() -> Option<String> {
 /// previously accepted here, is now rejected — see the WP-4I report).
 pub(crate) fn is_valid_agent_id(id: &str) -> bool {
     duduclaw_core::is_valid_new_agent_id(id)
-}
-
-/// Count existing agents (directories under `<home>/agents/` that carry an
-/// `agent.toml`) — the denominator for the agent-count cap in
-/// `handle_create_agent`. Mirrors what the gateway registry would list.
-pub(crate) fn count_existing_agents(home_dir: &Path) -> usize {
-    std::fs::read_dir(home_dir.join("agents"))
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| e.path().join("agent.toml").is_file())
-                .count()
-        })
-        .unwrap_or(0)
 }
 
 /// WP22 T4 — collect every identifier that already resolves to an agent: each
@@ -171,46 +131,138 @@ pub(crate) fn shared_wiki_reader<'a>(
     }
 }
 
-/// Resolve the agent identity to stamp on execution-attribution records for
-/// this MCP call — `tool_calls.jsonl` audit rows and dashboard live-feedback
-/// events. NOT for delegation-policy decisions (see below).
-///
-/// `DUDUCLAW_DELEGATION_SENDER` (`duduclaw_core::ENV_DELEGATION_SENDER`)
-/// answers a *policy* question — "who delegated this work?" — injected by
-/// `dispatcher.rs`'s `DelegationEnv` (and `cron_scheduler.rs`) into every
-/// spawned Claude CLI subprocess so the WP21 delegation gate can judge the
-/// request. Every scheduler-driven dispatch path (goal-loop, cron, heartbeat,
-/// autopilot) as well as the two human-interface paths (dashboard, webhook)
-/// stamps one of the six `duduclaw_core::SYSTEM_SENDERS` ids as the sender —
-/// these are schedulers / human interfaces, never agents, and never call an
-/// MCP tool themselves. The *worker* agent's own subprocess — whose MCP
-/// server resolves `default_agent` from `DUDUCLAW_AGENT_ID` — is what
-/// actually dials `tools/call`.
-///
-/// Before this fix, execution attribution stamped the sender verbatim, so
-/// every tool call a goal-loop worker made was recorded under
-/// `goal-loop-driver` in `tool_calls.jsonl` instead of the worker's own id.
-/// That starved `task_observe`/A3/A4 of any evidence (every round settled
-/// `Unobservable`, so `task_prediction_log` never closed and no task-rule was
-/// ever induced), left the B3 grounding pre-check permanently `Skip`, and
-/// made the MAV acceptance judge treat honest tool-backed work as an
-/// unverifiable claim — see `wiki/reports/memory-quality/2026-08/wp-a10-live-test-2026-08-06.md`
-/// BUG-1. Because all of those dispatch paths funnel through this single
-/// read site, fixing it here covers every one of them; `goal_loop.rs`,
-/// `cron_scheduler.rs`, `dispatcher.rs` and friends are unchanged.
-///
-/// A genuine agent-to-agent delegation (the sender is a real agent id, not a
-/// reserved system sender) is unaffected: the sender IS the actual caller in
-/// that case, so it is still what gets stamped. Delegation-POLICY decisions
-/// (e.g. `handle_spawn_ephemeral`'s capability envelope / org-placement
-/// `parent`) intentionally do NOT go through this helper — they must keep
-/// reading `DUDUCLAW_DELEGATION_SENDER` verbatim, because "who is allowed to
-/// delegate here" and "who executed this tool call" are different questions.
-pub(crate) fn resolve_audit_agent(fallback: impl FnOnce() -> String) -> String {
-    match std::env::var(duduclaw_core::ENV_DELEGATION_SENDER) {
-        Ok(sender) if !sender.is_empty() && !duduclaw_core::is_system_sender(&sender) => sender,
-        _ => fallback(),
+/// Verify host delegation independently of audit attribution. Raw sender,
+/// origin and depth variables never confer authority.
+pub(crate) fn verified_delegation_context(
+    home: &Path,
+    worker: &str,
+) -> Option<duduclaw_core::identity_token::DelegationContext> {
+    use duduclaw_core::identity_token::{
+        claim_delegation_context, delegation_run_binding, verify_delegation_context_in,
+        ENV_DELEGATION_CONTEXT,
+    };
+    let claimed = std::env::var(duduclaw_core::ENV_AGENT_ID).ok()?;
+    let identity = std::env::var(duduclaw_core::ENV_AGENT_TOKEN).ok()?;
+    if claimed != worker { return None; }
+    let key = zeroize::Zeroizing::new(duduclaw_core::load_identity_key(home)?);
+    // F6m: v2 token and v2 context of the live tuple for a protected worker.
+    if !duduclaw_core::verify_agent_token(home, &key, worker, &identity) { return None; }
+    let run = std::env::var(duduclaw_core::ENV_DISPATCH_RUN_ID).ok();
+    let task = std::env::var(duduclaw_core::ENV_TASK_ID).ok();
+    let turn = std::env::var(duduclaw_core::ENV_TRUST_TURN_ID).ok();
+    let binding = delegation_run_binding(run.as_deref(), task.as_deref(), turn.as_deref());
+    let token = std::env::var(ENV_DELEGATION_CONTEXT).ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let context = verify_delegation_context_in(home, &key, worker, binding.as_deref(), &token, now)?;
+    claim_delegation_context(home, &context).then_some(context)
+}
+
+/// Authorization uses the authenticated worker/client, never audit attribution.
+/// The request dispatcher already resolved and verified the employee identity.
+pub(crate) fn resolve_authorizing_agent(
+    home: &Path,
+    principal: Option<&crate::mcp_auth::Principal>,
+    default_agent: &str,
+) -> String {
+    match principal {
+        Some(p) if p.is_external => p.client_id.clone(),
+        Some(p) => record_actor_for(home, &p.client_id, default_agent).id().to_string(),
+        None => default_agent.to_string(),
     }
+}
+
+pub(crate) fn current_authorizing_agent(home: &Path, default_agent: &str) -> String {
+    let call = crate::mcp_auth::current_authenticated_call();
+    resolve_authorizing_agent(home, call.as_ref().map(|c| c.principal()), default_agent)
+}
+
+/// Audit-only attribution. Callers: tool success/denial logs, usage evidence
+/// comparisons and dashboard feedback. Never use this result for authorization.
+pub(crate) fn resolve_audit_agent(
+    home: &Path,
+    principal: Option<&crate::mcp_auth::Principal>,
+    default_agent: &str,
+) -> String {
+    // A native Linux isolated call is attributed to its connection-bound employee.
+    if let Some(call) = crate::mcp_isolation::current() { return call.agent.clone(); }
+    let Some(principal) = principal else { return default_agent.to_string(); };
+    if principal.is_external { return principal.client_id.clone(); }
+    // v1.82 third review: a remote (HTTP) non-gateway-internal principal is
+    // attributed to its key's binding, never to the server's own employee.
+    match current_remote_binding() {
+        Some(RemoteBinding::Bound(agent)) => return agent,
+        Some(RemoteBinding::Unbound) => return principal.client_id.clone(),
+        None => {}
+    }
+    verified_delegation_context(home, default_agent)
+        .map(|context| context.sender)
+        .unwrap_or_else(|| default_agent.to_string())
+}
+
+// ── Remote (HTTP) principal binding (v1.82, RM-134 third review) ─────────────
+
+/// The acting employee of a call the HTTP MCP server dispatches for a
+/// non-external principal other than the verified gateway-internal key
+/// (`mcp::RemoteAccess`): the key's stored binding, or none. Set by the
+/// dispatcher (`McpDispatcher::dispatch_tool_call`) and by `tools/list`
+/// around everything that runs for such a call; absent on stdio and for
+/// external / gateway-internal callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteBinding {
+    /// The key is bound to this existing, non-deleted employee.
+    Bound(String),
+    /// No valid binding: every identity resolution fails closed.
+    Unbound,
+}
+
+tokio::task_local! {
+    static REMOTE_BINDING: RemoteBinding;
+}
+
+/// Run `future` with `binding` as the remote principal's acting employee.
+pub(crate) fn with_remote_binding<F: std::future::Future>(
+    binding: RemoteBinding,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    REMOTE_BINDING.scope(binding, Box::pin(future))
+}
+
+/// The remote principal's binding for the current call, if one is set.
+pub(crate) fn current_remote_binding() -> Option<RemoteBinding> {
+    REMOTE_BINDING.try_with(Clone::clone).ok()
+}
+
+/// A remote (HTTP) principal has no valid employee binding: an identity
+/// lookup refuses instead of falling back to the server's `default_agent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemoteBindingMissing;
+
+/// [`acting_agent_id`] that reports a missing remote binding as an error.
+///
+/// For a remote principal (a [`RemoteBinding`] is set) the acting employee is
+/// the key's binding — which is, by construction, the key's own client id —
+/// and nothing else: no binding, or a caller that is not the bound id, is
+/// [`RemoteBindingMissing`]; never `default_agent`. Elsewhere unchanged.
+pub(crate) fn try_acting_agent_id<'a>(
+    caller_client_id: &'a str,
+    default_agent: &'a str,
+) -> std::result::Result<&'a str, RemoteBindingMissing> {
+    match current_remote_binding() {
+        Some(RemoteBinding::Bound(agent)) if agent == caller_client_id && !caller_client_id.is_empty() => {
+            return Ok(caller_client_id);
+        }
+        Some(_) => return Err(RemoteBindingMissing),
+        None => {}
+    }
+    Ok(
+        if caller_client_id.is_empty()
+            || caller_client_id == duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID
+        {
+            default_agent
+        } else {
+            caller_client_id
+        },
+    )
 }
 
 /// Which agent is actually acting behind `caller_client_id`?
@@ -232,14 +284,15 @@ pub(crate) fn resolve_audit_agent(fallback: impl FnOnce() -> String) -> String {
 /// client_id is an external client and is returned unchanged: an external
 /// caller must NEVER inherit the process's default agent, or one API key would
 /// read every internal agent's grants, files and recordings.
+///
+/// v1.82 (RM-134 third review): for a remote (HTTP) principal the answer is
+/// the key's binding ([`try_acting_agent_id`]); without one it is the
+/// untrusted sentinel (`duduclaw_core::UNTRUSTED_AGENT_ID`, an identity that
+/// owns nothing and that every per-agent gate refuses) — never
+/// `default_agent`. The dispatcher refuses such a call before any handler
+/// runs; this is the fail-closed backstop for code that cannot return an error.
 pub(crate) fn acting_agent_id<'a>(caller_client_id: &'a str, default_agent: &'a str) -> &'a str {
-    if caller_client_id.is_empty()
-        || caller_client_id == duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID
-    {
-        default_agent
-    } else {
-        caller_client_id
-    }
+    try_acting_agent_id(caller_client_id, default_agent).unwrap_or(duduclaw_core::UNTRUSTED_AGENT_ID)
 }
 
 /// Extract the human-readable text portion of an MCP tool result envelope
@@ -267,16 +320,39 @@ pub(crate) fn extract_tool_result_text(result: &Value) -> Option<String> {
     }
 }
 
-/// Build a short summary of tool call parameters for audit logging.
-/// Avoids logging full payloads (which may contain sensitive data).
-/// The tool arguments as they may be written to an audit row. `computer_type`
-/// is reduced to `{"chars": n}`: the text typed inside the computer-use
-/// container (a password, say) must never reach `tool_calls.jsonl`, from
-/// where the recent-actions feed can replay it into prompts. Every other
-/// tool's arguments are returned unchanged (`computer_key` carries a key
-/// name, which is fine).
+/// Meeting results may contain live upload capabilities. Never retain their text.
+pub(crate) fn meeting_audit_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "meeting_transcribe" | "meeting_transcribe_status" | "meeting_transcribe_cancel" | "meeting_upload_link")
+}
+
+pub(crate) fn audit_result_text(tool_name: &str, result: &Value) -> Option<String> {
+    if meeting_audit_tool(tool_name) || matches!(tool_name, "google_chat_spaces" | "google_chat_messages" | "google_chat_send") { None } else { extract_tool_result_text(result) }
+}
+
+fn meeting_audit_arguments(args: &Value) -> Value {
+    // Parse before shortening so arbitrary text cannot be smuggled into the prefix.
+    let job = args.get("job_id").and_then(Value::as_str)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .map(|id| id.to_string()[..8].to_string());
+    serde_json::json!({"source":"attachment", "job_prefix":job})
+}
+
+/// Arguments retained by tool_calls.jsonl and the recent-actions feed.
+/// Meeting tools retain fixed attachment metadata and a validated job prefix;
+/// typing, navigation and workspace tools apply their existing masking rules.
 pub(crate) fn audit_safe_arguments(tool_name: &str, args: &Value) -> Value {
+    if duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool_name) {
+        return duduclaw_redaction::egress::argument_structure(args);
+    }
+    if meeting_audit_tool(tool_name) { return meeting_audit_arguments(args); }
     match tool_name {
+        "google_chat_spaces" | "google_chat_messages" | "google_chat_send" => {
+            let space = args.get("space").and_then(Value::as_str)
+                .filter(|s| duduclaw_gateway::google_workspace::chat_read::valid_space(s));
+            serde_json::json!({"space":space})
+        }
+        "credential_declare" => serde_json::json!({"redacted":true}),
+        "computer_login" => serde_json::json!({"credential": args.get("credential").and_then(Value::as_str)}),
         "computer_type" => {
             let chars = args.get("text").and_then(|v| v.as_str()).map(|t| t.chars().count()).unwrap_or(0);
             serde_json::json!({ "chars": chars })
@@ -320,7 +396,12 @@ fn workspace_args_summary(args: &Value) -> (String, String, usize) {
 }
 
 pub(crate) fn build_params_summary(tool_name: &str, args: &Value) -> String {
+    if duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool_name) {
+        return audit_safe_arguments(tool_name, args).to_string();
+    }
+    if meeting_audit_tool(tool_name) { return meeting_audit_arguments(args).to_string(); }
     match tool_name {
+        "credential_declare" => "credential declaration (arguments redacted)".into(),
         "computer_workspace_write" | "computer_workspace_read" => {
             let (ws, path_hash, chars) = workspace_args_summary(args);
             format!("workspace={ws} path_sha256={path_hash} chars={chars}")
@@ -332,6 +413,7 @@ pub(crate) fn build_params_summary(tool_name: &str, args: &Value) -> String {
             let n = |k: &str| args.get(k).map(|v| v.to_string()).unwrap_or_default();
             format!("x={} y={}", n("x"), n("y"))
         }
+        "computer_login" => "dashboard credential login".to_string(),
         "computer_type" => {
             let chars = args.get("text").and_then(|v| v.as_str()).map(|t| t.chars().count()).unwrap_or(0);
             format!("chars={chars}")
@@ -438,4 +520,121 @@ mod computer_navigate_audit_tests {
         assert_eq!(audit_safe_arguments("computer_navigate", &bad), serde_json::json!({"host": null, "path_len": 0}));
         assert_eq!(build_params_summary("computer_navigate", &bad), "host=? path_len=0");
     }
+}
+
+#[cfg(test)]
+mod credential_declaration_audit_tests {
+    use super::*;
+
+    // F5 regression test; not run (owner forbids builds).
+    #[test]
+    fn declaration_audit_redacts_even_rejected_arguments() {
+        let args = serde_json::json!({"credential_id":"smuggled-id", "service":"smuggled-service", "note":"smuggled-note", "unexpected":"smuggled-extra"});
+        assert_eq!(audit_safe_arguments("credential_declare", &args), serde_json::json!({"redacted":true}));
+        assert_eq!(build_params_summary("credential_declare", &args), "credential declaration (arguments redacted)");
+    }
+}
+
+#[cfg(test)]
+mod meeting_audit_tests {
+    use super::*;
+    #[test]
+    fn meeting_audit_masks_arguments_and_capability_results_on_disk() {
+        let home = tempfile::tempdir().unwrap();
+        let args = serde_json::json!({"source_path":"/private/recordings/secret.wav",
+            "job_id":"12345678-1234-4123-8123-123456789abc", "upload_url":"https://upload.invalid/#live-token",
+            "error":"provider-secret", "engine":"provider-secret",
+            "name":"https://upload.invalid/#live-token", "agent_id":"/private/recordings/secret.wav"});
+        let result = serde_json::json!({"content":[{"type":"text","text":args.to_string()}]});
+        for tool in ["meeting_transcribe", "meeting_transcribe_status", "meeting_transcribe_cancel", "meeting_upload_link"] {
+            let summary = build_params_summary(tool, &args);
+            let safe = audit_safe_arguments(tool, &args);
+            assert_eq!(safe["job_prefix"], "12345678");
+            assert!(audit_result_text(tool, &result).is_none());
+            duduclaw_security::audit::append_tool_call_with_input(home.path(), "alice", tool,
+                &summary, true, Some(&safe), audit_result_text(tool, &result).as_deref());
+            duduclaw_security::audit::append_tool_call_denied(home.path(), "alice", tool,
+                "denied", "meeting request refused", Some(&safe));
+        }
+        let log = std::fs::read_to_string(home.path().join("tool_calls.jsonl")).unwrap();
+        for secret in ["/private/", "secret.wav", "12345678-1234", "upload.invalid", "live-token", "provider-secret"] {
+            assert!(!log.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(meeting_audit_arguments(&serde_json::json!({"job_id":"https://evil/#token"}))["job_prefix"], Value::Null);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn audit_test_principal(client_id: &str, is_external: bool) -> crate::mcp_auth::Principal {
+    crate::mcp_auth::Principal {
+        client_id: client_id.to_string(), is_external,
+        scopes: Default::default(), created_at: chrono::Utc::now(),
+    }
+}
+
+#[cfg(test)]
+mod google_chat_audit_tests {
+    use super::*;
+
+    #[test]
+    fn google_chat_audit_retains_only_validated_space() {
+        for tool in ["google_chat_spaces", "google_chat_messages"] {
+            let args = serde_json::json!({"space":"spaces/AAAA", "text":"private text", "since":"private timestamp", "thread":"private thread"});
+            assert_eq!(audit_safe_arguments(tool, &args), serde_json::json!({"space":"spaces/AAAA"}));
+            assert_eq!(audit_safe_arguments(tool, &serde_json::json!({"space":"spaces/private text"})), serde_json::json!({"space":null}));
+            assert!(audit_result_text(tool, &serde_json::json!({"content":[{"type":"text","text":"private message"}]})).is_none());
+        }
+    }
+}
+
+/// Shared discovery/admission gate. Identity comes only from the authenticated
+/// employee, never tool arguments; the gateway rechecks policy at execution.
+pub(crate) fn drive_write_refusal(
+    home: &Path,
+    agent: &str,
+    tool: &str,
+    principal: &crate::mcp_auth::Principal,
+    lane: &duduclaw_core::ProcessLane,
+) -> Option<String> {
+    use duduclaw_gateway::google_workspace::drive_write_policy as policy;
+    let action = policy::action_for_tool(tool)?;
+    if principal.is_external || crate::mcp_isolation::current().is_some() {
+        return Some("此連線不支援雲端硬碟寫入。".into());
+    }
+    if let Some(message) = lane_refusal(lane, tool) { return Some(message); }
+    if !policy::tool_available(home, tool) {
+        let current = policy::load(home);
+        if (tool == "drive_move_file" && current.move_
+            || tool == "drive_trash_file" && current.trash) && current.folders.is_empty() {
+            return Some("這項操作需要先限定可使用的資料夾，請管理員設定。".into());
+        }
+        let verb = match action {
+            policy::DriveWriteAction::Create => "建立檔案",
+            policy::DriveWriteAction::Modify => "修改檔案",
+            policy::DriveWriteAction::Move => "搬移檔案",
+            policy::DriveWriteAction::Trash => "將檔案移到垃圾桶",
+        };
+        return Some(format!("管理員還沒開放 AI 在雲端硬碟{verb}。"));
+    }
+    if !duduclaw_core::is_valid_agent_id(agent)
+        || !duduclaw_gateway::google_workspace::native_rest_available(home, Some(agent)) {
+        return Some("此 Google 連線不支援雲端硬碟寫入。".into());
+    }
+    let dir = caller_agent_dir(home, agent);
+    let caps = std::fs::read_to_string(dir.join("agent.toml")).ok()
+        .and_then(|raw| toml::from_str::<crate::mcp_dispatch::PolicyOnlyConfig>(&raw).ok());
+    let Some(config) = caps else {
+        return Some("無法確認這位 AI 員工的工具權限，這次沒有執行，請管理員檢查 AI 員工設定。".into());
+    };
+    if duduclaw_core::tool_catalog::tool_list_verdict(
+        tool, &config.capabilities.denied_tools, &config.capabilities.allowed_tools,
+    ) != duduclaw_core::tool_catalog::ToolListVerdict::Allowed {
+        return Some("這位 AI 員工沒有使用這項工具的權限，可請管理員在 AI 員工設定中調整。".into());
+    }
+    if crate::mcp_dispatch::action_rule_verdict(
+        &duduclaw_core::agent_toml::load_action_rules(&dir), tool,
+    ) == Some(duduclaw_core::ActionVerdict::Block) {
+        return Some("這位 AI 員工的動作規則不允許這項操作，可請管理員調整。".into());
+    }
+    None
 }

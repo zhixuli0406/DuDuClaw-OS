@@ -188,7 +188,10 @@ pub async fn handle_db_tables(arguments: &Value, home_dir: &Path, agent_id: &str
         .unwrap_or("");
     let entry = match resolve_granted(home_dir, agent_id, source).await {
         Ok(e) => e,
-        Err(msg) => return db_error(&msg),
+        Err(msg) => {
+            duduclaw_gateway::egress_client::builtin_not_dispatched();
+            return db_error(&msg);
+        },
     };
     let src = match open_source(&entry, home_dir).await {
         Ok(s) => s,
@@ -236,7 +239,10 @@ pub async fn handle_db_select(arguments: &Value, home_dir: &Path, agent_id: &str
         .unwrap_or("");
     let entry = match resolve_granted(home_dir, agent_id, source).await {
         Ok(e) => e,
-        Err(msg) => return db_error(&msg),
+        Err(msg) => {
+            duduclaw_gateway::egress_client::builtin_not_dispatched();
+            return db_error(&msg);
+        },
     };
     let table = arguments
         .get("table")
@@ -245,15 +251,22 @@ pub async fn handle_db_select(arguments: &Value, home_dir: &Path, agent_id: &str
         .trim()
         .to_string();
     if table.is_empty() {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return db_error("缺少 table 參數（資料表名稱）。先呼叫 db_tables 取得可用清單。");
     }
     let columns = match parse_string_array(arguments.get("columns")) {
         Ok(c) => c,
-        Err(msg) => return db_error(&msg),
+        Err(msg) => {
+            duduclaw_gateway::egress_client::builtin_not_dispatched();
+            return db_error(&msg);
+        },
     };
     let filter = match parse_filters(arguments.get("filter")) {
         Ok(f) => f,
-        Err(msg) => return db_error(&msg),
+        Err(msg) => {
+            duduclaw_gateway::egress_client::builtin_not_dispatched();
+            return db_error(&msg);
+        },
     };
     let order_by = arguments
         .get("order_by")
@@ -278,14 +291,7 @@ pub async fn handle_db_select(arguments: &Value, home_dir: &Path, agent_id: &str
     src.close().await;
     // The audit row records the shape of the read, never the filter values —
     // those are customer data and `tool_calls.jsonl` is not where it belongs.
-    let summary = format!(
-        "source={} table={table} filters={} limit={}",
-        entry.name,
-        req.filter.len(),
-        req.limit
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "default".into())
-    );
+    let summary = duduclaw_redaction::egress::argument_structure(arguments).to_string();
     match result {
         Ok(out) => {
             duduclaw_security::audit::append_tool_call_with_extras(
@@ -295,8 +301,6 @@ pub async fn handle_db_select(arguments: &Value, home_dir: &Path, agent_id: &str
                 &summary,
                 true,
                 &[
-                    ("db_source", json!(entry.name)),
-                    ("db_table", json!(table)),
                     ("row_count", json!(out.row_count)),
                     ("truncated", json!(out.truncated)),
                 ],
@@ -310,7 +314,7 @@ pub async fn handle_db_select(arguments: &Value, home_dir: &Path, agent_id: &str
                 "db_select",
                 &summary,
                 false,
-                &[("db_source", json!(entry.name)), ("db_table", json!(table))],
+                &[],
             );
             db_error(&error_text(&e))
         }
@@ -326,7 +330,10 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
         .unwrap_or("");
     let entry = match resolve_granted(home_dir, agent_id, source).await {
         Ok(e) => e,
-        Err(msg) => return db_error(&msg),
+        Err(msg) => {
+            duduclaw_gateway::egress_client::builtin_not_dispatched();
+            return db_error(&msg);
+        },
     };
     // Fail-closed BEFORE a connection is opened: a source with a real table
     // allowlist cannot have that allowlist enforced against arbitrary SQL, so
@@ -334,6 +341,7 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
     // it. Decided per call, which is why `db_query` still appears in
     // `tools/list` — one granted source may permit it and another may not.
     if !entry.allows_all_tables() {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return db_error(
             &DbError::FreeSqlNotAllowed {
                 source_name: entry.name.clone(),
@@ -343,6 +351,7 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
     }
     let sql = arguments.get("sql").and_then(|v| v.as_str()).unwrap_or("");
     if sql.trim().is_empty() {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return db_error("缺少 sql 參數（唯讀查詢語句，必須以 SELECT 或 WITH 開頭）。");
     }
     let limit = parse_limit(arguments.get("limit"));
@@ -353,9 +362,8 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
     };
     let result = src.query(sql, limit).await;
     src.close().await;
-    // Statement length, not the statement: a WHERE clause can carry the very
-    // personal data this pipeline exists to keep out of durable logs.
-    let summary = format!("source={} sql_chars={}", entry.name, sql.chars().count());
+    // Keep only structure: statements and identifiers may contain restored values.
+    let summary = duduclaw_redaction::egress::argument_structure(arguments).to_string();
     match result {
         Ok(out) => {
             duduclaw_security::audit::append_tool_call_with_extras(
@@ -365,7 +373,6 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
                 &summary,
                 true,
                 &[
-                    ("db_source", json!(entry.name)),
                     ("row_count", json!(out.row_count)),
                     ("truncated", json!(out.truncated)),
                 ],
@@ -379,7 +386,7 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
                 "db_query",
                 &summary,
                 false,
-                &[("db_source", json!(entry.name))],
+                &[],
             );
             db_error(&error_text(&e))
         }
@@ -396,8 +403,8 @@ fn query_result_json(out: &duduclaw_db::QueryResult) -> Value {
     })
 }
 
-/// The MCP `inputSchema` builder in `mcp.rs` declares every parameter as
-/// `"type": "string"`, so a well-behaved model may well hand back
+/// The MCP `inputSchema` builder (`build_tool_schema`) declares these
+/// parameters as `"type": "string"`, so a well-behaved model may well hand back
 /// `"[\"id\",\"name\"]"` instead of a real array. Parse a JSON string into
 /// its value before type-checking, rather than refusing something the schema
 /// we published actually asked for.

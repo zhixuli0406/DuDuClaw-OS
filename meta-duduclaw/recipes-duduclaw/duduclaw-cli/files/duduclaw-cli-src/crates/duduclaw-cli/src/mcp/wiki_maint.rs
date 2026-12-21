@@ -51,15 +51,21 @@ pub(crate) async fn handle_wiki_graph(args: &Value, home_dir: &Path, default_age
         return tool_text("No wiki found.");
     }
 
-    let center = args.get("center").and_then(|v| v.as_str());
-    let depth: usize = args
-        .get("depth")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2);
+    let center = match args.get("center") {
+        Some(value) => match value.as_str().and_then(|s| duduclaw_memory::wiki_path::canonical_page_argument(s).ok()) {
+            Some(id) => Some(id),
+            None => return tool_error("Invalid center page id"),
+        },
+        None => None,
+    };
+    // Clamped to `MAX_GRAPH_DEPTH` (10 hops): an uncapped caller value such
+    // as 10^19 used to keep the BFS spinning and pinned the mcp-server CPU.
+    let depth: usize = crate::mcp_args::arg_u64(args, "depth")
+        .map_or(2, |n| usize::try_from(n).unwrap_or(usize::MAX))
+        .min(duduclaw_memory::wiki::MAX_GRAPH_DEPTH);
 
     let store = duduclaw_memory::WikiStore::new(wiki_dir);
-    match store.export_mermaid(center, depth) {
+    match store.export_mermaid(center.as_deref(), depth) {
         Ok(mermaid) => tool_text(&format!("```mermaid\n{mermaid}```")),
         Err(e) => tool_error(&format!("Graph export failed: {e}")),
     }
@@ -155,6 +161,11 @@ pub(crate) async fn handle_wiki_trust_history(args: &Value, home_dir: &Path, def
         .and_then(|v| v.as_str())
         .unwrap_or(default_agent);
     let page_path = args.get("page_path").and_then(|v| v.as_str()).unwrap_or("");
+    let canonical = match duduclaw_memory::wiki_path::canonical_page_argument(page_path) {
+        Ok(id) => id,
+        Err(_) => return tool_error("Invalid page_path"),
+    };
+    let page_path = canonical.as_str();
     let limit = (args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize).min(500);
 
     if !is_valid_agent_id(agent_id) {
@@ -166,13 +177,7 @@ pub(crate) async fn handle_wiki_trust_history(args: &Value, home_dir: &Path, def
     // (review MED R2 N-2) Defence in depth: bad page_path can't reach SQL
     // injection (parameterised queries) but might leak via audit log strings
     // or future filesystem ops. Reject traversal / NUL / non-md paths.
-    if page_path.len() > 512
-        || page_path.contains("..")
-        || page_path.starts_with('/')
-        || page_path.starts_with('\\')
-        || page_path.contains('\0')
-        || !page_path.ends_with(".md")
-    {
+    if page_path.len() > 512 || validate_wiki_read_path(page_path).is_err() {
         return tool_error("Invalid page_path format");
     }
 

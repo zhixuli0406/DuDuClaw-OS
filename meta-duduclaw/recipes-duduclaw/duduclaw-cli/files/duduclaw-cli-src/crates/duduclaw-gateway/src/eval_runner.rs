@@ -112,6 +112,7 @@ impl EvalRunner {
         let report_path = report_dir.path().join("eval-report.json");
 
         let mut cmd = tokio::process::Command::new(&self.binary);
+        duduclaw_core::ns_guard::guard_command(&mut cmd);
         cmd.arg("eval")
             .arg(&suite_path)
             .arg("--replay")
@@ -126,7 +127,7 @@ impl EvalRunner {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
-        let output = tokio::time::timeout(self.timeout, cmd.output())
+        let output = tokio::time::timeout(self.timeout, duduclaw_core::execution_gate::output(&mut cmd, duduclaw_core::execution_gate::ExecutionClass::Judge))
             .await
             .map_err(|_| {
                 anyhow::anyhow!(

@@ -2,6 +2,21 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::history_privacy::{self as privacy, Mode};
+
+/// Keep storage diagnostics on the server; clients receive a stable contract.
+pub(super) fn memory_search_error(agent_id: &str, error: &duduclaw_core::error::DuDuClawError) -> WsFrame {
+    tracing::warn!(agent_id, error = %error, "memory display search unavailable");
+    let (code, message) = if duduclaw_memory::display_index::is_not_ready(error) {
+        ("memory_index_not_ready", "記憶搜尋索引正在整理，請稍後再試")
+    } else {
+        ("memory_search_unavailable", "記憶搜尋暫時無法使用")
+    };
+    WsFrame::Response {
+        id: String::new(), ok: false, payload: None,
+        error: Some(json!({ "code": code, "message": message })),
+    }
+}
 
 impl MethodHandler {
     // ── I-5: cross-source content search (⌘K backend) ────────
@@ -60,17 +75,28 @@ impl MethodHandler {
 
         let mut hits: Vec<crate::search_index::SearchHit> = Vec::new();
 
+        let live=match self.bound_history_live(ctx) { Ok(c)=>c, Err(e)=>return WsFrame::error_response("",&e) };
+        let mode=if let Some(a)=agent_id { match privacy::mode(&self.home_dir,&live,a) { Ok(m)=>m,Err(e)=>return WsFrame::error_response("",&e) } } else if live.is_admin() {Mode::Full} else {return WsFrame::error_response("","agent_id required");};
+        // Shared wiki authority is independent of the selected AI employee.
+        let shared_reader = if wants("wiki") {
+            match SharedWikiReader::new(&self.home_dir, &live) {
+                Ok(reader) => Some(reader),
+                Err(()) => return WsFrame::error_response("", "permission denied"),
+            }
+        } else {
+            None
+        };
         if wants("conversations") {
-            let session_db = self.home_dir.join("sessions.db");
-            hits.extend(crate::search_index::search_conversations(
-                &session_db,
-                agent_id,
-                query,
-                per_source_limit,
-            ));
+            if mode==Mode::Filtered {
+                match self.bound_conversation_search(&live,agent_id.unwrap(),query,per_source_limit).await {Ok(found)=>hits.extend(found),Err(e)=>return WsFrame::error_response("",&e)}
+            } else {
+                hits.extend(crate::search_index::search_conversations(&self.home_dir.join("sessions.db"),agent_id,query,per_source_limit));
+            }
         }
 
-        if wants("artifacts") {
+        let avatar_scope = agent_id.is_some_and(|agent|
+            crate::personal_visibility::avatar_read_granted(&self.home_dir, &live.user_id, agent));
+        if wants("artifacts") && !avatar_scope {
             let found = crate::search_index::search_artifacts(
                 &self.home_dir,
                 agent_id,
@@ -129,26 +155,26 @@ impl MethodHandler {
             && let Some(a) = agent_id
         {
             let db_path = self.agent_memory_db_path(a);
-            if db_path.exists()
-                && let Ok(mut engine) = SqliteMemoryEngine::new(&db_path)
-            {
+            if db_path.exists() {
+                let mut engine = match SqliteMemoryEngine::new(&db_path) {
+                    Ok(engine) => engine,
+                    Err(e) => return memory_search_error(a, &e),
+                };
                 engine.retrieval_weights = self.memory_retrieval_weights();
-                if let Ok(entries) = engine.search(a, query, per_source_limit).await {
-                    hits.extend(crate::search_index::memory_hits(
-                        a,
-                        &entries,
-                        per_source_limit,
-                    ));
-                }
+                let entries = match engine.search_display(a, query, per_source_limit).await {
+                    Ok(entries) => entries,
+                    Err(e) => return memory_search_error(a, &e),
+                };
+                hits.extend(crate::search_index::memory_hits(a, &entries, per_source_limit));
             }
         }
 
         if wants("wiki") {
-            if let Some(a) = agent_id {
+            if let Some(a) = agent_id.filter(|_| !avatar_scope) {
                 let wiki_dir = self.home_dir.join("agents").join(a).join("wiki");
                 if wiki_dir.exists() {
                     let store = duduclaw_memory::WikiStore::new(wiki_dir);
-                    if let Ok(wh) = store.search(query, per_source_limit) {
+                    if let Ok(wh) = store.search_display(query, per_source_limit, duduclaw_redaction::token::text_for_display_search) {
                         hits.extend(crate::search_index::wiki_hits(
                             crate::search_index::SOURCE_WIKI,
                             Some(a),
@@ -161,7 +187,11 @@ impl MethodHandler {
             let shared_dir = self.home_dir.join("shared").join("wiki");
             if shared_dir.exists() {
                 let shared = duduclaw_memory::WikiStore::new_shared(&self.home_dir);
-                if let Ok(wh) = shared.search(query, per_source_limit) {
+                if let Ok(wh) = shared.search_display(query, usize::MAX, duduclaw_redaction::token::text_for_display_search) {
+                    let wh: Vec<_> = wh.into_iter()
+                        .filter(|hit| shared_reader.as_ref().is_some_and(|r| r.page_visible(&hit.path)))
+                        .take(per_source_limit)
+                        .collect();
                     hits.extend(crate::search_index::wiki_hits(
                         crate::search_index::SOURCE_SHARED_WIKI,
                         None,
@@ -172,6 +202,31 @@ impl MethodHandler {
             }
         }
 
+        // v1.81 P1: an unscoped (Admin) search hides Personal employees the
+        // caller does not own; a scoped one was gated at dispatch.
+        if agent_id.is_none() {
+            // D4 only reveals conversation/memory hits. Never let the same
+            // request grant reveal files or employee-local wiki hits.
+            if crate::runtime_readiness::isolation_active() {
+                let hidden = match crate::personal_visibility::hidden_from(&self.home_dir, true, &live.user_id) {
+                    Ok(hidden) => hidden,
+                    Err(_) => return WsFrame::error_response("", crate::personal_visibility::OWNERSHIP_UNAVAILABLE),
+                };
+                hits.retain(|hit| hit.agent_id.as_ref().is_none_or(|agent|
+                    !hidden.contains(agent) || matches!(hit.source, crate::search_index::SOURCE_CONVERSATION | crate::search_index::SOURCE_MEMORY)));
+            }
+            match self.personal_hidden_agents(&live).await {
+                Ok(hidden) if !hidden.is_empty() => hits
+                    .retain(|hit| hit.agent_id.as_ref().is_none_or(|agent| !hidden.contains(agent))),
+                Ok(_) => {}
+                Err(e) => return WsFrame::error_response("", e),
+            }
+        }
+        let still_allowed=if let Some(a)=agent_id { self.bound_history_recheck(&live,a,mode).is_ok() } else {self.bound_history_live(&live).is_ok_and(|c|c.is_admin())};
+        if !still_allowed { return WsFrame::error_response("","history authority changed; refresh"); }
+        if shared_reader.as_ref().is_some_and(|reader| reader.recheck(&self.home_dir, &live).is_err()) {
+            return WsFrame::error_response("", "permission denied");
+        }
         let (hits, truncated) = crate::search_index::merge_and_cap(hits);
         let rows: Vec<Value> = hits
             .iter()
@@ -179,7 +234,32 @@ impl MethodHandler {
             .collect();
         WsFrame::ok_response(
             "",
-            json!({ "query": query, "hits": rows, "truncated": truncated }),
+            json!({ "query": duduclaw_redaction::token::mask_tokens_for_display(query), "hits": rows, "truncated": truncated }),
         )
+    }
+}
+
+#[cfg(test)]
+mod memory_search_error_tests {
+    use super::*;
+
+    #[test]
+    fn open_and_search_errors_map_to_stable_codes_without_raw_text() {
+        for (error, code, message) in [
+            (duduclaw_core::error::DuDuClawError::MemoryIndexNotReady,
+             "memory_index_not_ready", "記憶搜尋索引正在整理，請稍後再試"),
+            (duduclaw_core::error::DuDuClawError::Memory("Failed to open memory db: /private/canary.db SQLite diagnostic".into()),
+             "memory_search_unavailable", "記憶搜尋暫時無法使用"),
+            (duduclaw_core::error::DuDuClawError::Memory("private SQLite path and index".into()),
+             "memory_search_unavailable", "記憶搜尋暫時無法使用"),
+        ] {
+            let WsFrame::Response { ok, error: Some(payload), .. } = memory_search_error("agent", &error) else {
+                panic!("expected error response");
+            };
+            assert!(!ok);
+            assert_eq!(payload, json!({ "code": code, "message": message }));
+            assert!(!payload.to_string().contains("private"));
+            assert!(!payload.to_string().contains("SQLite"));
+        }
     }
 }

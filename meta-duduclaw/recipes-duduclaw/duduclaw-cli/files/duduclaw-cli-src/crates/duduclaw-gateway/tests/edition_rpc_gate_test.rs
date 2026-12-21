@@ -31,6 +31,7 @@ const ENTERPRISE_METHODS: &[&str] = &[
     "users.unbind_agent",
     "users.offboard",
     "users.subordinates",
+    "users.my_team",
     "users.audit_log",
     "departments.list",
     "departments.create",
@@ -67,6 +68,30 @@ async fn handler_with_edition(
     home: &std::path::Path,
     edition: EditionProfile,
 ) -> MethodHandler {
+    // All tests share a verified Business/OEM entitlement; Personal is an explicit downgrade.
+    // Initialize once so parallel tests cannot race the process-global license runtime.
+    static LICENSE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    LICENSE.get_or_init(|| async {
+        use duduclaw_license::{License, LicenseTier, PublicKeyRegistry};
+        use duduclaw_gateway::license_runtime::{self, LicenseRuntime};
+        use ed25519_dalek::Signer;
+        let license_home = tempfile::tempdir().unwrap();
+        let key = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+        };
+        let registry = PublicKeyRegistry::new().with_key("edition-fixture", key.verifying_key().to_bytes().to_vec());
+        let tier = if license_runtime::is_self_host_deployment() { LicenseTier::Oem } else { LicenseTier::Business };
+        let mut license = License::new("sub_edition_fixture", "fixture", tier,
+            duduclaw_license::generate_fingerprint(), chrono::Duration::days(1), "edition-fixture");
+        license.nfr = true;
+        license.signature = key.sign(&license.canonical_payload().unwrap()).to_bytes().to_vec();
+        duduclaw_license::storage::save_to(&license, &license_home.path().join("license.json")).unwrap();
+        let runtime = LicenseRuntime::bootstrap(license_home.path().into(), registry).await;
+        assert_eq!(runtime.current_tier().await, tier);
+        license_runtime::set_global(runtime);
+    }).await;
     let handler = MethodHandler::new(home.to_path_buf()).await;
     handler.set_edition_override(Some(edition)).await;
     handler
@@ -125,6 +150,8 @@ async fn personal_edition_keeps_ordinary_methods_working() {
         "users.me",
         "users.change_password",
         // 委派權限 / 授權升級路徑 / 審批 / 稽核 / kill switch / 帳務 / 共享 wiki
+        "admin_ai.get",
+        "admin_ai.set",
         "delegation.get",
         "license.status",
         "approvals.list",
@@ -143,6 +170,7 @@ async fn personal_edition_keeps_ordinary_methods_working() {
         "plans.list",
         "evolution.status",
         "autopilot.list",
+        "autopilot.breakers",
         "system.status",
         "ping",
     ] {

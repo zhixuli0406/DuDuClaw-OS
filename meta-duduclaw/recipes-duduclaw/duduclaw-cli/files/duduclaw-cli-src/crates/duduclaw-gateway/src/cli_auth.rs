@@ -1,8 +1,7 @@
 //! Interactive CLI authentication — **"Dashboard 一鍵登入" for every AI CLI**.
 //!
-//! Each AI CLI (Claude / Codex / Gemini / Grok …) ships its own native
-//! login command (Antigravity does not — `agy` signs in through its interactive
-//! TUI, so its catalog login method is `None`). This module drives that
+//! Supported AI CLIs (Claude / Codex / Grok and others) ship their own native
+//! login command. This module drives that
 //! command inside a PTY, streams its output to the dashboard, and relays the
 //! user's input (e.g. a pasted
 //! verification code) back. On success the CLI persists credentials to its own
@@ -30,7 +29,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use regex::Regex;
@@ -73,6 +72,31 @@ fn home_join(rel: &str) -> Option<PathBuf> {
 
 fn file_mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Kiro settings are not a credential signal. Check the CLI's documented
+/// authenticated-user command, without allowing an API key to satisfy it.
+fn kiro_session_verified(program: &str) -> bool {
+    let mut cmd = std::process::Command::new(program);
+    duduclaw_core::ns_guard::guard_command_std(&mut cmd);
+    let child = cmd
+        .args(["whoami", "--format", "json"])
+        .env_remove("KIRO_API_KEY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return false };
+    for _ in 0..50 {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /// Strip ANSI/VT escape sequences, preserving every non-escape character (case
@@ -141,6 +165,95 @@ pub fn extract_oauth_token(raw: &str) -> Option<String> {
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     (tok.len() >= 24).then_some(tok)
+}
+
+// Match the actual PTY dimensions; 600 columns leave room for the token and label.
+const AUTH_PTY_ROWS: u16 = 40;
+const AUTH_PTY_COLS: u16 = 600;
+
+/// Compatibility envelope from the existing synthetic fixtures (shortest: 30
+/// bytes), not a claim about a fixed upstream token length. Allow up to 256
+/// bytes, still well below the PTY width. OAuth payloads use base64url characters.
+pub fn valid_oauth_token_shape(token: &str) -> bool {
+    (30..=256).contains(&token.len())
+        && token.starts_with("sk-ant-oat01-")
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn oauth_candidates(text: &str) -> Vec<String> {
+    text.match_indices("sk-ant-").map(|(i, _)| {
+        text[i..].chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect()
+    }).collect()
+}
+
+fn token_prefix_class(token: &str) -> &'static str {
+    if token.starts_with("sk-ant-oat01-") { "sk-ant-oat01-" }
+    else if token.starts_with("sk-ant-at01-") { "sk-ant-at01-" }
+    else { "other" }
+}
+
+/// Never derive Debug: this state contains credentials. Raw PTY bytes must be
+/// parsed incrementally, including escape sequences split between reads.
+struct TokenCapture {
+    parser: vt100::Parser,
+    primary: Option<String>,
+    secondary: Option<String>,
+    diagnostics: Vec<(&'static str, usize)>,
+    version: Option<String>,
+    updated_at: Instant,
+}
+
+impl TokenCapture {
+    fn new() -> Self {
+        Self {
+            parser: vt100::Parser::new(AUTH_PTY_ROWS, AUTH_PTY_COLS, 200),
+            primary: None, secondary: None, diagnostics: Vec::new(),
+            version: None, updated_at: Instant::now(),
+        }
+    }
+
+    fn process(&mut self, raw: &[u8], tail: &str) {
+        self.updated_at = Instant::now();
+        self.parser.process(raw);
+        let mut candidates = oauth_candidates(&self.parser.screen().contents());
+        let mut newest = candidates.iter().rev().find(|t| valid_oauth_token_shape(t)).cloned();
+        // Walk newest to oldest so scrollback cannot replace a newer token
+        // with a prior redraw or partial candidate. Restore the live viewport.
+        for offset in (usize::from(AUTH_PTY_ROWS)..=200).step_by(usize::from(AUTH_PTY_ROWS)) {
+            self.parser.screen_mut().set_scrollback(offset);
+            let older = oauth_candidates(&self.parser.screen().contents());
+            if newest.is_none() {
+                newest = older.iter().rev().find(|t| valid_oauth_token_shape(t)).cloned();
+            }
+            candidates.extend(older);
+            if self.parser.screen().scrollback() < offset { break; }
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        if let Some(token) = newest {
+            self.primary = Some(token);
+        }
+        // Legacy stream extraction is a secondary candidate only. Never let a
+        // differential redraw overwrite a token read from reconstructed cells.
+        let legacy = oauth_candidates(&strip_ansi_keep_case(tail));
+        self.secondary = legacy.iter().rev().find(|t| valid_oauth_token_shape(t)).cloned();
+        candidates.extend(legacy);
+        candidates.sort();
+        candidates.dedup();
+        self.diagnostics = candidates.iter().map(|t| (token_prefix_class(t), t.len())).collect();
+        static VERSION: OnceLock<Regex> = OnceLock::new();
+        let re = VERSION.get_or_init(|| Regex::new(r"(?:Claude Code v?|v)([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})\b").unwrap());
+        // A read can end mid-version. Refresh from the growing tail rather than
+        // permanently retaining an early partial match such as 2.1.2.
+        if let Some(version) = re.captures(&strip_ansi_keep_case(tail)) {
+            self.version = Some(version[1].to_string());
+        }
+    }
+
+    fn token(&self) -> Option<String> {
+        self.primary.as_ref().or(self.secondary.as_ref()).cloned()
+    }
 }
 
 fn url_regex() -> &'static Regex {
@@ -244,21 +357,6 @@ pub fn extract_auth_url(raw: &str) -> Option<String> {
     pool.into_iter().max_by_key(|u| u.len())
 }
 
-/// Redact token-like runs (e.g. `sk-ant-oat01-…`) from normalized PTY text
-/// before it is logged. The success screen may echo the long-lived token.
-fn redact_for_log(s: &str) -> String {
-    let mut out = s.to_string();
-    while let Some(i) = out.find("sk-ant") {
-        let tail = &out[i + 6..];
-        let n = tail
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .count();
-        out.replace_range(i..i + 6 + n, "<redacted-token>");
-    }
-    out
-}
-
 /// Login spec for a runtime, or `None` for runtimes with no interactive login
 /// (OpenAI-compat is API-key only; Qwen Code and Mistral Vibe are API-key only
 /// too — their sign-in lives inside an interactive TUI dialog that cannot be
@@ -291,7 +389,13 @@ pub fn spec_for(runtime: RuntimeType) -> Option<CliAuthSpec> {
             .map(|h| h.zh_tw)
             .unwrap_or("依畫面提示完成登入。"),
         // Most authoritative credential path; `None` ⇒ marker-only detection.
-        success_file: spec.auth.credential_paths.first().copied(),
+        // Kiro's documented settings file is not evidence of a completed
+        // login; it may be rewritten before authentication succeeds.
+        success_file: if runtime == RuntimeType::Kiro {
+            None
+        } else {
+            spec.auth.credential_paths.first().copied()
+        },
     })
 }
 
@@ -375,6 +479,9 @@ fn auth_markers(runtime: RuntimeType) -> (Vec<String>, Vec<String>) {
 /// `which_*` match. `openai_compat` has no binary, so it resolves to `None`
 /// structurally rather than by a special case.
 pub fn resolve_program(runtime: RuntimeType) -> Option<String> {
+    if crate::runtime_readiness::is_protected_linux() {
+        return crate::runtime_readiness::detect_runtime(runtime.as_str(), std::path::Path::new("/var/lib/duduclaw"));
+    }
     duduclaw_core::which_runtime(runtime.as_str())
 }
 
@@ -399,13 +506,13 @@ pub struct CliCredentialStatus {
 
 /// Status of every non-Claude CLI credential store. Claude is excluded on
 /// purpose: its login already surfaces as a rotator account (keychain /
-/// setup-token). Runtimes without a `success_file` (antigravity) are skipped.
+/// setup-token). Runtimes without a `success_file` are skipped.
 pub fn cli_credential_statuses() -> Vec<CliCredentialStatus> {
     // WP-B: derived from the catalog rather than a hand-written trio, so a new
     // runtime's login shows up on the 帳號 page the moment its entry lands —
     // the exact failure mode this list had before ("grok cli oAuth 不會出現在
     // 帳號輪替卡片" was a missing row here). Claude stays excluded on purpose;
-    // runtimes without a credential path (antigravity) are skipped by the
+    // runtimes without a credential path are skipped by the
     // `?` below.
     RuntimeType::ALL
         .iter()
@@ -538,13 +645,14 @@ pub struct AuthSession {
     pub program: String,
     status: Arc<AtomicU8>,
     output_tx: broadcast::Sender<Vec<u8>>,
+    output_snapshot: Arc<Mutex<Vec<u8>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     // Master is retained so the PTY stays open for the session's lifetime.
     _master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
     // Long-lived OAuth token scraped from the output (`claude setup-token` prints
     // it once and never persists it). Used to register an account on success.
-    token: Arc<Mutex<Option<String>>>,
+    token: Arc<Mutex<TokenCapture>>,
     // Sign-in URL scraped from the output (see `extract_auth_url`). Lets a
     // caller (e.g. the "訂閱帳號" setup wizard, `setup_token_wizard.rs`) return
     // it synchronously from a status RPC instead of parsing the streamed byte
@@ -571,8 +679,8 @@ impl AuthSession {
         // keeps the URL on a single line so the frontend can extract it cleanly.
         let pair = pty_system
             .openpty(PtySize {
-                rows: 40,
-                cols: 600,
+                rows: AUTH_PTY_ROWS,
+                cols: AUTH_PTY_COLS,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -584,6 +692,9 @@ impl AuthSession {
         }
         for (k, val) in &env {
             cmd.env(k, val);
+        }
+        for key in duduclaw_core::execution_gate::LOGIN_ENV_BLOCKLIST {
+            cmd.env_remove(key);
         }
         // Surface the auth URL in-band instead of trying to launch a browser the
         // user can't see (esp. headless / remote). `BROWSER=echo` is honoured by
@@ -599,7 +710,7 @@ impl AuthSession {
             .slave
             .spawn_command(cmd)
             .map_err(|e| AuthError::Spawn(e.to_string()))?;
-        let mut reader = pair
+        let reader = pair
             .master
             .try_clone_reader()
             .map_err(|e| AuthError::Pty(e.to_string()))?;
@@ -607,10 +718,18 @@ impl AuthSession {
             .master
             .take_writer()
             .map_err(|e| AuthError::Pty(e.to_string()))?;
+        #[cfg(windows)]
+        let (reader, writer) = duduclaw_execution::conpty::startup_io(reader, writer);
+        let mut reader = reader;
 
         let (output_tx, _rx) = broadcast::channel::<Vec<u8>>(1024);
+        let output_snapshot = Arc::new(Mutex::new(Vec::new()));
+        let replay_device_output = matches!(
+            runtime.spec().auth.login,
+            duduclaw_core::runtime_catalog::LoginMethod::DeviceCode { .. }
+        );
         let status = Arc::new(AtomicU8::new(ST_RUNNING));
-        let token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let token = Arc::new(Mutex::new(TokenCapture::new()));
         let url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         // Success-file watcher: the most reliable signal that login succeeded is
@@ -643,51 +762,53 @@ impl AuthSession {
         // tail (scan_outcome normalizes ANSI/whitespace before matching markers).
         {
             let tx = output_tx.clone();
+            let snapshot = output_snapshot.clone();
+            let replay_device_output = replay_device_output;
             let status = status.clone();
             let spec = spec.clone();
             let log_id = id.clone();
             let token_store = token.clone();
             let url_store = url.clone();
+            let verifier_program = program.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 let mut tail = String::new();
+                let mut kiro_success_seen = false;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             let chunk = &buf[..n];
+                            if replay_device_output {
+                                let mut output = snapshot.lock().unwrap();
+                                output.extend_from_slice(chunk);
+                                if output.len() > 20_000 {
+                                    let excess = output.len() - 20_000;
+                                    output.drain(..excess);
+                                }
+                            }
                             let _ = tx.send(chunk.to_vec());
                             tail.push_str(&String::from_utf8_lossy(chunk));
                             if tail.len() > 16384 {
-                                let cut = tail.len() - 8192;
+                                let mut cut = tail.len() - 8192;
+                                while !tail.is_char_boundary(cut) { cut += 1; }
                                 tail.drain(..cut);
                             }
-                            // Scrape the long-lived OAuth token (printed once by
-                            // `setup-token`). Re-extract each chunk so a token that
-                            // arrives split across reads converges to the full value.
-                            if let Some(t) = extract_oauth_token(&tail) {
-                                *token_store.lock().unwrap() = Some(t);
-                            }
+                            token_store.lock().unwrap().process(chunk, &tail);
                             // Sign-in URL: same rolling-tail scan, see extract_auth_url.
                             if let Some(u) = extract_auth_url(&tail) {
                                 *url_store.lock().unwrap() = Some(u);
                             }
-                            // Diagnostic: log a redacted, normalized snapshot of the
-                            // tail end so the live transcript is inspectable from the
-                            // gateway log when a login gets stuck.
-                            let snap = normalize_for_match(&String::from_utf8_lossy(chunk));
-                            let snap: String = snap
-                                .chars()
-                                .rev()
-                                .take(160)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect();
-                            tracing::info!(target: "cli_auth", session = %log_id, bytes = n, snap = %redact_for_log(&snap), "pty output");
+                            // Device authorization codes and callback URLs can
+                            // appear anywhere in this chunk. Log its size only.
+                            tracing::info!(target: "cli_auth", session = %log_id, bytes = n, "pty output");
                             if status.load(Ordering::Relaxed) == ST_RUNNING {
                                 if let Some(o) = scan_outcome(&tail, &spec) {
                                     let code = match o {
+                                        AuthStatus::Succeeded if runtime == RuntimeType::Kiro => {
+                                            kiro_success_seen = true;
+                                            if kiro_session_verified(&verifier_program) { ST_SUCCEEDED } else { ST_RUNNING }
+                                        }
                                         AuthStatus::Succeeded => ST_SUCCEEDED,
                                         AuthStatus::Failed => ST_FAILED,
                                         _ => ST_RUNNING,
@@ -702,7 +823,11 @@ impl AuthSession {
                 }
                 // Process closed the PTY. If no marker was seen, mark Exited.
                 if status.load(Ordering::Relaxed) == ST_RUNNING {
-                    status.store(ST_EXITED, Ordering::Relaxed);
+                    let code = if runtime == RuntimeType::Kiro
+                        && kiro_success_seen
+                        && kiro_session_verified(&verifier_program)
+                    { ST_SUCCEEDED } else { ST_EXITED };
+                    status.store(code, Ordering::Relaxed);
                 }
                 tracing::info!(target: "cli_auth", session = %log_id, final_status = ?AuthStatus::from_u8(status.load(Ordering::Relaxed)), "pty reader exited");
             });
@@ -715,6 +840,7 @@ impl AuthSession {
             program,
             status,
             output_tx,
+            output_snapshot,
             writer: Mutex::new(writer),
             child: Mutex::new(child),
             _master: Mutex::new(pair.master),
@@ -725,7 +851,22 @@ impl AuthSession {
 
     /// The long-lived OAuth token scraped from the login output, if any.
     pub fn captured_token(&self) -> Option<String> {
-        self.token.lock().unwrap().clone()
+        self.token.lock().unwrap().token()
+    }
+
+    /// Wait for a quiet screen after a success marker: the token may arrive in
+    /// later PTY reads. The wizard separately bounds this wait by SUBMIT_WAIT.
+    pub fn token_capture_is_quiet(&self) -> bool {
+        self.token.lock().unwrap().updated_at.elapsed() >= Duration::from_millis(750)
+    }
+
+    pub fn log_capture_failure(&self) {
+        let capture = self.token.lock().unwrap();
+        tracing::warn!(target: "setup_token_wizard",
+            candidate_count = capture.diagnostics.len(),
+            candidates = ?capture.diagnostics,
+            claude_code_version = capture.version.as_deref().unwrap_or("unknown"),
+            "OAuth token capture failed");
     }
 
     /// The sign-in URL scraped from the login output, if any. See
@@ -739,12 +880,24 @@ impl AuthSession {
         self.output_tx.subscribe()
     }
 
+    /// A bounded transcript for clients that attach after the first PTY chunk.
+    pub fn output_snapshot(&self) -> String {
+        if self.status().is_terminal() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&self.output_snapshot.lock().unwrap()).into_owned()
+    }
+
     /// Write user input to the login process (e.g. a pasted code + `\r`).
     pub fn write_input(&self, data: &[u8]) -> Result<(), AuthError> {
         let mut w = self.writer.lock().unwrap();
         w.write_all(data)
             .and_then(|_| w.flush())
-            .map_err(|e| AuthError::Io(e.to_string()))
+            .map_err(|e| {
+                self.status.store(ST_FAILED, Ordering::Relaxed);
+                self.kill();
+                AuthError::Io(e.to_string())
+            })
     }
 
     /// Current status.
@@ -764,15 +917,112 @@ impl AuthSession {
 mod tests {
     use super::*;
 
+    const REDRAW_TOKEN: &str = "sk-ant-oat01-AbC123_def-456GHI";
+
+    #[test]
+    fn oauth_shape_checks_prefix_charset_and_length() {
+        for token in [REDRAW_TOKEN.to_string(), format!("sk-ant-oat01-{}", "a".repeat(243))] {
+            assert!(valid_oauth_token_shape(&token));
+        }
+        for token in [
+            REDRAW_TOKEN.replacen("oat01", "at01", 1),
+            REDRAW_TOKEN.replacen("oat01", "api03", 1),
+            "sk-ant-oat01-short".to_string(),
+            format!("sk-ant-oat01-{}", "a".repeat(16)),
+            format!("sk-ant-oat01-{}", "a".repeat(244)),
+            format!("{REDRAW_TOKEN}="), format!("{REDRAW_TOKEN}é"),
+            format!("{REDRAW_TOKEN}\n"), format!(" {REDRAW_TOKEN}"),
+        ] { assert!(!valid_oauth_token_shape(&token)); }
+    }
+
+    #[test]
+    fn differential_redraw_transcripts_reconstruct_exact_token() {
+        // Synthetic PTY fixtures: unchanged cells supply characters omitted by
+        // CUF, CUP and EL redraws. The legacy stream alone loses the prefix 'o'.
+        for transcript in [
+            include_bytes!("../tests/fixtures/setup_token_cuf.pty").as_slice(),
+            include_bytes!("../tests/fixtures/setup_token_cup_el.pty").as_slice(),
+        ] {
+            assert_ne!(extract_oauth_token(&String::from_utf8_lossy(transcript)).as_deref(), Some(REDRAW_TOKEN));
+            // Every possible two-read split, including inside CSI and token.
+            for split in 0..=transcript.len() {
+                let mut capture = TokenCapture::new();
+                capture.process(&transcript[..split], &String::from_utf8_lossy(&transcript[..split]));
+                capture.process(&transcript[split..], &String::from_utf8_lossy(transcript));
+                assert_eq!(capture.token().as_deref(), Some(REDRAW_TOKEN));
+                assert_eq!(capture.primary.as_deref(), Some(REDRAW_TOKEN));
+                assert_eq!(capture.version.as_deref(), Some("2.1.296"));
+            }
+        }
+    }
+
+    #[test]
+    fn screen_candidate_wins_over_legacy_and_survives_scrollback() {
+        let mut capture = TokenCapture::new();
+        let raw = format!("{REDRAW_TOKEN}\r\n{}", "\r\n".repeat(60));
+        capture.process(raw.as_bytes(), "sk-ant-oat01-WrongButWellFormed000000");
+        assert_eq!(capture.token().as_deref(), Some(REDRAW_TOKEN));
+        assert_eq!(capture.parser.screen().scrollback(), 0);
+        capture.process(b"\x1b[2J\x1b[H", "");
+        assert_eq!(capture.token().as_deref(), Some(REDRAW_TOKEN));
+    }
+
+    #[test]
+    fn stripped_stream_is_only_a_secondary_candidate() {
+        let mut capture = TokenCapture::new();
+        let raw = format!("{REDRAW_TOKEN}\x1b[2J\x1b[H");
+        capture.process(raw.as_bytes(), &raw);
+        assert!(capture.primary.is_none());
+        assert_eq!(capture.token().as_deref(), Some(REDRAW_TOKEN));
+    }
+
+    #[test]
+    fn newest_scrollback_token_wins() {
+        let mut capture = TokenCapture::new();
+        let old = "sk-ant-oat01-OldToken000000000000000";
+        let raw = format!("{old}\r\n{}{REDRAW_TOKEN}\r\n{}", "\r\n".repeat(50), "\r\n".repeat(60));
+        capture.process(raw.as_bytes(), "");
+        assert_eq!(capture.token().as_deref(), Some(REDRAW_TOKEN));
+        capture.process(b"\r\n", "");
+        assert_eq!(capture.token().as_deref(), Some(REDRAW_TOKEN));
+    }
+
+    #[test]
+    fn malformed_capture_has_redacted_diagnostics_and_no_token() {
+        let mut capture = TokenCapture::new();
+        let raw = b"sk-ant-at01-PrivatePayload000000";
+        capture.process(raw, &String::from_utf8_lossy(raw));
+        assert!(capture.token().is_none());
+        assert!(capture.diagnostics.iter().all(|(prefix, len)| *prefix == "sk-ant-at01-" && *len == raw.len()));
+        assert_eq!(token_prefix_class("sk-ant-api03-private"), "other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiro_whoami_requires_a_successful_session_without_api_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("kiro-fixture");
+        std::fs::write(&program, "#!/bin/sh\n[ \"$1\" = whoami ] && [ -z \"$KIRO_API_KEY\" ]\n").unwrap();
+        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&program, permissions).unwrap();
+        assert!(kiro_session_verified(program.to_str().unwrap()));
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(!kiro_session_verified(program.to_str().unwrap()));
+    }
+
     #[test]
     fn every_cli_has_a_login_spec_except_openai_compat() {
-        // Antigravity is NOT in this list: agy has no login subcommand (1.2.14,
-        // `unexpected argument "login"`); sign-in is the bare-`agy` TUI.
         for rt in [
             RuntimeType::Claude,
             RuntimeType::Codex,
-            RuntimeType::Gemini,
             RuntimeType::Grok,
+            RuntimeType::Kimi,
+            RuntimeType::Copilot,
+            RuntimeType::Kiro,
+            RuntimeType::Cursor,
+            RuntimeType::OpenCode,
         ] {
             let spec = spec_for(rt).unwrap_or_else(|| panic!("{rt:?} must have a login spec"));
             assert!(!spec.login_args.is_empty(), "{rt:?} login_args empty");
@@ -783,19 +1033,25 @@ mod tests {
             assert!(!spec.hint.is_empty());
         }
         assert!(spec_for(RuntimeType::OpenAiCompat).is_none());
-        assert!(spec_for(RuntimeType::Antigravity).is_none());
     }
 
     #[test]
-    fn claude_and_grok_are_remote_safe_others_are_not() {
+    fn device_code_logins_are_remote_safe() {
         // setup-token / device-code are both paste-back-free (or paste-back-only)
         // flows the user completes in their own browser → remote ok; the rest use
         // localhost callbacks that only work when the dashboard and browser share
         // a machine.
         assert!(spec_for(RuntimeType::Claude).unwrap().remote_safe);
         assert!(spec_for(RuntimeType::Grok).unwrap().remote_safe);
-        assert!(!spec_for(RuntimeType::Codex).unwrap().remote_safe);
-        assert!(!spec_for(RuntimeType::Gemini).unwrap().remote_safe);
+        assert!(spec_for(RuntimeType::Codex).unwrap().remote_safe);
+        assert_eq!(
+            spec_for(RuntimeType::Codex).unwrap().login_args,
+            vec!["login", "--device-auth"]
+        );
+        for rt in [RuntimeType::Kimi, RuntimeType::Copilot, RuntimeType::Kiro] {
+            assert!(spec_for(rt).unwrap().remote_safe, "{rt:?}");
+        }
+        assert!(!spec_for(RuntimeType::Cursor).unwrap().remote_safe);
     }
 
     #[test]
@@ -987,10 +1243,10 @@ mod tests {
     }
 
     /// The accounts-page credential surface covers exactly the non-Claude
-    /// store-persisting runtimes, with display paths and consistent flags
+    /// file-backed runtimes, with display paths and consistent flags
     /// (mtime only when the file is present).
     #[test]
-    fn cli_credential_statuses_cover_store_persisting_runtimes() {
+    fn cli_credential_statuses_cover_file_backed_runtimes() {
         let statuses = cli_credential_statuses();
         let runtimes: Vec<RuntimeType> = statuses.iter().map(|s| s.runtime).collect();
         // WP-B: derived from the catalog — every non-Claude runtime that HAS a
@@ -1001,23 +1257,21 @@ mod tests {
             runtimes,
             vec![
                 RuntimeType::Codex,
-                RuntimeType::Gemini,
                 RuntimeType::Grok,
                 RuntimeType::Kimi,
                 RuntimeType::Copilot,
-                RuntimeType::Kiro,
                 RuntimeType::Cursor,
                 RuntimeType::OpenCode,
             ]
         );
         // Excluded, each for a structural reason:
         //   claude       — already surfaces as a rotator account
-        //   antigravity  — no documented single credential file
+        //   kiro         — settings file is not proof of login; whoami verifies it
         //   qwen / vibe  — API-key only, no login flow to report on
         //   openai_compat— not a CLI
         for excluded in [
             RuntimeType::Claude,
-            RuntimeType::Antigravity,
+            RuntimeType::Kiro,
             RuntimeType::Qwen,
             RuntimeType::Vibe,
             RuntimeType::OpenAiCompat,
@@ -1073,11 +1327,8 @@ mod tests {
         ] {
             assert!(spec_for(rt).is_some(), "{rt:?} must be loginable");
         }
-        // API-key-only runtimes must NOT pretend to have a login. Antigravity
-        // signs in through its interactive TUI (bare `agy`), which the
-        // dashboard cannot drive, so it has no scripted login either.
+        // API-key-only runtimes must not pretend to have a login.
         for rt in [
-            RuntimeType::Antigravity,
             RuntimeType::Qwen,
             RuntimeType::Vibe,
             RuntimeType::OpenAiCompat,

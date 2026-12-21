@@ -36,8 +36,20 @@ mod fallback_tests {
     fn classify_timeout() {
         assert_eq!(
             classify_cli_failure("claude CLI hard timeout (1800s, no output)"),
-            FailureReason::Timeout
+            FailureReason::TimeoutTotal
         );
+    }
+
+    #[test]
+    fn classify_all_runtime_timeouts_and_keep_auth_precedence() {
+        for name in ["Codex", "Grok"] {
+            for err in [format!("{name} CLI timed out"),
+                format!("{name} CLI hard timeout after 300s"),
+                format!("{name} CLI hard timeout after 300s (no completed output)")] {
+                assert_eq!(classify_cli_failure(&err), FailureReason::TimeoutTotal, "{err}");
+            }
+        }
+        assert_eq!(classify_cli_failure("not logged in; request timed out"), FailureReason::AuthFailed);
     }
 
     #[test]
@@ -210,13 +222,15 @@ mod fallback_tests {
     }
 
     #[test]
-    fn message_timeout_mentions_30_min() {
+    fn message_timeout_mentions_claude_safety_limit() {
         let msg = format_fallback_message(
             "Agnes",
             FailureReason::Timeout,
             Path::new("/nonexistent-duduclaw-test-home"),
         );
-        assert!(msg.contains("30 分鐘"));
+        assert!(msg.contains("30 分鐘安全上限"));
+        assert!(msg.contains("拆成較小的步驟"));
+        assert!(!msg.contains("員工設定"));
     }
 
     // ── W0-12: console_url / doc_url mapping (Stripe error-object pattern) ──
@@ -336,17 +350,31 @@ mod fallback_tests {
     #[test]
     fn format_fallback_message_appends_console_link_when_dashboard_resolvable() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.toml"), "[gateway]\nport = 18789\n").unwrap();
+        // With no public URL, only native hosts get the legacy localhost link.
+        // The resolver's injected-environment matrix lives in deep_link tests.
+        std::fs::write(dir.path().join("config.toml"), "[gateway]\nport = 18889\n").unwrap();
+        let local_only = format_fallback_message("Agnes", FailureReason::RateLimited, dir.path());
+        if duduclaw_core::ns_guard::is_containerized() {
+            assert!(!local_only.contains("🔎"), "{local_only}");
+            assert!(!local_only.contains("localhost"), "{local_only}");
+        } else {
+            assert!(local_only.contains("🔎 詳情：http://localhost:18889/manage/billing"), "{local_only}");
+        }
 
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[dashboard]\npublic_url = \"http://192.168.1.10:18889\"\n[gateway]\nport = 18889\n",
+        )
+        .unwrap();
         let billing_msg = format_fallback_message("Agnes", FailureReason::RateLimited, dir.path());
         assert!(
-            billing_msg.contains("🔎 詳情：http://localhost:18789/manage/billing"),
+            billing_msg.contains("🔎 詳情：http://192.168.1.10:18889/manage/billing"),
             "billing-group failure must link to /manage/billing: {billing_msg}"
         );
 
         let system_msg = format_fallback_message("Agnes", FailureReason::Timeout, dir.path());
         assert!(
-            system_msg.contains("🔎 詳情：http://localhost:18789/manage/logs"),
+            system_msg.contains("🔎 詳情：http://192.168.1.10:18889/manage/logs"),
             "CLI-side failure must link to /manage/logs: {system_msg}"
         );
 

@@ -99,6 +99,38 @@ pub struct QueueMessage {
     /// built-in tools, third-party MCP servers through the gated proxy);
     /// any other value is read as explore too. `None` = normal.
     pub lane: Option<String>,
+    /// The person the receiving run works for, wire form (see
+    /// `crate::on_behalf_of`). Validated again by the dispatcher before use.
+    #[serde(default)]
+    pub on_behalf_of: Option<String>,
+    /// Host-set department fence; presence always adds a fire-time check.
+    #[serde(default)]
+    pub autopilot_department: Option<String>,
+    #[serde(default)]
+    pub autopilot_rule_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    Inserted,
+    AlreadyPresent,
+}
+
+impl QueueMessage {
+    /// Compare immutable delivery identity, using the payload actually stored.
+    /// Status, retries and timestamps can change after a successful enqueue.
+    pub(crate) fn matches_enqueue(&self, expected: &QueueMessage) -> bool {
+        self.id == expected.id
+            && self.sender == expected.sender
+            && self.target == expected.target
+            && self.payload == duduclaw_security::credential_detect::mask(&expected.payload)
+            && self.autopilot_department == expected.autopilot_department
+            && self.autopilot_rule_id == expected.autopilot_rule_id
+            && self.lane == expected.lane
+            && self.origin_agent == expected.origin_agent
+            && self.sender_agent == expected.sender_agent
+            && self.delegation_depth == expected.delegation_depth
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -109,7 +141,7 @@ pub struct QueueMessage {
 /// `idx_mq_sender_status`, pinned by a query-plan test).
 const OPEN_TASK_MESSAGES_SQL: &str = "SELECT id, sender, target, payload, status, retry_count, \
      delegation_depth, origin_agent, sender_agent, error, response, created_at, acked_at, \
-     completed_at, reply_channel, turn_id, session_id, upstream_unknown, lane \
+     completed_at, reply_channel, turn_id, session_id, upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id \
      FROM message_queue \
      WHERE sender IN ('goal-loop-driver', 'heartbeat-scheduler') \
        AND status IN ('pending', 'acked', 'processing')";
@@ -198,6 +230,15 @@ impl MessageQueue {
         )?;
         // 2026-10-08: read-only explore lane for event-woken runs.
         Self::ensure_column(conn, "message_queue", "lane", "TEXT")?;
+        // The person the receiving run works for (`on_behalf_of`, wire form
+        // `user:<id>` / `unmapped:<channel>:<digest>`). Written by the MCP
+        // server from its host env, or by the gateway from a task row.
+        Self::ensure_column(conn, "message_queue", "on_behalf_of", "TEXT")?;
+        Self::ensure_column(conn, "message_queue", "autopilot_department", "TEXT")?;
+        Self::ensure_column(conn, "message_queue", "autopilot_rule_id", "TEXT")?;
+        // B11: the employee whose own bot / app the originating conversation
+        // came in through (NULL = shared bot / app or a legacy row).
+        Self::ensure_column(conn, "delegation_callbacks", "sender_agent", "TEXT")?;
         Ok(())
     }
 
@@ -239,13 +280,13 @@ impl MessageQueue {
             "INSERT INTO message_queue \
              (id, sender, target, payload, status, retry_count, delegation_depth, \
               origin_agent, sender_agent, created_at, reply_channel, turn_id, session_id, \
-              upstream_unknown, lane) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+              upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 msg.id,
                 msg.sender,
                 msg.target,
-                msg.payload,
+                duduclaw_security::credential_detect::mask(&msg.payload),
                 msg.status.as_str(),
                 msg.retry_count,
                 msg.delegation_depth,
@@ -257,10 +298,69 @@ impl MessageQueue {
                 msg.session_id,
                 msg.upstream_unknown,
                 msg.lane,
+                msg.on_behalf_of, msg.autopilot_department, msg.autopilot_rule_id,
             ],
         )
         .map_err(|e| format!("enqueue: {e}"))?;
         Ok(())
+    }
+
+    /// An id collision is success only for the exact same delivery. Keep the
+    /// insert and comparison in one write transaction, including across processes.
+    pub async fn enqueue_or_verify_exact(&self, msg: &QueueMessage) -> Result<EnqueueOutcome, String> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin exact enqueue: {e}"))?;
+        let inserted = tx.execute(
+            "INSERT INTO message_queue
+             (id, sender, target, payload, status, retry_count, delegation_depth,
+              origin_agent, sender_agent, created_at, reply_channel, turn_id, session_id,
+              upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(id) DO NOTHING",
+            params![msg.id, msg.sender, msg.target,
+                duduclaw_security::credential_detect::mask(&msg.payload),
+                msg.status.as_str(), msg.retry_count, msg.delegation_depth,
+                msg.origin_agent, msg.sender_agent, msg.created_at, msg.reply_channel,
+                msg.turn_id, msg.session_id, msg.upstream_unknown, msg.lane, msg.on_behalf_of, msg.autopilot_department, msg.autopilot_rule_id],
+        ).map_err(|e| format!("exact enqueue: {e}"))?;
+        let outcome = if inserted == 1 {
+            EnqueueOutcome::Inserted
+        } else {
+            let existing = tx.query_row(
+                "SELECT id, sender, target, payload, status, retry_count, delegation_depth,
+                 origin_agent, sender_agent, error, response, created_at, acked_at, completed_at,
+                 reply_channel, turn_id, session_id, upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id
+                 FROM message_queue WHERE id=?1",
+                params![msg.id], Self::row_to_message,
+            ).map_err(|e| format!("verify exact enqueue: {e}"))?;
+            if !existing.matches_enqueue(msg) {
+                return Err("queue id delivery mismatch".into());
+            }
+            EnqueueOutcome::AlreadyPresent
+        };
+        tx.commit().map_err(|e| format!("commit exact enqueue: {e}"))?;
+        Ok(outcome)
+    }
+
+    /// Cancel only delegations not yet handed to the dispatcher. The existing
+    /// failed terminal is never selected by pending/stale retry queries.
+    pub(crate) async fn cancel_pending_turn(&self, session: &str, turn: &str) -> Result<usize, String> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE message_queue SET status='failed', error='origin turn cancelled', completed_at=?3
+             WHERE status='pending' AND session_id=?1 AND turn_id=?2",
+            params![session, turn, Utc::now().to_rfc3339()],
+        ).map_err(|e| format!("cancel pending turn delegations: {e}"))
+    }
+
+    /// Claim a pending snapshot without reviving a row cancelled since the read.
+    pub(crate) async fn claim_pending(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE message_queue SET status='acked', acked_at=?2 WHERE id=?1 AND status='pending'",
+            params![id, Utc::now().to_rfc3339()],
+        ).map(|n| n == 1).map_err(|e| format!("claim pending delegation: {e}"))
     }
 
     /// Mark a message as acknowledged (dispatcher has picked it up).
@@ -282,7 +382,7 @@ impl MessageQueue {
         conn.execute(
             "UPDATE message_queue SET status = 'done', response = ?1, completed_at = ?2 \
              WHERE id = ?3",
-            params![response, now, message_id],
+            params![duduclaw_security::credential_detect::mask(response), now, message_id],
         )
         .map_err(|e| format!("complete: {e}"))?;
         Ok(())
@@ -295,7 +395,7 @@ impl MessageQueue {
         conn.execute(
             "UPDATE message_queue SET status = 'failed', error = ?1, completed_at = ?2 \
              WHERE id = ?3",
-            params![error, now, message_id],
+            params![duduclaw_security::credential_detect::mask(error), now, message_id],
         )
         .map_err(|e| format!("fail: {e}"))?;
         Ok(())
@@ -307,7 +407,7 @@ impl MessageQueue {
     pub async fn defer_to_pending(&self, message_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().await;
         conn.execute(
-            "UPDATE message_queue SET status = 'pending', acked_at = NULL WHERE id = ?1",
+            "UPDATE message_queue SET status = 'pending', acked_at = NULL WHERE id = ?1 AND NOT (status='failed' AND COALESCE(error,'') IN ('stopped with origin turn','origin turn cancelled'))",
             params![message_id],
         )
         .map_err(|e| format!("defer_to_pending: {e}"))?;
@@ -318,7 +418,7 @@ impl MessageQueue {
         let conn = self.conn.lock().await;
         conn.execute(
             "UPDATE message_queue SET status = 'pending', retry_count = retry_count + 1, \
-             acked_at = NULL WHERE id = ?1",
+             acked_at = NULL WHERE id = ?1 AND NOT (status='failed' AND COALESCE(error,'') IN ('stopped with origin turn','origin turn cancelled'))",
             params![message_id],
         )
         .map_err(|e| format!("reset_to_pending: {e}"))?;
@@ -329,19 +429,30 @@ impl MessageQueue {
 
     /// Fetch up to `limit` pending messages, ordered by creation time.
     pub async fn pending_messages(&self, limit: usize) -> Result<Vec<QueueMessage>, String> {
+        self.pending_messages_after(limit, None).await
+    }
+
+    /// Keyset pagination lets a dispatcher pass paused recipients without
+    /// claiming them or starving other recipients behind a paused backlog.
+    pub(crate) async fn pending_messages_after(
+        &self,
+        limit: usize,
+        after: Option<(&str, &str)>,
+    ) -> Result<Vec<QueueMessage>, String> {
         let conn = self.conn.lock().await;
         let mut stmt = conn
             .prepare(
                 "SELECT id, sender, target, payload, status, retry_count, delegation_depth, \
                  origin_agent, sender_agent, error, response, created_at, acked_at, completed_at, \
-                 reply_channel, turn_id, session_id, upstream_unknown, lane \
+                 reply_channel, turn_id, session_id, upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id \
                  FROM message_queue WHERE status = 'pending' \
-                 ORDER BY created_at ASC LIMIT ?1",
+                 AND (?2 IS NULL OR created_at > ?2 OR (created_at = ?2 AND id > ?3)) \
+                 ORDER BY created_at ASC, id ASC LIMIT ?1",
             )
             .map_err(|e| format!("prepare pending: {e}"))?;
 
         let rows = stmt
-            .query_map(params![limit as i64], |row| Self::row_to_message(row))
+            .query_map(params![limit as i64, after.map(|a| a.0), after.map(|a| a.1)], |row| Self::row_to_message(row))
             .map_err(|e| format!("query pending: {e}"))?;
 
         let mut result = Vec::new();
@@ -362,7 +473,7 @@ impl MessageQueue {
             .prepare(
                 "SELECT id, sender, target, payload, status, retry_count, delegation_depth, \
                  origin_agent, sender_agent, error, response, created_at, acked_at, completed_at, \
-                 reply_channel, turn_id, session_id, upstream_unknown, lane \
+                 reply_channel, turn_id, session_id, upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id \
                  FROM message_queue WHERE status = 'acked' AND acked_at < ?1",
             )
             .map_err(|e| format!("prepare stale: {e}"))?;
@@ -387,7 +498,7 @@ impl MessageQueue {
         conn.query_row(
             "SELECT id, sender, target, payload, status, retry_count, delegation_depth, \
              origin_agent, sender_agent, error, response, created_at, acked_at, completed_at, \
-             reply_channel, turn_id, session_id, upstream_unknown, lane \
+             reply_channel, turn_id, session_id, upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id \
              FROM message_queue WHERE id = ?1",
             params![message_id],
             |row| Self::row_to_message(row),
@@ -437,6 +548,7 @@ impl MessageQueue {
     /// Column order must match the SELECT statements above.
     fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueMessage> {
         Ok(QueueMessage {
+            autopilot_department: row.get(20)?, autopilot_rule_id: row.get(21)?,
             id: row.get(0)?,
             sender: row.get(1)?,
             target: row.get(2)?,
@@ -455,7 +567,8 @@ impl MessageQueue {
             turn_id: row.get(15)?,
             session_id: row.get(16)?,
             upstream_unknown: row.get::<_, Option<bool>>(17)?.unwrap_or(false),
-            lane: row.get::<_, Option<String>>(18).ok().flatten(),
+            lane: row.get(18)?,
+            on_behalf_of: row.get(19)?,
         })
     }
 
@@ -494,7 +607,7 @@ impl MessageQueue {
             .prepare(
                 "SELECT id, sender, target, payload, status, retry_count, delegation_depth, \
                  origin_agent, sender_agent, error, response, created_at, acked_at, completed_at, \
-                 reply_channel, turn_id, session_id, upstream_unknown, lane \
+                 reply_channel, turn_id, session_id, upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id \
                  FROM message_queue \
                  WHERE sender = 'goal-loop-driver' \
                    AND (id LIKE ?1 ESCAPE '\\' OR payload LIKE ?2 ESCAPE '\\') \
@@ -612,6 +725,22 @@ pub struct DelegationCallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Security regression; not run (owner forbids builds).
+    #[tokio::test]
+    async fn queue_sink_masks_payload_response_and_error() {
+        let tmp = TempDir::new().unwrap();
+        let q = MessageQueue::open(tmp.path()).unwrap();
+        let mut msg = sample_msg("credential-message", None);
+        msg.payload = "password: fixture-payload".into();
+        q.enqueue(&msg).await.unwrap();
+        q.complete(&msg.id, "token: fixture-response").await.unwrap();
+        q.fail(&msg.id, "密碼：fixture-error").await.unwrap();
+        let conn = q.conn.lock().await;
+        let stored: String = conn.query_row("SELECT payload || response || error FROM message_queue WHERE id=?1", [&msg.id], |r| r.get(0)).unwrap();
+        assert!(!stored.contains("fixture-"));
+    }
+
     use tempfile::TempDir;
 
     /// Third review L3-9: the stop reconciliation's queue read uses the
@@ -633,8 +762,37 @@ mod tests {
         assert!(!text.contains("SCAN message_queue"), "{text}");
     }
 
+    #[tokio::test]
+    async fn department_queue_tags_roundtrip_and_bind_exact_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = MessageQueue::open(dir.path()).unwrap();
+        let mut legacy = serde_json::to_value(sample_msg("legacy", None)).unwrap();
+        legacy.as_object_mut().unwrap().remove("autopilot_department");
+        legacy.as_object_mut().unwrap().remove("autopilot_rule_id");
+        let legacy: QueueMessage = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.autopilot_department.is_none());
+        assert!(legacy.autopilot_rule_id.is_none());
+        queue.enqueue(&legacy).await.unwrap();
+        assert!(queue.get_by_id("legacy").await.unwrap().unwrap().autopilot_department.is_none());
+        let mut tagged = sample_msg("tagged", None);
+        tagged.autopilot_department = Some("sales".into());
+        tagged.autopilot_rule_id = Some("rule".into());
+        queue.enqueue_or_verify_exact(&tagged).await.unwrap();
+        let read = queue.get_by_id("tagged").await.unwrap().unwrap();
+        assert_eq!(read.autopilot_department, tagged.autopilot_department);
+        assert_eq!(read.autopilot_rule_id, tagged.autopilot_rule_id);
+        assert_eq!(queue.enqueue_or_verify_exact(&tagged).await.unwrap(), EnqueueOutcome::AlreadyPresent);
+        tagged.autopilot_department = None;
+        assert!(queue.enqueue_or_verify_exact(&tagged).await.is_err());
+        tagged.autopilot_department = Some("sales".into());
+        tagged.autopilot_rule_id = Some("different".into());
+        assert!(queue.enqueue_or_verify_exact(&tagged).await.is_err());
+    }
+
     fn sample_msg(id: &str, reply_channel: Option<&str>) -> QueueMessage {
         QueueMessage {
+            autopilot_department: None,
+            autopilot_rule_id: None,
             id: id.into(),
             sender: "agnes".into(),
             target: "duduclaw-tl".into(),
@@ -654,7 +812,31 @@ mod tests {
             session_id: None,
             upstream_unknown: false,
             lane: None,
+            on_behalf_of: None,
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_turn_is_exact_and_cannot_be_revived_by_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let queue = MessageQueue::open(tmp.path()).unwrap();
+        for (id, session, turn) in [("cancel", "s", "t"), ("other-turn", "s", "other"),
+            ("other-session", "other", "t"), ("dispatched", "s", "t")] {
+            let mut msg = sample_msg(id, None);
+            msg.session_id = Some(session.into());
+            msg.turn_id = Some(turn.into());
+            queue.enqueue(&msg).await.unwrap();
+        }
+        assert!(queue.claim_pending("dispatched").await.unwrap());
+        let snapshot = queue.pending_messages(10).await.unwrap();
+        assert_eq!(snapshot.len(), 3);
+        assert_eq!(queue.cancel_pending_turn("s", "t").await.unwrap(), 1);
+        assert!(!queue.claim_pending("cancel").await.unwrap());
+        assert_eq!(queue.get_by_id("cancel").await.unwrap().unwrap().status, MessageStatus::Failed);
+        assert_eq!(queue.get_by_id("dispatched").await.unwrap().unwrap().status, MessageStatus::Acked);
+        assert_eq!(queue.stale_messages(-1).await.unwrap().len(), 1);
+        assert!(queue.claim_pending("other-turn").await.unwrap());
+        assert!(queue.claim_pending("other-session").await.unwrap());
     }
 
     #[tokio::test]
@@ -717,6 +899,8 @@ mod tests {
         // Legacy row is intact and reads back with NULL reply_channel.
         let legacy = queue.get_by_id("legacy-1").await.unwrap().unwrap();
         assert_eq!(legacy.reply_channel, None);
+        assert_eq!(legacy.autopilot_department, None);
+        assert_eq!(legacy.autopilot_rule_id, None);
         assert_eq!(legacy.sender, "agnes");
     }
 }

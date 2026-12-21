@@ -95,6 +95,16 @@ pub struct ChannelCapabilities {
 }
 
 impl ChannelCapabilities {
+    /// Native support stays a boolean; configured Drive delivery is explicitly
+    /// degraded_link, never advertised as a native Chat attachment upload.
+    pub fn delivery_status(&self, home: &std::path::Path, cap: Capability) -> &'static str {
+        if self.channel == "googlechat" && matches!(cap, Capability::FileUpload | Capability::PhotoUpload)
+            && crate::channel_sender::googlechat_files::FileSettings::read(home)
+                .is_ok_and(|settings| settings.drive_link()) {
+            "degraded_link"
+        } else if self.supports(cap) { "native" } else { "unsupported" }
+    }
+
     pub fn supports(&self, cap: Capability) -> bool {
         match cap {
             Capability::FileUpload => self.file_upload,
@@ -121,7 +131,8 @@ const DEFAULT_PROGRESS_THROTTLE_SECS: u64 = 30;
 ///   `send_document`/`send_photo` override vs. the trait defaults.
 /// - interactive_buttons: `channel_format.rs:679` `decision_markup` +
 ///   `channel_sender.rs` `send_with_markup` (both cover exactly
-///   telegram/discord/slack/line, confirmed to agree).
+///   telegram/discord/slack/line, confirmed to agree), plus Google Chat goal
+///   cards sent by `decision_notify::deliver_now_as` (HTTP transport only).
 /// - edit_in_place: union of `decision_card.rs:142` `channel_editable`
 ///   (telegram/slack/discord) and the progress-board edit loops in
 ///   telegram.rs/discord.rs/slack.rs/googlechat.rs/msteams.rs (adds
@@ -218,12 +229,16 @@ const TABLE: &[ChannelCapabilities] = &[
     },
     ChannelCapabilities {
         channel: "googlechat",
-        // send_document has no Google Chat override — default text fallback.
+        // Native uploads remain unavailable; delivery_status reads the per-send
+        // Drive-link policy and reports degraded_link when configured.
         file_upload: false,
-        // send_photo is a hand-rolled fallback that always sends a text
-        // notice — no image-upload call exists.
+        // Images follow the same Drive-link policy as documents.
         photo_upload: false,
-        interactive_buttons: false,
+        // Goal decision cards (`cardsV2`, `decision_markup` goal arm) with the
+        // `CARD_CLICKED` handler. Runtime exception kept at send time in
+        // `decision_notify::deliver_now_as`: an app receiving events over
+        // Pub/Sub gets no trusted click, so its cards stay plain text.
+        interactive_buttons: true,
         // Progress board edits its placeholder message via `update_message`
         // (PATCH) — real edit-in-place, even though `channel_editable`
         // (a narrower, decision-card-only allowlist) excludes it.
@@ -454,16 +469,21 @@ mod tests {
     // -- interactive_buttons: matches decision_markup / send_with_markup --
     #[test]
     fn interactive_buttons_matches_decision_markup_coverage() {
-        for ch in ["telegram", "discord", "slack", "line"] {
+        use crate::decision_action::DecisionSource;
+        for ch in ["telegram", "discord", "slack", "line", "googlechat"] {
             assert!(
                 supports(ch, Capability::InteractiveButtons),
                 "{ch} should support buttons"
+            );
+            // Every button channel renders at least the goal card.
+            assert!(
+                crate::channel_format::decision_markup(ch, DecisionSource::Goal, "t1").is_some(),
+                "{ch}: capability says buttons but decision_markup has no goal shape"
             );
         }
         for ch in [
             "whatsapp",
             "feishu",
-            "googlechat",
             "teams",
             "wecom",
             "dingtalk",
@@ -472,6 +492,10 @@ mod tests {
             assert!(
                 !supports(ch, Capability::InteractiveButtons),
                 "{ch} should NOT support buttons"
+            );
+            assert!(
+                crate::channel_format::decision_markup(ch, DecisionSource::Goal, "t1").is_none(),
+                "{ch}"
             );
         }
     }

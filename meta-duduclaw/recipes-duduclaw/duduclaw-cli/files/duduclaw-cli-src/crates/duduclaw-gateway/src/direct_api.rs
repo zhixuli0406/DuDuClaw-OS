@@ -25,6 +25,12 @@ struct MessagesRequest {
     messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
+    /// Thinking display: `{"type":"adaptive","display":"summarized"}` only
+    /// for a reply turn whose viewer reads thinking text and a model that
+    /// thinks on every request anyway (`thinking::producers`). `None` ⇒ the
+    /// key is absent (byte-identical body).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<serde_json::Value>,
 }
 
 /// A system prompt block with optional cache_control.
@@ -66,6 +72,21 @@ struct ContentBlock {
     block_type: String,
     #[serde(default)]
     text: String,
+    /// `thinking` blocks carry their (summary) text here. The signature and
+    /// `redacted_thinking.data` are deliberately not deserialised.
+    #[serde(default)]
+    thinking: String,
+}
+
+/// Report a response's thinking blocks (no-op outside a reply turn).
+fn report_thinking_blocks(content: &[ContentBlock]) {
+    use crate::thinking::producers::{AnthropicBlock, report_anthropic_blocks};
+    let blocks = content.iter().filter_map(|b| match b.block_type.as_str() {
+        "thinking" => Some(AnthropicBlock::Thinking(b.thinking.as_str())),
+        "redacted_thinking" => Some(AnthropicBlock::Redacted),
+        _ => None,
+    });
+    report_anthropic_blocks(blocks, &mut crate::thinking::Recorder::new("direct_api"));
 }
 
 /// Usage information from the API response.
@@ -220,6 +241,70 @@ pub async fn call_direct_api_attributed(
     user_prompt: &str,
     conversation_history: &[(String, String)],
 ) -> Result<DirectApiResponse, String> {
+    call_direct_api_inner(
+        scope,
+        api_key,
+        model,
+        system_prompt,
+        dynamic_system_suffix,
+        user_prompt,
+        conversation_history,
+        RequestLimits::default(),
+    )
+    .await
+}
+
+/// Per-call output budget and HTTP deadline. The default (4096 tokens, the
+/// shared client's 120 s timeout) is what every other caller uses; only
+/// callers that knowingly need a long reply pass something larger.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestLimits {
+    pub max_tokens: u32,
+    /// Overrides the shared client's 120 s timeout for this request only.
+    pub timeout: Option<std::time::Duration>,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            max_tokens: DEFAULT_MAX_TOKENS,
+            timeout: None,
+        }
+    }
+}
+
+/// [`call_direct_api`] with an explicit output budget / deadline — used by
+/// the staged expert-team generator, whose replies (a full SOUL + skills, or
+/// four wiki pages) do not fit the 4096-token default.
+pub async fn call_direct_api_with_limits(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    limits: RequestLimits,
+) -> Result<DirectApiResponse, String> {
+    call_direct_api_inner(None, api_key, model, system_prompt, None, user_prompt, &[], limits).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_direct_api_inner(
+    scope: Option<&str>,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    dynamic_system_suffix: Option<&str>,
+    user_prompt: &str,
+    conversation_history: &[(String, String)],
+    limits: RequestLimits,
+) -> Result<DirectApiResponse, String> {
+    let capped = crate::runtime::cap_conversation_history(&conversation_history.iter()
+        .map(|(role, content)| crate::runtime::ConversationTurn {
+            trusted_notice: false,
+            role: role.clone(), content: content.clone(),
+        }).collect::<Vec<_>>());
+    let conversation_history: Vec<_> = capped.into_iter()
+        .map(|turn| (turn.role, turn.content)).collect();
+    let conversation_history = conversation_history.as_slice();
     let client = http_client();
 
     // Build system blocks: cached segments (split on CACHE_SPLIT_MARKER),
@@ -282,14 +367,24 @@ pub async fn call_direct_api_attributed(
 
     let body = MessagesRequest {
         model: model.to_string(),
-        max_tokens: DEFAULT_MAX_TOKENS,
+        max_tokens: limits.max_tokens,
         system,
         messages,
         stream: None,
+        thinking: crate::thinking::producers::direct_api_thinking(
+            &crate::thinking::policy(),
+            model,
+        ),
     };
 
-    let response = client
-        .post(API_BASE)
+    let mut request = client.post(API_BASE);
+    if let Some(timeout) = limits.timeout {
+        request = request.timeout(timeout);
+    }
+    let admission = crate::autonomous_runtime::admit_current().await?;
+    duduclaw_core::model_handoff::revalidate()?;
+    crate::autonomous_runtime::mark_handoff();
+    let response = request
         .header("x-api-key", api_key)
         .header("anthropic-version", API_VERSION)
         .header("anthropic-beta", "prompt-caching-2024-07-31")
@@ -299,6 +394,7 @@ pub async fn call_direct_api_attributed(
         .await
         .map_err(|e| format!("HTTP request failed: {e}"))?;
 
+    drop(admission);
     let status = response.status();
     let response_text = response
         .text()
@@ -323,6 +419,7 @@ pub async fn call_direct_api_attributed(
     let resp: MessagesResponse = serde_json::from_str(&response_text)
         .map_err(|e| format!("Failed to parse API response: {e}"))?;
 
+    report_thinking_blocks(&resp.content);
     let text = resp
         .content
         .iter()
@@ -489,12 +586,70 @@ pub fn moa_member_providers(spec: &duduclaw_llm::MoaSpec) -> Vec<String> {
     out
 }
 
+/// Resolve provider credentials only after account configuration is validated.
+/// A missing pool key never grants permission to read ambient credentials.
+pub(crate) async fn resolve_provider_api_key(
+    home: &std::path::Path, provider: &str, pool: &[String],
+) -> Result<Option<String>, String> {
+    // Missing or malformed account config is reported before the vendor cap.
+    // An unreadable budget still refuses a metered account after the config loads.
+    let rotator = crate::claude_runner::get_rotator_cached(home).await;
+    if rotator.is_err() {
+        return Err(crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned());
+    }
+    crate::vendor_budget::gate(home, provider, true).await?;
+    provider_api_key_with_host_lookup(
+        rotator, provider, pool, || duduclaw_core::provider_env::resolve_env_key(provider),
+    ).await
+}
+
+struct ProviderCredential {
+    key: String,
+    account: crate::cost_telemetry::AccountAttribution,
+    charge: Option<(std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String)>,
+}
+
+async fn provider_api_key_with_host_lookup(
+    rotator: Result<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String>,
+    provider: &str, pool: &[String], host_key: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, String> {
+    Ok(provider_credential_with_host_lookup(rotator, provider, pool, host_key).await?
+        .map(|credential| credential.key))
+}
+
+async fn provider_credential_with_host_lookup(
+    rotator: Result<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String>,
+    provider: &str, pool: &[String], host_key: impl FnOnce() -> Option<String>,
+) -> Result<Option<ProviderCredential>, String> {
+    let rotator = rotator
+        .map_err(|_| crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned())?;
+    if let Some(account) = rotator.select_for_provider_with_pool(provider, pool).await {
+        if let Some(key) = account.raw_key.filter(|key| !key.trim().is_empty()) {
+            let attribution = crate::cost_telemetry::AccountAttribution::managed(
+                &account.id, provider, &account.auth_method, if provider == "anthropic" { "claude" } else { "openai_compat" });
+            return Ok(Some(ProviderCredential { key, account: attribution,
+                charge: Some((rotator, account.id)) }));
+        }
+    }
+    if rotator.vendor_budget_refused(provider).await { return Err(crate::vendor_budget::REFUSAL.into()); }
+    if rotator.budget_refused(provider).await {
+        return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
+    }
+    if !rotator.allows_host_credentials() {
+        return Err("no_usable_account: host credential fallback is disabled".into());
+    }
+    Ok(host_key().map(|key| ProviderCredential { key,
+        account: crate::cost_telemetry::AccountAttribution::host(if provider == "anthropic" { "claude" } else { "openai_compat" }, provider, true),
+        charge: None }))
+}
+
 /// Execute a `moa:<name>` virtual model through the duduclaw-llm MoA
 /// executor (API mode only — MoA has no CLI equivalent).
 ///
 /// Provider clients for every member provider are pre-resolved here (the
 /// executor's lookup closure is sync): API key from the account rotator's
-/// pool for that provider first, then the provider's standard env var.
+/// pool for that provider first, then the provider's standard env var only
+/// when host inheritance is allowed. Invalid account settings deny execution.
 /// Providers with no key are simply absent from the map — the executor
 /// fails closed per member with an explicit error.
 ///
@@ -529,6 +684,11 @@ pub async fn call_moa_model(
 ) -> Result<String, String> {
     use std::sync::Arc;
 
+    crate::isolation_readiness::check_execution()?;
+    let permit = crate::model_tier::require(home_dir, Some(agent_id), model_id, crate::model_tier::TierSite::DirectApi)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.scope(async {
+
     let name = duduclaw_llm::moa_name(model_id)
         .ok_or_else(|| format!("`{model_id}` 不是 MoA 模型 id（格式應為 `moa:<name>`）"))?;
     let registry = crate::cost_telemetry::model_registry();
@@ -538,30 +698,25 @@ pub async fn call_moa_model(
         )
     })?;
 
-    // Pre-resolve one client per member provider (rotator pool → env var).
-    let rotator = crate::claude_runner::get_rotator_cached(home_dir)
-        .await
-        .ok();
+    // Resolve every member through the same fail-closed credential gate.
+    // Account configuration is checked once, before any vendor cap.
+    let rotator = match crate::claude_runner::get_rotator_cached(home_dir).await {
+        Ok(rotator) => rotator,
+        Err(_) => return Err(crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned()),
+    };
     let mut providers: std::collections::HashMap<String, Arc<dyn duduclaw_llm::ChatProvider>> =
         std::collections::HashMap::new();
     for provider_id in moa_member_providers(spec) {
-        let key = match &rotator {
-            Some(r) => match r
-                .select_for_provider(&provider_id)
-                .await
-                .and_then(|env| env.raw_key)
-            {
-                Some(k) => Some(k),
-                None => duduclaw_llm::resolve_env_key(&provider_id),
-            },
-            None => duduclaw_llm::resolve_env_key(&provider_id),
-        };
-        let Some(key) = key else {
+        crate::vendor_budget::gate(home_dir, &provider_id, true).await?;
+        let credential = provider_credential_with_host_lookup(
+            Ok(rotator.clone()), &provider_id, &[],
+            || duduclaw_core::provider_env::resolve_env_key(&provider_id)).await?;
+        let Some(credential) = credential else {
             debug!(provider = %provider_id, "MoA member provider has no API key — member will fail closed");
             continue;
         };
         if let Some(client) =
-            duduclaw_llm::providers::build_provider(&provider_id, duduclaw_llm::ApiAuth::new(key))
+            duduclaw_llm::providers::build_provider(&provider_id, duduclaw_llm::ApiAuth::new(credential.key))
         {
             // Telemetry wrapper: bills each member round-trip under the
             // calling agent, model = the member model actually used.
@@ -569,9 +724,10 @@ pub async fn call_moa_model(
                 provider_id,
                 Arc::new(crate::claude_runner::RecordingProvider::new(
                     client,
+                    home_dir,
                     agent_id,
                     request_type,
-                )),
+                ).with_account(credential.account, credential.charge)),
             );
         }
     }
@@ -611,19 +767,21 @@ pub async fn call_moa_model(
     // `Handle::block_on` (no Send bound) so this outer future stays Send for
     // the channel-reply pipeline.
     let model_id_owned = model_id.to_string();
-    let handle = tokio::runtime::Handle::current();
-    let moa = tokio::task::spawn_blocking(move || {
+    let moa = run_moa_blocking(move || async move {
         let lookup = move |pid: &str| providers.get(pid).cloned();
-        handle.block_on(duduclaw_llm::complete_moa_model(
+        duduclaw_llm::complete_moa_model(
             &model_id_owned,
             &req,
             crate::cost_telemetry::model_registry(),
             &lookup,
-        ))
+        ).await
     })
     .await
     .map_err(|e| format!("MoA 執行緒失敗：{e}"))?
-    .map_err(|e| format!("MoA ensemble `{name}` 執行失敗：{e}"))?;
+    .map_err(|e| match &e {
+        duduclaw_llm::LlmError::InvalidRequest(message) if crate::entry_gate::background_refusal_code(message).is_some() => message.clone(),
+        _ => format!("MoA ensemble `{name}` 執行失敗：{e}"),
+    })?;
 
     if moa.degraded {
         for (member, err) in &moa.proposer_errors {
@@ -639,6 +797,26 @@ pub async fn call_moa_model(
         "MoA ensemble completed"
     );
     Ok(moa.response.text())
+    }).await
+}
+
+/// The MoA future is not Send, but its factory is. Reinstall the host-owned
+/// identities and shared admission outcome flags on the blocking worker.
+async fn run_moa_blocking<F, Fut, T>(make_future: F) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    let snapshot = crate::autonomous_runtime::capture();
+    let owners = crate::model_tier::owner_subjects();
+    let tier = duduclaw_core::model_handoff::capture();
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        handle.block_on(crate::model_tier::restore_owners(owners,
+            duduclaw_core::model_handoff::restore(tier,
+                crate::autonomous_runtime::restore(snapshot, make_future()))))
+    }).await
 }
 
 /// Build the MoA request's message list from the session history plus the
@@ -652,6 +830,14 @@ fn build_moa_messages(
     conversation_history: &[(String, String)],
     user_message: &str,
 ) -> Vec<duduclaw_llm::ChatMessage> {
+    let capped = crate::runtime::cap_conversation_history(&conversation_history.iter()
+        .map(|(role, content)| crate::runtime::ConversationTurn {
+            trusted_notice: false,
+            role: role.clone(), content: content.clone(),
+        }).collect::<Vec<_>>());
+    let conversation_history: Vec<_> = capped.into_iter()
+        .map(|turn| (turn.role, turn.content)).collect();
+    let conversation_history = conversation_history.as_slice();
     let mut messages = Vec::with_capacity(conversation_history.len() + 1);
     for (role, content) in conversation_history {
         if role.eq_ignore_ascii_case("assistant") {
@@ -710,6 +896,169 @@ fn normalize_system_prompt(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_api_charges_rotator() {
+        use duduclaw_llm::{ChatProvider, ChatRequest, ChatResponse, LlmError};
+        struct FixtureProvider;
+        #[async_trait::async_trait]
+        impl ChatProvider for FixtureProvider {
+            fn id(&self) -> &str { "openai" }
+            async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
+                Ok(ChatResponse {
+                    parts: vec![duduclaw_llm::ContentPart::Text("answer".into())],
+                    stop: duduclaw_llm::StopReason::EndTurn,
+                    usage: duduclaw_llm::NormalizedUsage { input_tokens: 1_000_000, ..Default::default() },
+                    model_used: req.model.clone(), provider: "openai".into(),
+                })
+            }
+            async fn stream(&self, _: &ChatRequest) -> Result<
+                futures_util::stream::BoxStream<'static, Result<duduclaw_llm::StreamEvent, LlmError>>, LlmError,
+            > { unreachable!("fixture only completes") }
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='bill-me'\nprovider='openai'\napi_key='fixture'\n").unwrap();
+        let rotator = std::sync::Arc::new(duduclaw_agent::account_rotator::AccountRotator::new(
+            duduclaw_agent::account_rotator::RotationStrategy::Priority, 120));
+        rotator.load_from_config(home.path()).await.unwrap();
+        let credential = provider_credential_with_host_lookup(Ok(rotator.clone()), "openai", &[],
+            || panic!("managed key must be selected")).await.unwrap().unwrap();
+        assert_eq!(credential.account.billing, "metered");
+        let provider = crate::claude_runner::RecordingProvider::new(Box::new(FixtureProvider), home.path(), "worker",
+            crate::cost_telemetry::RequestType::Chat).with_account(credential.account, credential.charge);
+        let req = ChatRequest::new("gpt-5.4");
+        provider.complete(&req).await.unwrap();
+        provider.complete(&req).await.unwrap();
+        let status = rotator.status().await;
+        let billed = status.iter().find(|a| a.id == "bill-me").unwrap();
+        let expected = crate::cost_telemetry::cost_for("gpt-5.4",
+            &TokenUsage { input_tokens: 1_000_000, ..Default::default() });
+        assert!(expected > 0);
+        assert_eq!(billed.spent_this_month, expected * 2);
+        assert_eq!(billed.total_requests, 2);
+    }
+
+    #[tokio::test]
+    async fn provider_key_refusals_never_read_host_credentials() {
+        let error = provider_api_key_with_host_lookup(Err("unavailable".into()), "openai", &[],
+            || panic!("host lookup after load failure")).await.unwrap_err();
+        assert_eq!(error, crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE);
+        let config = "[account_loading]\ninherit_host_credentials=false".parse().unwrap();
+        let rotator = std::sync::Arc::new(duduclaw_agent::account_rotator::create_from_config(&config));
+        for provider in ["openai", "gemini", "anthropic"] {
+            let error = provider_api_key_with_host_lookup(Ok(rotator.clone()), provider, &[],
+                || panic!("host lookup despite opt-out")).await.unwrap_err();
+            assert_eq!(crate::credential_fingerprint::account_refusal_code(&error), Some("no_usable_account"));
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_key_host_lookup_keeps_allowed_behavior() {
+        let rotator = std::sync::Arc::new(duduclaw_agent::account_rotator::create_from_config(&toml::Table::new()));
+        // An unknown fixture provider cannot resolve a process environment key.
+        let key = provider_api_key_with_host_lookup(Ok(rotator.clone()), "fixture-provider", &[],
+            || Some("fixture-key".into())).await.unwrap();
+        assert!(key.as_deref() == Some("fixture-key"));
+        assert!(provider_api_key_with_host_lookup(Ok(rotator), "fixture-provider", &[],
+            || None).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_key_uses_explicit_vendor_account_with_host_opt_out() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='fixture'\nprovider='openai'\napi_key='fixture-key'\n").unwrap();
+        let rotator = std::sync::Arc::new(duduclaw_agent::account_rotator::AccountRotator::new(
+            duduclaw_agent::account_rotator::RotationStrategy::Priority, 120));
+        rotator.load_from_config(home.path()).await.unwrap();
+        let key = provider_api_key_with_host_lookup(Ok(rotator.clone()), "openai", &[],
+            || panic!("explicit vendor key must suffice")).await.unwrap();
+        assert!(key.as_deref() == Some("fixture-key"));
+        rotator.on_rate_limited("fixture").await;
+        let error = provider_api_key_with_host_lookup(Ok(rotator), "openai", &[],
+            || panic!("exhausted account must not read host key")).await.unwrap_err();
+        assert_eq!(crate::credential_fingerprint::account_refusal_code(&error), Some("no_usable_account"));
+    }
+
+    #[tokio::test]
+    async fn provider_key_rejects_missing_and_malformed_config() {
+        for config in [None, Some("[broken"), Some("api='invalid'"), Some("[api]\nanthropic_api_key=false")] {
+            let home = tempfile::tempdir().unwrap();
+            if let Some(config) = config { std::fs::write(home.path().join("config.toml"), config).unwrap(); }
+            assert_eq!(resolve_provider_api_key(home.path(), "openai", &[]).await.unwrap_err(),
+                crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn moa_blocking_worker_preserves_caller_pause_between_members() {
+        use duduclaw_llm::{ChatProvider, ChatRequest, ChatResponse, LlmError};
+        use std::sync::{Arc, Mutex};
+        struct PausingProvider {
+            home: std::path::PathBuf,
+            started: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ChatProvider for PausingProvider {
+            fn id(&self) -> &str { "fake" }
+
+            async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
+                let admission = duduclaw_core::autonomy_handoff::admit().await
+                    .map_err(LlmError::InvalidRequest)?;
+                self.started.lock().unwrap().push(req.model.clone());
+                admission.handed_off();
+                // The first proposal has been sent. Pausing its originating
+                // caller must block the next proposer and aggregator.
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(1),
+                    duduclaw_core::autonomy_gate::mutate_async(&self.home, Some("caller"), Some(
+                        duduclaw_core::autonomy_gate::PauseEntry {
+                            reason: "test".into(), who: "operator".into(), at: chrono::Utc::now().to_rfc3339(),
+                        },
+                    )),
+                ).await.expect("pause blocked after MoA handoff");
+                assert!(matches!(outcome, duduclaw_core::autonomy_gate::MutationOutcome::Applied(_)));
+                Ok(ChatResponse {
+                    parts: vec![duduclaw_llm::ContentPart::Text("proposal".into())],
+                    stop: duduclaw_llm::StopReason::EndTurn,
+                    usage: Default::default(), model_used: req.model.clone(), provider: "fake".into(),
+                })
+            }
+
+            async fn stream(&self, _: &ChatRequest) -> Result<
+                futures_util::stream::BoxStream<'static, Result<duduclaw_llm::StreamEvent, LlmError>>, LlmError,
+            > {
+                unreachable!("MoA complete must not stream")
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        for agent in ["caller", "worker"] {
+            let dir = home.path().join("agents").join(agent);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("agent.toml"), "[agent]\nstatus = \"active\"\n").unwrap();
+        }
+        let provider = Arc::new(PausingProvider {
+            home: home.path().to_path_buf(), started: Mutex::new(Vec::new()),
+        });
+        let worker_provider = provider.clone();
+        crate::autonomous_runtime::scope(home.path(), "worker", &["caller".into()], async {
+            let permit = crate::model_tier::require(home.path(), Some("worker"), "moa:pause",
+                crate::model_tier::TierSite::DirectApi).unwrap();
+            let result = permit.scope(run_moa_blocking(move || async move {
+                let spec = duduclaw_llm::MoaSpec {
+                    name: "pause".into(), proposers: vec!["fake/first".into(), "fake/second".into()],
+                    aggregator: "fake/final".into(), max_parallel: 1, proposer_max_tokens: 16,
+                };
+                let req = ChatRequest::new("moa:pause");
+                let lookup = move |_: &str| Some(worker_provider.clone() as Arc<dyn ChatProvider>);
+                duduclaw_llm::complete_moa(&spec, &req, &lookup).await
+            })).await.unwrap();
+            assert!(result.unwrap_err().to_string().contains("AUTONOMY_PAUSED"));
+            assert!(crate::autonomous_runtime::was_handed_off());
+            assert!(crate::autonomous_runtime::was_denied());
+        }).await;
+        assert_eq!(*provider.started.lock().unwrap(), vec!["fake/first"]);
+    }
 
     #[test]
     fn normalize_removes_trailing_whitespace() {
@@ -817,6 +1166,39 @@ mod tests {
         let solo = build_moa_messages(&[], "hi");
         assert_eq!(solo.len(), 1);
         assert_eq!(solo[0].role, duduclaw_llm::Role::User);
+    }
+
+    #[test]
+    fn request_body_has_no_thinking_key_outside_a_reply_turn() {
+        let body = MessagesRequest {
+            model: "claude-opus-5-5".into(),
+            max_tokens: 10,
+            system: vec![],
+            messages: vec![],
+            stream: None,
+            thinking: crate::thinking::producers::direct_api_thinking(
+                &crate::thinking::policy(),
+                "claude-opus-5-5",
+            ),
+        };
+        let v = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"model": "claude-opus-5-5", "max_tokens": 10, "system": [], "messages": []}),
+            "byte-identical to the body before thinking display"
+        );
+    }
+
+    #[test]
+    fn response_thinking_blocks_parse_without_reading_signatures() {
+        let resp: MessagesResponse = serde_json::from_str(
+            r#"{"content":[{"type":"thinking","thinking":"摘要","signature":"S"},{"type":"redacted_thinking","data":"D"},{"type":"text","text":"答"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.content[0].thinking, "摘要");
+        assert_eq!(resp.content[2].text, "答");
+        // No sink in scope: reporting is a no-op.
+        report_thinking_blocks(&resp.content);
     }
 
     #[test]

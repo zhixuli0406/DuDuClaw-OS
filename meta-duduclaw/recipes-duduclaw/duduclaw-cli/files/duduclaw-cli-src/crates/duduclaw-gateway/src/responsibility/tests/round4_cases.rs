@@ -284,6 +284,8 @@ async fn a_stopped_tree_member_cannot_be_claimed_or_completed() {
 
 fn heartbeat_message(id: &str, task_id: &str) -> QueueMessage {
     QueueMessage {
+        autopilot_department: None,
+        autopilot_rule_id: None,
         id: id.into(),
         sender: "heartbeat-scheduler".into(),
         target: OWNER.into(),
@@ -303,6 +305,7 @@ fn heartbeat_message(id: &str, task_id: &str) -> QueueMessage {
         session_id: None,
         upstream_unknown: false,
         lane: None,
+        on_behalf_of: None,
     }
 }
 
@@ -384,7 +387,7 @@ async fn a_question_gets_no_reminder_push() {
         .await
         .unwrap();
     // Both are past two-thirds of their TTL.
-    let conn = rusqlite::Connection::open(env.home().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(env.home())).unwrap();
     let old = (Utc::now() - Duration::minutes(50)).to_rfc3339();
     conn.execute("UPDATE approvals SET created_at = ?1", [old])
         .unwrap();

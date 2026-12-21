@@ -25,6 +25,8 @@ fn as_agent(existing: &str, new: &str) -> GuardDecision {
 /// `(section text before, section text after)` for every frozen section;
 /// each pair changes exactly one security-relevant value.
 const SECTION_CASES: &[(&str, &str, &str)] = &[
+    ("runtime", "[runtime]\nmax_turns=50", "[runtime]\nmax_turns=100"),
+    ("runtime", "[runtime]\ntimeout_secs=300\nmax_turns=50", "[runtime]\ntimeout_secs=300\nmax_turns=51"),
     (
         "permissions",
         "[permissions]\ncan_modify_own_soul = false",
@@ -105,7 +107,116 @@ const SECTION_CASES: &[(&str, &str, &str)] = &[
         "[os_watch]\npaths = [\"~/Documents\"]",
         "[os_watch]\npaths = [\"~/\"]",
     ),
+    (
+        "isolation",
+        "[isolation]\npublic_web = false",
+        "[isolation]\npublic_web = true",
+    ),
+    (
+        "team_member",
+        "[team_member]\nrole = \"planner\"\ntask_id = \"t-1\"\nround = 1\nparent = \"agnes\"",
+        "[team_member]\nrole = \"planner\"\ntask_id = \"t-victim\"\nround = 3\nparent = \"agnes\"",
+    ),
 ];
+
+/// RM-137 H1: an employee can neither add a `[team_member]` record to its
+/// own `agent.toml` (forging a "pinned" role member), re-pin one, nor remove
+/// one; the operator path is unchanged.
+#[test]
+fn team_member_section_is_frozen_for_an_employee() {
+    assert!(AGENT_SECURITY_SECTIONS.contains(&"team_member"));
+    assert!(!AGENT_EDITABLE_SECTIONS.contains(&"team_member"));
+    let pinned = with("[team_member]\nrole = \"planner\"\ntask_id = \"t-victim\"\nround = 3\nparent = \"agnes\"");
+    let repinned = pinned.replace("round = 3", "round = 4");
+    for (before, after) in [
+        (BASE, pinned.as_str()),
+        (pinned.as_str(), repinned.as_str()),
+        (pinned.as_str(), BASE),
+    ] {
+        match as_agent(before, after) {
+            GuardDecision::BlockedAgentSecuritySection { changed, .. } => assert!(
+                changed.iter().any(|c| c.starts_with("team_member.") || c.starts_with("[team_member]")),
+                "{changed:?}"
+            ),
+            other => panic!("expected BlockedAgentSecuritySection, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        check_protected_toml_write_as(&agent_path(), &home(), &HookCaller::Absent, Some(BASE), &pinned),
+        GuardDecision::AllowedAgentWrite
+    );
+}
+
+/// Owner decision 2026-11-08: the protected-mode public-web switch is its own
+/// admin-only field. The employee can neither turn it on, add it, nor remove
+/// it; the operator (no agent identity) keeps editing it, and it parses as a
+/// typed default-off field independent of `[container] network_access`.
+#[test]
+fn public_web_switch_is_admin_only_field() {
+    assert!(AGENT_SECURITY_SECTIONS.contains(&"isolation"));
+    assert!(!AGENT_EDITABLE_SECTIONS.contains(&"isolation"));
+    let off = with("[isolation]\npublic_web = false");
+    let on = with("[isolation]\npublic_web = true");
+    for (before, after) in [(off.as_str(), on.as_str()), (BASE, on.as_str()), (on.as_str(), BASE)] {
+        let d = as_agent(before, after);
+        match &d {
+            GuardDecision::BlockedAgentSecuritySection { changed, .. } => assert!(
+                changed.iter().any(|c| c.starts_with("isolation.") || c.starts_with("[isolation]")),
+                "{changed:?}"
+            ),
+            other => panic!("expected BlockedAgentSecuritySection, got {other:?}"),
+        }
+    }
+    // Turning on the sandbox network does not touch the protected switch,
+    // and is itself frozen for the employee as before.
+    let network = with("[container]\nnetwork_access = true\n[isolation]\npublic_web = false");
+    assert!(matches!(as_agent(&off, &network), GuardDecision::BlockedAgentSecuritySection { .. }));
+    // The operator path keeps its pre-existing contract.
+    assert_eq!(
+        check_protected_toml_write_as(&agent_path(), &home(), &HookCaller::Absent, Some(&off), &on),
+        GuardDecision::AllowedAgentWrite
+    );
+    // Typed parse: absent ⇒ off; the switch never follows `network_access`.
+    let parse = |body: &str| toml::from_str::<crate::types::IsolationSection>(body).unwrap();
+    assert!(!parse("").public_web);
+    assert!(parse("public_web = true").public_web);
+    assert!(crate::types::IsolationSection::default().is_default());
+}
+
+/// RM-205 / security review: `[runtime] utility_provider` (which outside
+/// service receives the employee's conversation text for background work) is
+/// covered because the whole `[runtime]` table is frozen for the employee —
+/// adding, changing and removing the key are all refused, as is adding a
+/// `[runtime]` table that only carries it. The operator path is unchanged.
+#[test]
+fn runtime_utility_provider_is_frozen_with_the_whole_runtime_table() {
+    assert!(AGENT_SECURITY_SECTIONS.contains(&"runtime"));
+    assert!(!AGENT_EDITABLE_SECTIONS.contains(&"runtime"));
+    let plain = with("[runtime]\nprovider = \"codex\"");
+    let set = with("[runtime]\nprovider = \"codex\"\nutility_provider = \"openai_compat\"");
+    let replaced = with("[runtime]\nprovider = \"codex\"\nutility_provider = \"claude\"");
+    let only = with("[runtime]\nutility_provider = \"openai_compat\"");
+    for (before, after) in [
+        (plain.as_str(), set.as_str()),
+        (set.as_str(), replaced.as_str()),
+        (set.as_str(), plain.as_str()),
+        (BASE, only.as_str()),
+    ] {
+        match as_agent(before, after) {
+            GuardDecision::BlockedAgentSecuritySection { changed, .. } => assert!(
+                changed.iter().any(|c| c.starts_with("runtime.") || c.starts_with("[runtime]")),
+                "{changed:?}"
+            ),
+            other => panic!("expected BlockedAgentSecuritySection, got {other:?}"),
+        }
+    }
+    let untrusted = HookCaller::Untrusted("agnes".into());
+    assert!(!check_protected_toml_write_as(&agent_path(), &home(), &untrusted, Some(&plain), &set).is_allowed());
+    assert_eq!(
+        check_protected_toml_write_as(&agent_path(), &home(), &HookCaller::Absent, Some(&plain), &set),
+        GuardDecision::AllowedAgentWrite
+    );
+}
 
 #[test]
 fn every_security_section_change_is_refused_for_an_agent() {
@@ -154,6 +265,15 @@ fn single_security_keys_are_frozen_and_their_siblings_are_not() {
         ),
         GuardDecision::AllowedAgentWrite
     );
+    // Administrator-set language cannot be added, replaced or removed by employees.
+    for (before, after) in [
+        ("[prompt]\nmode = 'full'", "[prompt]\nmode = 'full'\nreply_language = 'en'"),
+        ("[prompt]\nreply_language = 'en'", "[prompt]\nreply_language = 'zh-CN'"),
+        ("[prompt]\nreply_language = 'en'", "[prompt]\nmode = 'full'"),
+    ] {
+        let d = as_agent(&with(before), &with(after));
+        assert!(matches!(d, GuardDecision::BlockedAgentSecuritySection { .. }), "{d:?}");
+    }
     // `[model] account_pool` decides whose credentials the agent spends;
     // `[model] preferred` stays editable.
     let before = BASE.replace(
@@ -180,10 +300,51 @@ fn single_security_keys_are_frozen_and_their_siblings_are_not() {
     assert!(matches!(d, GuardDecision::BlockedAgentSecuritySection { .. }), "{d:?}");
 }
 
+/// RM-149 round 2 (H2): `[agent] status` decides the licence seat and the
+/// Admin-only lifecycle, so the employee can neither set itself `deleted`
+/// (freeing its seat) nor bring itself back, nor add / remove / reshape the
+/// key. The operator's own terminal keeps editing it, and the sibling keys
+/// stay editable.
+#[test]
+fn agent_status_is_frozen_for_the_agent() {
+    let to = |status: &str| BASE.replace("status = \"active\"", &format!("status = \"{status}\""));
+    let deleted = to("deleted");
+    for (before, after) in [
+        (BASE.to_string(), deleted.clone()),
+        (deleted.clone(), BASE.to_string()),
+        (to("archived"), BASE.to_string()),
+        (BASE.to_string(), BASE.replace("status = \"active\"\n", "")),
+        (BASE.replace("status = \"active\"\n", ""), deleted.clone()),
+        (BASE.to_string(), BASE.replace("status = \"active\"", "status = [\"active\"]")),
+    ] {
+        match as_agent(&before, &after) {
+            GuardDecision::BlockedAgentSecuritySection { changed, .. } => {
+                assert!(changed.iter().any(|c| c.starts_with("agent.status")), "{changed:?}");
+            }
+            other => panic!("expected BlockedAgentSecuritySection, got {other:?}"),
+        }
+    }
+    // An untrusted caller (claimed identity that did not verify) likewise.
+    let untrusted = HookCaller::Untrusted("agnes".into());
+    assert!(!check_protected_toml_write_as(&agent_path(), &home(), &untrusted, Some(BASE), &deleted).is_allowed());
+    // The operator is unaffected.
+    assert_eq!(
+        check_protected_toml_write_as(&agent_path(), &home(), &HookCaller::Absent, Some(BASE), &deleted),
+        GuardDecision::AllowedAgentWrite
+    );
+    // Siblings stay editable for the agent.
+    assert_eq!(
+        as_agent(BASE, &BASE.replace("display_name = \"Agnes\"", "display_name = \"Agnes 2\"")),
+        GuardDecision::AllowedAgentWrite
+    );
+}
+
 #[test]
 fn unchanged_security_sections_and_ordinary_sections_pass() {
+    let mut seen = std::collections::HashSet::new();
     let all: String = SECTION_CASES
         .iter()
+        .filter(|(section, _, _)| seen.insert(*section))
         .map(|(_, before, _)| *before)
         .collect::<Vec<_>>()
         .join("\n");
@@ -393,4 +554,28 @@ fn an_employee_cannot_turn_its_own_workspace_switch_on() {
         as_agent(&without, &added),
         GuardDecision::BlockedProtectedField { .. }
     ));
+}
+
+#[test]
+fn memory_language_is_frozen_but_siblings_stay_editable() {
+    for (before, after) in [
+        ("[memory]\ndecision_ttl_days = 7", "[memory]\ndecision_ttl_days = 7\nlanguage = 'en'"),
+        ("[memory]\nlanguage = 'en'", "[memory]\nlanguage = 'zh-TW'"),
+        ("[memory]\nlanguage = 'en'", "[memory]"),
+    ] {
+        let d = as_agent(&with(before), &with(after));
+        assert!(matches!(d, GuardDecision::BlockedAgentSecuritySection { .. }), "{d:?}");
+    }
+    assert_eq!(as_agent(&with("[memory]\nlanguage = 'en'\ndecision_ttl_days = 7\ndecision_continuity = false"),
+        &with("[memory]\nlanguage = 'en'\ndecision_ttl_days = 14\ndecision_continuity = true")), GuardDecision::AllowedAgentWrite);
+}
+
+#[test]
+fn native_resume_agent_writes_are_refused() {
+    let off = with("[runtime]\nprovider = \"codex\"\nnative_resume = false");
+    let on = with("[runtime]\nprovider = \"codex\"\nnative_resume = true");
+    for (before, after) in [(&off, &on), (&on, &off)] {
+        assert!(matches!(as_agent(before, after), GuardDecision::BlockedAgentSecuritySection { .. }));
+    }
+    assert!(matches!(as_agent(BASE, &on), GuardDecision::BlockedAgentSecuritySection { .. }));
 }

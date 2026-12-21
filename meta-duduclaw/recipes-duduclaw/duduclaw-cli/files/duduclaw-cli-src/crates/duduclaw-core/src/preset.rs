@@ -58,7 +58,6 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::fs_lock::with_file_lock;
 use crate::org_field_guard::AGENT_ORG_FIELDS;
 
 /// Directory under `<home>` holding preset content: `<home>/presets/<id>/preset.toml`.
@@ -86,6 +85,11 @@ pub const PRESET_BINDINGS_SCHEMA: i64 = 1;
 const ORG_TABLE: &str = "agent";
 const SECRET_TABLES: &[&str] = &["channels", "odoo"];
 const PER_AGENT_SCALAR_FIELDS: &[(&str, &str)] = &[
+    // Clearing a per-agent timeout adopts the provider/global policy default,
+    // never a wider preset value behind the Owner authority gate.
+    ("runtime", "timeout_secs"),
+    ("runtime", "idle_timeout_secs"),
+    ("runtime", "max_turns"),
     ("os_watch", "paths"),
     ("model", "account_pool"),
     ("container", "additional_mounts"),
@@ -133,7 +137,7 @@ pub fn bindings_history_path(home: &Path) -> PathBuf {
 /// outside every agent's cwd. A `workspace-write` sandbox scopes writes to
 /// the agent's own directory (and the project it's working in), so a
 /// sibling-of-`agents/` path is out of reach by construction, for every
-/// runtime (Claude/codex/gemini/antigravity/openai-compat alike — unlike a
+/// runtime (Claude/codex/openai-compat alike — unlike a
 /// `PreToolUse` hook, which only exists for the Claude runtime).
 pub fn agent_resolved_path(home: &Path, agent_id: &str) -> PathBuf {
     home.join(AGENT_RESOLVED_DIR).join(format!("{agent_id}.toml"))
@@ -196,6 +200,7 @@ pub fn install_system_operator_preset(home: &Path, force: bool) -> io::Result<bo
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    crate::isolation_policy::fence_change(home)?;
     std::fs::write(&dest, SYSTEM_OPERATOR_PRESET_TOML)?;
     Ok(true)
 }
@@ -486,6 +491,40 @@ pub fn load_bindings(home: &Path) -> PresetBindingStore {
     parse_bindings(&content).unwrap_or_default()
 }
 
+/// Read a binding snapshot for authorization. Absence means no bindings;
+/// unreadable, malformed, or unsupported data must not change the winning route.
+pub fn load_bindings_checked(home: &Path) -> Result<PresetBindingStore, String> {
+    let content = match std::fs::read_to_string(bindings_path(home)) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PresetBindingStore::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let table = content.parse::<toml::Table>().map_err(|error| error.to_string())?;
+    if let Some(schema) = table.get("schema") {
+        if schema.as_integer() != Some(PRESET_BINDINGS_SCHEMA) {
+            return Err("Invalid preset bindings schema".into());
+        }
+    }
+    if let Some(agents) = table.get("agents") {
+        let agents = agents.as_table().ok_or("Invalid preset bindings agents")?;
+        for (id, value) in agents {
+            if !crate::is_valid_agent_id(id) { return Err("Invalid preset binding agent".into()); }
+            let entry = value.as_table().ok_or("Invalid preset binding")?;
+            for key in ["preset_id", "version", "content_sha256"] {
+                if !entry.get(key).and_then(toml::Value::as_str).is_some_and(|value| !value.is_empty()) {
+                    return Err(format!("Invalid preset binding {key}"));
+                }
+            }
+            for key in ["bound_at", "bound_by", "reason"] {
+                if entry.get(key).is_some_and(|value| !value.is_str()) {
+                    return Err(format!("Invalid preset binding {key}"));
+                }
+            }
+        }
+    }
+    parse_bindings(&content)
+}
+
 fn parse_bindings(content: &str) -> Result<PresetBindingStore, String> {
     let table = content.parse::<toml::Table>().map_err(|e| e.to_string())?;
     let schema = table.get("schema").and_then(|v| v.as_integer()).unwrap_or(PRESET_BINDINGS_SCHEMA);
@@ -514,7 +553,8 @@ fn parse_bindings(content: &str) -> Result<PresetBindingStore, String> {
     Ok(store)
 }
 
-fn serialize_bindings(store: &PresetBindingStore) -> String {
+/// Serialize data only. Publication belongs to the gateway save gate.
+pub fn serialize_bindings(store: &PresetBindingStore) -> String {
     let mut out = String::new();
     out.push_str(
         "# DuDuClaw preset 綁定權威資料（preset_bindings.toml）\n\
@@ -560,65 +600,7 @@ fn toml_string(value: &str) -> String {
     out
 }
 
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, content)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-fn mutate_bindings<T>(home: &Path, f: impl FnOnce(&mut PresetBindingStore) -> T) -> io::Result<T> {
-    let path = bindings_path(home);
-    std::fs::create_dir_all(home)?;
-    with_file_lock(&path, || {
-        let mut store = match std::fs::read_to_string(&path) {
-            Ok(content) => match parse_bindings(&content) {
-                Ok(s) => s,
-                Err(reason) => {
-                    let backup = path.with_extension("toml.corrupt");
-                    let _ = std::fs::copy(&path, &backup);
-                    tracing::warn!(
-                        path = %path.display(),
-                        backup = %backup.display(),
-                        reason = %reason,
-                        "preset_bindings.toml was not interpretable and is being rebuilt \
-                         — the previous file was kept as a .corrupt copy"
-                    );
-                    PresetBindingStore::new()
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => PresetBindingStore::new(),
-            Err(e) => return Err(e),
-        };
-        let out = f(&mut store);
-        write_atomic(&path, &serialize_bindings(&store))?;
-        Ok(out)
-    })
-}
-
-/// Append one binding-change record to the history JSONL. Best-effort: a
-/// history-write failure is logged, never fails the binding operation
-/// itself (the binding store write already committed).
-fn append_history(home: &Path, entry: &serde_json::Value) {
-    let path = bindings_history_path(home);
-    let Ok(line) = serde_json::to_string(entry) else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = with_file_lock(&path, || {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        writeln!(f, "{line}")
-    });
-}
-
-/// Outcome of a successful [`bind`] call.
+/// Outcome of a successful gateway binding publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindOutcome {
     pub binding: PresetBinding,
@@ -626,105 +608,6 @@ pub struct BindOutcome {
     /// Top-level `section.field` keys the agent's current `agent.toml`
     /// already overrides relative to the newly-bound preset (R1.4 "已覆寫").
     pub changed_fields: Vec<String>,
-}
-
-/// Bind `agent_id` to `preset_ref` (a preset id under `<home>/presets/`).
-///
-/// Validates the preset resolves and carries no org-authority fields before
-/// writing anything (fail-closed: a bad preset never becomes a binding).
-/// Writes the binding store and appends a history record. Does **not** write
-/// the `agent.toml` mirror, an audit event, or an Activity Feed row — those
-/// belong to callers that can depend on `duduclaw-security` /
-/// `duduclaw-gateway` (`duduclaw-core` cannot).
-pub fn bind(
-    home: &Path,
-    agent_id: &str,
-    agent_dir: &Path,
-    preset_ref: &str,
-    actor: &str,
-    reason: &str,
-) -> Result<BindOutcome, PresetError> {
-    let parsed = load_preset(home, preset_ref)?;
-
-    let agent_table: toml::value::Table = std::fs::read_to_string(agent_dir.join("agent.toml"))
-        .ok()
-        .and_then(|s| s.parse::<toml::Table>().ok())
-        .unwrap_or_default();
-    let changed_fields = diff_overridden_fields(&parsed.config, &agent_table);
-
-    let now = chrono::Utc::now().to_rfc3339();
-    let binding = PresetBinding {
-        preset_id: parsed.meta.id.clone(),
-        version: parsed.meta.version.clone(),
-        content_sha256: parsed.content_sha256.clone(),
-        bound_at: now.clone(),
-        bound_by: actor.to_string(),
-        reason: reason.to_string(),
-    };
-
-    let agent_key = agent_id.to_string();
-    let binding_for_store = binding.clone();
-    let previous = mutate_bindings(home, move |store| {
-        let prev = store.get(&agent_key).cloned();
-        store.set(agent_key, binding_for_store);
-        prev
-    })
-    .map_err(|e| PresetError::Invalid(format!("寫入 preset_bindings.toml 失敗: {e}")))?;
-
-    append_history(
-        home,
-        &serde_json::json!({
-            "ts": now,
-            "agent_id": agent_id,
-            "action": "bind",
-            "from": previous.as_ref().map(binding_json),
-            "to": binding_json(&binding),
-            "actor": actor,
-            "reason": reason,
-            "changed_fields": changed_fields,
-        }),
-    );
-
-    Ok(BindOutcome { binding, previous, changed_fields })
-}
-
-/// Remove `agent_id`'s binding (back to fully per-agent `agent.toml`).
-/// `Ok(None)` when there was nothing bound.
-pub fn unbind(
-    home: &Path,
-    agent_id: &str,
-    actor: &str,
-    reason: &str,
-) -> io::Result<Option<PresetBinding>> {
-    let agent_key = agent_id.to_string();
-    let removed = mutate_bindings(home, move |store| store.remove(&agent_key))?;
-    if let Some(prev) = &removed {
-        append_history(
-            home,
-            &serde_json::json!({
-                "ts": chrono::Utc::now().to_rfc3339(),
-                "agent_id": agent_id,
-                "action": "unbind",
-                "from": binding_json(prev),
-                "to": serde_json::Value::Null,
-                "actor": actor,
-                "reason": reason,
-                "changed_fields": Vec::<String>::new(),
-            }),
-        );
-    }
-    Ok(removed)
-}
-
-fn binding_json(b: &PresetBinding) -> serde_json::Value {
-    serde_json::json!({
-        "preset_id": b.preset_id,
-        "version": b.version,
-        "content_sha256": b.content_sha256,
-        "bound_at": b.bound_at,
-        "bound_by": b.bound_by,
-        "reason": b.reason,
-    })
 }
 
 /// One-level `section.field` diff: keys present in BOTH the preset's
@@ -800,7 +683,17 @@ pub fn resolve_for_agent(
     agent_id: &str,
     agent_table: &toml::value::Table,
 ) -> (toml::value::Table, PresetResolution) {
-    let Some(binding) = load_bindings(home).get(agent_id).cloned() else {
+    resolve_for_agent_with_bindings(home, agent_id, agent_table, &load_bindings(home))
+}
+
+/// Resolve using one caller-owned snapshot without rereading the binding store.
+pub fn resolve_for_agent_with_bindings(
+    home: &Path,
+    agent_id: &str,
+    agent_table: &toml::value::Table,
+    bindings: &PresetBindingStore,
+) -> (toml::value::Table, PresetResolution) {
+    let Some(binding) = bindings.get(agent_id).cloned() else {
         return (agent_table.clone(), PresetResolution::Unbound);
     };
 
@@ -857,6 +750,19 @@ pub fn resolve_for_agent(
 
 #[cfg(test)]
 mod tests {
+    fn bind(home: &Path, agent: &str, dir: &Path, preset: &str, actor: &str, reason: &str) -> Result<BindOutcome, PresetError> {
+        let parsed = load_preset(home, preset)?;
+        let table = std::fs::read_to_string(dir.join("agent.toml")).unwrap().parse::<toml::Table>().unwrap();
+        let mut store = load_bindings_checked(home).map_err(PresetError::Invalid)?;
+        let binding = PresetBinding { preset_id: parsed.meta.id, version: parsed.meta.version,
+            content_sha256: parsed.content_sha256, bound_at: chrono::Utc::now().to_rfc3339(),
+            bound_by: actor.into(), reason: reason.into() };
+        let previous = store.get(agent).cloned();
+        store.set(agent.to_owned(), binding.clone());
+        std::fs::write(bindings_path(home), serialize_bindings(&store))
+            .map_err(|error| PresetError::Invalid(error.to_string()))?;
+        Ok(BindOutcome { binding, previous, changed_fields: diff_overridden_fields(&parsed.config, &table) })
+    }
     use super::*;
 
     fn home() -> tempfile::TempDir {
@@ -1066,6 +972,7 @@ max_silence_hours = 168.0
 max_gvu_generations = 0
 observation_period_hours = 24.0
 skill_token_budget = 500
+skill_budget_unlimited = false
 max_active_skills = 2
 "#;
 
@@ -1122,6 +1029,32 @@ max_active_skills = 2
             merged.get("capabilities").and_then(|v| v.as_table()).and_then(|t| t.get("allowed_tools")).is_some(),
             "a section the agent never wrote must be inherited from the preset"
         );
+    }
+
+    #[test]
+    fn runtime_timeout_is_never_inherited_when_owner_clears_override() {
+        let h = home();
+        let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
+        write_preset(h.path(), "timeout", "[preset]\nversion='1'\n[runtime]\ntimeout_secs=3600\nmax_turns=150\nprovider='codex'\n");
+        let parsed = load_preset(h.path(), "timeout").unwrap();
+        assert!(parsed.stripped_other.contains(&"runtime.timeout_secs".to_string()));
+        assert!(parsed.config["runtime"].get("timeout_secs").is_none());
+        assert_eq!(parsed.config["runtime"]["provider"].as_str(), Some("codex"));
+        bind(h.path(), "clinic-sales", &dir, "timeout", "tester", "test").unwrap();
+        let mut table: toml::Table = MINIMAL_AGENT.parse().unwrap();
+        table.insert("runtime".into(), toml::Value::Table(
+            [("timeout_secs".to_string(), toml::Value::Integer(900))].into_iter().collect(),
+        ));
+        let (resolved, state) = resolve_for_agent(h.path(), "clinic-sales", &table);
+        assert!(state.is_applied());
+        assert_eq!(resolved["runtime"]["timeout_secs"].as_integer(), Some(900));
+        table.get_mut("runtime").unwrap().as_table_mut().unwrap().remove("timeout_secs");
+        let (resolved, state) = resolve_for_agent(h.path(), "clinic-sales", &table);
+        assert!(state.is_applied());
+        assert!(resolved["runtime"].get("timeout_secs").is_none(), "clearing cannot reveal 3600 from the preset");
+        assert!(resolved["runtime"].get("max_turns").is_none(), "clearing cannot reveal a preset step budget");
+        let sections = crate::agent_toml::parse(&toml::to_string(&resolved).unwrap());
+        assert_eq!(sections.runtime.timeout_secs, None, "unset retains the runtime's 300-second default");
     }
 
     #[test]
@@ -1231,20 +1164,6 @@ max_active_skills = 2
     }
 
     #[test]
-    fn unbind_removes_the_entry_and_records_history() {
-        let h = home();
-        let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
-        write_preset(h.path(), "sales-followup", SALES_PRESET);
-        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
-
-        let removed = unbind(h.path(), "clinic-sales", "tester", "cleanup").unwrap();
-        assert!(removed.is_some());
-        assert!(load_bindings(h.path()).get("clinic-sales").is_none());
-        let history = std::fs::read_to_string(bindings_history_path(h.path())).unwrap();
-        assert_eq!(history.lines().count(), 2, "one bind + one unbind entry");
-    }
-
-    #[test]
     fn agent_home_dir_only_resolves_the_standard_layout() {
         let h = home();
         let standard = h.path().join("agents").join("bob");
@@ -1255,16 +1174,15 @@ max_active_skills = 2
     }
 
     #[test]
-    fn corrupt_bindings_file_is_fail_safe_on_read_and_backed_up_on_write() {
+    fn corrupt_bindings_file_is_fail_safe_on_read_and_refused_on_write() {
         let h = home();
         let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
         std::fs::write(bindings_path(h.path()), "not [ toml").unwrap();
         assert!(load_bindings(h.path()).is_empty());
 
         write_preset(h.path(), "sales-followup", SALES_PRESET);
-        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
-        assert_eq!(load_bindings(h.path()).len(), 1);
-        assert!(bindings_path(h.path()).with_extension("toml.corrupt").exists());
+        assert!(bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").is_err());
+        assert_eq!(std::fs::read_to_string(bindings_path(h.path())).unwrap(), "not [ toml");
     }
 
     #[test]
@@ -1468,5 +1386,39 @@ max_active_skills = 2
         }
 
         assert_eq!(converted.len(), 9, "expected exactly 9 department kits, converted: {converted:?}");
+    }
+}
+
+#[cfg(test)]
+mod checked_binding_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn group_history_checked_bindings_absence_and_snapshot_resolution() {
+        let home = tempfile::tempdir().unwrap();
+        let bindings = load_bindings_checked(home.path()).unwrap();
+        assert!(bindings.is_empty());
+        std::fs::write(bindings_path(home.path()), "[broken").unwrap();
+        assert!(load_bindings_checked(home.path()).is_err());
+        let table = "[agent]\nname='alice'".parse::<toml::Table>().unwrap();
+        let (actual, outcome) = resolve_for_agent_with_bindings(home.path(), "alice", &table, &bindings);
+        assert_eq!(actual, table);
+        assert!(matches!(outcome, PresetResolution::Unbound));
+    }
+
+    #[test]
+    fn group_history_checked_bindings_accepts_round_trip_and_rejects_invalid_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let mut bindings = PresetBindingStore::new();
+        bindings.set("alice", PresetBinding {
+            preset_id: "helper".into(), version: "1".into(), content_sha256: "hash".into(),
+            bound_at: "now".into(), bound_by: "admin".into(), reason: "test".into(),
+        });
+        std::fs::write(bindings_path(home.path()), serialize_bindings(&bindings)).unwrap();
+        assert_eq!(load_bindings_checked(home.path()).unwrap(), bindings);
+        for raw in ["schema=2", "agents=[]", "[agents]\nalice=12", "[agents.alice]\npreset_id='x'\nversion='1'\ncontent_sha256='h'\nreason=4"] {
+            std::fs::write(bindings_path(home.path()), raw).unwrap();
+            assert!(load_bindings_checked(home.path()).is_err(), "{raw}");
+        }
     }
 }

@@ -59,7 +59,7 @@ cat > "$OUT_DIR/Cargo.toml" <<EOF
 # from crates/duduclaw-sysd/Cargo.toml — DO NOT HAND-EDIT, re-run the script.
 # workspace.* shorthand fields resolved to concrete values (source: repo-root
 # Cargo.toml [workspace.package] / [workspace.dependencies], read at
-# generation time from platform commit $(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)).
+# generation time from platform commit ${DUDUCLAW_PLATFORM_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)}).
 
 # Empty [workspace] table: makes this manifest cargo-standalone even though
 # it physically nests inside the DuDuClaw monorepo (which has its own
@@ -99,6 +99,7 @@ anyhow = "1"
 libc = "0.2"
 minisign-verify = "0.2"
 sha2 = "0.10"
+base64 = "0.22"
 
 # dev-dependencies deliberately omitted: the Yocto recipe only ever runs
 # \`cargo build --release\` (cargo.bbclass), never \`cargo test\` -- keeping
@@ -110,9 +111,8 @@ unsafe_code = "warn"
 EOF
 
 # Cargo.lock: start from the real workspace lock (so every version pin
-# matches what's actually developed/tested against, never re-resolved to
-# something newer), then let `cargo generate-lockfile` PRUNE it down to only
-# the packages reachable from the flattened, standalone Cargo.toml above.
+# matches what's developed/tested against), then let `cargo metadata` retain
+# only the packages reachable from the flattened, standalone Cargo.toml.
 #
 # This step is required, not cosmetic: cargo.bbclass builds with `--frozen`
 # (= --locked --offline), and `--locked` refuses to silently drop unreachable
@@ -129,9 +129,7 @@ EOF
 # existing pins (clap silently jumped 4.6.1 -> 4.6.6), which is exactly what
 # this script must never do: the whole point is shipping the SAME versions
 # already developed/tested against, just pruned to duduclaw-sysd's closure.
-# A real `cargo build` respects the existing lock far more conservatively
-# (only touches entries it must), so that's what prunes it here; the
-# resulting target/ is build waste, discarded immediately after.
+# Metadata respects the existing lock and prunes it without compiling.
 # The [dependencies] list above is hand-flattened, so a dependency added to
 # crates/duduclaw-sysd/Cargo.toml upstream is silently missing here until
 # someone notices the bake failing (2026-10-15: minisign-verify and sha2 for
@@ -146,13 +144,6 @@ if missing:
     sys.exit("refresh-src.sh: flattened Cargo.toml lacks upstream dependencies: " + ", ".join(missing))
 PY
 cp "$REPO_ROOT/Cargo.lock" "$OUT_DIR/Cargo.lock"
-# Prune the copied workspace lock by building once; a failed build must stop
-# the refresh (it used to fall through, leaving an unpruned lock and target/).
-if ! (cd "$OUT_DIR" && { cargo build --release --offline >/dev/null 2>&1 || cargo build --release >/dev/null; }); then
-    rm -rf "$OUT_DIR/target"
-    echo "refresh-src.sh: cargo build of the flattened snapshot failed" >&2
-    exit 1
-fi
-rm -rf "$OUT_DIR/target"
+(cd "$OUT_DIR" && cargo metadata --format-version 1 >/dev/null)
 
 echo "Wrote $OUT_DIR (Cargo.toml flattened, Cargo.lock pruned to $(grep -c '^name = ' "$OUT_DIR/Cargo.lock") packages, src/ synced)"

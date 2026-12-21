@@ -16,6 +16,8 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 /// Another execution of the same run holds the lease.
 pub const WORKFLOW_BUSY: &str = "workflow run already executing";
+/// Operator pause defers this run without consuming retries or changing step outcomes.
+pub const WORKFLOW_AUTONOMY_PAUSED: &str = "workflow_autonomy_paused";
 /// This execution's lease could not be extended.
 pub const WORKFLOW_LEASE_LOST: &str = "workflow run lease lost";
 /// This dispatch used up its own execution time; the next one continues.
@@ -131,7 +133,12 @@ impl WorkflowRunner {
         };
         let segment = Utc::now() + chrono::Duration::seconds(EXECUTION_SEGMENT_SECONDS);
         // Boxed: the step state machine is large; keep it off the caller's stack.
-        let result = Box::pin(self.execute_claimed(&mut run, &revision, &token, segment)).await;
+        let principal = crate::on_behalf_of::from_stored(
+            &self.home, run.on_behalf_of.as_deref(), &run.actor, "workflow_run",
+        );
+        let result = crate::on_behalf_of::scope_first(principal,
+            Box::pin(self.execute_claimed(&mut run, &revision, &token, segment)),
+        ).await;
         drop(heartbeat);
         let release = self
             .store

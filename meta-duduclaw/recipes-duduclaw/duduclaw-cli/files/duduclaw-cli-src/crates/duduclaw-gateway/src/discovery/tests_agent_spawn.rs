@@ -94,11 +94,13 @@ fn unsupported_runtime_refused() {
         operator_identity: true, budget: None, account_rotator: None, extra_read_paths: vec![], max_concurrency: 2,
     };
     // The operator-only host experiment stays Claude-only (design §9.1).
-    for runtime in ["codex","gemini","antigravity","agy","grok","openai-compat"] {
+    for runtime in ["codex","grok","openai-compat"] {
         assert!(matches!(f.for_runtime(runtime),
             Err(AttemptInfraError::CapabilityUnsupported{capability,..}) if capability=="unconfined operator experiment"),"{runtime}");
     }
-    assert!(matches!(f.for_runtime("cursor"),Err(AttemptInfraError::RuntimeUnsupported(_))));
+    for runtime in ["cursor", "gemini"] {
+        assert!(matches!(f.for_runtime(runtime),Err(AttemptInfraError::RuntimeUnsupported(_))), "{runtime}");
+    }
     assert!(f.for_runtime("claude").is_ok());
 }
 
@@ -134,7 +136,7 @@ async fn invalid_workspace_fails_closed() {
 async fn fake_runner(script: &str, calls: u32) -> (tempfile::TempDir, ClaudeAttemptRunner, AttemptRequest) {
     use duduclaw_agent::account_rotator::{Account, AccountRotator, RotationStrategy};
     use super::super::contracts::RunBudget;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::discovery::private_test_home();
     let node = dir.path().join("discovery/runs/run/r1/b0/a0/ws");
     super::super::workspace::create_private_directory(&node).unwrap();
     let tools = dir.path().join("tools");
@@ -609,9 +611,9 @@ printf '%s\n' '{"type":"result","result":"done","total_cost_usd":0.01}'
 }
 
 #[test]
-fn every_family_runs_in_a_container_under_the_host_contract() {
+fn supported_families_run_in_a_container() {
     let mut attempt=AttemptSettings::default();
-    for name in ["claude","codex","gemini","antigravity","grok","openai-compat"] {
+    for name in ["claude","codex","grok","openai-compat"] {
         attempt.runtimes.insert(name.into(),super::super::config::AttemptRuntimeConfig {
             image:format!("test@sha256:{}","a".repeat(64)),executable:format!("/opt/{name}").into(),base_url:None,provider:None,
         });
@@ -619,14 +621,15 @@ fn every_family_runs_in_a_container_under_the_host_contract() {
     let factory=AttemptRunnerFactory {home_dir:"/private/host".into(),attempt:attempt.clone(),
         quota:crate::discovery::attempt_container::QuotaLimits::default(),allow_unconfined:false,operator_identity:false,
         budget:None,account_rotator:None,extra_read_paths:vec![],max_concurrency:1};
-    for runtime in ["claude","codex","gemini","antigravity","agy","grok","openai-compat","openai_compat"] {
+    for runtime in ["claude","codex","grok","openai-compat","openai_compat"] {
         assert!(factory.for_runtime(runtime).is_ok(),"{runtime} must be accepted under the host-side contract");
     }
+    assert!(matches!(factory.for_runtime("gemini"), Err(AttemptInfraError::RuntimeUnsupported(_))));
     // An unconfigured image still fails closed; strict dollar ceilings stay refused for everyone.
     attempt.runtimes.remove("grok");
     assert_eq!(AttemptRunnerFactory::check_runtime_capability(&attempt,"grok").err(),Some(AttemptInfraError::IsolationUnavailable));
     attempt.strict_usd=true;
-    for runtime in ["claude","codex","antigravity"] {
+    for runtime in ["claude","grok"] {
         assert!(matches!(AttemptRunnerFactory::check_runtime_capability(&attempt,runtime),Err(AttemptInfraError::StrictUsdUnsupported(_))));
     }
 }
@@ -638,7 +641,7 @@ fn unpriced_models_are_unknown_outside_claude() {
     assert!(summary.complete);
     let claude=call_cost_for(RuntimeFamily::Claude,"unpriced-model-x",&summary);
     assert_eq!(claude.source,CostSource::Estimated);assert!(claude.usd>0.0);
-    for family in [RuntimeFamily::Codex,RuntimeFamily::Gemini,RuntimeFamily::Antigravity,RuntimeFamily::Grok,RuntimeFamily::OpenAiCompat] {
+    for family in [RuntimeFamily::Codex,RuntimeFamily::Grok,RuntimeFamily::OpenAiCompat] {
         let cost=call_cost_for(family,"unpriced-model-x",&summary);
         assert_eq!(cost.source,CostSource::Unknown,"{family:?}");assert!(cost.usd.is_nan());
     }
@@ -697,24 +700,19 @@ fn read_lines(dir:&tempfile::TempDir,name:&str)->Vec<String> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn codex_host_step_limit_is_a_scored_outcome_without_retry() {
-    use serde_json::json;
-    let events=[json!({"type":"thread.started","thread_id":"t"}),json!({"type":"turn.started"}),
-        json!({"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I will edit the parser."}}),
-        json!({"type":"item.started","item":{"id":"item_1","type":"command_execution","status":"in_progress"}}),
-        json!({"type":"item.completed","item":{"id":"item_1","type":"command_execution","exit_code":0}}),
-        json!({"type":"item.started","item":{"id":"item_2","type":"file_change","status":"in_progress"}}),
-        json!({"type":"item.completed","item":{"id":"item_9","type":"mcp_tool_call"}})];
-    let (dir,runner,request,budget)=scripted_container("codex","openai","fake-key",&events,1).await;
-    let started=std::time::Instant::now();
-    let outcome=runner.run_attempt(&request).await.unwrap();
-    assert!(started.elapsed()<Duration::from_secs(8),"the host stops the container at the ceiling");
-    assert_eq!(outcome.runtime,"codex");assert!(!outcome.timed_out);assert_eq!(outcome.infra_retries,0);
-    assert!(outcome.model.is_empty(),"codex reports no model; none is invented");
-    assert_eq!(outcome.final_text,"I will edit the parser.","the step-limit result carries the last agent message");
-    assert_eq!(outcome.cost.usd_source,CostSource::Unknown,"codex reports usage only at turn end");
-    assert_eq!(std::fs::read_to_string(dir.path().join("tools/starts")).unwrap(),"start\n");
-    assert_eq!(budget.snapshot().agent_calls,1);
+async fn codex_direct_runner_still_requires_budget() {
+    let dir=tempfile::tempdir().unwrap();
+    let factory=AttemptRunnerFactory {home_dir:dir.path().join("missing-home"),
+        attempt:AttemptSettings::default(),quota:Default::default(),allow_unconfined:false,
+        operator_identity:false,budget:None,account_rotator:None,extra_read_paths:vec![],max_concurrency:1};
+    let runner=ContainerAttemptRunner {factory,family:super::super::attempt_adapter::RuntimeFamily::Codex,
+        image:super::super::config::AttemptRuntimeConfig {image:"invalid".into(),executable:"/missing".into(),base_url:None,provider:None}};
+    let request=AttemptRequest {run_id:"run".into(),cell_id:"cell".into(),node_dir:dir.path().join("missing-node"),
+        run_dir:dir.path().join("missing-run"),read_workspaces:vec![],prompt:"must not run".into(),
+        agent_id:"test".into(),model:None,timeout:Duration::ZERO,max_turns:0,account_pool:vec![]};
+    let error=runner.run_attempt(&request).await.unwrap_err();
+    assert_eq!(error,AttemptInfraError::BudgetExhausted);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),0);
 }
 
 #[cfg(unix)]
@@ -734,27 +732,6 @@ async fn tool_surface_violation_stops_without_retry_and_names_a_sanitised_tool()
     assert!(audit.contains("discovery_tool_surface_violation"),"violation must be audited");
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn antigravity_host_step_limit_bills_every_seen_generation() {
-    use serde_json::json;
-    let step=|index:u64,state:&str,kind:&str,extra:serde_json::Value| {
-        let mut step=json!({"step_index":index,"state":state,"step_type":kind});
-        for (k,v) in extra.as_object().unwrap() { step[k]=v.clone(); }
-        json!({"event":"step_update","step_update":step})
-    };
-    let usage=|i:u64,o:u64|json!({"usage":{"input_tokens":i,"output_tokens":o,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":i+o}});
-    let events=[json!({"event":"init","init":{"cwd":"/w","tools":["run_command"],"model":"gemini-3.8-flash-high"}}),
-        step(1,"DONE","agent_response",usage(100,10)),
-        step(2,"ACTIVE","tool",json!({"tool_name":"write_to_file"})),step(2,"DONE","tool",json!({"tool_name":"write_to_file"})),
-        step(3,"ACTIVE","agent_response",json!({"text_delta":"more"})),step(3,"DONE","agent_response",usage(50,5))];
-    let (_dir,runner,request,_budget)=scripted_container("antigravity","gemini","fake-key",&events,1).await;
-    let outcome=runner.run_attempt(&request).await.unwrap();
-    assert_eq!(outcome.runtime,"antigravity");assert_eq!(outcome.model,"gemini-3.8-flash-high");
-    assert_eq!((outcome.cost.input_tokens,outcome.cost.output_tokens),(150,15),"the stopping generation is billed too");
-    assert_eq!(outcome.final_text,"more");
-    assert_eq!(outcome.cost.usd_source,CostSource::Unknown,"an unpriced non-Claude model is not estimated with Claude prices");
-}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -844,16 +821,14 @@ async fn grok_native_max_turns_after_tool_use_is_a_scored_reported_outcome() {
 #[tokio::test]
 async fn rejected_credentials_are_never_replayed_and_the_next_account_is_tried() {
     use serde_json::json;
-    // Container probe shape: codex 0.159.2 with a fake key.
-    let mut stream=String::new();
-    for n in 1..=3 { stream.push_str(&json!({"type":"error","message":format!("Reconnecting... {n}/5 (unexpected status 401 Unauthorized: Incorrect API key provided: fake****)")}).to_string()); stream.push('\n'); }
-    stream.push_str(&json!({"type":"item.completed","item":{"id":"item_0","type":"error","message":"unexpected status 401 Unauthorized"}}).to_string());stream.push('\n');
-    stream.push_str(&json!({"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Incorrect API key provided: fake****"}}).to_string());stream.push('\n');
-    let (dir,runner,request,budget)=scripted("codex","openai",&[("only",false,"key-one")],&stream,"exit 1",3).await;
+    // Provider authentication errors must rotate accounts, regardless of family.
+    let stream=json!({"type":"result","is_error":true,
+        "errors":["401 Unauthorized: Incorrect API key provided: fake****"]}).to_string()+"\n";
+    let (dir,runner,request,budget)=scripted("grok","xai",&[("only",false,"key-one")],&stream,"exit 1",3).await;
     assert_eq!(runner.run_attempt(&request).await.err(),Some(AttemptInfraError::NoAccount));
     assert_eq!(read_lines(&dir,"starts").len(),1,"a dead credential is not replayed");
     assert!(!budget.rate_limit_stopped());
-    let (dir,runner,request,_budget)=scripted("codex","openai",&[("first",false,"key-one"),("second",false,"key-two")],&stream,"exit 1",3).await;
+    let (dir,runner,request,_budget)=scripted("grok","xai",&[("first",false,"key-one"),("second",false,"key-two")],&stream,"exit 1",3).await;
     assert_eq!(runner.run_attempt(&request).await.err(),Some(AttemptInfraError::NoAccount));
     assert_eq!(read_lines(&dir,"keys"),["key-one","key-two"],"the second account is tried once");
 }
@@ -862,16 +837,13 @@ async fn rejected_credentials_are_never_replayed_and_the_next_account_is_tried()
 #[tokio::test]
 async fn unusable_seats_are_skipped_for_a_usable_account_in_the_pool() {
     use serde_json::json;
-    let stream=[json!({"type":"item.started","item":{"id":"i1","type":"command_execution"}}),
-        json!({"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"DONE"}}),
-        json!({"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}})]
-        .iter().map(|e|e.to_string()+"\n").collect::<String>();
-    let (dir,runner,request,_budget)=scripted("codex","openai",&[("bad-doc",true,"not json"),("no-doc",true,""),("key",false,"key-valid")],&stream,"exit 0",3).await;
+    let stream=json!({"type":"result","result":"DONE","is_error":false}).to_string()+"\n";
+    let (dir,runner,request,_budget)=scripted("grok","xai",&[("bad-doc",true,"not json"),("no-doc",true,""),("key",false,"key-valid")],&stream,"exit 0",3).await;
     let outcome=runner.run_attempt(&request).await.unwrap();
     assert_eq!(outcome.final_text,"DONE");
     assert_eq!(read_lines(&dir,"keys"),["key-valid"]);
     // A valid login document is delivered instead of a key.
-    let (dir,runner,request,_budget)=scripted("codex","openai",&[("seat",true,"{\"auth_mode\": \"chatgpt\"}")],&stream,"exit 0",3).await;
+    let (dir,runner,request,_budget)=scripted("grok","xai",&[("seat",true,"{\"auth_mode\": \"chatgpt\"}")],&stream,"exit 0",3).await;
     runner.run_attempt(&request).await.unwrap();
     assert_eq!(read_lines(&dir,"keys"),["{\"auth_mode\":\"chatgpt\"}"]);
 }
@@ -880,15 +852,13 @@ async fn unusable_seats_are_skipped_for_a_usable_account_in_the_pool() {
 #[tokio::test]
 async fn unparsable_stdout_beyond_three_lines_voids_the_attempt() {
     use serde_json::json;
-    let tail=[json!({"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"DONE"}}),
-        json!({"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}})]
-        .iter().map(|e|e.to_string()+"\n").collect::<String>();
+    let tail=json!({"type":"result","result":"DONE","is_error":false}).to_string()+"\n";
     let tolerated=format!("warning: banner\n\n   \n[1,2]\nnot json either\n{tail}");
-    let (_dir,runner,request,_budget)=scripted("codex","openai",&[("test",false,"k")],&tolerated,"exit 0",3).await;
+    let (_dir,runner,request,_budget)=scripted("grok","xai",&[("test",false,"k")],&tolerated,"exit 0",3).await;
     assert_eq!(runner.run_attempt(&request).await.unwrap().final_text,"DONE","three non-JSON lines and blank lines are tolerated");
     let voided=format!("a\nb\nc\nd\n{tail}");
-    let (dir,runner,request,_budget)=scripted("codex","openai",&[("test",false,"k")],&voided,"exit 0",3).await;
-    assert_eq!(runner.run_attempt(&request).await.err(),Some(AttemptInfraError::ToolSurfaceViolation {runtime:"codex".into(),tool:"unparsable_stream".into()}));
+    let (dir,runner,request,_budget)=scripted("grok","xai",&[("test",false,"k")],&voided,"exit 0",3).await;
+    assert_eq!(runner.run_attempt(&request).await.err(),Some(AttemptInfraError::ToolSurfaceViolation {runtime:"grok".into(),tool:"unparsable_stream".into()}));
     assert_eq!(read_lines(&dir,"starts").len(),1);
 }
 
@@ -900,32 +870,42 @@ async fn supervisor_setup_failure_is_a_spawn_error_without_retry() {
     assert_eq!(read_lines(&dir,"starts").len(),1);assert_eq!(budget.snapshot().agent_calls,1);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn antigravity_forbidden_tool_still_active_at_stream_end_is_a_violation() {
-    use serde_json::json;
-    let stream=[json!({"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"search_web","tool_info":{"name":"search_web"}}})]
-        .iter().map(|e|e.to_string()+"\n").collect::<String>();
-    let (_dir,runner,request,_budget)=scripted("antigravity","gemini",&[("test",false,"k")],&stream,"exit 0",3).await;
-    assert_eq!(runner.run_attempt(&request).await.err(),Some(AttemptInfraError::ToolSurfaceViolation {runtime:"antigravity".into(),tool:"search_web".into()}));
+
+/// Removed runtime selections and stale image entries fail before spawning.
+#[test]
+fn discovery_removed_attempt_runtimes_are_refused() {
+    let image = super::super::config::AttemptRuntimeConfig {
+        image:format!("test@sha256:{}","a".repeat(64)),
+        executable:"/opt/runtime".into(),base_url:None,provider:None,
+    };
+    let mut attempt=AttemptSettings {sandbox:AttemptSandbox::Container,..Default::default()};
+    attempt.runtimes.insert("grok".into(), image.clone());
+    assert!(AttemptRunnerFactory::check_runtime_capability(&attempt,"grok").is_ok());
+    for id in ["gemini", "antigravity", "agy"] {
+        let error = AttemptRunnerFactory::check_runtime_capability(&attempt,id).unwrap_err().to_string();
+        assert!(error.contains("removed") && error.contains("choose a supported runtime"), "{error}");
+        attempt.runtimes.insert(id.into(), image.clone());
+        let error = AttemptRunnerFactory::check_runtime_capability(&attempt,"grok").unwrap_err().to_string();
+        assert!(error.contains("config.toml") && error.contains("removed"), "{error}");
+        attempt.runtimes.remove(id);
+    }
+    for id in ["antigravity", "agy"] {
+        attempt.runtimes.get_mut("grok").unwrap().provider = Some(id.into());
+        assert!(AttemptRunnerFactory::check_runtime_capability(&attempt,"grok").unwrap_err().to_string().contains("removed"));
+    }
+    attempt.runtimes.get_mut("grok").unwrap().provider = Some("gemini".into());
+    assert!(AttemptRunnerFactory::check_runtime_capability(&attempt,"grok").is_ok());
 }
 
-/// R1 (2026-10): resolving a configured `gemini` attempt runtime still works
-/// and consults the Discovery read-side deprecation notice; a live runtime
-/// does not.
 #[test]
-fn discovery_gemini_attempt_runtime_consults_the_deprecation_notice() {
-    use crate::runtime_config::{CONSULTED_NOTICES,DeprecatedRuntimeSource};
-    let mut attempt=AttemptSettings {sandbox:AttemptSandbox::Container,..Default::default()};
-    for name in ["gemini","codex"] {
-        attempt.runtimes.insert(name.into(),super::super::config::AttemptRuntimeConfig {
-            image:format!("test@sha256:{}","a".repeat(64)),executable:format!("/opt/{name}").into(),base_url:None,provider:None,
-        });
+fn selected_default_keychain_removes_every_ambient_selector() {
+    let mut cmd = Command::new("claude");
+    for name in duduclaw_core::spawn_env::CLAUDE_CREDENTIAL_SELECTORS {
+        cmd.env(name, "ambient-fixture");
     }
-    CONSULTED_NOTICES.with(|n|n.borrow_mut().clear());
-    assert!(AttemptRunnerFactory::check_runtime_capability(&attempt,"codex").is_ok());
-    assert!(CONSULTED_NOTICES.with(|n|n.borrow().is_empty()));
-    assert!(AttemptRunnerFactory::check_runtime_capability(&attempt,"gemini").is_ok());
-    let consulted=CONSULTED_NOTICES.with(|n|n.borrow().clone());
-    assert_eq!(consulted,vec![("gemini",DeprecatedRuntimeSource::DiscoveryAttempt,None)]);
+    let selected = HashMap::from([("ANTHROPIC_API_KEY".into(), String::new())]);
+    apply_attempt_env(&mut cmd, &selected, Path::new("/t"));
+    for name in duduclaw_core::spawn_env::CLAUDE_CREDENTIAL_SELECTORS {
+        assert!(cmd.get_envs().any(|(key, value)| key == *name && value.is_none()));
+    }
 }

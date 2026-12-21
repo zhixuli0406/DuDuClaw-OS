@@ -7,11 +7,14 @@
 use super::*;
 
 mod delivery;
+mod merge;
 mod revision;
 mod upkeep;
 mod worker;
 
-pub(super) use delivery::{LineNoticeCollector, deliver, line_progress_callback};
+pub(super) use delivery::{
+    LineNoticeCollector, deliver, deliver_with_reply_extra, line_progress_callback, QUOTE_RECEIPT,
+};
 #[cfg(test)]
 use revision::line_revision;
 pub(super) use upkeep::spawn_snapshots;
@@ -110,6 +113,8 @@ mod f2_tests;
 #[cfg(test)]
 mod f5_tests;
 #[cfg(test)]
+mod merge_e2e_tests;
+#[cfg(test)]
 mod native_fastlane_tests;
 
 #[cfg(test)]
@@ -169,5 +174,22 @@ pub(super) async fn decision_commit_test_pause(state: &LineState, event_id: &str
     if let Some((entered, release)) = hook {
         entered.notify_one();
         release.notified().await;
+    }
+}
+
+/// Called by the shared reply path after channel access gates and injection
+/// checks, never merely because an ingress snapshot selected an employee.
+pub(crate) async fn attach_credential_holder(home: &Path, agent: &str) {
+    let Ok(ids) = INGRESS_BINDING.try_with(|binding| {
+        let mut ids = vec![binding.row.id.clone()];
+        if let Some(merged) = binding.payload.get("merged").and_then(serde_json::Value::as_array) {
+            ids.extend(merged.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)));
+        }
+        ids
+    }) else { return };
+    for id in ids {
+        if crate::credential_ledger::attach_ingress_holder(home, &format!("line-ingress:{id}"), agent).await.is_err() {
+            warn!("LINE credential holder registration unavailable");
+        }
     }
 }

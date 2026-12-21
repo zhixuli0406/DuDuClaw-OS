@@ -130,6 +130,18 @@ pub(crate) async fn push(
     card: &NotifyCard<'_>,
     dest: &NotifyDest,
 ) -> Receipt {
+    push_guarded(home_dir, card, dest, None).await
+}
+
+/// [`push`] to a verified turn-origin destination: a card held back by quiet
+/// hours carries `origin_proof`, so the drainer re-verifies it before it is
+/// delivered (`goal_notify::deferred_origin_allowed`).
+pub(crate) async fn push_guarded(
+    home_dir: &Path,
+    card: &NotifyCard<'_>,
+    dest: &NotifyDest,
+    origin_proof: Option<&str>,
+) -> Receipt {
     if dest.targets().is_empty() {
         return Receipt::empty();
     }
@@ -139,7 +151,7 @@ pub(crate) async fn push(
     for (channel, chat_id) in dest.targets() {
         let outcome = match dest {
             NotifyDest::Agent { agent_id, .. } => {
-                let Some(token) = crate::goal_notify::channel_token(home_dir, agent_id, channel)
+                let Some(token) = crate::goal_notify::channel_token_for_target(home_dir, agent_id, channel, chat_id)
                     .await
                 else {
                     info!(
@@ -149,8 +161,8 @@ pub(crate) async fn push(
                     continue;
                 };
                 receipt.attempted += 1;
-                crate::decision_notify::deliver_outcome(
-                    home_dir, &http, channel, &token, chat_id, card,
+                crate::decision_notify::deliver_outcome_guarded(
+                    home_dir, &http, channel, &token, chat_id, card, Some(agent_id), origin_proof,
                 )
                 .await
             }
@@ -185,6 +197,70 @@ pub(crate) async fn push(
         receipt.outcome = merge(receipt.outcome, outcome);
     }
     receipt
+}
+
+/// Provider-confirmed standing mail uses the same owner-only notice path.
+pub(crate) async fn push_standing_send_notice(
+    home: &Path, user_id: &str, agent: &str,
+    recipients: &crate::approval::standing_send::Recipients,
+    subject: &serde_json::Value, at: chrono::DateTime<chrono::Utc>,
+) {
+    let facts = serde_json::json!({"員工":agent,"收件人":recipients,"主旨":subject,"時間":at.to_rfc3339()});
+    let facts = crate::google_workspace::native_confirmation::escaped(&facts);
+    let link = crate::deep_link::public_dashboard_base_url(home)
+        .map(|base| format!("管理或撤銷授權：{}/my-connections", base.trim_end_matches('/')))
+        .unwrap_or_else(|| "請開啟管理介面的「我的連線」（/my-connections）管理或撤銷授權。".into());
+    push_person_notice(home, user_id, &format!(
+        "已依常設寄信授權寄出一封郵件。\n{facts}\n{link}"
+    )).await;
+}
+
+/// A personal connection status is a notice, not a decision: do not invent
+/// approval buttons. Destinations come from this active user's verified
+/// links; token lookup and plain sending reuse the established DM path.
+pub(crate) async fn push_person_notice(home: &Path, user_id: &str, text: &str) {
+    #[cfg(test)]
+    person_notice_test::record(home, user_id, text);
+    let Ok(Some(db)) = crate::decision_notify::open_user_db(home) else { return; };
+    let Ok(Some(user)) = db.get_user(user_id) else { return; };
+    if user.status != duduclaw_auth::UserStatus::Active { return; }
+    let Ok(links) = db.verified_dm_destinations_for_user(user_id) else { return; };
+    let Ok(http) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() else { return; };
+    let level = crate::notify_governance::NotifyLevel::Confirm;
+    let policy = crate::notify_governance::QuietPolicy {
+        window: crate::notify_governance::load_global_window(home),
+        tz: crate::notify_governance::NotifyTz::System,
+    };
+    for link in links.into_iter().take(16) {
+        if let Some(until) = policy.decide(level, chrono::Utc::now()) {
+            crate::notify_governance::enqueue(home, crate::notify_governance::DeferredNotice {
+                id: uuid::Uuid::new_v4().to_string(), agent_id: String::new(),
+                channel: link.channel, chat_id: link.channel_user_id,
+                level: level.as_str().into(), notify_type: "google.personal_connection".into(),
+                queued_at: chrono::Utc::now().to_rfc3339(), deliver_after: until.to_rfc3339(),
+                kind: crate::notify_governance::NoticeKind::Plain, text: text.into(), link: None,
+                no_button_hint: None, decision_source: None, decision_id: None, origin_proof: None,
+            });
+        } else {
+            crate::install_notify::send_plain_text(home, &http, &link.channel, &link.channel_user_id, text).await;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod person_notice_test {
+    use std::{path::{Path, PathBuf}, collections::HashMap, sync::{Mutex, OnceLock}};
+    type Notices = HashMap<PathBuf, Vec<(String, String)>>;
+    fn notices() -> &'static Mutex<Notices> {
+        static NOTICES: OnceLock<Mutex<Notices>> = OnceLock::new();
+        NOTICES.get_or_init(Default::default)
+    }
+    pub(crate) fn record(home: &Path, user: &str, text: &str) {
+        notices().lock().unwrap().entry(home.to_path_buf()).or_default().push((user.into(), text.into()));
+    }
+    pub(crate) fn take(home: &Path) -> Vec<(String, String)> {
+        notices().lock().unwrap().remove(home).unwrap_or_default()
+    }
 }
 
 /// `Sent` beats `Deferred` beats `Failed` — a card that reached one live
@@ -263,4 +339,133 @@ mod tests {
         assert!(r.delivered.is_none());
         assert_eq!(r.outcome, DeliverOutcome::Failed);
     }
+}
+
+/// Employee health is a notice, not an approval: reuse verified-user DM token
+/// resolution and quiet-hour deferral without inventing decision buttons.
+pub(crate) async fn push_health_notice(
+    home: &Path,
+    _agent_id: &str,
+    text: &str,
+    targets: Vec<(String, String)>,
+) -> Receipt {
+    push_plain_notice(home, "employee.health", text, targets).await
+}
+
+/// Verified channel identities of every active Admin account — where
+/// installation-wide notices (RM-134 MCP key expiry) go. No identity store
+/// means nobody to notify.
+pub(crate) fn admin_targets(home: &Path) -> Result<Vec<(String, String)>, String> {
+    let Some(db) = crate::decision_notify::open_user_db(home)? else { return Ok(Vec::new()) };
+    let mut targets = Vec::new();
+    for user in db.list_users()? {
+        if user.status != duduclaw_auth::UserStatus::Active || user.role != duduclaw_auth::UserRole::Admin {
+            continue;
+        }
+        for link in db.verified_dm_destinations_for_user(&user.id)? {
+            let target = (link.channel, link.channel_user_id);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// A plain notice (no decision buttons) to verified-user DM targets, with
+/// quiet-hour deferral. `notify_type` labels the deferred row and the stats.
+pub(crate) async fn push_plain_notice(
+    home: &Path,
+    notify_type: &'static str,
+    text: &str,
+    targets: Vec<(String, String)>,
+) -> Receipt {
+    push_plain_notice_inner(home, notify_type, text, targets, true).await
+}
+
+/// An owning durable outbox handles quiet hours and retries itself. Keep its
+/// private notices there so the current recipient can be reverified on retry.
+pub(crate) async fn push_plain_notice_now(
+    home: &Path,
+    notify_type: &'static str,
+    text: &str,
+    targets: Vec<(String, String)>,
+) -> Receipt {
+    push_plain_notice_inner(home, notify_type, text, targets, false).await
+}
+
+async fn push_plain_notice_inner(
+    home: &Path,
+    notify_type: &'static str,
+    text: &str,
+    targets: Vec<(String, String)>,
+    defer: bool,
+) -> Receipt {
+    let mut receipt = Receipt::empty();
+    if targets.is_empty() {
+        return receipt;
+    }
+    let Ok(http) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() else { return receipt; };
+    let level = crate::notify_governance::NotifyLevel::Confirm;
+    let policy = crate::notify_governance::QuietPolicy {
+        window: crate::notify_governance::load_global_window(home),
+        tz: crate::notify_governance::NotifyTz::System,
+    };
+    for (channel, chat_id) in targets {
+        let outcome = if let Some(until) = defer.then(|| policy.decide(level, chrono::Utc::now())).flatten() {
+            let queued = crate::notify_governance::enqueue(home, crate::notify_governance::DeferredNotice {
+                id: uuid::Uuid::new_v4().to_string(), agent_id: String::new(),
+                channel: channel.clone(), chat_id: chat_id.clone(),
+                level: level.as_str().into(), notify_type: notify_type.into(),
+                queued_at: chrono::Utc::now().to_rfc3339(), deliver_after: until.to_rfc3339(),
+                kind: crate::notify_governance::NoticeKind::Plain, text: text.into(), link: None,
+                no_button_hint: None, decision_source: None, decision_id: None, origin_proof: None,
+            });
+            if queued { DeliverOutcome::Deferred } else { DeliverOutcome::Failed }
+        } else {
+            let tokens = crate::config_crypto::channel_dm_token_candidates(home, &channel).await;
+            let mut outcome = DeliverOutcome::Failed;
+            for token in tokens {
+                receipt.attempted += 1;
+                if crate::channel_sender::send_plain_text(home, &http, &channel, &token, &chat_id, text).await {
+                    outcome = DeliverOutcome::Sent;
+                    crate::notify_stats::record_push(home, notify_type, level, None);
+                    break;
+                }
+            }
+            outcome
+        };
+        if receipt.delivered.is_none() && outcome != DeliverOutcome::Failed {
+            receipt.delivered = Some((channel, chat_id));
+        }
+        receipt.outcome = merge(receipt.outcome, outcome);
+    }
+    receipt
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_EXACT_CONFIRMATIONS: std::sync::Arc<std::sync::Mutex<Vec<(crate::approval::DecisionContext, String)>>>;
+}
+
+/// Exact host-attested account/chat/thread, with explicit full-UUID commands.
+/// No token cascade or alternative destination may receive private mail details.
+pub(crate) async fn push_exact_confirmation(
+    target: &crate::approval::TrustedReplyTarget, body: &str,
+) -> Option<(String, String)> {
+    #[cfg(test)]
+    if TEST_EXACT_CONFIRMATIONS.try_with(|sent| sent.lock().unwrap().push((target.context.clone(), body.into()))).is_ok() {
+        return Some((target.context.channel.clone(), target.context.conversation_id.clone()));
+    }
+    target.sender(reqwest::Client::new()).send_text(body).await.ok()?;
+    Some((target.context.channel.clone(), target.context.conversation_id.clone()))
+}
+
+/// A gateway-generated consent link uses the original authenticated bot,
+/// conversation and thread. Buttons open a URL; they never confirm consent.
+pub(crate) async fn push_google_authorization_notice(http: reqwest::Client, text: &str) -> bool {
+    let Some(url) = crate::google_authorization_requests::render::ticket_url(text) else { return false; };
+    let Ok(Some(target))=crate::approval::CURRENT_TRUSTED_REPLY_TARGET.try_with(Clone::clone) else {return false;};
+    if crate::google_authorization_requests::render::markup(&target.context.channel,url).is_none() {return false;}
+    target.send_authorization_notice(http,text,url).await.is_ok()
 }

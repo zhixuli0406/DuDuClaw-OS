@@ -23,19 +23,28 @@ use console::style;
 
 use duduclaw_core::error::{DuDuClawError, Result};
 
+pub(crate) mod agent_config;
 pub mod detect;
 pub mod hooks;
+pub(crate) mod import_error;
 mod install;
 pub mod manifest;
 mod plugin;
+mod quota;
+pub(crate) mod reimport;
 pub mod registry;
 mod safe_zip;
 mod skill_import;
+mod skills_cmd;
+mod source;
 mod team_convert;
 pub mod topo;
+mod zip_names;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod error_code_tests;
 
 /// UI locale for display-name resolution.
 const UI_LOCALE: &str = "zh-TW";
@@ -47,9 +56,40 @@ const UI_LOCALE: &str = "zh-TW";
 // packs back to the pipeline below. These three re-exports are that handoff —
 // the pipeline itself is unchanged, which is what keeps "the installed result
 // is byte-identical to the old path" true rather than merely hoped for.
+#[cfg(test)]
 pub(crate) use install::cmd_install as install_via_expert_pipeline;
-pub(crate) use install::resolve_source as resolve_pack_source;
+pub(crate) use install::cmd_install_with as install_via_expert_pipeline_with;
+pub(crate) use source::resolve_source as resolve_pack_source;
+pub(crate) use source::resolve_source_full as resolve_pack_source_full;
+pub(crate) use install::PipelineOpts;
 pub(crate) use detect::resolve_root as resolve_pack_root;
+pub(crate) use import_error::{bad_content, import_err};
+pub(crate) use reimport::ReimportMode;
+
+/// The stderr marker line carrying `e`'s failure code (see
+/// [`import_error::MARKER`]).
+pub(crate) fn import_marker_line(e: &DuDuClawError) -> String {
+    import_error::marker_line(e)
+}
+
+/// Terminal follow-up for `e` (which flag to add), if its code has one.
+pub(crate) fn import_cli_hint(e: &DuDuClawError) -> Option<String> {
+    let (code, params) = import_error::code_and_params(e);
+    reimport::cli_hint(code, &params)
+}
+
+/// Write a report holding only `e` (front-door failures before the
+/// pipeline opened its own report). Never replaces an existing file.
+pub(crate) fn write_failure_report(path: &Path, dry_run: bool, e: &DuDuClawError) {
+    let Ok(mut file) = report::open_report_file(path) else {
+        return;
+    };
+    let body = serde_json::to_string_pretty(&report::failure_report_json(dry_run, e)).unwrap_or_default();
+    use std::io::Write;
+    if let Err(err) = file.write_all(body.as_bytes()) {
+        eprintln!("  ⚠ 寫入匯入報告失敗：{err}");
+    }
+}
 
 #[derive(Subcommand)]
 pub enum ExpertCommands {
@@ -117,6 +157,15 @@ pub enum ExpertCommands {
         slug: String,
     },
 
+    /// Apply the approval decision for the skills an agent import left
+    /// disabled (they ship scripts or need another vendor's tools):
+    /// approved → copied into the employee's skills; denied / expired →
+    /// stay disabled.
+    Skills {
+        /// Import slug (see `expert list`).
+        slug: String,
+    },
+
     /// Batch-convert legacy team playbooks (`teams/<industry>-team/`) into
     /// native expert packs (`expert.toml` + agents + skills + wiki SOP).
     /// Idempotent: output is deterministic from the sources; re-running
@@ -149,6 +198,7 @@ pub async fn run(cmd: ExpertCommands) -> Result<()> {
             install::cmd_export(&home, &slug, &format, out.as_deref()).await
         }
         ExpertCommands::Hooks { slug } => hooks::cmd_hooks(&home, &slug).await,
+        ExpertCommands::Skills { slug } => skills_cmd::cmd_skills(&home, &slug).await,
         ExpertCommands::ConvertTeams { teams_dir, out } => {
             team_convert::cmd_convert_teams(&teams_dir, out.as_deref())
         }
@@ -173,87 +223,19 @@ pub fn write_record(home: &Path, rec: &InstallRecord) -> Result<()> {
     duduclaw_gateway::expert_admin::write_record(home, rec).map_err(cfg_err)
 }
 
-// ─────────────────────────── Report ───────────────────────────
+pub(crate) use import_error::error_json as import_error_json;
 
-/// Status of one planned/applied item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ItemStatus {
-    Imported,
-    Skipped,
-    Conflict,
-    Warning,
-    Ignored,
+pub(crate) fn open_import_report(path: &std::path::Path) -> Result<std::fs::File> {
+    report::open_report_file(path)
 }
 
-#[derive(Debug, Clone)]
-struct Item {
-    status: ItemStatus,
-    kind: String,
-    name: String,
-    detail: String,
-}
-
-/// A running import report — honest, never silently drops.
-#[derive(Debug, Default)]
-struct Report {
-    items: Vec<Item>,
-}
-
-impl Report {
-    fn add(&mut self, status: ItemStatus, kind: &str, name: &str, detail: impl Into<String>) {
-        self.items.push(Item {
-            status,
-            kind: kind.to_string(),
-            name: name.to_string(),
-            detail: detail.into(),
-        });
-    }
-    fn imported(&mut self, kind: &str, name: &str) {
-        self.add(ItemStatus::Imported, kind, name, "");
-    }
-    fn skipped(&mut self, kind: &str, name: &str, detail: impl Into<String>) {
-        self.add(ItemStatus::Skipped, kind, name, detail);
-    }
-    fn conflict(&mut self, kind: &str, name: &str, detail: impl Into<String>) {
-        self.add(ItemStatus::Conflict, kind, name, detail);
-    }
-    fn warning(&mut self, kind: &str, name: &str, detail: impl Into<String>) {
-        self.add(ItemStatus::Warning, kind, name, detail);
-    }
-    fn ignored(&mut self, kind: &str, name: &str, detail: impl Into<String>) {
-        self.add(ItemStatus::Ignored, kind, name, detail);
-    }
-
-    fn render_console(&self, dry_run: bool) {
-        let header = if dry_run {
-            "安裝計畫（--dry-run，未寫入）"
-        } else {
-            "安裝結果"
-        };
-        println!("\n  {}\n", style(header).bold());
-        for it in &self.items {
-            let (mark, tag) = match it.status {
-                ItemStatus::Imported => (style("✓").green(), style("匯入").green()),
-                ItemStatus::Skipped => (style("–").yellow(), style("略過").yellow()),
-                ItemStatus::Conflict => (style("!").red(), style("衝突").red()),
-                ItemStatus::Warning => (style("⚠").yellow(), style("警告").yellow()),
-                ItemStatus::Ignored => (style("·").dim(), style("忽略").dim()),
-            };
-            let detail = if it.detail.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", it.detail)
-            };
-            println!("  {mark} [{tag}] {}: {}{detail}", it.kind, it.name);
-        }
-        println!();
-    }
-}
+mod report;
+use report::Report;
 
 // ─────────────────────────── Security ───────────────────────────
 
 /// Result of scanning a foreign persona/skill body.
-enum ScanVerdict {
+pub(crate) enum ScanVerdict {
     Ok,
     Blocked(String),
 }
@@ -262,32 +244,14 @@ enum ScanVerdict {
 /// the prompt-injection input-guard (`duduclaw-security`) and the skill
 /// security scanner (`duduclaw-gateway::skill_lifecycle::security_scanner`).
 /// Fail-closed: any block/high-risk finding stops this asset from landing.
-fn scan_external(content: &str) -> ScanVerdict {
-    let inj = duduclaw_security::input_guard::scan_input(
-        content,
-        duduclaw_security::input_guard::DEFAULT_BLOCK_THRESHOLD,
-    );
-    if inj.blocked {
-        return ScanVerdict::Blocked(format!(
-            "prompt-injection risk {} (rules: {})",
-            inj.risk_score,
-            inj.matched_rules.join("/")
-        ));
+pub(crate) fn scan_external(content: &str) -> ScanVerdict {
+    // One scanner for install and for the dashboard's pre-install check
+    // (`experts.generate` preview / `experts.install_draft` report), so the
+    // two can never disagree about what gets skipped.
+    match duduclaw_gateway::expert_generate_staged::scan_pack_content(content) {
+        Some(reason) => ScanVerdict::Blocked(reason),
+        None => ScanVerdict::Ok,
     }
-    let scan = duduclaw_gateway::skill_lifecycle::security_scanner::scan_skill(content, None);
-    if !scan.passed {
-        let cats: Vec<String> = scan
-            .findings
-            .iter()
-            .map(|f| format!("{:?}", f.category))
-            .collect();
-        return ScanVerdict::Blocked(format!(
-            "security scan {:?} (findings: {})",
-            scan.risk_level,
-            cats.join("/")
-        ));
-    }
-    ScanVerdict::Ok
 }
 
 // ─────────────────────────── Shared helpers ───────────────────────────
@@ -323,21 +287,12 @@ fn patch_agent_toml(
     agent_id: &str,
     mutate: impl FnOnce(&mut toml::value::Table),
 ) -> Result<()> {
-    let path = home.join("agents").join(agent_id).join("agent.toml");
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| io_err(format!("讀取 {} 失敗: {e}", path.display())))?;
-    let mut table: toml::value::Table = content
-        .parse::<toml::Table>()
-        .map_err(|e| cfg_err(format!("解析 agent.toml 失敗: {e}")))?;
-    mutate(&mut table);
-    let out = toml::to_string_pretty(&table)
-        .map_err(|e| cfg_err(format!("序列化 agent.toml 失敗: {e}")))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, out).map_err(|e| io_err(format!("寫入暫存檔失敗: {e}")))?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io_err(format!("覆寫 agent.toml 失敗: {e}"))
-    })?;
+    duduclaw_gateway::agent_files::external::edit_agent_toml(
+        home, agent_id, "expert", "local-cli", |table| {
+            mutate(table);
+            Ok(())
+        },
+    ).map_err(cfg_err)?;
     Ok(())
 }
 
@@ -370,6 +325,7 @@ pub(crate) use duduclaw_gateway::expert_admin::{copy_dir, now_iso};
 /// The wired MCP server key the scaffold always writes; never overwritten by
 /// imported pack servers (fail-safe — a pack cannot hijack the duduclaw tool
 /// surface).
+#[cfg(test)]
 const WIRED_MCP_KEY: &str = "duduclaw";
 
 /// Read a `.mcp.json` file's `mcpServers` object (JSON5-tolerant). `None` when
@@ -386,6 +342,7 @@ pub(super) fn read_mcp_servers(path: &Path) -> Option<serde_json::Map<String, se
 /// entries **except** [`WIRED_MCP_KEY`] (`duduclaw`), which is never touched.
 /// Ensures `doc.mcpServers` exists. Returns the number of servers written.
 /// Pure (no I/O) so it is directly unit-testable.
+#[cfg(test)]
 pub(super) fn merge_mcp_servers(
     doc: &mut serde_json::Value,
     extra: &serde_json::Map<String, serde_json::Value>,
@@ -416,6 +373,7 @@ pub(super) fn merge_mcp_servers(
 /// scaffold already wrote with the duduclaw server). Preserves the duduclaw
 /// entry. Returns the number of servers written. Used by both the native and
 /// Claude-plugin importers.
+#[cfg(test)]
 pub(super) fn merge_agent_mcp(
     home: &Path,
     agent_id: &str,
@@ -441,6 +399,7 @@ pub(super) fn merge_agent_mcp(
             return Err(format!("{} 不是 JSON 物件，未合併", path.display()));
         }
         let written = merge_mcp_servers(&mut doc, extra);
+        duduclaw_agent::mcp_template::protect_mcp_config_env(home, agent_id, &mut doc)?;
         let out = serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("序列化 .mcp.json 失敗: {e}"))?;
         duduclaw_agent::mcp_template::write_mcp_config_atomic(&path, out.as_bytes())
@@ -618,7 +577,7 @@ fn cmd_list(home: &Path, json: bool) -> Result<()> {
         println!(
             "      agents: {} · skills: {} · wiki: {}",
             r.agents.len(),
-            r.global_skills.len(),
+            r.skills_count(),
             r.wiki_files.len()
         );
     }
@@ -762,7 +721,7 @@ mod unit_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".mcp.json");
         let mut extra = serde_json::Map::new();
-        extra.insert("pw".into(), serde_json::json!({ "command": "npx" }));
+        extra.insert("pw".into(), serde_json::json!({ "command": "npx", "env": {"API_KEY":"sk-pack-private"} }));
 
         std::fs::write(&path, "{not json").unwrap();
         assert!(merge_agent_mcp(home.path(), "agnes", &extra).is_err());
@@ -774,5 +733,7 @@ mod unit_tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(doc["mcpServers"]["duduclaw"].is_object());
         assert!(doc["mcpServers"]["pw"].is_object());
+        assert_eq!(doc["mcpServers"]["pw"]["env"]["API_KEY"], "secret://mcp/pw/API_KEY");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-pack-private"));
     }
 }

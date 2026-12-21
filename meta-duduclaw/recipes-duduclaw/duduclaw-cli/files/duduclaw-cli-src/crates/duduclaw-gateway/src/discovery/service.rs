@@ -16,7 +16,7 @@ use super::{config::{DiscoveryConfig, AttemptSandbox, EvaluatorSandbox}, contrac
 mod lifecycle;
 #[path = "service_queries.rs"]
 mod queries;
-pub use lifecycle::poll;
+pub use lifecycle::{poll, poll_with};
 pub use queries::{catalog, list, tree, artifact, cancel};
 
 // Exact `blocked_reason` values written on cancellation; public views map them
@@ -52,15 +52,38 @@ async fn withdraw_approval(broker: &ApprovalBroker, approval_id: &str, task_id: 
 }
 
 #[derive(Debug, Clone)]
-pub struct TrustedCaller { principal: Principal }
+pub struct TrustedCaller { principal: Principal, isolated: bool, creator: Option<IsolatedCreator>,
+    delegation_roles: Option<crate::delegation_roles::RoleFacts> }
 #[derive(Debug, Clone)]
 enum Principal { User(UserContext), Agent(String) }
+
+/// FD-SEL: the exact identity a protected employee acts as — the verified
+/// capability's employee id and the label's current confirmed incarnation.
+/// A protected caller sees and cancels only requests bound to exactly this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolatedCreator { pub employee: [u8; 16], pub incarnation: u32 }
+
+/// FD-SEL: what a protected caller is told for a run it may not see — the
+/// same answer as for an id that does not exist.
+pub const DISCOVERY_NOT_FOUND: &str = "discovery not found";
+const ISOLATED_CALLER_REQUIRED: &str = "discovery requires a verified isolated caller";
+
+/// The label's current confirmed incarnation, only while its live receipt is
+/// the verified capability's employee (`confirmed_employees`, F6 §3.1).
+/// Disabled, recreated (another employee id) or unreadable ⇒ refused.
+fn live_incarnation(home: &Path, label: &str, employee: duduclaw_isolation::ids::EmployeeId) -> Result<u32, String> {
+    match crate::isolation_lifecycle::confirmed_row(home, label) {
+        Ok(Some((receipt, _, incarnation))) if !receipt.disabled && receipt.employee == employee
+            && receipt.label == label => Ok(incarnation),
+        _ => Err(ISOLATED_CALLER_REQUIRED.into()),
+    }
+}
 impl TrustedCaller {
     pub fn from_user(context: &UserContext) -> Result<Self, String> {
         if context.user_id.trim().is_empty() || context.requires_password_change() {
             return Err("permission denied".into());
         }
-        Ok(Self { principal: Principal::User(context.clone()) })
+        Ok(Self { principal: Principal::User(context.clone()), isolated: false, creator: None, delegation_roles: None })
     }
     pub fn from_signed_agent(home: &Path, id: &str, token: Option<&str>) -> Result<Self, String> {
         valid_id(id)?;
@@ -68,8 +91,45 @@ impl TrustedCaller {
             duduclaw_core::IdentityVerdict::Verified) {
             return Err("discovery requires a verified agent identity".into());
         }
-        Ok(Self { principal: Principal::Agent(id.into()) })
+        Ok(Self { principal: Principal::Agent(id.into()), isolated: false, creator: None, delegation_roles: None })
     }
+    /// The connection-bound MCP dispatcher has already authenticated this
+    /// request. Keep the employee role: a human principal behind the run does
+    /// not turn its discovery operations into manager operations.
+    /// FD-SEL: the caller also carries its exact `(employee id, incarnation)`;
+    /// the employee id comes from the verified capability, the incarnation
+    /// from the label's live confirmed receipt for that same employee.
+    pub fn from_isolated_agent(home: &Path, id: &str) -> Result<Self, String> {
+        Self::from_isolated_agent_with(home, id, &live_incarnation)
+    }
+    fn from_isolated_agent_with(home: &Path, id: &str,
+        incarnation: &dyn Fn(&Path, &str, duduclaw_isolation::ids::EmployeeId) -> Result<u32, String>)
+        -> Result<Self, String> {
+        valid_id(id)?;
+        let Some(Ok(call)) = crate::isolation_egress::current(home, id) else {
+            return Err(ISOLATED_CALLER_REQUIRED.into());
+        };
+        let employee = call.employee();
+        let incarnation = incarnation(home, id, employee).map_err(|_| ISOLATED_CALLER_REQUIRED.to_owned())?;
+        Ok(Self { principal: Principal::Agent(id.into()), isolated: true,
+            creator: Some(IsolatedCreator { employee: employee.0, incarnation }), delegation_roles: None })
+    }
+    /// Test seam: an isolated caller whose incarnation is given instead of read
+    /// from the confirmed lifecycle (the gateway-scope check still applies).
+    #[cfg(test)]
+    pub(crate) fn from_isolated_agent_at(home: &Path, id: &str, incarnation: u32) -> Result<Self, String> {
+        Self::from_isolated_agent_with(home, id, &move |_, _, _| Ok(incarnation))
+    }
+    /// Internal MCP bridge input: only the signed delegation-roles response,
+    /// never a tool argument. This service also runs inside the separate MCP process.
+    pub fn with_delegation_roles(mut self, facts: crate::delegation_roles::RoleFacts) -> Self {
+        if matches!(&self.principal, Principal::Agent(id) if *id == facts.agent) {
+            self.delegation_roles = Some(facts);
+        }
+        self
+    }
+    /// The protected creator identity, `None` for RPC/signed callers.
+    pub fn isolated_creator(&self) -> Option<IsolatedCreator> { self.creator }
     fn id(&self) -> String {
         match &self.principal { Principal::User(user) => format!("user:{}", user.user_id),
             Principal::Agent(agent) => format!("agent:{agent}") }
@@ -93,21 +153,56 @@ impl TrustedCaller {
             Principal::Agent(id) if id == agent => Ok(()),
             Principal::Agent(id) => {
                 let org = crate::delegation_gate::DispatchOrgView::new(home, None);
-                duduclaw_core::delegation_policy::can_delegate_rules(
-                    &duduclaw_core::delegation_policy::delegation_rules_from_home(home),
-                    &org, id, agent).map_err(|_| "delegation denied".into())
+                let read = duduclaw_core::delegation_policy::read_delegation_config(home);
+                let facts = self.delegation_roles.as_ref();
+                let principal = crate::on_behalf_of::current();
+                let boundaries = crate::delegation_roles::sync_boundaries(home, id, agent, principal.as_deref());
+                duduclaw_core::delegation_policy::evaluate_delegation(&read.rules, &org, id, agent,
+                    &duduclaw_core::delegation_policy::DelegationContext {
+                        overrides: &read.overrides,
+                        owner_roles: facts.map(|f| f as &dyn duduclaw_core::delegation_policy::OwnerRoleView),
+                        boundaries, extra_system_senders: &[],
+                    }).map(|source| crate::delegation_roles::audit_allow(home, id, agent, source,
+                        facts.as_ref().and_then(|f| f.requester_account_id.as_deref()), "discovery"))
+                    .map_err(|_| "delegation denied".into())
             }
         }
     }
     fn authorize_task(&self, home: &Path, task: &TaskRow) -> Result<(), String> {
-        if task.kind != TaskKind::Discovery { return Err("discovery not found".into()); }
+        if task.kind != TaskKind::Discovery { return Err(DISCOVERY_NOT_FOUND.into()); }
         let visible = self.manager_for(&task.assigned_to) || match &self.principal {
             Principal::User(user) => task.created_by == self.id()
                 && user.has_agent_access(&task.assigned_to, AccessLevel::Operator),
             Principal::Agent(_) => task.created_by == self.id()
                 && self.authorize_create(home, &task.assigned_to).is_ok(),
         };
-        if visible { Ok(()) } else { Err("permission denied".into()) }
+        // FD-SEL: a protected caller additionally needs the request's creator
+        // binding to be exactly its own (employee id, incarnation); a request
+        // filed by another incarnation, a recreated label or an ordinary
+        // (signed/RPC) caller is not its own. Every refusal reads like an
+        // unknown run. RPC and signed callers keep their original answers.
+        let visible = visible && self.creator.is_none_or(|creator| own_isolated_request(home, task, creator));
+        if visible { Ok(()) }
+        else if self.isolated { Err(DISCOVERY_NOT_FOUND.into()) }
+        else { Err("permission denied".into()) }
+    }
+}
+
+/// Whether `task` was filed by exactly `creator` (any store error ⇒ no).
+fn own_isolated_request(home: &Path, task: &TaskRow, creator: IsolatedCreator) -> bool {
+    let Some(run) = task.discovery_run_id.as_deref() else { return false; };
+    DiscoveryStore::open(home).ok().is_some_and(|store| store
+        .isolated_creator_matches(&task.id, run, &creator.employee, creator.incarnation).unwrap_or(false))
+}
+
+impl TrustedCaller {
+    /// FD-SEL: persist the protected creator binding before the task row
+    /// exists, so a request is never visible to a protected caller unbound.
+    fn bind_isolated_creator(&self, home: &Path, task: &TaskRow) -> Result<(), String> {
+        let Some(creator) = self.creator else { return Ok(()); };
+        let run = task.discovery_run_id.as_deref().ok_or("missing run identity")?;
+        DiscoveryStore::open(home).map_err(|e| e.to_string())?
+            .save_isolated_creator(&task.id, run, &creator.employee, creator.incarnation).map_err(|e| e.to_string())
     }
 }
 
@@ -175,8 +270,10 @@ pub fn load_config(home: &Path) -> Result<DiscoveryConfig, String> {
     let content = std::fs::read_to_string(home.join("config.toml"))
         .map_err(|_| "discovery is not configured".to_string())?;
     let table: toml::Value = toml::from_str(&content).map_err(|_| "invalid discovery configuration")?;
-    table.get("discovery").cloned().ok_or("discovery is not configured")?
-        .try_into().map_err(|_| "invalid discovery configuration".into())
+    let config: DiscoveryConfig = table.get("discovery").cloned().ok_or("discovery is not configured")?
+        .try_into().map_err(|_| "invalid discovery configuration".to_string())?;
+    config.attempt.ensure_active_runtime_configuration()?;
+    Ok(config)
 }
 fn valid_id(id: &str) -> Result<(), String> {
     if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
@@ -200,7 +297,7 @@ fn validate_spec(home: &Path, config: &DiscoveryConfig, agent: &str,
     }
     valid_id(&spec.evaluator)?;
     super::agent_spawn::AttemptRunnerFactory::check_runtime_capability(&config.attempt,&spec.runtime)
-        .map_err(|_| "runtime does not support the discovery confinement and hard generation limits")?;
+        .map_err(|error| error.to_string())?;
     let evaluator = config.evaluators.get(&spec.evaluator).ok_or("unknown evaluator")?;
     if evaluator.sandbox != EvaluatorSandbox::Container {
         return Err("public discovery requires a confined evaluator".into());
@@ -225,6 +322,15 @@ fn validate_spec(home: &Path, config: &DiscoveryConfig, agent: &str,
 pub async fn create(home: &Path, store: &TaskStore, broker: &ApprovalBroker,
     caller: &TrustedCaller, agent: &str, title: &str, description: &str,
     spec: PublicDiscoverySpec) -> Result<CreatedDiscovery, String> {
+    create_inner(home, store, broker, caller, agent, title, description, spec, None).await
+}
+
+// MCP supplies a lazy admission future so evaluator hashing and validation run
+// before acquiring the lease; RPC keeps its existing operator authority.
+async fn create_inner(home: &Path, store: &TaskStore, broker: &ApprovalBroker,
+    caller: &TrustedCaller, agent: &str, title: &str, description: &str,
+    spec: PublicDiscoverySpec, admission: Option<duduclaw_core::autonomy_handoff::AdmissionFuture>,
+) -> Result<CreatedDiscovery, String> {
     caller.authorize_create(home, agent).inspect_err(|_| {
         crate::security_autopilot::audit_and_emit(home, &duduclaw_security::audit::AuditEvent::new(
             "discovery_create_denied", &caller.id(), duduclaw_security::audit::Severity::Warning,
@@ -236,7 +342,7 @@ pub async fn create(home: &Path, store: &TaskStore, broker: &ApprovalBroker,
         return Err("discovery description failed the input security scan".into());
     }
     let config = load_config(home)?;
-    // Store the canonical family name so an alias (`agy`) never reaches the
+    // Store the canonical family name so an alias (`openai_compat`) never reaches the
     // run row, nodes or catalog as a second spelling.
     let mut spec = spec;
     if let Ok(family) = super::attempt_adapter::RuntimeFamily::parse(&spec.runtime) { spec.runtime = family.name().into(); }
@@ -245,6 +351,10 @@ pub async fn create(home: &Path, store: &TaskStore, broker: &ApprovalBroker,
         scorer_hash: scorer_hash.clone(), direction: spec.direction,
         approved_root_id: spec.approved_root_id.clone(), runtime: spec.runtime.clone(),
         configured_model: spec.model.clone() };
+    let _admission = match admission {
+        Some(admission) => admission.await?,
+        None => None,
+    };
     let defaults = DiscoveryStore::open(home).map_err(|e| e.to_string())?
         .load_discovery_default(&namespace).map_err(|e| e.to_string())?;
     let frozen = FrozenCreation { spec, scorer_hash, creator_origin: caller.origin().into(), defaults };
@@ -256,7 +366,9 @@ pub async fn create(home: &Path, store: &TaskStore, broker: &ApprovalBroker,
     let digest=DiscoveryStore::open(home).map_err(|e|e.to_string())?
         .save_frozen_request(&task.id,task.discovery_run_id.as_deref().unwrap(),&raw).map_err(|e|e.to_string())?;
     task.discovery_spec_json = Some(serde_json::to_string(&public_request(&frozen,&digest)).map_err(|e|e.to_string())?);
-    task.status = if caller.manager_for(agent) { "queued" } else { "pending_approval" }.into();
+    // FD-SEL: before the approval card and the task row exist.
+    caller.bind_isolated_creator(home, &task)?;
+    task.status =if caller.manager_for(agent) { "queued" } else { "pending_approval" }.into();
     if task.status == "pending_approval" {
         let id = broker.request(agent, "discovery", title, approval_payload(&task)?, 86_400).await?;
         task.discovery_approval_id = Some(id.as_str().into());
@@ -307,6 +419,7 @@ pub async fn prepare_approval_decision(store: &TaskStore, broker: &ApprovalBroke
     caller: &TrustedCaller, id: &ApprovalId, approve: bool) -> Result<(),String> {
     validate_approval_decision(store,broker,caller,id).await?;
     let record=broker.get(id).await?.ok_or("approval not found")?;
+    crate::approval::check_expected_digest(&record)?;
     let task=approval_task(store,&record,id).await?;
     let decider=match &caller.principal { Principal::User(user)=>format!("dashboard:{}",user.user_id),
         Principal::Agent(_)=>return Err("permission denied".into()) };
@@ -367,4 +480,14 @@ pub async fn create_from_value(home: &Path, store: &TaskStore, broker: &Approval
     if !request.kind.trim().eq_ignore_ascii_case("discovery") { return Err("wrong task kind".into()); }
     create(home, store, broker, caller, &request.assigned_to, &request.title,
         &request.description, request.discovery).await
+}
+
+/// MCP admission is evaluated after request validation and before durable writes.
+pub async fn create_from_value_with_admission(home: &Path, store: &TaskStore, broker: &ApprovalBroker,
+    caller: &TrustedCaller, value: Value, admission: duduclaw_core::autonomy_handoff::AdmissionFuture,
+) -> Result<CreatedDiscovery, String> {
+    let request: CreateEnvelope = serde_json::from_value(value).map_err(|_| "invalid discovery create request")?;
+    if !request.kind.trim().eq_ignore_ascii_case("discovery") { return Err("wrong task kind".into()); }
+    create_inner(home, store, broker, caller, &request.assigned_to, &request.title,
+        &request.description, request.discovery, Some(admission)).await
 }

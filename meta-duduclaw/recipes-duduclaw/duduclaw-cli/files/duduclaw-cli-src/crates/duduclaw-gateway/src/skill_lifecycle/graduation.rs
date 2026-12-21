@@ -101,11 +101,25 @@ pub async fn graduate_to_global(
     agent_skills_dir: &Path,
     global_skills_dir: &Path,
 ) -> Result<GraduationRecord, String> {
+    let candidate = candidate.clone();
+    let agent_skills_dir = agent_skills_dir.to_path_buf();
+    let global_skills_dir = global_skills_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        graduate_to_global_blocking(&candidate, &agent_skills_dir, &global_skills_dir)
+    }).await.map_err(|e| format!("Skill graduation task failed: {e}"))?
+}
+
+/// Blocking publication for callers that own an admission lease. Keep that
+/// lease on this same blocking thread through graduation and related writes.
+pub(crate) fn graduate_to_global_blocking(
+    candidate: &GraduationCandidate,
+    agent_skills_dir: &Path,
+    global_skills_dir: &Path,
+) -> Result<GraduationRecord, String> {
     let filename = format!("{}.md", candidate.skill_name);
     let source = agent_skills_dir.join(&filename);
 
-    let content = tokio::fs::read_to_string(&source)
-        .await
+    let content = std::fs::read_to_string(&source)
         .map_err(|e| format!("Failed to read skill {}: {e}", source.display()))?;
 
     // Add graduation metadata to frontmatter
@@ -113,13 +127,11 @@ pub async fn graduate_to_global(
         inject_graduation_metadata(&content, &candidate.source_agent_id, candidate.lift);
 
     // Write to global skills directory
-    tokio::fs::create_dir_all(global_skills_dir)
-        .await
+    std::fs::create_dir_all(global_skills_dir)
         .map_err(|e| format!("Failed to create global skills dir: {e}"))?;
 
     let dest = global_skills_dir.join(&filename);
-    tokio::fs::write(&dest, &graduated_content)
-        .await
+    std::fs::write(&dest, &graduated_content)
         .map_err(|e| format!("Failed to write global skill: {e}"))?;
 
     let record = GraduationRecord {
@@ -147,19 +159,14 @@ pub async fn graduate_to_global(
 /// When calling from an async context, wrap in `tokio::task::spawn_blocking`.
 pub fn append_graduation_log(record: &GraduationRecord, home_dir: &Path) {
     let log_path = home_dir.join("graduation_log.jsonl");
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        Ok(mut f) => {
-            if let Ok(json) = serde_json::to_string(record) {
-                let _ = writeln!(f, "{json}");
-            }
-        }
-        Err(e) => {
-            warn!("Failed to write graduation log: {e}");
-        }
+    // Share the lock with protected publication's atomic log update/rollback.
+    if let Err(error) = duduclaw_core::with_file_lock(&log_path, || {
+        let mut output = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+        serde_json::to_writer(&mut output, record).map_err(std::io::Error::other)?;
+        output.write_all(b"\n")?;
+        output.sync_all()
+    }) {
+        warn!("Failed to write graduation log: {error}");
     }
 }
 

@@ -3,6 +3,75 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[derive(Debug, Clone)]
+pub(crate) enum UpdateOrigin {
+    Dashboard,
+    OsSettings,
+    AdminAi { approval_id: String, expected_snapshot: Option<crate::agent_files::writer::AdminAiSnapshot> },
+}
+
+impl UpdateOrigin {
+    fn source(&self) -> &'static str {
+        match self { Self::Dashboard => "agents.update", Self::OsSettings => "os.settings.update", Self::AdminAi { .. } => "admin_ai" }
+    }
+}
+
+/// Request-derived allowlist; the final table is checked separately under the writer lock.
+fn admin_ai_requested_fields(params: &Value) -> Result<Vec<duduclaw_core::admin_ai_settings::AdminAiField>, &'static str> {
+    use duduclaw_core::admin_ai_settings::{AdminAiField as F, DIFF_REFUSED};
+    let mut fields = Vec::new();
+    for (key, value) in params.as_object().ok_or(DIFF_REFUSED)? {
+        let field = match key.as_str() {
+            "agent_id" => continue,
+            "display_name" => F::DisplayName, "icon" => F::Icon, "trigger" => F::Trigger,
+            "status" => F::Status, "reply_language" => F::ReplyLanguage,
+            "preferred" => F::Model, "fallback" => F::FallbackModel,
+            "heartbeat_enabled" => F::HeartbeatEnabled, "heartbeat_interval" => F::HeartbeatInterval,
+            "heartbeat_cron" => F::HeartbeatCron, "heartbeat_cron_timezone" => F::HeartbeatCronTimezone,
+            "model.effort_by_runtime" => F::EffortByRuntime, "model.effort" => F::Effort,
+            "runtime.timeout_secs" => F::TimeoutSecs, "runtime.max_turns" => F::MaxTurns,
+            "runtime.idle_timeout_secs" => F::IdleTimeoutSecs,
+            "runtime" | "model" | "prompt" => {
+                for child in value.as_object().ok_or(DIFF_REFUSED)?.keys() {
+                    let path = format!("{key}.{child}");
+                    let f = F::ALL.iter().find(|f| f.toml_path() == path).ok_or(DIFF_REFUSED)?;
+                    fields.push(*f);
+                }
+                continue;
+            }
+            _ => return Err(DIFF_REFUSED),
+        };
+        fields.push(field);
+    }
+    Ok(fields)
+}
+
+/// Authority paths never appear twice in audit; secrets are omitted recursively.
+fn ordinary_settings_diff(before: &toml::Table, after: &toml::Table) -> Vec<Value> {
+    fn safe(value: Value) -> Value {
+        match value {
+            Value::String(s) => {
+                if super::config_raw_rpc::url_has_password(&s) || super::config_raw_rpc::url_has_secret_query(&s) {
+                    return json!("[redacted]");
+                }
+                let s = duduclaw_security::credential_protection::sanitize_output_text(&s);
+                json!(duduclaw_core::truncate_chars(&s, 200))
+            }
+            Value::Array(values) => Value::Array(values.into_iter().map(safe).collect()),
+            Value::Object(values) => Value::Object(values.into_iter()
+                .filter(|(k, _)| !super::config_raw_rpc::is_secret_key(k) && !["headers", "otlp_headers", "env"].contains(&k.as_str()))
+                .map(|(k, v)| (k, safe(v))).collect()),
+            other => other,
+        }
+    }
+    duduclaw_core::admin_ai_settings::changed_leaves(before, after).into_iter().filter(|(path, _, _)| {
+        let under = |prefix: &str| path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'));
+        !super::agent_authority::AUTHORITY.iter().any(|key| under(key.toml_key))
+            && !["channels", "odoo", "google"].iter().any(|prefix| under(prefix))
+            && !path.split('.').any(|key| super::config_raw_rpc::is_secret_key(key) || ["headers", "otlp_headers", "env"].contains(&key))
+    }).map(|(path, before, after)| json!({"path": path, "before": safe(before), "after": safe(after)})).collect()
+}
+
 impl MethodHandler {
     /// Update one or more fields of an agent's `agent.toml`.
     ///
@@ -23,10 +92,83 @@ impl MethodHandler {
         params: Value,
         caller: Option<&UserContext>,
     ) -> WsFrame {
+        self.agents_update_inner(params, caller, None, UpdateOrigin::Dashboard).await
+    }
+
+    /// `agents.update` from the dashboard: `live` is the caller re-read from
+    /// `users.db` for this request (owner decision D7: bindings are checked
+    /// live, never from the session token), and `session` is re-checked the
+    /// same way inside the file lock right before the write.
+    pub(crate) async fn handle_agents_update_live(
+        &self,
+        params: Value,
+        live: &UserContext,
+        session: &UserContext,
+    ) -> WsFrame {
+        self.agents_update_inner(params, Some(live), Some(session), UpdateOrigin::Dashboard).await
+    }
+
+    pub(crate) async fn agents_update_inner(
+        &self,
+        params: Value,
+        caller: Option<&UserContext>,
+        session: Option<&UserContext>,
+        origin: UpdateOrigin,
+    ) -> WsFrame {
+        let update_source = origin.source();
+        let expected_snapshot = match &origin {
+            UpdateOrigin::AdminAi { expected_snapshot: Some(hash), .. } => Some(hash.clone()),
+            UpdateOrigin::AdminAi { .. } => return WsFrame::error_response("", crate::admin_ai::proposal::STALE),
+            _ => None,
+        };
+        let requested_fields = if matches!(&origin, UpdateOrigin::AdminAi { .. }) {
+            if !caller.is_some_and(|ctx| ctx.has_role(UserRole::Admin)) {
+                return WsFrame::error_response("", "管理員 AI 設定需要管理員權限。");
+            }
+            match admin_ai_requested_fields(&params) {
+                Ok(fields) => Some(fields),
+                Err(e) => return WsFrame::error_response("", e),
+            }
+        } else { None };
+        // Also protect direct callers, before registry, locks or channel side effects.
+        if caller.is_some_and(|ctx| ctx.member_key_id.is_some())
+            || session.is_some_and(|ctx| ctx.member_key_id.is_some()) {
+            if let Err(message) = super::member_contract::member_key_agent_update_params(&params) {
+                return WsFrame::Response { id: String::new(), ok: false, payload: None,
+                    error: Some(json!({"code": "member_key_forbidden_field", "message": message})) };
+            }
+        }
         let agent_id = match params.get("agent_id").and_then(|v| v.as_str()) {
             Some(id) if !id.is_empty() => id.to_string(),
             _ => return WsFrame::error_response("", "Missing 'agent_id' parameter"),
         };
+        // Status writes serialize with avatar eligibility and lifecycle
+        // changes before taking the registry, org or profile locks.
+        let seat_admission = if params.get("status").is_some() {
+            match self.acquire_seat_admission().await {
+                Ok(lock) => Some(lock),
+                Err(error) => return WsFrame::error_response("", &error.to_string()),
+            }
+        } else { None };
+
+        // Every update can change proactive behavior; check main-agent access
+        // before parsing fields or performing any side effect.
+        if let Some(ctx) = caller {
+            let stored_id = {
+                let reg = self.registry.read().await;
+                reg.get(&agent_id).map(|agent| agent.config.agent.name.clone())
+            };
+            let Some(stored_id) = stored_id else {
+                return WsFrame::error_response("", "Agent not found");
+            };
+            if let Err(frame) = self.deny_main_for_non_admin(ctx, &stored_id).await {
+                return frame;
+            }
+        }
+
+        if params.get("skill_budget_unlimited").is_some_and(|v| !v.is_boolean()) {
+            return WsFrame::error_response("", "skill_budget_unlimited must be a boolean");
+        }
 
         // ── OS-native quota gate (write side) ────────────────────────────
         // Setting this agent's os_native capability to true must not exceed
@@ -64,10 +206,135 @@ impl MethodHandler {
             return WsFrame::error_response("", &msg);
         }
 
-        // If promoting to main, demote the current main agent first
-        if let Some("main") = params.get("role").and_then(|v| v.as_str()) {
-            if let Err(e) = self.demote_current_main(&agent_id).await {
+        // The new name is written into SOUL.md / IDENTITY.md, which reach
+        // every prompt: plain text only.
+        if let Some(name) = params.get("display_name").and_then(|v| v.as_str()) {
+            if let Err(e) = duduclaw_core::validate_display_name(name) {
                 return WsFrame::error_response("", &e);
+            }
+            // The name also reaches team rosters in other employees' prompts.
+            if let Err(cats) = crate::agent_files::external::rename_is_safe("", name) {
+                return WsFrame::error_response("", &format!("display_name looks like an instruction to the AI ({cats}); choose a plain name"));
+            }
+        }
+
+        // RM-027: a new supervisor must exist, must not be the agent itself and
+        // must not close a loop in the authoritative org tree — the same rule
+        // the MCP path and the `org.*` RPCs apply (`validate_org_change`).
+        // Checked before any side effect, and only for an actual move: an
+        // autosave re-sending the current value is not an org write (and must
+        // keep working while the authority is unusable). A move is refused
+        // when the seeded authority is lost / unreadable / corrupt / newer.
+        // The decisive check is repeated inside the org lock below. The
+        // department keeps its existing agents.update semantics (a valid new
+        // name creates it implicitly); only the reporting line is validated.
+        let org_params = params.get("reports_to").and_then(Value::as_str).is_some()
+            || params.get("department").and_then(Value::as_str).is_some();
+        let mirror_path = self.home_dir.join("agents").join(&agent_id).join("agent.toml");
+        if org_params {
+            let mirror_now = duduclaw_core::org_store::read_mirror(&mirror_path).unwrap_or_default();
+            let requested = requested_org_mirror(&mirror_now, &params);
+            // Only a field the caller actually edited is judged (an echoed,
+            // possibly drifted, prefilled value is not a request).
+            let edited_rt = (requested.reports_to != mirror_now.reports_to).then_some(requested.reports_to.as_str());
+            if requested != mirror_now
+                && let Err(e) = duduclaw_core::org_change::validate_org_change(&self.home_dir, &agent_id, edited_rt, None)
+            {
+                return WsFrame::error_response("", &e.to_string());
+            }
+        }
+
+        // `role = "main"` is an authority change (`agent_authority`): refuse a
+        // non-admin BEFORE the current main is demoted below.
+        let caller_is_admin = caller.is_some_and(|c| c.is_admin());
+        if let Some(role) = params.get("role").and_then(|v| v.as_str())
+            && !caller_is_admin
+        {
+            let current_is_main = self
+                .registry
+                .read()
+                .await
+                .get(&agent_id)
+                .is_some_and(|a| a.config.agent.role == duduclaw_core::types::AgentRole::Main);
+            if (role == "main") != current_is_main {
+                crate::security_autopilot::audit_and_emit(
+                    &self.home_dir,
+                    &duduclaw_security::audit::AuditEvent::new(
+                        "agent_authority_refused",
+                        agent_id.as_str(),
+                        duduclaw_security::audit::Severity::Warning,
+                        json!({
+                            "agent_id": agent_id,
+                            "keys": ["agent.role"],
+                            "user_id": caller.map(|c| c.user_id.as_str()).unwrap_or("unknown"),
+                            "source": update_source,
+                        }),
+                    ),
+                );
+                return WsFrame::error_response(
+                    "",
+                    "Only an administrator can change agent.role to or from \"main\" — ask an admin, or leave it as it is",
+                );
+            }
+        }
+
+        // ── [knowledge] collections (document knowledge base) ────────────
+        // Narrowing only: the list may name only collections granted to this
+        // employee (or its department), `null` clears the key and `[]` turns
+        // knowledge off. Validated against the knowledge database BEFORE any
+        // write; an unreadable database refuses every non-empty list.
+        let knowledge_binding = match params.get("knowledge") {
+            None => None,
+            Some(raw) => {
+                let Some(agent_ref) = self.knowledge_agent_ref(&agent_id).await else {
+                    return WsFrame::error_response("", "Agent not found");
+                };
+                let home = self.home_dir.clone();
+                let raw = raw.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::knowledge::agent_binding::validate(&home, &agent_ref, &raw)
+                })
+                .await
+                {
+                    Ok(Ok(b)) => Some(b),
+                    Ok(Err(msg)) => return WsFrame::error_response("", &msg),
+                    Err(_) => return WsFrame::error_response("", "暫時無法確認這位 AI 員工可用的知識集合，請稍後再試。"),
+                }
+            }
+        };
+
+        // RM-027 round 6: promoting to main demotes the current main — but
+        // only under the global org lock and right before the write (below),
+        // and a failed write puts the old main back (`MainDemotion`). Never
+        // here, ahead of the refusals that follow.
+        let promote_main = params.get("role").and_then(|v| v.as_str()) == Some("main");
+
+        // One Telegram bot per employee (B11): refuse a bot another employee
+        // already uses before anything is written; the bind lock is held
+        // until the write is done (L3).
+        let _bind = if params.get("telegram_bot_token").is_some() {
+            Some(crate::agent_channels::binding_lock().await)
+        } else {
+            None
+        };
+        if let Some(raw) = params
+            .get("telegram_bot_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let token = match crate::config_crypto::validate_channel_token("telegram", raw) {
+                Ok(t) => t,
+                Err(e) => return WsFrame::error_response("", &e),
+            };
+            if let Some(holder) = crate::agent_channels::conflicts::telegram_bot_holder(
+                &self.home_dir,
+                &self.registry,
+                &token,
+                &agent_id,
+            )
+            .await
+            {
+                return WsFrame::error_response("", &holder.telegram_refusal());
             }
         }
 
@@ -151,15 +418,16 @@ impl MethodHandler {
         // admin; `agents.update` itself stays Owner-level so non-admin owners
         // keep every other field. `None` (no identity) is treated as
         // non-admin: fail closed.
-        let caller_is_admin = caller.is_some_and(|c| c.is_admin());
         let authority_changes: std::sync::Arc<
             std::sync::Mutex<Vec<super::system_update_config_v168::ProtectedChange>>,
         > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let authority_for_closure = authority_changes.clone();
+        let ordinary_changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ordinary_for_closure = ordinary_changes.clone();
         let audit_agent_id = agent_id.clone();
         let audit_user_id = caller.map(|c| c.user_id.clone()).unwrap_or_else(|| "unknown".into());
 
-        let params_clone = params.clone();
+        let mut params_clone = params.clone();
         let mut changes: Vec<String> = Vec::new();
         let home_for_update = self.home_dir.clone();
 
@@ -179,7 +447,112 @@ impl MethodHandler {
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let align_skipped_for_closure = align_skipped.clone();
 
-        let result = self.update_agent_toml(&agent_id, move |table| {
+        // RM-027 review — an org move holds the global org mutation lock
+        // (shared with the `org.*` RPCs, the approval, MCP `agent_update` and
+        // `duduclaw org sync`) from validation to commit, and commits the
+        // authority BEFORE the mirror: re-read the authority strictly,
+        // validate the whole tree, upsert, then write agent.toml. A failed
+        // mirror write puts the previous authority entry back (still inside
+        // the lock), so a refused request never moves the employee. A
+        // non-admin's move is never pre-written: the closure refuses it.
+        // A promotion to main holds it too (round 6): the demotion of the
+        // old main, the write and any restore form one org mutation.
+        let mut org_lock = if org_params || promote_main {
+            match super::org_change_rpc::lock_org(&self.home_dir).await {
+                Ok(g) => Some(g),
+                Err(e) => return WsFrame::error_response("", &e),
+            }
+        } else {
+            None
+        };
+        // `(previous authority entry, entry written)` when pre-written.
+        let mut org_prewrite: Option<(Option<duduclaw_core::OrgEntry>, duduclaw_core::OrgEntry)> = None;
+        if let Some(lock) = &org_lock {
+            let mirror_before = duduclaw_core::org_store::read_mirror(&mirror_path).unwrap_or_default();
+            let mirror_after = requested_org_mirror(&mirror_before, &params);
+            if mirror_after != mirror_before && caller_is_admin {
+                let store = match lock.load() {
+                    Ok(s) => s,
+                    Err(e) => return WsFrame::error_response("", &e.to_string()),
+                };
+                // RM-027 round 3: the baseline is the STRICT AUTHORITY entry,
+                // never the agent.toml mirror (which the employee can
+                // tamper with). Only the fields this request actually edited
+                // (differ from what the mirror showed) override it; an
+                // unsubmitted or merely echoed field keeps the authority's
+                // value — a tampered mirror value is never promoted.
+                let authority_before = duduclaw_core::org_change::effective_in(&store, &self.home_dir, &agent_id)
+                    .unwrap_or_default();
+                let edited_rt =
+                    (mirror_after.reports_to != mirror_before.reports_to).then(|| mirror_after.reports_to.clone());
+                let edited_dept =
+                    (mirror_after.department != mirror_before.department).then(|| mirror_after.department.clone());
+                if let Some(d) = edited_dept.as_deref()
+                    && !d.is_empty()
+                    && !duduclaw_core::is_valid_department(d)
+                {
+                    return WsFrame::error_response(
+                        "",
+                        &format!("Invalid department '{d}' (1..=64 bytes, no path separators / whitespace / control chars)"),
+                    );
+                }
+                if let Err(e) = duduclaw_core::org_change::validate_org_change_in(
+                    &store,
+                    &self.home_dir,
+                    &agent_id,
+                    edited_rt.as_deref(),
+                    None,
+                ) {
+                    return WsFrame::error_response("", &e.to_string());
+                }
+                let authority_after = duduclaw_core::OrgEntry::new(
+                    edited_rt.as_deref().unwrap_or(&authority_before.reports_to),
+                    edited_dept.as_deref().unwrap_or(&authority_before.department),
+                );
+                if authority_after != authority_before || !store.contains(&agent_id) {
+                    let prior = store.get(&agent_id).cloned();
+                    if let Err(e) = lock.upsert(&agent_id, authority_after.clone()) {
+                        return WsFrame::error_response("", &e.to_string());
+                    }
+                    org_prewrite = Some((prior, authority_after.clone()));
+                }
+                // The mirror follows the authority on both fields: a drifted
+                // field the caller did not edit is repaired, not promoted.
+                if let Some(p) = params_clone.as_object_mut() {
+                    p.insert("reports_to".into(), Value::String(authority_after.reports_to.clone()));
+                    p.insert("department".into(), Value::String(authority_after.department.clone()));
+                }
+            }
+        }
+
+        // RM-027 round 5: while the org lock is held the agent.toml lock wait
+        // is bounded — a stuck writer fails this update (the pre-written
+        // authority entry is put back below) instead of pinning the org lock.
+        let lock_wait = org_lock.as_ref().map(|_| crate::org_change_approval::mirror_lock_wait(&self.home_dir));
+
+        // RM-027 round 6: the demotion happens here — under the org lock,
+        // after every refusal above, right before the write — with its
+        // `agent.toml` wait bounded. A failed demotion writes nothing else;
+        // the pre-written authority entry (if any) is put back.
+        let demotion = if promote_main {
+            match self.demote_current_main(&agent_id).await {
+                Ok(d) => d,
+                Err(e) => {
+                    let rollback = match (org_lock.take(), &org_prewrite) {
+                        (Some(lock), Some((prior, _))) => lock.restore(&agent_id, prior.clone()).err(),
+                        _ => None,
+                    };
+                    return WsFrame::error_response("", &match rollback {
+                        None => e,
+                        Some(re) => format!("{e}（另外，組織權威資料沒有還原成功：{re}；請管理員在組織圖確認這位 AI 員工的位置）"),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        let result = self.update_agent_toml_as_within(&agent_id, update_source, caller, session, lock_wait, expected_snapshot, move |table| {
             // v1.68: snapshot for the authority diff and the final typed
             // check (only enforced when the file parsed before this write, so
             // an already-broken file can still be repaired through here).
@@ -225,6 +598,10 @@ impl MethodHandler {
                     }
                 }
                 if let Some(v) = params_clone.get("status").and_then(|v| v.as_str()) {
+                    let current = agent_section.get("status").and_then(toml::Value::as_str).unwrap_or("active");
+                    if !matches!(current, "active" | "paused" | "terminated") {
+                        return Err("已封存、已刪除或狀態不明的 AI 員工，請使用還原流程。".into());
+                    }
                     match v {
                         "active" | "paused" | "terminated" => {
                             agent_section.insert("status".into(), toml::Value::String(v.into()));
@@ -336,6 +713,13 @@ impl MethodHandler {
                 .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
                 .as_table_mut();
             if let Some(budget) = budget {
+                if let Some(raw) = params_clone.get("when_unavailable") {
+                    let policy: duduclaw_core::types::BudgetWhenUnavailable =
+                        serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                    let v = if policy == duduclaw_core::types::BudgetWhenUnavailable::Allow { "allow" } else { "deny" };
+                    budget.insert("when_unavailable".into(), toml::Value::String(v.into()));
+                    changes.push(format!("budget.when_unavailable = {v}"));
+                }
                 if let Some(v) = params_clone.get("monthly_limit_cents").and_then(|v| v.as_u64()) {
                     budget.insert("monthly_limit_cents".into(), toml::Value::Integer(v as i64));
                     changes.push(format!("budget.monthly_limit_cents = {v}"));
@@ -494,7 +878,7 @@ impl MethodHandler {
                 // v1.68: `skill_auto_activate` (the activation path never read
                 // it) and `skill_security_scan` (the scanner always runs) are
                 // no longer accepted.
-                for key in &["gvu_enabled"] {
+                for key in &["gvu_enabled", "skill_budget_unlimited"] {
                     if let Some(v) = params_clone.get(*key).and_then(|v| v.as_bool()) {
                         evo.insert((*key).into(), toml::Value::Boolean(v));
                         changes.push(format!("evolution.{key} = {v}"));
@@ -580,7 +964,7 @@ impl MethodHandler {
                             // plaintext as "channel removed"). All per-agent
                             // readers (telegram/discord/slack bots,
                             // config_crypto::resolve_agent_token) prefer
-                            // `_enc`. Keyfile-unavailable ⇒ legacy plaintext.
+                            // `_enc`.
                             // Applies to every sensitive field routed through
                             // this closure, incl. the wecom/dingtalk secrets.
                             let is_sensitive = toml_key.contains("token")
@@ -588,19 +972,13 @@ impl MethodHandler {
                                 || toml_key == "app_id"
                                 || toml_key.contains("aes_key");
                             if is_sensitive {
+                                // B11: agent.toml sits in the employee's own
+                                // directory — refuse rather than store a
+                                // plaintext token there.
                                 let enc_key = format!("{toml_key}_enc");
-                                match crate::config_crypto::encrypt_value(val, &home) {
-                                    Some(enc) => {
-                                        section.remove(toml_key); // drop stale plaintext
-                                        section.insert(enc_key, toml::Value::String(enc));
-                                    }
-                                    None => {
-                                        section.insert(
-                                            toml_key.to_string(),
-                                            toml::Value::String(val.into()),
-                                        );
-                                    }
-                                }
+                                let enc = crate::agent_channels::store::encrypt_or_refuse(val, &home)?;
+                                section.remove(toml_key); // drop stale plaintext
+                                section.insert(enc_key, toml::Value::String(enc));
                             } else {
                                 // Identifier, not a secret — plaintext is the
                                 // canonical copy (e.g. phone_number_id).
@@ -667,7 +1045,7 @@ impl MethodHandler {
 
             // ── Runtime ([runtime] section, RT.1) ──
             // provider enum / fallback.
-            let rt_outcome = apply_runtime_to_table_reporting(table, &params_clone)?;
+            let rt_outcome = super::runtime_apply::apply_runtime_with_limits(table, &params_clone, crate::runtime_config::TimeoutPolicy::load(&home_for_update).max_secs, duduclaw_core::turn_limits::TurnPolicy::load(&home_for_update).limit)?;
             changes.extend(rt_outcome.changes);
             if let Ok(mut slot) = deprecated_for_closure.lock() {
                 *slot = rt_outcome.deprecated;
@@ -690,6 +1068,11 @@ impl MethodHandler {
             // the encryption + validation are unit-testable.
             let odoo_changes = apply_odoo_to_table(table, &params_clone, &home_for_update)?;
             changes.extend(odoo_changes);
+
+            // ── [knowledge] collections (validated above) ──
+            if let Some(binding) = knowledge_binding.as_ref() {
+                changes.extend(crate::knowledge::agent_binding::apply_to_table(table, binding)?);
+            }
 
             // ── Per-agent scattered fields (G.8) ──
             // These extend existing sections WITHOUT duplicating fields already
@@ -807,9 +1190,10 @@ impl MethodHandler {
                         pt.insert("timezone".into(), toml::Value::String(v.into()));
                         changes.push(format!("proactive.timezone = \"{v}\""));
                     }
-                    if let Some(v) = p.get("max_turns").and_then(|v| v.as_u64()) {
-                        if v == 0 || v > 100 {
-                            return Err("proactive max_turns must be 1-100".into());
+                    if let Some(value) = p.get("max_turns") {
+                        let v = value.as_u64().ok_or("proactive max_turns must be an integer between 1 and 64")?;
+                        if v == 0 || v > u64::from(duduclaw_core::types::MAX_PROACTIVE_TURNS) {
+                            return Err("proactive max_turns must be 1-64".into());
                         }
                         pt.insert("max_turns".into(), toml::Value::Integer(v as i64));
                         changes.push(format!("proactive.max_turns = {v}"));
@@ -824,6 +1208,21 @@ impl MethodHandler {
             // v1.68: `[ptc]` / `[cultural_context]` had no reader and are no
             // longer accepted; prefer the typed `advanced_kv` rows. The whole
             // result is checked against `AgentConfig` below either way.
+            // Top-level `reply_language` (dashboard form / MCP parity) writes
+            // `[prompt] reply_language`; same validation as the `prompt` object.
+            if let Some(v) = params_clone.get("reply_language") {
+                let st = table
+                    .entry("prompt")
+                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+                    .as_table_mut()
+                    .ok_or_else(|| "Invalid [prompt] section".to_string())?;
+                apply_reply_language(st, v, &mut changes)?;
+            }
+            if let Some(v) = params_clone.get("memory_language").or_else(|| params_clone.get("memory").and_then(|m| m.get("language"))) {
+                let st = table.entry("memory").or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+                    .as_table_mut().ok_or_else(|| "Invalid [memory] section".to_string())?;
+                apply_memory_language(st, v, &mut changes)?;
+            }
             for sect in &["prompt"] {
                 if let Some(obj) = params_clone.get(*sect).and_then(|v| v.as_object()) {
                     if obj.is_empty() {
@@ -837,6 +1236,12 @@ impl MethodHandler {
                     for (k, v) in obj {
                         if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                             return Err(format!("Invalid {sect} key '{k}' (alphanumeric + underscore only)"));
+                        }
+                        // `[prompt] reply_language`: fixed list; empty clears
+                        // (inherit the global default_language).
+                        if *sect == "prompt" && k == "reply_language" {
+                            apply_reply_language(st, v, &mut changes)?;
+                            continue;
                         }
                         let tv = match v {
                             Value::String(s) => toml::Value::String(s.clone()),
@@ -859,74 +1264,16 @@ impl MethodHandler {
                 }
             }
 
-            // ── Auto-align [runtime] provider to [model] preferred ──
-            // Live incident (2026-07-28): model grok-4.5 saved with the
-            // default provider "claude" routed into the Claude CLI and died
-            // with model_not_found — the warning log existed but nothing
-            // stopped the broken save. On the FINAL table state, a confident
-            // family mismatch rewrites the provider to the runtime that can
-            // actually serve the model (family CLI if installed, else
-            // openai_compat). `openai_compat` always passes the match check,
-            // so API-mode setups are never touched.
-            {
-                let preferred = table
-                    .get("model")
-                    .and_then(|m| m.get("preferred"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                if let Some(model) = preferred {
-                    // An unparseable stored provider means we cannot tell
-                    // whether the model matches it, so the auto-align is
-                    // SKIPPED rather than run against a guessed default —
-                    // rewriting `[runtime] provider` on a guess is exactly the
-                    // kind of silent config damage `RuntimeType::parse` now
-                    // refuses to enable. `load_runtime_settings` already logs
-                    // the bad value on every read of this agent.
-                    let provider = table
-                        .get("runtime")
-                        .and_then(|r| r.get("provider"))
-                        .and_then(|v| v.as_str())
-                        .map(duduclaw_core::types::RuntimeType::parse)
-                        .unwrap_or(Some(duduclaw_core::types::RuntimeType::default()));
-                    if let Some(provider) = provider
-                        && !crate::runtime_config::model_matches_provider(&model, provider)
-                    {
-                        let inferred = crate::runtime_config::infer_provider_for_model(&model);
-                        let (inferred, skipped) = auto_align_target(inferred);
-                        if let Some(reason) = skipped {
-                            // Reported through the response field only: a
-                            // skip is not a change, so it must not satisfy
-                            // the "No valid fields to update" guard below.
-                            tracing::info!(
-                                model = %model,
-                                reason,
-                                "runtime.provider not auto-aligned: the matching runtime is deprecated"
-                            );
-                            if let Ok(mut slot) = align_skipped_for_closure.lock() {
-                                *slot = Some(reason);
-                            }
-                        }
-                        if let Some(aligned) = inferred
-                        {
-                            let rt_section = table
-                                .entry("runtime")
-                                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
-                                .as_table_mut()
-                                .ok_or("Invalid [runtime] section")?;
-                            rt_section.insert(
-                                "provider".into(),
-                                toml::Value::String(aligned.as_str().into()),
-                            );
-                            changes.push(format!(
-                                "runtime.provider auto-aligned \"{}\" → \"{}\" (model \"{model}\")",
-                                provider.as_str(),
-                                aligned.as_str()
-                            ));
-                            if let Ok(mut slot) = aligned_for_closure.lock() {
-                                *slot = Some(aligned.as_str().to_string());
-                            }
-                        }
-                    }
+            // Canonical final-table alignment remains inside the same
+            // authority diff/product-policy/atomic writer boundary.
+            let alignment = crate::runtime_config::align_model_runtime(table)?;
+            if let Some(reason) = alignment.skipped_reason() {
+                if let Ok(mut slot) = align_skipped_for_closure.lock() { *slot = Some(reason); }
+            }
+            if let Some(description) = alignment.description() {
+                changes.push(description);
+                if let Ok(mut slot) = aligned_for_closure.lock() {
+                    *slot = alignment.aligned_provider().map(|p|p.as_str().to_owned());
                 }
             }
 
@@ -935,11 +1282,42 @@ impl MethodHandler {
             // runtime.minimal_context, advanced_kv) ──
             changes.extend(super::agents_update_v168::apply_agent_v168_keys(table, &params_clone, caller_is_admin)?);
 
+            let self_created_narrowing = crate::member_self_create::policy::update::check_locked(
+                &home_for_update, &audit_agent_id, caller_is_admin, &table_before, table,
+            )?;
+
             // ── v1.68 authority guard: a real change to an org-guarded key
             // needs an admin; every change is audited after the commit. ──
-            let authority = super::agents_update_v168::authority_diff(&table_before, table);
+            let turn_policy = if !caller_is_admin {
+                duduclaw_core::turn_limits::TurnPolicy::load_checked(&home_for_update)?
+            } else { duduclaw_core::turn_limits::TurnPolicy::load(&home_for_update) };
+            let idle_default = crate::runtime_config::idle_policy_checked(&home_for_update)?;
+            let mut authority = super::agent_authority::authority_diff_with_runtime_policy(&table_before, table, crate::runtime_config::TimeoutPolicy::load(&home_for_update), turn_policy);
+            authority.retain(|c| c.key != "runtime.idle_timeout_secs");
+            authority.extend(super::agent_authority::idle_authority_diff(&table_before, table, idle_default));
+            if self_created_narrowing {
+                authority.retain(|change| !crate::member_self_create::policy::update::narrowing_exception(&change.key));
+            }
             if !authority.is_empty() && !caller_is_admin {
                 let keys: Vec<&str> = authority.iter().map(|c| c.key.as_str()).collect();
+                // The model↔provider auto-align above is what moved the
+                // runtime: say so, instead of naming a field the caller
+                // never sent.
+                let aligned = aligned_for_closure.lock().ok().and_then(|s| s.clone());
+                if let Some(rt) = aligned.filter(|_| keys.contains(&"runtime.provider")) {
+                    crate::security_autopilot::audit_and_emit(
+                        &home_for_update,
+                        &duduclaw_security::audit::AuditEvent::new(
+                            "agent_authority_refused",
+                            audit_agent_id.as_str(),
+                            duduclaw_security::audit::Severity::Warning,
+                            json!({ "agent_id": audit_agent_id, "keys": keys, "user_id": audit_user_id, "source": update_source }),
+                        ),
+                    );
+                    return Err(format!(
+                        "This model runs on a different runtime (\"{rt}\"), and only an administrator can switch the runtime — ask an admin, or pick a model the current runtime supports"
+                    ));
+                }
                 crate::security_autopilot::audit_and_emit(
                     &home_for_update,
                     &duduclaw_security::audit::AuditEvent::new(
@@ -950,7 +1328,7 @@ impl MethodHandler {
                             "agent_id": audit_agent_id,
                             "keys": keys,
                             "user_id": audit_user_id,
-                            "source": "agents.update",
+                            "source": update_source,
                         }),
                     ),
                 );
@@ -970,36 +1348,84 @@ impl MethodHandler {
             // ── v1.68: the file about to be written must load with the
             // registry's typed parser, or the employee would silently drop
             // out of the registry on the next scan. ──
+            super::agents_update_v168::validate_runtime_chain(table)?;
             if parsed_before {
                 super::agents_update_v168::agent_config_check(table)?;
             }
 
+            if let Some(fields) = &requested_fields {
+                duduclaw_core::admin_ai_settings::validate_changed_leaves(&table_before, table, fields)
+                    .map_err(str::to_string)?;
+                if fields.iter().any(|f| matches!(f,
+                    duduclaw_core::admin_ai_settings::AdminAiField::Trigger
+                    | duduclaw_core::admin_ai_settings::AdminAiField::DisplayName)) {
+                    // The writer holds both the authority namespace lease and
+                    // this profile's lock through the eventual commit.
+                    crate::admin_ai::proposal::check_live_trigger(&home_for_update, &audit_agent_id, table)
+                        .map_err(|_| crate::admin_ai::proposal::STALE.to_string())?;
+                }
+            }
+            *ordinary_for_closure.lock().map_err(|_| "settings audit lock poisoned".to_string())? =
+                ordinary_settings_diff(&table_before, table);
             Ok(())
         }).await;
 
         match result {
             Ok(hot_reloaded) => {
-                // WP22 T5 — the mirror write committed, so the authority may
-                // now follow, and only when the org pair actually changed
-                // (see the comment above `caller_is_admin`). A failed write
-                // never reaches here, so a rejected request cannot move the
-                // agent in the authority.
+                let changed = ordinary_changes.lock().map(|g| g.clone()).unwrap_or_default();
+                let mut details = json!({"agent_id": agent_id,
+                    "user_id": caller.map(|c| c.user_id.as_str()).unwrap_or("unknown"),
+                    "source": origin.source(), "changed": changed});
+                if let UpdateOrigin::AdminAi { approval_id, .. } = &origin {
+                    details["approval_id"] = json!(approval_id);
+                }
+                crate::security_autopilot::audit_and_emit(&self.home_dir,
+                    &duduclaw_security::audit::AuditEvent::new("agent_settings_changed", agent_id.as_str(),
+                        duduclaw_security::audit::Severity::Info, details));
+                if let Some(admission) = &seat_admission {
+                    if let Err(error) = admission.recount(0) {
+                        return WsFrame::error_response("", &error);
+                    }
+                }
+                if let Some(status) = params.get("status").and_then(Value::as_str) {
+                    self.broadcast_event("agent.status_changed",
+                        json!({ "agent_id": agent_id, "status": status })).await;
+                }
+                // WP22 T5 + RM-027 — the authority was committed above, before
+                // the mirror, from the strict authority baseline. The mirror
+                // is NEVER promoted into the authority afterwards (round 3):
+                // if it ended up elsewhere than the authority, that is drift,
+                // recorded and left for an explicit resolution.
                 let authority = authority_changes.lock().map(|g| g.clone()).unwrap_or_default();
                 let org_moved = authority
                     .iter()
                     .any(|c| c.key == "agent.reports_to" || c.key == "agent.department");
-                if org_moved {
-                    // Carry the new mirror pair into the authority store.
-                    let mirror = duduclaw_core::org_store::read_mirror(
-                        &self.home_dir.join("agents").join(&agent_id).join("agent.toml"),
-                    )
-                    .unwrap_or_default();
-                    if let Err(e) =
-                        duduclaw_core::org_store::upsert(&self.home_dir, &agent_id, mirror)
-                    {
-                        warn!(agent = %agent_id, error = %e, "org.toml upsert failed on agents.update");
+                if org_moved || org_prewrite.is_some() {
+                    let mirror = duduclaw_core::org_store::read_mirror(&mirror_path).unwrap_or_default();
+                    let committed = org_prewrite.as_ref().map(|(_, written)| written.clone()).or_else(|| {
+                        org_lock.as_ref().and_then(|lock| lock.load().ok()).and_then(|store| {
+                            duduclaw_core::org_change::effective_in(&store, &self.home_dir, &agent_id)
+                        })
+                    });
+                    if committed.as_ref() != Some(&mirror) {
+                        warn!(agent = %agent_id, "agent.toml org fields differ from the authority after agents.update (not promoted)");
+                        crate::security_autopilot::audit_and_emit(
+                            &self.home_dir,
+                            &duduclaw_security::audit::AuditEvent::new(
+                                "org_change_mirror_drift",
+                                agent_id.as_str(),
+                                duduclaw_security::audit::Severity::Warning,
+                                json!({
+                                    "agent_id": agent_id,
+                                    "authority": committed.as_ref().map(|c| json!({ "reports_to": c.reports_to, "department": c.department })),
+                                    "mirror": { "reports_to": mirror.reports_to, "department": mirror.department },
+                                    "source": update_source,
+                                }),
+                            ),
+                        );
                     }
                 }
+                drop(org_lock.take());
                 if !authority.is_empty() {
                     crate::security_autopilot::audit_and_emit(
                         &self.home_dir,
@@ -1010,7 +1436,7 @@ impl MethodHandler {
                             json!({
                                 "agent_id": agent_id,
                                 "user_id": caller.map(|c| c.user_id.as_str()).unwrap_or("unknown"),
-                                "source": "agents.update",
+                                "source": update_source,
                                 "changes": super::agents_update_v168::audit_details(&authority),
                             }),
                         ),
@@ -1031,38 +1457,31 @@ impl MethodHandler {
 
                 // WP: sync SOUL.md / IDENTITY.md self-introduction text to
                 // the new display_name (see comment above the capture site).
-                // Best-effort: a missing file is skipped, an IO error is
-                // logged but does not fail the already-committed agent.toml
-                // write.
+                // Through the profile file writer (lock, version, audit,
+                // registry rescan afterwards). The SOUL baseline follows only
+                // when the file was the approved version before the rename:
+                // a rename never blesses an out-of-band edit, and never
+                // leaves a legitimate file reported as drifted (P1).
+                // Best-effort: a failure is logged but does not fail the
+                // already-committed agent.toml write.
                 let mut soul_sync_changes: Vec<String> = Vec::new();
-                if let (Some(new_name), Some(old_name), Some(dir)) =
+                let mut soul_sync_skipped: Vec<String> = Vec::new();
+                if let (Some(new_name), Some(old_name), Some(_)) =
                     (&new_display_name, &old_display_name, &agent_dir_for_rename)
                 {
                     if old_name != new_name && !old_name.is_empty() {
-                        for fname in ["SOUL.md", "IDENTITY.md"] {
-                            let path = dir.join(fname);
-                            let content = match tokio::fs::read_to_string(&path).await {
-                                Ok(c) => c,
-                                Err(_) => continue, // file doesn't exist — nothing to sync
-                            };
-                            let (new_content, changed) =
-                                duduclaw_core::rename_in_markdown(&content, old_name, new_name);
-                            if !changed {
-                                continue;
+                        for key in [crate::agent_files::FileKey::Soul, crate::agent_files::FileKey::Identity] {
+                            match self.sync_renamed_profile_file(&agent_id, key.clone(), old_name, new_name, caller).await {
+                                Ok(true) => soul_sync_changes.push(format!(
+                                    "{} self-name synced \"{old_name}\" -> \"{new_name}\"",
+                                    key.file_name()
+                                )),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    warn!(agent_id = agent_id.as_str(), file = key.file_name(), error = %e, "New name not synced into a profile file");
+                                    soul_sync_skipped.push(format!("{}: {e}", key.file_name()));
+                                }
                             }
-                            let tmp_path = path.with_extension("md.tmp");
-                            if let Err(e) = tokio::fs::write(&tmp_path, &new_content).await {
-                                warn!(agent_id = agent_id.as_str(), file = fname, error = %e, "Failed to write identity-rename tmp file");
-                                continue;
-                            }
-                            if let Err(e) = tokio::fs::rename(&tmp_path, &path).await {
-                                let _ = tokio::fs::remove_file(&tmp_path).await;
-                                warn!(agent_id = agent_id.as_str(), file = fname, error = %e, "Failed to commit identity-rename");
-                                continue;
-                            }
-                            soul_sync_changes.push(format!(
-                                "{fname} self-name synced \"{old_name}\" -> \"{new_name}\""
-                            ));
                         }
                     }
                 }
@@ -1102,6 +1521,22 @@ impl MethodHandler {
                     os_watch_hot_reloaded,
                     "agents.update completed"
                 );
+                if duduclaw_core::execution_gate::isolation_required() && params.get("proactive").is_some()
+                    && params.get("proactive").and_then(|value| value.get("enabled")).and_then(Value::as_bool) != Some(false) {
+                    // This authenticated settings write identifies the owner of
+                    // the recurring work. It submits a card, never auto-approves.
+                    let requested = async {
+                        let caller = caller.ok_or("背景工作需要可驗證的交辦人。")?;
+                        let owner = duduclaw_core::HumanPrincipal::user(&caller.user_id)
+                            .ok_or("背景工作需要可驗證的交辦人。")?.to_string();
+                        let material = crate::isolation_background::material::heartbeat(&self.home_dir, &agent_id)?;
+                        crate::isolation_background::request_record_from_settings(&self.home_dir, "heartbeat", &agent_id,
+                            &agent_id, &owner, &material).await
+                            .map_err(|error| error.user_message()
+                                .unwrap_or("背景工作設定已儲存，但執行授權尚未送審；請重新儲存設定。").to_string())
+                    }.await;
+                    if let Err(error) = requested { return WsFrame::error_response("", &error); }
+                }
                 WsFrame::ok_response(
                     "",
                     json!({
@@ -1111,6 +1546,9 @@ impl MethodHandler {
                         "channels_restarted": restarted,
                         "os_watch_hot_reloaded": os_watch_hot_reloaded,
                         "identity_files_synced": soul_sync_changes,
+                        // Files the rename sync left alone because the result
+                        // tripped a fixed rule (edit them in the dashboard).
+                        "identity_files_skipped": soul_sync_skipped,
                         // Save-time model↔provider auto-align: the provider the
                         // gateway rewrote [runtime] to, or null when untouched.
                         "runtime_provider_aligned": aligned_provider.lock().ok().and_then(|s| s.clone()),
@@ -1120,27 +1558,364 @@ impl MethodHandler {
                         "message": if hot_reloaded {
                             "Agent updated successfully"
                         } else {
-                            "Agent updated successfully — registry hot reload deferred to next periodic sync (≤5min)"
+                            "已儲存，但暫時無法立即套用；請稍後重新整理，仍未生效請重新啟動服務"
                         },
                     }),
                 )
             }
-            Err(e) => WsFrame::error_response("", &e),
+            Err(e) => {
+                // RM-027 round 6: the promotion did not happen, so the main
+                // it demoted is put back — still under the org lock.
+                let e = match demotion {
+                    Some(d) => match self.restore_demoted_main(d).await {
+                        Ok(()) => e,
+                        Err(re) => format!(
+                            "{e}（另外，原本的主代理沒有成功恢復為主代理：{}；請管理員在 AI 員工設定把它改回主代理）",
+                            duduclaw_core::truncate_chars(&re, 300)
+                        ),
+                    },
+                    None => e,
+                };
+                // The mirror was not written: put the authority back so a
+                // refused request never moves the employee.
+                if let (Some(lock), Some((prior, written))) = (org_lock.take(), &org_prewrite)
+                    && let Err(re) = lock.restore(&agent_id, prior.clone())
+                {
+                    crate::security_autopilot::audit_and_emit(
+                        &self.home_dir,
+                        &duduclaw_security::audit::AuditEvent::new(
+                            "org_change_mirror_drift",
+                            agent_id.as_str(),
+                            duduclaw_security::audit::Severity::Warning,
+                            json!({
+                                "agent_id": agent_id,
+                                "authority": { "reports_to": written.reports_to, "department": written.department },
+                                "source": update_source,
+                                "error": duduclaw_core::truncate_chars(&format!("{e}; rollback: {re}"), 300),
+                            }),
+                        ),
+                    );
+                    return WsFrame::error_response(
+                        "",
+                        &format!("{e}（另外，組織權威資料沒有還原成功：{re}；請管理員在組織圖確認這位 AI 員工的位置）"),
+                    );
+                }
+                WsFrame::error_response("", &e)
+            }
         }
     }
 }
 
-/// R1 (2026-10): the save-time auto-align never writes a deprecated runtime.
-/// Returns the runtime to align to (unchanged when not deprecated) and, when
-/// the inferred runtime is deprecated, `None` plus the reason token surfaced
-/// as `runtime_provider_align_skipped`. Deliberately does not retarget to the
-/// replacement: Antigravity's `--model` takes display names, so handing it a
-/// Gemini CLI model id could silently pick a different model.
-pub(crate) fn auto_align_target(
-    inferred: Option<duduclaw_core::types::RuntimeType>,
-) -> (Option<duduclaw_core::types::RuntimeType>, Option<&'static str>) {
-    match inferred {
-        Some(rt) if rt.is_deprecated() => (None, Some("deprecated_runtime")),
-        other => (other, None),
+/// Write (or clear) `[prompt] reply_language` into the `[prompt]` table.
+///
+/// Accepts only the fixed list (`auto` / `zh-TW` / `zh-CN` / `en` / `ja-JP`);
+/// an empty string removes the key so the employee inherits the global
+/// `[general] default_language`. Anything else is refused before any write.
+fn apply_reply_language(
+    prompt: &mut toml::map::Map<String, toml::Value>,
+    value: &Value,
+    changes: &mut Vec<String>,
+) -> Result<(), String> {
+    let s = value
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| "reply_language must be a string".to_string())?;
+    if s.is_empty() {
+        prompt.remove("reply_language");
+        changes.push("prompt.reply_language cleared".into());
+    } else if duduclaw_core::profile_sections::is_valid_reply_language(s) {
+        prompt.insert("reply_language".into(), toml::Value::String(s.into()));
+        changes.push(format!("prompt.reply_language = \"{s}\""));
+    } else {
+        return Err(format!(
+            "Invalid reply_language '{s}'. Valid: {} (empty = inherit the global setting)",
+            duduclaw_core::profile_sections::REPLY_LANGUAGE_CHOICES.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn apply_memory_language(
+    memory: &mut toml::map::Map<String, toml::Value>,
+    value: &Value,
+    changes: &mut Vec<String>,
+) -> Result<(), String> {
+    let s = value
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| "language must be a string".to_string())?;
+    if s.is_empty() {
+        memory.remove("language");
+        changes.push("memory.language cleared".into());
+    } else if duduclaw_core::profile_sections::is_valid_reply_language(s) {
+        memory.insert("language".into(), toml::Value::String(s.into()));
+        changes.push(format!("memory.language = \"{s}\""));
+    } else {
+        return Err(format!(
+            "Invalid language '{s}'. Valid: {} (empty = inherit the global setting)",
+            duduclaw_core::profile_sections::REPLY_LANGUAGE_CHOICES.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+impl MethodHandler {
+    /// Rename sync for one profile file through the writer (source
+    /// `rename`, no AI review). `Ok(false)` when the file is absent or the
+    /// old name does not appear.
+    async fn sync_renamed_profile_file(
+        &self,
+        agent_id: &str,
+        key: crate::agent_files::FileKey,
+        old_name: &str,
+        new_name: &str,
+        caller: Option<&UserContext>,
+    ) -> Result<bool, String> {
+        use crate::agent_files::writer::{Baseline, Commit, CommitMeta, commit};
+        let path = crate::agent_files::file_path(&self.home_dir, agent_id, &key)?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let (old, new) = (old_name.to_string(), new_name.to_string());
+        let outcome = commit(
+            &self.registry,
+            Commit {
+                home: &self.home_dir,
+                agent_id,
+                key,
+                expected_hash: None,
+                meta: CommitMeta::new(caller.map(|c| c.user_id.as_str()).unwrap_or("system"), "rename"),
+                baseline: Baseline::AcceptIfWasIntact,
+            },
+            move |current| {
+                let renamed = duduclaw_core::rename_in_markdown(current, &old, &new).0;
+                // An automatic edit nobody reviews: write it only when the
+                // fixed rules find nothing in the result.
+                crate::agent_files::external::rename_is_safe(current, &renamed)
+                    .map_err(|cats| format!("not synced, the result needs a review ({cats})"))?;
+                Ok(renamed)
+            },
+            || Ok(()),
+        )
+        .await
+        .map_err(|e| e.message())?;
+        Ok(!outcome.unchanged)
+    }
+}
+
+/// The `agent.toml` org pair this `agents.update` request would leave
+/// (`reports_to` / `department` params on top of `before`, canonicalised the
+/// way the authority stores them).
+fn requested_org_mirror(before: &duduclaw_core::OrgEntry, params: &Value) -> duduclaw_core::OrgEntry {
+    duduclaw_core::OrgEntry::new(
+        params.get("reports_to").and_then(Value::as_str).unwrap_or(before.reports_to.as_str()),
+        params.get("department").and_then(Value::as_str).unwrap_or(before.department.as_str()),
+    )
+}
+
+#[cfg(test)]
+mod memory_language_writer_tests {
+    use super::*;
+    #[test]
+    fn employee_memory_language_writer_validates_choices() {
+        let mut table = toml::Table::new();
+        let mut changes = Vec::new();
+        for code in duduclaw_core::profile_sections::REPLY_LANGUAGE_CHOICES {
+            apply_memory_language(&mut table, &json!(code), &mut changes).unwrap();
+            assert_eq!(table.get("language").and_then(|v| v.as_str()), Some(*code));
+        }
+        for value in [json!("invalid"), json!(42), json!({})] {
+            assert!(apply_memory_language(&mut table, &value, &mut changes).is_err());
+        }
+        apply_memory_language(&mut table, &json!(""), &mut changes).unwrap();
+        assert!(!table.contains_key("language"));
+    }
+}
+
+#[cfg(test)]
+mod admin_ai_update_tests {
+    use super::*;
+
+    fn events(home: &Path) -> Vec<Value> {
+        std::fs::read_to_string(home.join("security_audit.jsonl")).unwrap_or_default().lines()
+            .filter_map(|line| serde_json::from_str(line).ok()).collect()
+    }
+
+    #[test]
+    fn ordinary_diff_excludes_authority_and_secrets() {
+        let before: toml::Table = "[agent]\nicon='A'\n[runtime]\nprovider='claude'".parse().unwrap();
+        let after: toml::Table = "[agent]\nicon='B'\n[runtime]\nprovider='codex'\n[channels.test]\ntoken='canary'\n[google]\nsubject='private'\n[prompt]\nsecret='canary'".parse().unwrap();
+        assert_eq!(ordinary_settings_diff(&before, &after), vec![json!({"path":"agent.icon", "before":"A", "after":"B"})]);
+    }
+
+    #[tokio::test]
+    async fn ordinary_update_emits_one_event_with_before_after() {
+        let home = tempfile::tempdir().unwrap();
+        let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let h = MethodHandler::new(home.path().to_owned()).await;
+        let admin = UserContext::admin_fallback();
+        let frame = h.handle_agents_create_as(json!({"name":"audit-a"}), Some(&admin)).await;
+        assert!(matches!(frame, WsFrame::Response {ok:true,..}), "{frame:?}");
+        let path = home.path().join("agents/audit-a/agent.toml");
+        let before: toml::Table = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        let frame = h.handle_agents_update_as(json!({"agent_id":"audit-a", "icon":"🦊", "can_schedule_tasks":true}), Some(&admin)).await;
+        assert!(matches!(frame, WsFrame::Response {ok:true,..}), "{frame:?}");
+        let rows = events(home.path());
+        let rows: Vec<_> = rows.iter().filter(|e| e["event_type"] == "agent_settings_changed").collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["details"]["source"], "agents.update");
+        assert!(rows[0]["details"]["changed"].as_array().unwrap().iter()
+            .all(|c| !c["path"].as_str().unwrap().starts_with("permissions.")));
+        assert!(rows[0]["details"]["changed"].as_array().unwrap().iter().any(|c|
+            c["path"] == "agent.icon" && c["before"] == before["agent"]["icon"].as_str().unwrap() && c["after"] == "🦊"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn admin_ai_refuses_extra_path_and_auto_aligned_engine_without_writing() {
+        let home = tempfile::tempdir().unwrap();
+        let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let h = MethodHandler::new(home.path().to_owned()).await;
+        let admin = UserContext::admin_fallback();
+        let frame = h.handle_agents_create_as(json!({"name":"ai-a", "model_preferred":"claude-sonnet-4-6", "runtime":{"provider":"claude"}}), Some(&admin)).await;
+        assert!(matches!(frame, WsFrame::Response {ok:true,..}), "{frame:?}");
+        let path = home.path().join("agents/ai-a/agent.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let _availability = crate::runtime_config::testing::AvailabilityGuard::at("gpt-5.4", true);
+        for params in [json!({"agent_id":"ai-a", "icon":"B", "runtime":{"provider":"codex"}}),
+            json!({"agent_id":"ai-a", "preferred":"gpt-5.4"})] {
+            let frame = h.agents_update_inner(params, Some(&admin), Some(&admin),
+                UpdateOrigin::AdminAi {approval_id:"approved-1".into(), expected_snapshot:Some(crate::agent_files::writer::AdminAiSnapshot {
+                    effective_hash: crate::admin_ai::proposal::hash_text(&before),
+                    raw_hash: crate::admin_ai::proposal::hash_text(&before),
+                })}).await;
+            assert!(matches!(&frame, WsFrame::Response {ok:false,..}), "{frame:?}");
+            assert!(serde_json::to_string(&frame).unwrap().contains("admin_ai_diff_refused"), "{frame:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        let frame = h.agents_update_inner(json!({"agent_id":"ai-a", "icon":"🦊"}), Some(&admin), Some(&admin),
+            UpdateOrigin::AdminAi {approval_id:"approved-2".into(), expected_snapshot:Some(crate::agent_files::writer::AdminAiSnapshot {
+                    effective_hash: crate::admin_ai::proposal::hash_text(&before),
+                    raw_hash: crate::admin_ai::proposal::hash_text(&before),
+                })}).await;
+        assert!(matches!(frame, WsFrame::Response {ok:true,..}), "{frame:?}");
+        let rows = events(home.path());
+        let row = rows.iter().find(|e| e["event_type"] == "agent_settings_changed").unwrap();
+        assert_eq!(row["details"]["source"], "admin_ai");
+        assert_eq!(row["details"]["approval_id"], "approved-2");
+    }
+}
+
+#[cfg(test)]
+mod tier {
+    use super::*;
+
+    async fn fixture() -> (tempfile::TempDir, MethodHandler, Arc<duduclaw_auth::UserDb>) {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let db = Arc::new(duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap());
+        std::fs::write(home.path().join("config.toml"), "[model_tiers]\nlevels=[{id='basic',label='基本'},{id='advanced',label='進階'}]\n[model_tiers.assign]\n'claude-haiku-4-5'='basic'\n'claude-sonnet-4-6'='advanced'\n").unwrap();
+        let handler = MethodHandler::new(home.path().into()).await;
+        handler.set_user_db(db.clone(), Arc::new(duduclaw_auth::JwtConfig::new(b"tier-save-test-secret-123456789012"))).await;
+        let created = handler.handle_agents_create_as(json!({"name":"tier-worker", "model_preferred":"claude-haiku-4-5"}),
+            Some(&UserContext::admin_fallback())).await;
+        assert!(matches!(created, WsFrame::Response { ok: true, .. }), "{created:?}");
+        rusqlite::Connection::open(home.path().join("users.db")).unwrap().execute(
+            "INSERT INTO users(id,email,display_name,password_hash,role,status,created_at,updated_at) VALUES('member','member@test.invalid','Member','unused','employee','active','now','now')", []).unwrap();
+        db.bind_agent("member", "tier-worker", duduclaw_auth::AccessLevel::Owner).unwrap();
+        db.set_model_tier_cap(&UserContext::admin_fallback(), duduclaw_auth::model_tier_caps::CapScope::User,
+            "member", "basic", || Ok(())).unwrap();
+        (home, handler, db)
+    }
+
+    async fn refused(admin: bool, params: Value) {
+        let (home, handler, db) = fixture().await;
+        let path = home.path().join("agents/tier-worker/agent.toml");
+        let before = std::fs::read(&path).unwrap();
+        let mut caller = UserContext::admin_fallback();
+        if !admin {
+            caller = db.live_user_context("member").unwrap().unwrap();
+        }
+        let frame = handler.handle_agents_update_as(params, Some(&caller)).await;
+        match frame {
+            WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error["code"], "model_tier_exceeded", "{error}"),
+            other => panic!("expected tier refusal: {other:?}"),
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn owner_update_over_cap_rejected() {
+        refused(false, json!({"agent_id":"tier-worker", "preferred":"claude-sonnet-4-6"})).await;
+    }
+    #[tokio::test]
+    async fn admin_update_over_cap_rejected() {
+        refused(true, json!({"agent_id":"tier-worker", "preferred":"claude-sonnet-4-6"})).await;
+    }
+    #[tokio::test]
+    async fn team_role_model_over_cap_rejected() {
+        refused(true, json!({"agent_id":"tier-worker", "team":{"roles":{"planner":{"runtime":"claude", "model":"claude-sonnet-4-6"}}}})).await;
+    }
+    #[tokio::test]
+    async fn advanced_fallback_over_cap_rejected() {
+        refused(true, json!({"agent_id":"tier-worker", "advanced_kv":[{
+            "section":"model", "key":"fallbacks", "type":"string_array", "value":["claude-sonnet-4-6"]}]})).await;
+    }
+
+    #[tokio::test]
+    async fn admin_ai_proposal_over_cap_rejected() {
+        let (home, handler, _db) = fixture().await;
+        let path = home.path().join("agents/tier-worker/agent.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let admin = UserContext::admin_fallback();
+        let hash = crate::admin_ai::proposal::hash_text(&before);
+        let frame = handler.agents_update_inner(
+            json!({"agent_id":"tier-worker", "preferred":"claude-sonnet-4-6"}), Some(&admin), Some(&admin),
+            UpdateOrigin::AdminAi { approval_id: "tier-approved".into(),
+                expected_snapshot: Some(crate::agent_files::writer::AdminAiSnapshot {
+                    effective_hash: hash.clone(), raw_hash: hash,
+                }) }).await;
+        assert!(matches!(frame, WsFrame::Response { ok: false, error: Some(ref e), .. }
+            if e["code"] == "model_tier_exceeded"), "{frame:?}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn avatar_create_over_cap_rejected() {
+        let (home, handler, db) = fixture().await;
+        handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
+        let user = db.create_user("tier-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+        let admin = db.live_user_context(&user.id).unwrap().unwrap();
+        let frame = handler.handle_agents_create_as(json!({"name":"tier-avatar",
+            "avatar_for_user":"member", "model_preferred":"claude-sonnet-4-6"}),
+            Some(&admin)).await;
+        assert!(matches!(frame, WsFrame::Response { ok: false, error: Some(ref e), .. }
+            if e["code"] == "model_tier_exceeded"), "{frame:?}");
+        assert!(!home.path().join("agents/tier-avatar").exists());
+        assert!(db.avatar_agent("member").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_config_editor_over_cap_rejected() {
+        let (home, handler, db) = fixture().await;
+        let user = db.create_user("raw-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+        let admin = db.live_user_context(&user.id).unwrap().unwrap();
+        let path = home.path().join("agents/tier-worker/agent.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let after = before.replace("claude-haiku-4-5", "claude-sonnet-4-6");
+        let frame = handler.handle_config_raw_set(json!({"file":"agent:tier-worker",
+            "content":after, "base_hash":super::super::config_commit::content_hash(&before)}), &admin).await;
+        assert!(matches!(frame, WsFrame::Response { ok: false, error: Some(ref e), .. }
+            if e["code"] == "model_tier_exceeded"), "{frame:?}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn within_cap_saves() {
+        let (home, handler, _db) = fixture().await;
+        let frame = handler.handle_agents_update_as(json!({"agent_id":"tier-worker", "fallback":"local:tier-test"}),
+            Some(&UserContext::admin_fallback())).await;
+        assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+        let text = std::fs::read_to_string(home.path().join("agents/tier-worker/agent.toml")).unwrap();
+        let table: toml::Table = text.parse().unwrap();
+        assert_eq!(table["model"]["fallback"].as_str(), Some("local:tier-test"));
     }
 }

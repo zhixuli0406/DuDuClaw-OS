@@ -56,15 +56,15 @@ impl TaskStore {
         ledger: &IterationDispatchLedger,
     ) -> Result<(), String> {
         let mut conn = self.conn.lock().await;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| format!("iteration dispatch: begin: {e}"))?;
+        verify_live_io()?;
+        let tx = begin_live_write(&mut conn)?;
         let previous_dispatches: i64 = tx.query_row(
             "SELECT COALESCE(SUM(dispatch_count),0) FROM task_iterations WHERE task_id=?1",
             params![task_id], |r| r.get(0),
         ).map_err(|e| format!("iteration dispatch: count prior dispatches: {e}"))?;
         iter_dispatch_conn(&tx, task_id, round, now, state_hash, repeat_streak, ledger)?;
         record_survival_difficulty_conn(&tx, task_id, previous_dispatches, ledger)?;
-        tx.commit().map_err(|e| format!("iteration dispatch: commit: {e}"))
+        commit_live_write(tx)
     }
 
     /// A1: stamp the two-stage pre-evaluator's verdict on the round that is
@@ -76,7 +76,9 @@ impl TaskStore {
         task_id: &str,
         evaluator_verdict: &str,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().await;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        verify_live_io()?;
         let row_id: Option<i64> = conn
             .query_row(
                 "SELECT id FROM task_iterations
@@ -90,10 +92,11 @@ impl TaskStore {
         if let Some(id) = row_id {
             conn.execute(
                 "UPDATE task_iterations SET evaluator_verdict = ?2 WHERE id = ?1",
-                params![id, evaluator_verdict],
+                params![id, mask_derived_text(evaluator_verdict)],
             )
             .map_err(|e| format!("iter evaluator update: {e}"))?;
         }
+        commit_live_write(conn)?;
         Ok(())
     }
 
@@ -103,10 +106,10 @@ impl TaskStore {
     /// [`Self::record_iteration_evaluator_verdict`] uses). No open round ⇒
     /// only the task column is written.
     pub async fn set_criteria_ledger(&self, task_id: &str, ledger_json: &str) -> Result<(), String> {
+        require_safe_contract(ledger_json)?;
         let mut conn = self.conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| format!("criteria ledger: begin: {e}"))?;
+        verify_live_io()?;
+        let tx = begin_live_write(&mut conn)?;
         tx.execute(
             "UPDATE tasks SET criteria_ledger = ?2 WHERE id = ?1",
             params![task_id, ledger_json],
@@ -129,7 +132,7 @@ impl TaskStore {
             )
             .map_err(|e| format!("criteria ledger: round snapshot: {e}"))?;
         }
-        tx.commit().map_err(|e| format!("criteria ledger: commit: {e}"))
+        commit_live_write(tx)
     }
 
     /// WP-G2: replace the stored worker reply with its tag-stripped form
@@ -146,14 +149,17 @@ impl TaskStore {
         expected: &str,
         replacement: &str,
     ) -> Result<bool, String> {
-        let conn = self.conn.lock().await;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        verify_live_io()?;
         let n = conn
             .execute(
                 "UPDATE tasks SET result_summary = ?3
                   WHERE id = ?1 AND result_summary = ?2",
-                params![task_id, expected, replacement],
+                params![task_id, expected, mask_derived_text(replacement)],
             )
             .map_err(|e| format!("rewrite result_summary: {e}"))?;
+        commit_live_write(conn)?;
         Ok(n > 0)
     }
 
@@ -163,6 +169,7 @@ impl TaskStore {
         task_id: &str,
     ) -> Result<Vec<(i64, Option<String>)>, String> {
         let conn = self.conn.lock().await;
+        verify_live_io()?;
         let mut stmt = conn
             .prepare(
                 "SELECT round, criteria_ledger_json FROM task_iterations
@@ -181,21 +188,25 @@ impl TaskStore {
     /// verdict; never overwrites a pause class already on the row. No row ⇒
     /// no-op. Pure bookkeeping: callers log and ignore errors.
     pub async fn stamp_iteration_pause(&self, task_id: &str, pause: &str) -> Result<(), String> {
-        let conn = self.conn.lock().await;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        verify_live_io()?;
         conn.execute(
             "UPDATE task_iterations SET pause_reason = ?2
               WHERE id = (SELECT id FROM task_iterations WHERE task_id = ?1
                            ORDER BY round DESC, id DESC LIMIT 1)
                 AND pause_reason IS NULL",
-            params![task_id, pause],
+            params![task_id, mask_derived_text(pause)],
         )
         .map_err(|e| format!("iter pause stamp: {e}"))?;
+        commit_live_write(conn)?;
         Ok(())
     }
 
     /// All iteration rows for a task, oldest round first (the revision timeline).
     pub async fn list_iterations(&self, task_id: &str) -> Result<Vec<TaskIterationRow>, String> {
         let conn = self.conn.lock().await;
+        verify_live_io()?;
         list_iterations_conn(&conn, task_id)
     }
 
@@ -210,7 +221,21 @@ impl TaskStore {
     /// Board level also returns the `review` WIP total and the 7-day acceptance
     /// throughput (for the Little's-Law wait estimate). `accepts_last_7d` counts
     /// goal tasks whose `completed_at` is within the last 7 days.
-    pub async fn flow_metrics(&self, now: &str) -> Result<FlowMetrics, String> {
+    /// A2A ownership is filtered before every per-agent and board aggregate.
+    /// `principal` must come from the authenticated caller, including Admin.
+    pub async fn flow_metrics(&self, now: &str, principal: &str) -> Result<FlowMetrics, String> {
+        self.flow_metrics_hiding(now, principal, &std::collections::BTreeSet::new()).await
+    }
+
+    /// v1.81 P1c: [`Self::flow_metrics`] over the tasks whose employee is not
+    /// in `hidden` — neither a per-employee row nor the board totals
+    /// (`review_queue_depth`, `accepts_last_7d`) count them.
+    pub async fn flow_metrics_hiding(
+        &self,
+        now: &str,
+        principal: &str,
+        hidden: &std::collections::BTreeSet<String>,
+    ) -> Result<FlowMetrics, String> {
         let tasks = self.list_tasks(None, None, None).await?;
         let cutoff = DateTime::parse_from_rfc3339(now)
             .map(|n| n.with_timezone(&Utc) - chrono::Duration::days(7));
@@ -221,7 +246,8 @@ impl TaskStore {
         let mut accepts_7d = 0i64;
 
         for t in &tasks {
-            if !t.goal_mode {
+            if !t.goal_mode || t.a2a_owner.as_deref().is_some_and(|owner| owner != principal)
+                || hidden.contains(&t.assigned_to) {
                 continue;
             }
             let e = per.entry(t.assigned_to.clone()).or_default();
@@ -394,6 +420,9 @@ fn iter_dispatch_conn(
     repeat_streak: Option<i64>,
     ledger: &IterationDispatchLedger,
 ) -> Result<(), String> {
+    if let Some(state) = ledger.state_block_json.as_deref() {
+        require_safe_contract(state)?;
+    }
     let latest: Option<(i64, bool)> = conn
         .query_row(
             "SELECT id, judged_at IS NOT NULL OR verdict IS NOT NULL
@@ -421,7 +450,7 @@ fn iter_dispatch_conn(
                 repeat_streak,
                 ledger.iter_seq,
                 ledger.team_mode.as_deref(),
-                ledger.gate_inputs_json.as_deref(),
+                ledger.gate_inputs_json.as_deref().map(mask_derived_text),
                 ledger.state_block_json.as_deref()
             ],
         )
@@ -440,7 +469,7 @@ fn iter_dispatch_conn(
             repeat_streak,
             ledger.iter_seq,
             ledger.team_mode.as_deref(),
-            ledger.gate_inputs_json.as_deref(),
+            ledger.gate_inputs_json.as_deref().map(mask_derived_text),
             ledger.state_block_json.as_deref()
         ],
     )
@@ -532,11 +561,11 @@ pub(super) fn iter_verdict_conn(
                 id,
                 now,
                 verdict,
-                feedback,
-                verdict_json,
-                worker_excerpt,
-                knobs_json,
-                pause_reason
+                mask_derived_text(feedback),
+                verdict_json.map(mask_derived_text),
+                worker_excerpt.map(mask_derived_text),
+                knobs_json.map(mask_derived_text),
+                pause_reason.map(mask_derived_text)
             ],
         )
         .map_err(|e| format!("iter verdict update: {e}"))?;
@@ -580,7 +609,7 @@ pub(super) fn iter_escalate_seal_conn(
                 SET judged_at = ?2, verdict = 'escalated', worker_excerpt = ?3,
                     knobs_json = ?4, pause_reason = ?5
               WHERE id = ?1",
-            params![id, now, worker_excerpt, knobs_json, pause_reason],
+            params![id, now, worker_excerpt.map(mask_derived_text), knobs_json.map(mask_derived_text), mask_derived_text(pause_reason)],
         )
         .map_err(|e| format!("iter escalate update: {e}"))?;
     }

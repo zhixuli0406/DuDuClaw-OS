@@ -25,7 +25,7 @@
 //! ## Defaults / fail-safe
 //!
 //! - File absent       → every namespace `AgentWritable` (no semantic change vs. v1.10.1).
-//! - File malformed    → log warning, treat as absent (fail-safe; never blocks the gateway).
+//! - File malformed    → deny every write, including operator writes.
 //! - Namespace absent  → `AgentWritable` (only listed namespaces tighten).
 //!
 //! ## Hot-reload
@@ -47,6 +47,8 @@ use tracing::warn;
 /// Namespace write-policy mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamespaceMode {
+    /// Conflicting filesystem-equivalent keys deny every writer, including operators.
+    Ambiguous,
     /// Default — any agent that passes the existing shared-wiki write checks may write.
     AgentWritable,
     /// Only writers whose [`WriterCapability`] matches `synced_from` may write.
@@ -66,6 +68,7 @@ pub enum NamespaceMode {
 impl NamespaceMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            NamespaceMode::Ambiguous => "ambiguous",
             NamespaceMode::AgentWritable => "agent_writable",
             NamespaceMode::ReadOnly { .. } => "read_only",
             NamespaceMode::OperatorOnly => "operator_only",
@@ -132,6 +135,7 @@ impl std::fmt::Display for ScopeDeny {
 pub struct WikiScopePolicy {
     namespaces: BTreeMap<String, NamespaceMode>,
     loaded_from: Option<PathBuf>,
+    load_error: Option<String>,
 }
 
 impl WikiScopePolicy {
@@ -141,63 +145,82 @@ impl WikiScopePolicy {
         Self::default()
     }
 
-    /// Load from `<home_dir>/shared/wiki/.scope.toml`, returning an empty
-    /// policy on any failure (absent file / malformed TOML / read error).
-    /// Failures are logged at WARN level but never propagated.
+    /// Reload the root policy; missing is open, every load error denies writes.
     pub fn load_for(home_dir: &Path) -> Self {
-        let path = scope_file_path(home_dir);
-        Self::load_from(&path)
+        Self::load_from(&scope_file_path(home_dir))
     }
 
-    /// Load from an explicit path. Returns empty on absent/malformed file.
     pub fn load_from(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => match parse_toml(&raw) {
-                Ok(map) => Self {
-                    namespaces: map,
-                    loaded_from: Some(path.to_path_buf()),
-                },
-                Err(e) => {
-                    warn!(
-                        "Skipping malformed wiki scope policy at {:?}: {} \
-                         (treating as no policy — all namespaces writable)",
-                        path, e
-                    );
-                    Self::empty()
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::empty(),
-            Err(e) => {
-                warn!("Failed to read wiki scope policy at {:?}: {}", path, e);
-                Self::empty()
+        let loaded = duduclaw_core::scope_policy::load(path).map_err(|e| e.to_string())
+            .and_then(|p| parse_toml(p.source.as_deref().unwrap_or("")).map(|namespaces| (namespaces, p.source.is_some())));
+        match loaded {
+            Ok((namespaces, present)) => Self { namespaces, loaded_from: present.then(|| path.to_path_buf()), load_error: None },
+            Err(error) => {
+                warn!(path = %path.display(), %error, "wiki writes denied");
+                Self { load_error: Some(error), ..Self::default() }
             }
         }
     }
 
-    /// Whether the operator has an **explicit** entry for `namespace` in
-    /// `.scope.toml`. WP7 uses this to decide precedence: the built-in
-    /// department isolation applies to the `departments/` namespace *unless*
-    /// the operator has explicitly declared it (explicit config wins).
+    /// Whether a filesystem-equivalent namespace has a policy entry.
+    /// This is an identity query, not permission to disable department isolation.
     pub fn has_explicit_namespace(&self, namespace: &str) -> bool {
-        self.namespaces.contains_key(namespace)
+        self.namespaces.keys().any(|key| {
+            duduclaw_core::wiki_auto_namespace::segment_opens_as(key, namespace)
+        })
+    }
+
+    /// Preserve the existing override opt-in: only the literal `departments`
+    /// configuration key can disable built-in department isolation. Folding
+    /// policy identities must never turn another spelling into a new grant.
+    /// Ambiguous declarations cannot grant this capability either.
+    pub fn overrides_department_isolation(&self) -> bool {
+        self.namespaces.contains_key(duduclaw_core::DEPARTMENTS_NAMESPACE)
+            && self.mode_for(duduclaw_core::DEPARTMENTS_NAMESPACE) != NamespaceMode::Ambiguous
     }
 
     /// Mode for a top-level namespace. Unlisted namespaces default to
     /// [`NamespaceMode::AgentWritable`].
     pub fn mode_for(&self, namespace: &str) -> NamespaceMode {
-        self.namespaces
-            .get(namespace)
-            .cloned()
-            .unwrap_or(NamespaceMode::AgentWritable)
+        if self.load_error.is_some() { return NamespaceMode::Ambiguous; }
+        let mut matches = self.namespaces.iter().filter(|(key, _)| {
+            duduclaw_core::wiki_auto_namespace::segment_opens_as(key, namespace)
+        });
+        let first = matches.next();
+        if matches.next().is_some() { return NamespaceMode::Ambiguous; }
+        first.map(|(key, mode)| {
+            if key == namespace { mode.clone() } else { NamespaceMode::Ambiguous }
+        }).unwrap_or(NamespaceMode::AgentWritable)
     }
 
     /// Resolve the namespace from a wiki-relative `page_path` and check
     /// whether `caller` may write to it.
     pub fn check_write(&self, page_path: &str, caller: &WriterCapability) -> Result<(), ScopeDeny> {
+        if duduclaw_core::wiki_auto_namespace::canonical_page_id(page_path).is_none() {
+            return Err(ScopeDeny { namespace: String::new(), mode: "invalid".into(), reason: "Invalid page id".into() });
+        }
         let namespace = top_level_namespace(page_path);
-        let mode = self.mode_for(&namespace);
+        self.check_namespace_write(&namespace, caller)
+    }
+
+    fn check_namespace_write(&self, namespace: &str, caller: &WriterCapability) -> Result<(), ScopeDeny> {
+        if let Some(error) = &self.load_error {
+            return Err(ScopeDeny { namespace: namespace.into(), mode: "invalid_policy".into(), reason: error.clone() });
+        }
+        let mode = self.mode_for(namespace);
+        if self.namespaces.keys().any(|key| key != namespace
+            && duduclaw_core::wiki_auto_namespace::segment_opens_as(key, namespace))
+        {
+            duduclaw_core::wiki_auto_namespace::warn_denied_alias(Some(&caller.label()), namespace);
+        }
+        let namespace = namespace.to_string();
 
         match (&mode, caller) {
+            (NamespaceMode::Ambiguous, _) => Err(ScopeDeny {
+                namespace,
+                mode: "ambiguous".into(),
+                reason: "filesystem-equivalent namespace declarations conflict".into(),
+            }),
             // Default and explicit agent_writable: everyone may write
             // (subject to other checks layered on top).
             (NamespaceMode::AgentWritable, _) => Ok(()),
@@ -279,7 +302,7 @@ impl WikiScopePolicy {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.namespaces.is_empty()
+        self.load_error.is_none() && self.namespaces.is_empty()
     }
 }
 
@@ -313,7 +336,7 @@ pub const SCOPE_POLICY_FILENAME: &str = ".scope.toml";
 ///
 /// The operator can override this entirely by declaring the `departments`
 /// namespace in `.scope.toml`; callers gate this check on
-/// [`WikiScopePolicy::has_explicit_namespace`].
+/// [`WikiScopePolicy::overrides_department_isolation`].
 pub fn check_department_access(
     page_path: &str,
     caller_department: Option<&str>,
@@ -347,20 +370,10 @@ pub fn scope_file_path(home_dir: &Path) -> PathBuf {
 /// at the root (no slash) live in the synthetic `""` namespace, which is
 /// always `AgentWritable` unless an operator explicitly lists it.
 pub fn top_level_namespace(page_path: &str) -> String {
-    match page_path.split('/').next() {
-        Some(seg) if !seg.is_empty() && seg != page_path => seg.to_string(),
-        // Either no slash at all (root file) or empty leading segment.
-        _ => String::new(),
-    }
+    duduclaw_core::department::top_level_namespace(page_path).to_string()
 }
 
 // ── TOML parsing (private) ───────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct ScopeFile {
-    #[serde(default)]
-    namespaces: BTreeMap<String, NamespaceEntry>,
-}
 
 #[derive(Debug, Deserialize)]
 struct NamespaceEntry {
@@ -372,9 +385,22 @@ struct NamespaceEntry {
 }
 
 fn parse_toml(raw: &str) -> Result<BTreeMap<String, NamespaceMode>, String> {
-    let parsed: ScopeFile = toml::from_str(raw).map_err(|e| e.to_string())?;
+    let mut parsed = duduclaw_core::scope_policy::ScopePolicy::parse(raw).map_err(|e| e.to_string())?.table;
+    let namespaces = match parsed.remove("namespaces") {
+        None => toml::Table::new(),
+        Some(toml::Value::Table(table)) => table,
+        Some(_) => return Err("namespaces must be a table".into()),
+    };
+    let ambiguous = duduclaw_core::wiki_auto_namespace::ambiguous_namespace_keys(
+        namespaces.keys().map(String::as_str),
+    );
     let mut out = BTreeMap::new();
-    for (name, entry) in parsed.namespaces {
+    for (name, entry) in namespaces {
+        if ambiguous.contains(&duduclaw_core::wiki_auto_namespace::fold_segment(&name)) {
+            out.insert(name, NamespaceMode::Ambiguous);
+            continue;
+        }
+        let entry: NamespaceEntry = entry.try_into().map_err(|e: toml::de::Error| e.to_string())?;
         let mode = match entry.mode.as_str() {
             "agent_writable" => NamespaceMode::AgentWritable,
             "read_only" => {
@@ -412,6 +438,90 @@ fn parse_toml(raw: &str) -> Result<BTreeMap<String, NamespaceMode>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_namespace_identity_does_not_grant_department_override() {
+        for key in ["DEPARTMENTS", "departments."] {
+            let policy = WikiScopePolicy {
+                namespaces: BTreeMap::from([(key.into(), NamespaceMode::AgentWritable)]),
+                loaded_from: None,
+                load_error: None,
+            };
+            assert!(policy.has_explicit_namespace("departments"));
+            assert!(!policy.overrides_department_isolation());
+        }
+        let mut policy = WikiScopePolicy {
+            namespaces: BTreeMap::from([("departments".into(), NamespaceMode::AgentWritable)]),
+            loaded_from: None,
+            load_error: None,
+        };
+        assert!(policy.overrides_department_isolation());
+        policy.namespaces.insert("DEPARTMENTS".into(), NamespaceMode::AgentWritable);
+        assert!(!policy.overrides_department_isolation());
+    }
+
+    #[test]
+    fn namespace_write_mode_denies_nfc_nfd_aliases_in_both_directions() {
+        for (key, request) in [("café", "cafe\u{301}"), ("cafe\u{301}", "café")] {
+            let tmp = TempDir::new().unwrap();
+            write_policy(tmp.path(), &format!(
+                "[namespaces.\"{key}\"]\nmode = \"agent_allowlist\"\nagents = [\"hr-agent\"]\nvisible_to_departments = [\"hr\"]\n"
+            ));
+            let policy = WikiScopePolicy::load_for(tmp.path());
+            let visibility = duduclaw_core::DepartmentVisibilityPolicy::load_for_home(tmp.path());
+            let page = format!("{request}/salary.md");
+            assert!(policy.has_explicit_namespace(request));
+            assert_eq!(policy.mode_for(request), NamespaceMode::Ambiguous);
+            assert!(policy.check_write(&page, &WriterCapability::for_agent("sales-agent")).is_err());
+            assert!(!visibility.page_visible(&page, Some("sales")));
+            assert!(policy.check_write(&page, &WriterCapability::for_agent("hr-agent")).is_err());
+            assert!(policy.check_write(&format!("{key}/x.md"), &WriterCapability::for_agent("hr-agent")).is_ok());
+            assert!(policy.check_write(&page, &WriterCapability::Operator).is_err());
+            assert!(!visibility.page_visible(&page, Some("hr")));
+            assert!(policy.check_write("ｃａｆé/x.md", &WriterCapability::for_agent("sales-agent")).is_ok());
+        }
+    }
+
+    #[test]
+    fn namespace_aliases_deny_all_write_capabilities() {
+        for mode in [NamespaceMode::AgentWritable, NamespaceMode::OperatorOnly,
+            NamespaceMode::ReadOnly { synced_from: "sync".into() },
+            NamespaceMode::AgentAllowlist { agents: vec!["hr".into()] }]
+        {
+            let policy = WikiScopePolicy {
+                namespaces: BTreeMap::from([("departments".into(), mode)]),
+                loaded_from: None,
+                load_error: None,
+            };
+            assert!(policy.overrides_department_isolation());
+            for alias in ["DEPARTMENTS", "departments.", "depar\u{200d}tments"] {
+                for caller in [WriterCapability::Operator, WriterCapability::for_agent("hr"),
+                    WriterCapability::Internal { capability: "sync".into() }]
+                {
+                    assert!(policy.check_write(&format!("{alias}/hr/x.md"), &caller).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_namespace_modes_deny_every_writer() {
+        for (a, b) in [("café", "cafe\u{301}"), ("HR", "hr. ")] {
+            let tmp = TempDir::new().unwrap();
+            write_policy(tmp.path(), &format!(
+                "[namespaces.\"{a}\"]\nmode = 'agent_writable'\n[namespaces.\"{b}\"]\nvisible_to_departments = ['hr']\n"
+            ));
+            let policy = WikiScopePolicy::load_for(tmp.path());
+            for ns in [a, b] {
+                assert_eq!(policy.mode_for(ns), NamespaceMode::Ambiguous);
+                for caller in [WriterCapability::Operator, WriterCapability::for_agent("hr"),
+                    WriterCapability::Internal { capability: "sync".into() }] {
+                    assert!(policy.check_write(&format!("{ns}/x.md"), &caller).is_err());
+                }
+            }
+        }
+    }
+
     use std::fs;
     use tempfile::TempDir;
 
@@ -435,6 +545,7 @@ mod tests {
         WikiScopePolicy {
             namespaces: map,
             loaded_from: None,
+            load_error: None,
         }
     }
 
@@ -531,6 +642,18 @@ mod tests {
     }
 
     #[test]
+    fn namespace_write_policy_checks_separator_and_case_aliases() {
+        let policy = WikiScopePolicy {
+            namespaces: BTreeMap::from([("policies".into(), NamespaceMode::OperatorOnly)]),
+            loaded_from: None,
+            load_error: None,
+        };
+        for path in [r"policies\x.md", r".\policies\x.md", r"POLICIES\x.md", "policies./x.md", "../x.md"] {
+            assert!(policy.check_write(path, &WriterCapability::for_agent("alice")).is_err(), "{path}");
+        }
+    }
+
+    #[test]
     fn top_level_namespace_extracts_first_segment() {
         assert_eq!(top_level_namespace("identity/discord-users.md"), "identity");
         assert_eq!(top_level_namespace("access/blocklist.md"), "access");
@@ -558,12 +681,12 @@ mod tests {
     }
 
     #[test]
-    fn malformed_toml_yields_empty_policy_and_does_not_panic() {
+    fn malformed_toml_denies_writes_and_does_not_panic() {
         let tmp = TempDir::new().unwrap();
         write_policy(tmp.path(), "this is :: not = valid = toml ===");
         let p = WikiScopePolicy::load_for(tmp.path());
-        // Fail-safe: never blocks the gateway.
-        assert!(p.is_empty());
+        // A malformed policy denies all shared writes.
+        assert!(p.check_write("x.md", &WriterCapability::for_agent("alice")).is_err());
     }
 
     #[test]
@@ -771,5 +894,48 @@ mod tests {
         let p2 = WikiScopePolicy::load_for(tmp.path());
         assert!(p2.is_empty());
         assert!(p2.check_write("identity/x.md", &caller).is_ok());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rm209_malformed_policy_denies_shared_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".scope.toml");
+    std::fs::write(&path, "not [ valid toml").unwrap();
+    let policy = WikiScopePolicy::load_from(&path);
+    assert!(policy.check_write("notes/a.md", &WriterCapability::for_agent("alice")).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn rm209_shared_writes_policy_matrix() {
+    let home = tempfile::tempdir().unwrap();
+    let wiki = home.path().join("shared/wiki");
+    std::fs::create_dir_all(&wiki).unwrap();
+    let path = wiki.join(".scope.toml");
+    let allowed = || { WikiScopePolicy::load_from(&path).check_write("notes/a.md", &WriterCapability::for_agent("alice")).is_ok() };
+    assert!(allowed(), "missing file retains no-policy behavior");
+    for raw in ["not [ valid toml", "namespaces = 42", "[namespaces.notes]\nvisible_to_departments = [7]", "[namespaces.notes]\nmode = false"] {
+        std::fs::write(&path, raw).unwrap();
+        assert!(!allowed(), "malformed policy must deny: {raw}");
+    }
+    std::fs::write(&path, "").unwrap();
+    assert!(allowed(), "empty valid policy");
+    std::fs::remove_file(&path).unwrap();
+    let target = home.path().join("target.toml");
+    std::fs::write(&target, "").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&target, &path) {
+        eprintln!("RM-209: skipping link cases: Windows symlink permission unavailable: {error}");
+        return;
+    }
+    #[cfg(any(unix, windows))]
+    {
+        assert!(!allowed(), "valid symlink must deny");
+        std::fs::remove_file(&target).unwrap();
+        assert!(!allowed(), "dangling symlink must deny");
     }
 }

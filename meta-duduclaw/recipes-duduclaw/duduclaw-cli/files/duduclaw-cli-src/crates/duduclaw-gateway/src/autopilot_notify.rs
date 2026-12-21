@@ -53,8 +53,8 @@ use tracing::info;
 use crate::autopilot_store::{AutopilotHistoryRow, AutopilotRuleRow, AutopilotStore};
 use crate::decision_action::{DecisionAct, DecisionSource};
 use crate::decision_notify::{
-    DecisionCard, PressAuth, authorize_press, destination_matches_any, identity_system_active,
-    mapped_role, refusal_text,
+    DecisionCard, PressAuth, authorize_press, destination_matches_any,
+    has_recognisable_approver_identity, mapped_role, refusal_text,
 };
 use crate::task_store::{ActivityRow, TaskStore};
 
@@ -182,7 +182,7 @@ pub async fn notify_circuit_open(
         return;
     };
     let body = circuit_open_body(&rule.name, max_fires, cooldown_secs);
-    let link = crate::deep_link::deep_link(
+    let link = crate::deep_link::public_deep_link(
         home_dir,
         crate::deep_link::DeepLinkKind::Autopilot,
         &rule.id,
@@ -289,7 +289,7 @@ pub(crate) async fn apply_pause(
     // was delivered to is honoured. Fail-closed everywhere else.
     let auth = authorize_press(
         mapped_role(home_dir, channel, channel_user_id),
-        identity_system_active(home_dir),
+        has_recognisable_approver_identity(home_dir),
         destination_matches_any(
             &delivered_targets(home_dir, &rule),
             channel,
@@ -412,6 +412,12 @@ mod tests {
 
     fn rule(action: serde_json::Value, conditions: serde_json::Value) -> AutopilotRuleRow {
         AutopilotRuleRow {
+            active_window: None,
+            run_policy: None,
+            owner_department: None,
+            created_by_user_id: None,
+            updated_by_user_id: None,
+            updated_at: None,
             id: "r-1".into(),
             name: "測試規則".into(),
             enabled: true,
@@ -613,6 +619,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = AutopilotStore::open(dir.path()).unwrap();
         let row = AutopilotRuleRow {
+            active_window: None,
+            run_policy: None,
+            owner_department: None,
+            created_by_user_id: None,
+            updated_by_user_id: None,
+            updated_at: None,
             id: "r-42".into(),
             name: "迴圈規則".into(),
             enabled: true,
@@ -664,6 +676,12 @@ mod tests {
 
         let store = AutopilotStore::open(dir.path()).unwrap();
         let row = AutopilotRuleRow {
+            active_window: None,
+            run_policy: None,
+            owner_department: None,
+            created_by_user_id: None,
+            updated_by_user_id: None,
+            updated_at: None,
             id: "r-ok".into(),
             name: "迴圈規則".into(),
             enabled: true,
@@ -716,6 +734,12 @@ mod tests {
 
         let store = AutopilotStore::open(dir.path()).unwrap();
         let row = AutopilotRuleRow {
+            active_window: None,
+            run_policy: None,
+            owner_department: None,
+            created_by_user_id: None,
+            updated_by_user_id: None,
+            updated_at: None,
             id: "r-bad".into(),
             name: "迴圈規則".into(),
             enabled: true,
@@ -750,6 +774,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = AutopilotStore::open(dir.path()).unwrap();
         let row = AutopilotRuleRow {
+            active_window: None,
+            run_policy: None,
+            owner_department: None,
+            created_by_user_id: None,
+            updated_by_user_id: None,
+            updated_at: None,
             id: "r-7".into(),
             name: "已暫停規則".into(),
             enabled: false,

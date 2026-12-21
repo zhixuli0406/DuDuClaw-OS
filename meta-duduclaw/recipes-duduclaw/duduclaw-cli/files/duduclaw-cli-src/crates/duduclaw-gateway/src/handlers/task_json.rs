@@ -22,6 +22,8 @@ pub(crate) fn task_row_to_json(r: &TaskRow) -> Value {
         "completed_at": r.completed_at,
         "blocked_reason": r.blocked_reason,
         "judge_feedback": r.judge_feedback,
+        "pending_question": r.pending_question_json.as_deref()
+            .and_then(|raw| serde_json::from_str::<crate::task_store::PendingQuestion>(raw).ok()),
         "parent_task_id": r.parent_task_id,
         "tags": r.tags.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
         "message_id": r.message_id,
@@ -56,6 +58,8 @@ pub(crate) fn task_row_to_json(r: &TaskRow) -> Value {
         // G1): per-goal deadline + risk boundary, when explicitly set. `null`
         // ⇒ the global wall clock / deployment baseline boundary applies.
         "deadline_at": r.deadline_at,
+        "cost_cap_cents": r.cost_cap_cents,
+        "timeout_secs": r.timeout_secs,
         "risk_boundary": r.risk_boundary,
         // H11 pause-reason classification. Always a RESOLVED token, never the
         // raw column: a legacy / unrecognised row must reach the dashboard as
@@ -71,10 +75,15 @@ pub(crate) fn task_row_to_json(r: &TaskRow) -> Value {
         // `needs_human` the same defensive way as `pause_reason` above — the
         // store already clears it after the first post-approval dispatch, but
         // a stale value must never render on a task that is no longer paused.
+        "plan_review": r.plan_review,
         "plan_pending": (r.status == "needs_human").then(|| r.plan_pending.clone()).flatten(),
         // I-3b: archive/pin flags for the `/goals` board (task_store.rs).
         "archived": r.archived,
         "pinned": r.pinned,
+        // Who a person handed the task over for (`user:<account id>`, the
+        // same kind of value as `created_by`) and where.
+        "on_behalf_of": r.on_behalf_of,
+        "created_via": r.created_via,
     })
 }
 
@@ -173,6 +182,12 @@ pub(crate) fn autopilot_rule_to_json(r: &AutopilotRuleRow) -> Value {
         // P4-1: induced-rule provenance ({induced, induced_at, fingerprint, source});
         // null for hand-authored rules. Lets the dashboard badge PBD-induced rules.
         "metadata": r.metadata.as_ref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        "active_window": r.active_window.as_ref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        "run_policy": r.run_policy.as_ref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        "owner_department": r.owner_department,
+        "created_by_user_id": r.created_by_user_id,
+        "updated_by_user_id": r.updated_by_user_id,
+        "updated_at": r.updated_at,
     })
 }
 
@@ -214,6 +229,7 @@ pub(crate) const AUTOPILOT_CREATE_TRIGGER_EVENTS: &[&str] = &[
     // 2026-10-08 — `autopilot_engine::AutopilotEvent::McpEvent`, MCP Events
     // webhook deliveries accepted by `crate::mcp_events`.
     "mcp_event",
+    "drive_file",
 ];
 
 /// Trigger events still accepted on stored rules (update / re-validation) but
@@ -330,10 +346,12 @@ fn validate_condition_node(node: &Value, path: &str, depth: usize) -> Result<(),
 
 /// Validate an autopilot action JSON object at rule-write time.
 ///
-/// Requires `type` ∈ {delegate, notify, run_skill} and the fields the
-/// engine will eventually need. Catches misconfiguration immediately
-/// rather than silently during the first fire.
+/// Legacy actions remain valid; v1.86 features require a steps envelope.
 pub(crate) fn validate_autopilot_action(action: &Value) -> Result<(), String> {
+    validate_autopilot_action_inner(action, false)
+}
+
+fn validate_autopilot_action_inner(action: &Value, is_step: bool) -> Result<(), String> {
     let obj = action
         .as_object()
         .ok_or_else(|| "action must be a JSON object".to_string())?;
@@ -341,6 +359,18 @@ pub(crate) fn validate_autopilot_action(action: &Value) -> Result<(), String> {
         .get("type")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "action.type is required".to_string())?;
+    if is_step && obj.contains_key("screen") {
+        return Err("screen is only allowed on the steps envelope".into());
+    }
+    if let Some(params) = obj.get("params") {
+        if !is_step || t != "run_skill" {
+            return Err("params require a run_skill step".into());
+        }
+        let params = params.as_object().ok_or("params must be an object")?;
+        if params.len() > 10 {
+            return Err("params may contain at most 10 entries".into());
+        }
+    }
     let require_str = |key: &str| -> Result<(), String> {
         obj.get(key)
             .and_then(|v| v.as_str())
@@ -349,6 +379,55 @@ pub(crate) fn validate_autopilot_action(action: &Value) -> Result<(), String> {
             .ok_or_else(|| format!("action.{key} is required for type '{t}'"))
     };
     match t {
+        "steps" => {
+            if is_step {
+                return Err("nested steps are not allowed".into());
+            }
+            if obj.contains_key("require_approval") {
+                return Err("require_approval is only allowed per step".into());
+            }
+            if obj.keys().any(|k| !matches!(k.as_str(), "type" | "steps" | "screen")) {
+                return Err("unknown steps envelope key".into());
+            }
+            let steps = obj.get("steps").and_then(Value::as_array)
+                .ok_or("steps must be an array")?;
+            if !(1..=5).contains(&steps.len()) {
+                return Err("steps must contain 1 to 5 actions".into());
+            }
+            let mut wait_minutes = 0;
+            let mut previous_wait = false;
+            let mut has_action = false;
+            for step in steps {
+                validate_autopilot_action_inner(step, true)?;
+                let is_wait = step.get("type").and_then(Value::as_str) == Some("wait");
+                if is_wait {
+                    if previous_wait {
+                        return Err("consecutive waits are not allowed".into());
+                    }
+                    wait_minutes += step["minutes"].as_u64().ok_or("invalid wait minutes")?;
+                    if wait_minutes > 1440 {
+                        return Err("total wait must not exceed 1440 minutes".into());
+                    }
+                } else {
+                    has_action = true;
+                }
+                previous_wait = is_wait;
+            }
+            if !has_action {
+                return Err("steps must contain a non-wait action".into());
+            }
+            if previous_wait {
+                return Err("last step must not be a wait".into());
+            }
+        }
+        "wait" if is_step => {
+            if obj.keys().any(|k| !matches!(k.as_str(), "type" | "minutes")) {
+                return Err("unknown wait key".into());
+            }
+            obj.get("minutes").and_then(Value::as_u64)
+                .filter(|n| (1..=1440).contains(n))
+                .ok_or("wait minutes must be an integer from 1 to 1440")?;
+        }
         "delegate" => {
             require_str("target_agent")?;
             require_str("prompt")?;
@@ -372,6 +451,18 @@ pub(crate) fn validate_autopilot_action(action: &Value) -> Result<(), String> {
         other => return Err(format!("unknown action.type '{other}'")),
     }
 
+    // v1.82: `require_approval` is a gate; a value the engine cannot read as
+    // a plain yes/no is refused here (the engine treats a stored non-bool as
+    // `true`, fail closed — see `approval::rule_requires_approval`).
+    if let Some(v) = obj.get("require_approval") {
+        if !v.is_boolean() {
+            return Err(format!(
+                "action.require_approval must be true or false (a JSON boolean), got {}",
+                duduclaw_core::truncate_chars(&v.to_string(), 40)
+            ));
+        }
+    }
+
     // Resident sensing WP3: the optional local-model screening layer. Same
     // write-time contract as everything above — a typo'd `mode`, an
     // over-long prompt, or an out-of-range `timeout_secs` is refused here
@@ -380,6 +471,141 @@ pub(crate) fn validate_autopilot_action(action: &Value) -> Result<(), String> {
         if !screen.is_null() {
             crate::autopilot_screen::validate_screen_spec(screen)?;
         }
+    }
+    Ok(())
+}
+
+/// Preserve trigger-time screening and per-step approval when upgrading a rule.
+pub(crate) fn wrap_in_steps_envelope(mut action: Value) -> Value {
+    if action.get("type").and_then(Value::as_str) == Some("steps") {
+        return action;
+    }
+    let screen = action.as_object_mut().and_then(|obj| obj.remove("screen"));
+    let mut envelope = json!({"type": "steps", "steps": [action]});
+    if let Some(screen) = screen {
+        envelope["screen"] = screen;
+    }
+    envelope
+}
+
+/// Save validation and the field picker use the same authoritative context.
+/// Runtime further narrows tick fields to the actual triggering source.
+pub(crate) fn with_autopilot_field_context<T>(
+    home: &Path,
+    trigger_event: &str,
+    sequence: Option<&str>,
+    use_context: impl FnOnce(&str, &crate::autopilot_fields::FieldContext<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let spec = sequence.map(|s| {
+        let value: Value = serde_json::from_str(s).map_err(|_| "invalid sequence JSON")?;
+        crate::cep_matcher::validate_sequence_spec(&value)?;
+        serde_json::from_value::<crate::cep_matcher::SequenceSpec>(value)
+            .map_err(|_| "invalid sequence".to_string())
+    }).transpose()?;
+    let trigger = if spec.is_some() { "cep_trigger" } else { trigger_event };
+    let then_event = spec.as_ref().map(|s| s.then.event.as_str());
+    let effective_event = if trigger == "cep_trigger" { then_event.unwrap_or("") } else { trigger };
+    let mut tick_fields = Vec::new();
+    if effective_event == "tick" {
+        let config = crate::tick_config::TickConfig::from_home(home);
+        for source in config.active_sources() {
+            tick_fields.extend(source.json_fields.keys().cloned());
+        }
+        tick_fields.sort();
+        tick_fields.dedup();
+    }
+    let ctx = crate::autopilot_fields::FieldContext { cep_then_event: then_event, tick_fields: &tick_fields };
+    use_context(trigger, &ctx)
+}
+
+/// Drive rules must name one existing company watch and a bounded event set.
+/// Also used before matching persisted rows, which may predate save validation.
+pub(crate) fn validate_drive_file_rule(home: &Path, rule: &AutopilotRuleRow) -> Result<(), String> {
+    if rule.trigger_event != "drive_file" { return Ok(()); }
+    if rule.owner_department.is_some() || rule.sequence.is_some() {
+        return Err("drive_file does not support department rules or sequences".into());
+    }
+    let conditions: Value = serde_json::from_str(&rule.conditions)
+        .map_err(|_| "invalid drive_file conditions JSON")?;
+    let root = conditions.as_object().ok_or("drive_file requires a single all group")?;
+    let items = root.get("all").and_then(Value::as_array)
+        .filter(|_| root.len() == 1).ok_or("drive_file requires a single all group")?;
+    let mut watch_id = None;
+    let mut has_kinds = false;
+    let mut has_mime = false;
+    for item in items {
+        let leaf = item.as_object().ok_or("invalid drive_file condition")?;
+        if leaf.len() != 3 || !["field", "op", "value"].iter().all(|key| leaf.contains_key(*key)) {
+            return Err("drive_file conditions require only field, op and value".into());
+        }
+        match (item["field"].as_str(), item["op"].as_str()) {
+            (Some("watch_id"), Some("eq")) if watch_id.is_none() => {
+                watch_id = Some(item["value"].as_str().filter(|id| !id.trim().is_empty())
+                    .ok_or("drive_file requires a non-empty watch_id")?);
+            }
+            (Some("kind"), Some("in")) if !has_kinds => {
+                let kinds = item["value"].as_array().filter(|values| !values.is_empty())
+                    .ok_or("drive_file requires non-empty kinds")?;
+                let mut seen = std::collections::HashSet::new();
+                for kind in kinds {
+                    let kind = kind.as_str().filter(|kind| matches!(*kind, "created" | "modified" | "removed"))
+                        .ok_or("invalid drive_file kind")?;
+                    if !seen.insert(kind) { return Err("duplicate drive_file kind".into()); }
+                }
+                has_kinds = true;
+            }
+            (Some("mime_type"), Some("starts_with")) if !has_mime => {
+                let prefix = item["value"].as_str().ok_or("invalid drive_file MIME prefix")?;
+                // Same anchored grammar as the picker: token / optional-token.
+                // No wildcard, whitespace, parameters, Unicode or extra slash.
+                let token = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric()
+                    || b"!#$&^_.+-".contains(&b));
+                let valid = prefix.split_once('/').is_some_and(|(kind, subtype)|
+                    !kind.is_empty() && token(kind) && token(subtype));
+                if !valid { return Err("invalid drive_file MIME prefix".into()); }
+                has_mime = true;
+            }
+            _ => return Err("unsupported or duplicate drive_file condition".into()),
+        }
+    }
+    let watch_id = watch_id.ok_or("drive_file requires exactly one watch_id eq")?;
+    if !has_kinds { return Err("drive_file requires exactly one kind in".into()); }
+    if crate::drive_watch::store::get(home, watch_id)?.is_none() {
+        return Err("drive_file watch does not exist".into());
+    }
+    Ok(())
+}
+
+/// Validate the merged definition that will actually be persisted.
+pub(crate) fn validate_autopilot_rule_for_save(home: &Path, rule: &AutopilotRuleRow) -> Result<(), String> {
+    validate_drive_file_rule(home, rule)?;
+    let action: Value = serde_json::from_str(&rule.action).map_err(|_| "invalid action JSON")?;
+    validate_autopilot_action(&action)?;
+    if (rule.active_window.is_some() || rule.run_policy.is_some() || rule.owner_department.is_some())
+        && action.get("type").and_then(Value::as_str) != Some("steps") {
+        return Err("rule extensions require a steps envelope".into());
+    }
+    with_autopilot_field_context(home, &rule.trigger_event, rule.sequence.as_deref(), |trigger, ctx| {
+        if let Some(steps) = action.get("steps").and_then(Value::as_array) {
+            for step in steps {
+                if step.get("type").and_then(Value::as_str) == Some("run_skill") {
+                    if let Some(params) = step.get("params") {
+                        crate::autopilot_template::parse_params(params, trigger, ctx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(window) = &rule.active_window {
+        let window: Value = serde_json::from_str(window).map_err(|_| "invalid active_window JSON")?;
+        let company_zone = crate::autopilot_window::read_company_timezone(home)
+            .map_err(|_| "company timezone setting is unreadable")?;
+        crate::autopilot_window::validate_window_for_save(&window, company_zone.as_ref().map(|tz| tz.name()))?;
+    }
+    if let Some(policy) = &rule.run_policy {
+        let policy: Value = serde_json::from_str(policy).map_err(|_| "invalid run_policy JSON")?;
+        crate::autopilot_window::parse_run_policy(&policy)?;
     }
     Ok(())
 }
@@ -474,5 +700,24 @@ mod criteria_tag_tests {
         assert_eq!(task_row_to_json(&r)["result_summary"], "已完成");
         r.result_summary = None;
         assert!(task_row_to_json(&r)["result_summary"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod question_projection_tests {
+    use super::*;
+
+    #[test]
+    fn pending_question_belongs_to_task_not_iteration() {
+        let row: TaskIterationRow = serde_json::from_value(json!({
+            "id": 1, "task_id": "goal", "round": 1,
+            "dispatched_at": "2026-12-02T00:00:00Z", "dispatch_count": 1
+        })).unwrap();
+        assert!(task_iteration_to_json(&row).get("pending_question").is_none());
+        let mut task = crate::task_store::TaskRow::new("goal".into(), "title".into(), "work".into(),
+            "medium".into(), "alice".into(), "owner".into());
+        task.pending_question_json = Some(json!({"question":"哪一個？", "options":["甲"],
+            "asked_at":"2026-12-02T00:00:00Z", "expires_at":"2026-12-03T00:00:00Z"}).to_string());
+        assert_eq!(task_row_to_json(&task)["pending_question"]["question"], "哪一個？");
     }
 }

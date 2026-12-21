@@ -11,6 +11,7 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 - **官網的 SEO／GEO 檔案**（`website/`）：兩頁加上 `robots` meta、canonical 與 hreflang（`zh-TW`、`x-default`）；首頁加 JSON-LD（`Organization` 為 Dudu Technology Ltd.／嘟嘟數位科技有限公司，`SoftwareApplication` 寫 v0.4.0、pre-GA、所有驗證在 QEMU、Apache-2.0），下載頁加 `BreadcrumbList`。新增 `robots.txt`（明列允許 GPTBot、ClaudeBot、PerplexityBot、Google-Extended 等 AI 爬蟲，列出 `sitemap.xml` 與文件站的 `docs/sitemap-index.xml`）、`sitemap.xml`、`llms.txt` 與 `llms-full.txt`，內容取自兩頁現有文案與 `site.js` 的 `RELEASE`。這組檔案原本寫在 #15 的分支上（v0.3.0 時的內容），#15 關閉沒有合併，正式站的 `/robots.txt`、`/llms.txt` 一直是 404；這次在 C1 版面上重做，版本與公司名稱改成現況。`scripts/build-site.sh` 組完 `_site/` 會檢查這四個檔案都在。`deploy/cloudrun/mime.types` 的 `.xml` 改送 `application/xml`，`nginx.conf` 加 `charset utf-8`，`.txt` 送 `text/plain; charset=utf-8`。`website/README.md` 補上 SEO 一節與出新版時要改的地方。
 
 ### Changed
+- **平台快照同步到 v1.88.0（1.73.4→1.88.0，`scripts/sync-platform.sh`）**：`duduclaw-cli`／`duduclaw-sysd` 快照取自平台標籤 v1.88.0（`df4c5a7fec`），`duduclaw-platform-version.inc` 1.73.4→1.88.0（連動 `DISTRO_VERSION`、os-release `VERSION_ID`、UKI 檔名、A/B loader 項），兩個平台 recipe 改名 `_1.88.0.bb`。已依裁剪後的 Cargo.lock 重建兩份 `*-crates.inc`。OS 自己的 release 版本（`VERSION`）不受影響。
 - **官網與 `llms*.txt` 跟上平台 v1.87.0**：首頁「選用你的 AI 服務」卡的尚未進入映像說明延伸到 v1.87.0，代表項目加上 v1.87.0 的常設寄信授權與本人通訊軟體私訊紀錄；`llms*.txt` 改寫「平台 v1.87.0 尚未進入這份映像」。OS 映像沒有變，v0.4.0 仍內嵌平台 v1.73.4。
 - **官網與 `llms*.txt` 跟上平台 v1.86.0**：首頁「選用你的 AI 服務」卡的尚未進入映像說明延伸到 v1.86.0，代表項目加上 v1.86.0 的在聊天軟體核准與公司 Google 帳號登入；`llms*.txt` 改寫「平台 v1.86.0 尚未進入這份映像」。OS 映像沒有變，v0.4.0 仍內嵌平台 v1.73.4。
 - **官網與 `llms*.txt` 跟上平台 v1.85.0**：首頁「選用你的 AI 服務」卡的尚未進入映像說明延伸到 v1.85.0，代表項目加上 v1.85.0 的成員 AI 分身與共用 Google Chat 應用程式；`llms*.txt` 改寫「平台 v1.85.0 尚未進入這份映像」。OS 映像沒有變，v0.4.0 仍內嵌平台 v1.73.4。
@@ -31,6 +32,7 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 - **文件站不再轉載平台的 `guides/white-label`**（`docs-site/scripts/sync-docs.mjs`）：那一頁含授權簽發細節，不放公開網站。
 
 ### Removed
+- 桌面版 AI CLI 工具包移除 Gemini CLI，包含安裝清單、授權紀錄與命令分派。v0.5.0 使用新的工具包封存檔。
 - **官網的吉祥物與裝飾動畫**：緋紅摺紙貓（hero inline SVG、CTA 背景貓、QR 中央的貓）、3D 貓（`assets/js/cat3d/`、`assets/data/cat-panels.json`、`assets/vendor/ogl.mjs`）、走路貓（`assets/js/catwalk/`、`assets/js/hero-cat.js`）、驗收頁 `website/lab/`、hero 的 WebGL 色塊（`assets/js/hero-shader.js`）、影子工作區的粒子凍結示範（`assets/js/freeze-demo.js`）、捲動進度條、磁吸按鈕與截圖傾斜效果，以及 `assets/brand/` 的舊 logo 與 favicon（`duduclaw-cat.svg`、`duduclaw-mark-circle.svg`、`duduclaw-tile.svg`、`favicon.svg`、`mark-{16,32,64,512}.png`、`cat-512.png`）和文件站的 `src/assets/duduclaw-mark-circle.svg`。C1 規範不留吉祥物動畫，也不用漸層與光暈。`scripts/build-site.sh` 移除刪 `lab/` 的步驟。
 
 ### Fixed

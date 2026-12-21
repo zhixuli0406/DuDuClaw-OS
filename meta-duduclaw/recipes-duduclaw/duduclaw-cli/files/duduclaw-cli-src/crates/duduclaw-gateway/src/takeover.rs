@@ -94,7 +94,7 @@ pub fn manager_display_name(
         .ok()
         .flatten()
         .and_then(|db| {
-            db.find_verified_user_id_by_channel(channel, channel_user_id)
+            crate::googlechat_identity::verified_user_id(home_dir, &db, channel, channel_user_id)
                 .ok()
                 .flatten()
                 .and_then(|uid| db.get_user(&uid).ok().flatten())
@@ -109,7 +109,7 @@ pub fn manager_display_name(
 /// Used only to explain `/takeover` to somebody in a deployment that never
 /// linked a dashboard identity — never to loosen the gate.
 pub fn identity_available(home_dir: &Path) -> bool {
-    crate::decision_notify::identity_system_active(home_dir)
+    crate::decision_notify::has_recognisable_approver_identity(home_dir)
 }
 
 // ── D5: the predicate every dispatch path consults ──────────────
@@ -307,6 +307,7 @@ pub async fn intercept(
     user_id: &str,
     text: &str,
 ) -> Option<Intercepted> {
+    let conversation = crate::googlechat_conversation::permission_session(session_id).unwrap_or(session_id);
     let home = ctx.home_dir.as_path();
     let cfg = TakeoverConfig::from_home(home);
     if !cfg.enabled {
@@ -322,13 +323,13 @@ pub async fn intercept(
     }
 
     let now = Utc::now();
-    let existing = takeover_state::active_at(home, session_id, now);
+    let existing = takeover_state::active_at(home, conversation, now);
     let manager = manager_display_name(home, &channel, user_id);
 
     match manager {
         Some(holder_name) => {
             let agent_id = crate::channel_reply::resolve_agent_for_session(ctx, session_id).await;
-            match begin_takeover(home, session_id, &agent_id, user_id, &holder_name, &cfg).await {
+            match begin_takeover(home, conversation, &agent_id, user_id, &holder_name, &cfg).await {
                 Ok(outcome) => {
                     record_turn(ctx, session_id, &agent_id, user_id, text).await;
                     if outcome.is_started() {
@@ -368,7 +369,8 @@ async fn holder_silence(
     user_id: &str,
     existing: Option<TakeoverRecord>,
 ) -> Option<Intercepted> {
-    let existing = existing.or_else(|| takeover_state::active(&ctx.home_dir, session_id))?;
+    let conversation = crate::googlechat_conversation::permission_session(session_id).unwrap_or(session_id);
+    let existing = existing.or_else(|| takeover_state::active(&ctx.home_dir, conversation))?;
     let agent_id = if existing.agent_id.trim().is_empty() {
         crate::channel_reply::resolve_agent_for_session(ctx, session_id).await
     } else {
@@ -399,10 +401,8 @@ async fn record_turn(
     if text.trim().is_empty() {
         return;
     }
-    if let Err(e) = ctx
-        .session_manager
-        .get_or_create(session_id, agent_id)
-        .await
+    if let Err(e) =
+        crate::session_origin::ensure_turn_session(&ctx.session_manager, session_id, agent_id).await
     {
         debug!(session = session_id, error = %e, "takeover: session ensure failed");
         return;

@@ -15,13 +15,19 @@
 //! shared list so every other spawn site can adopt it instead of growing its
 //! own copy.
 //!
-//! Nothing here is CLI-specific — it is the generic "safe base environment
-//! any subprocess needs to behave like a normal program on this OS" set
+//! The base allowlist is the generic "safe environment any subprocess
+//! needs to behave like a normal program on this OS" set
 //! (locate binaries, resolve the home dir, render text correctly, find a
 //! writable temp dir, reach the network through a configured proxy). It is
 //! reused as-is by the external-judge spawn (`judge_mode.rs`), which runs an
 //! arbitrary operator-configured command, not `claude` — none of these names
 //! are Anthropic/Claude-specific.
+//!
+//! RM-208 explicitly permits `DUDUCLAW_RUN_CREDENTIAL` to survive a child
+//! forwarding hop, alongside the non-secret `DUDUCLAW_IDENTITY_ENDPOINT` routing
+//! hint and `DUDUCLAW_IDENTITY_SERVER` kernel peer pin. Every non-protected gateway AI spawn replaces the proof with a fresh
+//! lease; native Linux protected spawns use their own capability identity.
+//! All other credentials follow the rule below.
 //!
 //! **Never add a name here that is itself a secret** (`*_API_KEY`, `*_TOKEN`,
 //! `*_SECRET`, `*_PASSWORD`, ...). Every credential a spawned CLI needs is
@@ -61,6 +67,31 @@
 //! are the capability-aware siblings of the two functions below; every other
 //! agent's spawn stays byte-identical to the WP-8B behavior.
 
+/// Credential selectors must never survive a rotated account boundary.
+/// Empty overrides denote the separately authorized host-credential fallback.
+pub const CLAUDE_CREDENTIAL_SELECTORS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_MESSAGING_TOKEN",
+];
+
+pub fn apply_claude_account_env(
+    cmd: &mut tokio::process::Command,
+    selected: &std::collections::HashMap<String, String>,
+) {
+    apply_claude_account_env_std(cmd.as_std_mut(), selected);
+}
+
+pub fn apply_claude_account_env_std(
+    cmd: &mut std::process::Command,
+    selected: &std::collections::HashMap<String, String>,
+) {
+    if selected.is_empty() { return; }
+    for name in CLAUDE_CREDENTIAL_SELECTORS { cmd.env_remove(name); }
+    for (key, value) in selected {
+        if value.is_empty() { cmd.env_remove(key); } else { cmd.env(key, value); }
+    }
+}
+
 /// Env var names an agent-CLI (or judge-CLI) subprocess is allowed to
 /// inherit from the gateway process, on every platform.
 pub const AGENT_CLI_ENV_ALLOWLIST: &[&str] = &[
@@ -85,8 +116,8 @@ pub const AGENT_CLI_ENV_ALLOWLIST: &[&str] = &[
     "TZ",
     // Non-default claude config location. Only load-bearing on the
     // ambient-fallback path (no rotator account selected) — an
-    // AccountRotator-selected account injects this explicitly afterward and
-    // wins on top (see `build_account_env` in
+    // AccountRotator-selected spawn clears credential selectors first, then
+    // injects its exact selection (see `build_account_env` in
     // `duduclaw-agent::account_rotator`).
     "CLAUDE_CONFIG_DIR",
     // XDG base-dir spec — headless Linux deployments (enterprise
@@ -109,6 +140,8 @@ pub const AGENT_CLI_ENV_ALLOWLIST: &[&str] = &[
     // scrub silently kept this off even when the operator set `=1` — the
     // TODO-spawn-env-allowlist-fallout sweep's one silent in-child casualty.
     "DUDUCLAW_SEMANTIC_VECTORS",
+    // Preserve container detection on deployments without /.dockerenv.
+    "DUDUCLAW_IN_CONTAINER",
     // RFC-23 §14.4 data-file guard mode ("on" / "read_only" / "off"). Not a
     // credential — a three-value policy word the PreToolUse hook reads to
     // decide whether a built-in `Read`/`Bash` may touch a CSV/spreadsheet.
@@ -118,6 +151,19 @@ pub const AGENT_CLI_ENV_ALLOWLIST: &[&str] = &[
     // gateway process itself and have it reach a spawn the gateway did not
     // decorate. Absent ⇒ the hook is inert, which is the pre-§14.4 behavior.
     "DUDUCLAW_DATA_FILE_GUARD",
+    // RM-124: the WebChat conversation a turn answers (a session id, not a
+    // credential). The gateway's own spawn sites always clear it and set it
+    // explicitly from the turn's task-local (only for `webchat:` turns), so
+    // an ambient gateway value never reaches a non-WebChat turn; the entry
+    // lets it survive one more allowlisted hop from a process that already
+    // runs inside such a turn. Consumers re-verify it against the session
+    // store and the acting employee before trusting it.
+    "DUDUCLAW_ORIGIN_SESSION",
+    // RM-208 exception: a child may forward its own run proof. Gateway
+    // non-protected spawn sites overwrite this with a freshly issued credential.
+    "DUDUCLAW_RUN_CREDENTIAL",
+    "DUDUCLAW_IDENTITY_ENDPOINT",
+    "DUDUCLAW_IDENTITY_SERVER",
 ];
 
 /// macOS only: Cocoa `NSString`/Keychain Services initialization reads this
@@ -265,10 +311,24 @@ pub fn agent_cli_spawn_env_pairs() -> Vec<(&'static str, String)> {
 /// credentials, per-agent context propagation env) so those always win —
 /// mirrors the existing "explicit env wins" contract at every call site.
 pub fn apply_agent_cli_env_allowlist(cmd: &mut tokio::process::Command) {
+    crate::ns_guard::guard_command(cmd);
+    apply_agent_cli_env_allowlist_keep_namespaces(cmd);
+}
+
+/// Codex bubblewrap only: scrub credentials while preserving namespace access.
+/// All other children must use the guarded variants, including Codex probes.
+pub fn apply_agent_cli_env_allowlist_keep_namespaces(cmd: &mut tokio::process::Command) {
     cmd.env_clear();
     for (k, v) in agent_cli_spawn_env_pairs() {
         cmd.env(k, v);
     }
+}
+
+/// The same base environment for synchronous discovery probes.
+pub fn apply_agent_cli_env_allowlist_std(cmd: &mut std::process::Command) {
+    crate::ns_guard::guard_command_std(cmd);
+    cmd.env_clear();
+    cmd.envs(agent_cli_spawn_env_pairs());
 }
 
 // ── WP-10A: per-agent git/SSH/GPG credential opt-in ──────────────────────
@@ -363,6 +423,7 @@ pub fn apply_agent_cli_env_allowlist_for(
     cmd: &mut tokio::process::Command,
     capabilities: Option<&crate::types::CapabilitiesConfig>,
 ) -> Vec<&'static str> {
+    crate::ns_guard::guard_command(cmd);
     cmd.env_clear();
     for (k, v) in agent_cli_spawn_env_pairs_for(capabilities) {
         cmd.env(k, v);
@@ -413,6 +474,20 @@ mod tests {
         }
     }
 
+    /// RM-124: the WebChat origin session survives the scrub and is pinned
+    /// to the shared constant so writer and reader cannot drift apart.
+    #[test]
+    fn origin_session_is_allowlisted_and_is_not_secret_shaped() {
+        assert_eq!(crate::ENV_ORIGIN_SESSION, "DUDUCLAW_ORIGIN_SESSION");
+        assert!(AGENT_CLI_ENV_ALLOWLIST.contains(&crate::ENV_ORIGIN_SESSION));
+        for suffix in ["_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_KEY"] {
+            assert!(!crate::ENV_ORIGIN_SESSION.ends_with(suffix));
+        }
+        // The reply channel stays explicit-only: an ambient value must never
+        // turn a turn into a push target.
+        assert!(!AGENT_CLI_ENV_ALLOWLIST.contains(&crate::ENV_REPLY_CHANNEL));
+    }
+
     #[test]
     fn known_vendor_keys_are_absent() {
         // Defence in depth: explicitly assert the exact leak this WP closes
@@ -424,6 +499,8 @@ mod tests {
             "GOOGLE_API_KEY",
             "DEEPSEEK_API_KEY",
             "MINIMAX_API_KEY",
+            "AZURE_SPEECH_KEY",
+            "AZURE_SPEECH_REGION",
             "GROQ_API_KEY",
             "TOGETHER_API_KEY",
             "MISTRAL_API_KEY",
@@ -432,6 +509,7 @@ mod tests {
             "DASHSCOPE_API_KEY",
             "QWEN_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
             "DUDUCLAW_MCP_API_KEY",
         ] {
             assert!(
@@ -441,9 +519,60 @@ mod tests {
         }
     }
 
+    /// Thinking display must never become a cost knob: the Claude CLI's own
+    /// thinking-budget / effort env vars stay off the allowlist, so a value
+    /// on the gateway process cannot silently change what an employee's turn
+    /// costs. `[model] effort` (passed as a flag) is the only effort control.
+    #[test]
+    fn thinking_budget_and_effort_env_are_never_inherited() {
+        for name in ["MAX_THINKING_TOKENS", "CLAUDE_CODE_EFFORT_LEVEL"] {
+            assert!(
+                !AGENT_CLI_ENV_ALLOWLIST.contains(&name),
+                "{name} must not be inherited by a spawned agent CLI"
+            );
+            assert!(!AGENT_CLI_ENV_ALLOWLIST_MACOS.contains(&name), "{name}");
+            assert!(!AGENT_CLI_ENV_ALLOWLIST_WINDOWS.contains(&name), "{name}");
+            assert!(!GIT_CREDENTIALS_ENV_ALLOWLIST.contains(&name), "{name}");
+        }
+    }
+
     // Serialize the few env-mutating tests so they don't race each other
     // (matches the idiom in `platform.rs::home_tests`).
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_probe_allowlist_drops_messaging_token_for_sync_and_async_commands() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _g = ENV_LOCK.lock().unwrap();
+        let key = "CLAUDE_CODE_MESSAGING_TOKEN";
+        let previous = std::env::var_os(key);
+        unsafe { std::env::set_var(key, "discovery-fixture-value") };
+        let (sync_output, async_output) = runtime.block_on(async {
+            let mut sync = std::process::Command::new("/usr/bin/env");
+            apply_agent_cli_env_allowlist_std(&mut sync);
+            let sync_output = sync.output();
+
+            let mut asynchronous = tokio::process::Command::new("/usr/bin/env");
+            apply_agent_cli_env_allowlist(&mut asynchronous);
+            let async_output = asynchronous.output().await;
+
+            (sync_output, async_output)
+        });
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        for output in [sync_output.unwrap(), async_output.unwrap()] {
+            assert!(output.status.success());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains(key));
+            assert!(!stdout.contains("discovery-fixture-value"));
+            assert!(stdout.lines().any(|line| line.starts_with("PATH=")));
+        }
+    }
 
     #[test]
     fn pairs_include_present_allowlisted_vars_and_skip_others() {
@@ -749,6 +878,53 @@ mod tests {
                 Some(v) => std::env::set_var("SSH_AUTH_SOCK", v),
                 None => std::env::remove_var("SSH_AUTH_SOCK"),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod claude_account_env_tests {
+    use super::*;
+
+    #[test]
+    fn rotated_credentials_remove_all_ambient_selectors() {
+        let mut cmd = tokio::process::Command::new("never-spawned");
+        for name in CLAUDE_CREDENTIAL_SELECTORS { cmd.env(name, "fixture-outside-pool"); }
+        let selected = std::collections::HashMap::from([
+            ("ANTHROPIC_API_KEY".to_owned(), "fixture-selected".to_owned()),
+        ]);
+        apply_claude_account_env(&mut cmd, &selected);
+        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        for name in CLAUDE_CREDENTIAL_SELECTORS {
+            let value = env[std::ffi::OsStr::new(name)];
+            if *name == "ANTHROPIC_API_KEY" { assert!(value.is_some()); }
+            else { assert!(value.is_none()); }
+        }
+    }
+
+    #[test]
+    fn host_fallback_preserves_ambient_profile() {
+        let mut cmd = tokio::process::Command::new("never-spawned");
+        cmd.env("CLAUDE_CONFIG_DIR", "/fixture/host");
+        apply_claude_account_env(&mut cmd, &Default::default());
+        assert!(cmd.as_std().get_envs().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v.is_some()));
+    }
+}
+
+#[cfg(test)]
+mod managed_cli_key_tests {
+    #[test]
+    fn managed_cli_keys_are_explicit_only_after_the_allowlist() {
+        for selected in ["OPENAI_API_KEY", "XAI_API_KEY"] {
+            let mut cmd = tokio::process::Command::new("never-spawned");
+            cmd.env("OPENAI_API_KEY", "fixture-host-openai");
+            cmd.env("XAI_API_KEY", "fixture-host-xai");
+            super::apply_agent_cli_env_allowlist(&mut cmd);
+            assert!(!cmd.as_std().get_envs().any(|(name, _)| name == "OPENAI_API_KEY" || name == "XAI_API_KEY"));
+            cmd.env(selected, "fixture-managed");
+            let credentials: Vec<_> = cmd.as_std().get_envs().filter(|(name, _)|
+                *name == "OPENAI_API_KEY" || *name == "XAI_API_KEY").collect();
+            assert_eq!(credentials, vec![(std::ffi::OsStr::new(selected), Some(std::ffi::OsStr::new("fixture-managed")))]);
         }
     }
 }

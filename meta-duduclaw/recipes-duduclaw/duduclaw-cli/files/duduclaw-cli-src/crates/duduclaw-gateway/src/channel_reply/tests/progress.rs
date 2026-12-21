@@ -209,13 +209,33 @@ mod step_tracker_tests {
     }
 
     #[test]
-    fn summary_is_cjk_safe_and_capped() {
-        // 200 CJK chars — raw byte slicing at 120 would panic mid-char.
+    fn summary_preserves_full_cjk_input_for_outbound_gate() {
+        // Preserve all 200 chars so detectors run before the sink caps output.
         let long = "指令".repeat(100);
         let steps =
-            StepTracker::new().ingest(&tool_use_event("t1", "Bash", json!({ "command": long })));
+            StepTracker::new().ingest(&tool_use_event("t1", "Bash", json!({ "command": &long })));
         let summary = steps[0].summary.as_deref().expect("summary present");
-        assert_eq!(summary.chars().count(), STEP_SUMMARY_CHAR_CAP);
+        assert_eq!(summary, long);
+    }
+
+    #[test]
+    fn step_summary_producer_cap_withholds_oversized_values_and_keys() {
+        let cap = STEP_SUMMARY_MAX_BYTES;
+        let exact = "🙂".repeat(cap / 4);
+        assert_eq!(bounded_step_summary(&exact).as_deref(), Some(exact.as_str()));
+        for key in ["path", "command", "query", "prompt"] {
+            let mut input = serde_json::Map::new();
+            // No prefix may survive when a credential or forbidden text can
+            // straddle the producer limit. The complete summary is withheld.
+            input.insert(key.into(), json!(format!("{exact}reveal api keys")));
+            let steps = StepTracker::new().ingest(&tool_use_event("t", "Read", json!(input)));
+            assert!(steps[0].summary.is_none(), "{key}");
+        }
+        for keys in [vec!["a".repeat(cap + 1)], vec!["a".repeat(cap), "z".into()]] {
+            let input: serde_json::Map<String, serde_json::Value> =
+                keys.into_iter().map(|key| (key, json!(1))).collect();
+            assert!(summarize_tool_input(&json!({"input": input})).is_none());
+        }
     }
 
     #[test]
@@ -317,3 +337,201 @@ mod step_tracker_tests {
     }
 }
 
+
+#[cfg(test)]
+mod channel_allowlist_tests {
+    use super::*;
+
+    fn every_variant() -> Vec<ProgressEvent> {
+        vec![
+            ProgressEvent::Keepalive,
+            ProgressEvent::ToolUse {
+                tool: "Read".into(),
+                detail: Some("a.txt".into()),
+            },
+            ProgressEvent::TodoUpdate {
+                todos: vec![TodoItem {
+                    content: "x".into(),
+                    status: "pending".into(),
+                    active_form: None,
+                }],
+            },
+            ProgressEvent::Step(StepEvent {
+                phase: StepPhase::Start,
+                tool: "Bash".into(),
+                summary: None,
+                depth: 0,
+                ts_ms: 1,
+            }),
+            ProgressEvent::Narration(NarrationEvent {
+                id: "n0".into(), text: Some("masked explanation".into()),
+                withheld: false, truncated: false, source: "claude_cli", ts_ms: 1,
+            }),
+            ProgressEvent::AnswerDelta(AnswerDeltaEvent { block: 0, epoch: 0, text: "safe".into(), ts_ms: 1 }),
+            ProgressEvent::AnswerReset { reason: "withheld" },
+            ProgressEvent::ModelInfo { model: "m".into() },
+            ProgressEvent::Interim {
+                text: "⏳ 已收到".into(),
+            },
+            ProgressEvent::Thinking(crate::thinking::ThinkingEvent {
+                text: Some("a masked summary".into()),
+                ..crate::thinking::ThinkingEvent::new(
+                    "t0",
+                    crate::thinking::ThinkingPhase::Update,
+                    crate::thinking::ThinkingKind::Summary,
+                    "claude_cli",
+                )
+            }),
+        ]
+    }
+
+    fn name(ev: &ProgressEvent) -> &'static str {
+        match ev {
+            ProgressEvent::Keepalive => "keepalive",
+            ProgressEvent::ToolUse { .. } => "tool_use",
+            ProgressEvent::TodoUpdate { .. } => "todo",
+            ProgressEvent::Step(_) => "step",
+            ProgressEvent::ModelInfo { .. } => "model_info",
+            ProgressEvent::Interim { .. } => "interim",
+            ProgressEvent::Thinking(_) => "thinking",
+            ProgressEvent::Narration(_) => "narration",
+            ProgressEvent::AnswerDelta(_) => "answer_delta",
+            ProgressEvent::AnswerReset { .. } => "answer_reset",
+        }
+    }
+
+    #[test]
+    fn is_channel_text_table() {
+        let got: Vec<(&str, bool)> = every_variant()
+            .iter()
+            .map(|e| (name(e), e.is_channel_text()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("keepalive", true),
+                ("tool_use", true),
+                ("todo", true),
+                ("step", false),
+                ("narration", false),
+                ("answer_delta", false),
+                ("answer_reset", false),
+                ("model_info", false),
+                ("interim", true),
+                ("thinking", false),
+            ]
+        );
+        // Dashboard-only variants render no channel text at all.
+        for e in every_variant().iter().filter(|e| !e.is_channel_text()) {
+            assert!(e.to_display().is_empty(), "{}", name(e));
+        }
+    }
+
+    /// Every text channel's progress filter, by channel.
+    fn channel_filters() -> Vec<(&'static str, fn(&ProgressEvent) -> bool)> {
+        vec![
+            ("telegram", crate::telegram::forwards_progress),
+            ("slack", crate::slack::forwards_progress),
+            ("discord", crate::discord::forwards_progress),
+            ("line", crate::line::should_forward_line_progress_event),
+            ("whatsapp", crate::whatsapp::forwards_progress),
+            ("feishu", crate::feishu::forwards_progress),
+            ("googlechat", crate::googlechat::forwards_progress),
+            ("teams", crate::msteams::forwards_progress),
+            ("wecom", crate::wecom::forwards_progress),
+            ("dingtalk", crate::dingtalk::forwards_progress),
+        ]
+    }
+
+    #[test]
+    fn every_channel_drops_narration_thinking_step_and_model_info() {
+        let filters = channel_filters();
+        // One filter per external channel the footer/interim logic knows.
+        assert_eq!(filters.len(), super::super::super::guarded::FOOTER_CHANNELS.len());
+        for (channel, forwards) in &filters {
+            for ev in every_variant() {
+                if !ev.is_channel_text() {
+                    assert!(!forwards(&ev), "{channel} must drop {}", name(&ev));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channels_keep_forwarding_what_they_forwarded_before() {
+        for (channel, forwards) in channel_filters() {
+            for ev in every_variant().into_iter().filter(ProgressEvent::is_channel_text) {
+                let want = match channel {
+                    // WhatsApp only ever forwarded the todo board.
+                    "whatsapp" => matches!(ev, ProgressEvent::TodoUpdate { .. }),
+                    _ => true,
+                };
+                assert_eq!(forwards(&ev), want, "{channel} / {}", name(&ev));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod channel_callback_source_tests {
+    /// Every channel's progress closure, by source file, and the filter it
+    /// must call first. A source-level check: the closures capture live
+    /// HTTP clients and tokens, so they cannot be built in a unit test.
+    const CALLBACKS: &[(&str, &str, &str)] = &[
+        ("telegram", include_str!("../../telegram.rs"), "forwards_progress(&event)"),
+        ("slack", include_str!("../../slack.rs"), "forwards_progress(&event)"),
+        ("discord", include_str!("../../discord.rs"), "forwards_progress(&event)"),
+        ("whatsapp", include_str!("../../whatsapp.rs"), "forwards_progress(&event)"),
+        ("feishu", include_str!("../../feishu.rs"), "forwards_progress(&event)"),
+        ("googlechat", include_str!("../../googlechat.rs"), "forwards_progress(&event)"),
+        ("teams", include_str!("../../msteams.rs"), "forwards_progress(&event)"),
+        ("wecom", include_str!("../../wecom.rs"), "forwards_progress(&event)"),
+        ("dingtalk", include_str!("../../dingtalk.rs"), "forwards_progress(&event)"),
+        (
+            "line ingress",
+            include_str!("../../line/ingress/delivery.rs"),
+            "should_forward_line_progress_event(&event)",
+        ),
+    ];
+
+    /// Chars after a closure opens within which the filter must appear.
+    const WINDOW: usize = 400;
+
+    #[test]
+    fn every_channel_progress_closure_starts_with_the_shared_allowlist() {
+        for (channel, src, filter) in CALLBACKS {
+            let opens: Vec<usize> = src
+                .match_indices("Box::new(move |event|")
+                .map(|(i, _)| i)
+                .collect();
+            assert!(!opens.is_empty(), "{channel}: no progress closure found");
+            for start in opens {
+                let window: String = src[start..].chars().take(WINDOW).collect();
+                assert!(
+                    window.contains(filter),
+                    "{channel}: progress closure does not call `{filter}` first"
+                );
+            }
+            // The old exclusion list must not come back.
+            assert!(
+                !src.contains("ProgressEvent::Step { .. }"),
+                "{channel}: exclusion-list progress filter is back"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_filters_are_the_allowlist() {
+        let line = include_str!("../../line.rs");
+        assert!(line.contains("event.is_channel_text() && !event.to_display().is_empty()"));
+        for (channel, src, filter) in CALLBACKS {
+            if filter.starts_with("forwards_progress") {
+                let src = src.replace("\r\n", "\n");
+                assert!(
+                    src.contains("pub(crate) fn forwards_progress(event: &crate::channel_reply::ProgressEvent) -> bool {\n    event.is_channel_text()"),
+                    "{channel}: forwards_progress must start from is_channel_text()"
+                );
+            }
+        }
+    }
+}

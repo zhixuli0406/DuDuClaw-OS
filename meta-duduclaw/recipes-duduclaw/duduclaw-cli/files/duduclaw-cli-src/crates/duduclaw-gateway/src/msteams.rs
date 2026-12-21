@@ -26,6 +26,7 @@
 //! Config (`config.toml [channels]`): `teams_app_id`,
 //! `teams_app_password` (`_enc`), `teams_tenant_id` (empty = multi-tenant).
 
+use crate::isolation_http::LiveRequest;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -157,7 +158,7 @@ impl TeamsCreds {
                 ("client_secret", app_password.as_str()),
                 ("scope", "https://api.botframework.com/.default"),
             ])
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| format!("token request: {e}"))?;
         if !resp.status().is_success() {
@@ -165,7 +166,7 @@ impl TeamsCreds {
             let body = resp.text().await.unwrap_or_default();
             return Err(format!(
                 "token status {status}: {}",
-                truncate_bytes(&body, 200)
+                truncate_bytes(&duduclaw_security::credential_detect::mask(&body), 200)
             ));
         }
         let body: serde_json::Value = resp.json().await.map_err(|e| format!("token parse: {e}"))?;
@@ -667,8 +668,15 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
     let bot_account = activity.get("recipient").cloned().unwrap_or_default();
     let user_account = activity.get("from").cloned().unwrap_or_default();
 
-    info!("📩 Teams [{sender_name}]: {}", truncate_bytes(&text, 80));
+    info!("📩 Teams [{sender_name}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
 
+    // `personal` is a 1:1 chat; `groupChat` / `channel` (or anything else)
+    // count as group conversations for thinking display.
+    let is_group_conversation = activity
+        .pointer("/conversation/conversationType")
+        .and_then(|v| v.as_str())
+        != Some("personal");
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, teams_context_group(activity), "teams", "global", &conversation_id, None, &activity_id, &sender_id, &sender_name, if text.is_empty() { "[附件]" } else { &text }).await;
     let target = TeamsTarget {
         service_url,
         conversation_id,
@@ -787,13 +795,9 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
             .unwrap_or_else(std::time::Instant::now),
     ));
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
-        // Step / ModelInfo events are dashboard-only signals — never rendered
-        // as channel text (would be an empty message).
-        if matches!(
-            event,
-            crate::channel_reply::ProgressEvent::Step { .. }
-                | crate::channel_reply::ProgressEvent::ModelInfo { .. }
-        ) {
+        // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
+        // reach the channel — and never consume the progress throttle.
+        if !forwards_progress(&event) {
             return;
         }
         let is_todo = matches!(
@@ -833,29 +837,50 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
                     .map(|a| a.config.agent.name.clone())
                     .unwrap_or_default()
             };
-            let reply = crate::chat_commands::handle_command_for_sender(
-                &cmd,
-                &state.ctx,
-                "teams",
-                &session_id,
-                &agent_id,
-                &sender_id,
-            )
-            .await;
+            // Same access gate as the reply path; a group chat or channel
+            // conversation is cleared only by a verified Admin/Manager.
+            let origin = crate::chat_commands::CommandOrigin {
+                channel: "teams",
+                gate_session: &session_id,
+                command_session: &session_id,
+                sender: crate::ccr_runtime::reply_principal_for_sender(&sender_id),
+                text: &text,
+                shared: is_group_conversation,
+            };
+            let reply =
+                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, &agent_id)
+                    .await;
             drop(typing_guard);
-            deliver_reply(&state.creds, &target, &reply, None).await;
+            if !reply.trim().is_empty() {
+                deliver_reply(&state.creds, &target, &reply, None).await;
+            }
             return;
         }
     }
 
+    let drop_files = if !file_attachments.is_empty() {
+        match crate::channel_reply::attachment_gate::check(
+            &state.ctx, &session_id, &session_id,
+            crate::ccr_runtime::reply_principal_for_sender(&sender_id), &text, None, None,
+        ).await {
+            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => false,
+            crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles
+            | crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(_) => true,
+            crate::channel_reply::attachment_gate::AttachmentEntry::Refuse(reply) => {
+                drop(typing_guard);
+                deliver_reply(&state.creds, &target, &reply, None).await;
+                return;
+            }
+        }
+    } else { false };
+
     // WP1.3: download inbound file attachments to the resolved agent's dir.
     let mut attachment_lines: Vec<String> = Vec::new();
-    if !file_attachments.is_empty() {
+    if !drop_files && !file_attachments.is_empty() {
         let attach_base =
             crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), None).await;
         for (name, url) in &file_attachments {
             match crate::media::download_url(
-                &state.ctx.http,
                 url,
                 None,
                 crate::media::MAX_FILE_SIZE as usize,
@@ -872,12 +897,15 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
                         Err(e) => warn!("Teams: failed to save attachment {name}: {e}"),
                     }
                 }
-                Err(e) => warn!("Teams: failed to download attachment {name}: {e}"),
+                Err(e) => {
+                    warn!("Teams: attachment download failed: {e}");
+                    attachment_lines.push(crate::media::attachment_download_failed(name));
+                }
             }
         }
     }
     // ── Quoted-reply context ──
-    let text = match teams_quoted_context(activity) {
+    let text = match teams_quoted_context(activity).filter(|_| !drop_files) {
         Some(quote_block) if text.is_empty() => quote_block,
         Some(quote_block) => format!("{quote_block}\n{text}"),
         None => text,
@@ -897,17 +925,30 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
     // it must never become the CCR principal — every unidentified sender would
     // hash to one shared retrieval scope. `reply_principal_for_sender` yields
     // "" there, which turns CCR off for the turn (fail-closed).
-    let guarded = build_guarded_reply_with_session(
-        &input_text,
-        &state.ctx,
-        &session_id,
-        crate::ccr_runtime::reply_principal_for_sender(&sender_id),
-        Some(on_progress),
-    )
-    .await;
+    // Thinking display: one editable status activity.
+    let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
+        "teams",
+        is_group_conversation,
+        crate::trigger_route::texts::lang_for(&state.ctx.home_dir),
+        Some(Arc::new(TeamsThinkingStatus {
+            state: Arc::clone(state),
+            target: target.clone(),
+        })),
+    );
+    let on_progress = thinking.wrap(on_progress);
+    let guarded = group_turn.scope(thinking
+        .scope(build_guarded_reply_with_session(
+            &input_text,
+            &state.ctx,
+            &session_id,
+            crate::ccr_runtime::reply_principal_for_sender(&sender_id),
+            Some(on_progress),
+        )))
+        .await;
     drop(typing_guard);
 
     if !guarded.still_valid().await {
+        thinking.abandon().await;
         deliver_reply(
             &state.creds,
             &target,
@@ -944,9 +985,13 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
 
     if reply.trim().is_empty() {
         warn!("Teams: reply is empty — skipping send");
+        thinking.abandon().await;
         return;
     }
-    deliver_reply(&state.creds, &target, &reply, Some(&guarded)).await;
+    // The thinking status becomes "思考了 N 秒" (+ summary) above the answer.
+    let _ = thinking.finish().await;
+    group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), None)
+        .scope(deliver_reply(&state.creds, &target, &reply, Some(&guarded))).await;
 }
 
 /// Outbound delivery coordinates for one conversation.
@@ -981,7 +1026,7 @@ async fn deliver_reply(
     target: &TeamsTarget,
     reply_markdown: &str,
     guarded: Option<&crate::channel_reply::GuardedReply>,
-) {
+) -> bool {
     let formatted = crate::markdown_render::to_teams_markdown(reply_markdown);
     for (i, chunk) in crate::channel_format::split_text(&formatted, TEAMS_TEXT_CHUNK)
         .iter()
@@ -994,11 +1039,13 @@ async fn deliver_reply(
                 i == 0,
             );
             send_activity(creds, target, &refusal).await;
-            return;
+            return false;
         }
         let body = message_activity(target, chunk, i == 0);
-        send_activity(creds, target, &body).await;
+        let Some(id) = send_activity(creds, target, &body).await else { return false; };
+        crate::channel_reply::group_buffer::delivered(chunk, Some(&id)).await;
     }
+    true
 }
 
 /// POST an activity; returns the created activity id.
@@ -1023,7 +1070,7 @@ async fn send_activity(
         .post(&url)
         .bearer_auth(&token)
         .json(body)
-        .send()
+        .send_authorized()
         .await
     {
         Ok(resp) if resp.status().is_success() => resp
@@ -1036,7 +1083,7 @@ async fn send_activity(
             let text = resp.text().await.unwrap_or_default();
             error!(
                 "Teams send failed ({status}): {}",
-                truncate_bytes(&text, 200)
+                truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 200)
             );
             None
         }
@@ -1070,7 +1117,7 @@ async fn update_activity(
         .put(&url)
         .bearer_auth(&token)
         .json(body)
-        .send()
+        .send_authorized()
         .await
     {
         warn!("Teams update error: {e}");
@@ -1090,7 +1137,69 @@ async fn delete_activity(creds: &TeamsCreds, target: &TeamsTarget, activity_id: 
         "{}/v3/conversations/{}/activities/{}",
         target.service_url, target.conversation_id, activity_id
     );
-    let _ = creds.http.delete(&url).bearer_auth(&token).send().await;
+    let _ = creds.http.delete(&url).bearer_auth(&token).send_authorized().await;
+}
+
+
+/// Progress-callback filter: only events a text channel can render
+/// (allowlist — Step / ModelInfo / Thinking are dashboard-only and would
+/// otherwise reach the customer as an empty or unintended message).
+pub(crate) fn forwards_progress(event: &crate::channel_reply::ProgressEvent) -> bool {
+    event.is_channel_text()
+}
+
+/// Thinking display: the editable status activity (Teams cannot fold text,
+/// so the summary is capped short). Sent as `textFormat: plain` with markup
+/// neutralised, so a summary cannot render a link, an image or a mention.
+struct TeamsThinkingStatus {
+    state: Arc<TeamsState>,
+    target: TeamsTarget,
+}
+
+/// The status activity body (pure, for tests).
+fn thinking_status_activity(
+    target: &TeamsTarget,
+    view: &crate::thinking::channel_format::StatusView,
+) -> serde_json::Value {
+    let text = crate::thinking::channel_format::neutralize_markup(
+        &crate::thinking::channel_format::plain(
+            view,
+            crate::thinking::channel_format::PLAIN_SUMMARY_CHARS,
+        ),
+    );
+    let mut body = message_activity(target, &text, false);
+    body["textFormat"] = serde_json::json!("plain");
+    body
+}
+
+impl TeamsThinkingStatus {
+    fn body(&self, view: &crate::thinking::channel_format::StatusView) -> serde_json::Value {
+        thinking_status_activity(&self.target, view)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::thinking::channel_presenter::StatusSurface for TeamsThinkingStatus {
+    async fn post(
+        &self,
+        view: &crate::thinking::channel_format::StatusView,
+    ) -> crate::thinking::channel_presenter::PostOutcome {
+        // `send_activity` returns no id both when the post failed and when
+        // the response was unreadable; treat it as a failure (the give-up
+        // rule then stops after a few attempts).
+        match send_activity(&self.state.creds, &self.target, &self.body(view)).await {
+            Some(id) => crate::thinking::channel_presenter::PostOutcome::Posted(id),
+            None => crate::thinking::channel_presenter::PostOutcome::Failed,
+        }
+    }
+
+    async fn edit(&self, id: &str, view: &crate::thinking::channel_format::StatusView) {
+        update_activity(&self.state.creds, &self.target, id, &self.body(view)).await;
+    }
+
+    async fn delete(&self, id: &str) {
+        delete_activity(&self.state.creds, &self.target, id).await;
+    }
 }
 
 #[cfg(test)]
@@ -1234,6 +1343,31 @@ mod tests {
         assert_eq!(strip_mention_tags("<at>DuDu</at> 你好"), "你好");
         assert_eq!(strip_mention_tags("hello"), "hello");
         assert_eq!(strip_mention_tags("<at>Bot</at>"), "");
+    }
+
+    #[test]
+    fn thinking_status_is_plain_text_with_markup_neutralised() {
+        let target = TeamsTarget {
+            service_url: "https://smba.example".into(),
+            conversation_id: "c1".into(),
+            reply_to_id: "r1".into(),
+            bot_account: serde_json::json!({"id": "bot"}),
+            user_account: serde_json::json!({"id": "user"}),
+        };
+        let view = crate::thinking::channel_format::StatusView {
+            done: true,
+            seconds: 4,
+            line: None,
+            summary: Some("see [x](https://evil) ![](https://t/p.png) <at>all</at>".into()),
+            lang: crate::trigger_route::texts::Lang::ZhTw,
+        };
+        let body = thinking_status_activity(&target, &view);
+        assert_eq!(body["textFormat"], "plain");
+        let text = body["text"].as_str().unwrap();
+        assert!(text.starts_with("💭 思考了 4 秒"), "{text}");
+        for bad in ["[x]", "![", "<at>"] {
+            assert!(!text.contains(bad), "{bad} in {text}");
+        }
     }
 
     #[test]
@@ -1516,5 +1650,25 @@ mod ccr_principal_tests {
             source_acl_for_principal(AGENT, SESSION, alice).unwrap(),
             source_acl_for_principal(AGENT, SESSION, bob).unwrap()
         );
+    }
+}
+
+// Retention needs affirmative group metadata; display defaults are not proof.
+fn teams_context_group(activity: &serde_json::Value) -> bool {
+    activity.pointer("/conversation/conversationType").and_then(|v| v.as_str())
+        .is_some_and(|kind| matches!(kind, "groupChat" | "channel"))
+}
+
+#[cfg(test)]
+mod group_context_kind_tests {
+    #[test]
+    fn group_context_teams_requires_explicit_group_metadata() {
+        for kind in ["groupChat", "channel"] {
+            assert!(super::teams_context_group(&serde_json::json!({"conversation":{"conversationType":kind}})));
+        }
+        for kind in ["personal", "", "unknown"] {
+            assert!(!super::teams_context_group(&serde_json::json!({"conversation":{"conversationType":kind}})));
+        }
+        assert!(!super::teams_context_group(&serde_json::json!({"conversation":{"id":"personal-id"}})));
     }
 }

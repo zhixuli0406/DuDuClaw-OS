@@ -42,96 +42,99 @@ pub fn build_minimal_system_prompt(
     sender_block: &str,
     pinned_instructions: &str,
     default_language: Option<&str>,
-) -> String {
-    let contract_prompt = duduclaw_agent::contract::contract_to_prompt(&agent.contract);
+) -> std::io::Result<String> {
+    let mut profile = crate::runtime_dispatch::chat_profile(&agent.dir)?;
     let display_name = if agent.config.agent.display_name.trim().is_empty() {
         &agent.config.agent.name
     } else {
         &agent.config.agent.display_name
     };
-    build_minimal_inner(MinimalInput {
-        agent_name: &agent.config.agent.name,
-        display_name,
-        default_language,
-        soul: agent.soul.as_deref(),
-        identity: agent.identity.as_deref(),
-        contract: &contract_prompt,
-        sender_block,
-        pinned_instructions,
-        minimal_core_kb: agent.config.prompt.minimal_core_kb,
-    })
+    profile.set_identity_directive(crate::prompt_identity::identity_and_language_section(
+        display_name, default_language,
+    ));
+    let sections = profile.rendered(duduclaw_core::profile_sections::ProfileRenderOptions {
+        core_max_bytes: Some(agent.config.prompt.minimal_core_kb as usize * 1024),
+        identity_max_bytes: Some(IDENTITY_MAX_BYTES),
+        ..Default::default()
+    });
+    Ok(finish_minimal(&agent.config.agent.name, sections, sender_block, pinned_instructions))
 }
 
 /// Pure-args shape for the minimal renderer. Lets tests pin behaviour
 /// without touching `LoadedAgent` or filesystem.
+#[cfg(test)]
 pub(crate) struct MinimalInput<'a> {
     pub agent_name: &'a str,
     pub display_name: &'a str,
     pub default_language: Option<&'a str>,
     pub soul: Option<&'a str>,
     pub identity: Option<&'a str>,
+    pub user: Option<&'a str>,
+    /// INSTRUCTIONS.md — capped like SOUL.md (`minimal_core_kb`).
+    pub instructions: Option<&'a str>,
     pub contract: &'a str,
     pub sender_block: &'a str,
     pub pinned_instructions: &'a str,
     pub minimal_core_kb: u32,
 }
 
+#[cfg(test)]
 pub(crate) fn build_minimal_inner(input: MinimalInput<'_>) -> String {
+    use duduclaw_core::profile_sections::{ProfileSection, ProfileSectionKind as Kind, ProfileSections};
+    let mut profile = ProfileSections::default();
+    profile.set_identity_directive(crate::prompt_identity::identity_and_language_section(
+        input.display_name, input.default_language,
+    ));
+    for (kind, value) in [
+        (Kind::Soul, input.soul),
+        (Kind::Identity, input.identity),
+        (Kind::User, input.user),
+        (Kind::Instructions, input.instructions),
+        (Kind::Contract, Some(input.contract)),
+    ] {
+        if let Some(content) = value.filter(|s| !s.trim().is_empty()) {
+            profile.sections.push(ProfileSection { kind, content: content.to_string() });
+        }
+    }
+    let sections = profile.rendered(duduclaw_core::profile_sections::ProfileRenderOptions {
+        core_max_bytes: Some(input.minimal_core_kb as usize * 1024),
+        identity_max_bytes: Some(IDENTITY_MAX_BYTES),
+        ..Default::default()
+    });
+    finish_minimal(input.agent_name, sections, input.sender_block, input.pinned_instructions)
+}
+
+fn finish_minimal(
+    agent_name: &str,
+    sections: Vec<duduclaw_core::profile_sections::ProfileSection>,
+    sender_block: &str,
+    pinned_instructions: &str,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut audit: Vec<crate::prompt_audit::PromptSection> = Vec::new();
-
-    // 0. Authoritative identity + global default language, ahead of SOUL so
-    //    it wins over any stale name/language text SOUL.md still contains.
-    if let Some(s) = crate::prompt_identity::identity_and_language_section(
-        input.display_name,
-        input.default_language,
-    ) {
-        audit.push(crate::prompt_audit::PromptSection::new(
-            "identity_directive",
-            &s,
-        ));
-        parts.push(s);
-    }
-
-    // 1. SOUL core (truncated to minimal_core_kb)
-    if let Some(soul) = input.soul {
-        let max_bytes = (input.minimal_core_kb as usize) * 1024;
-        let trimmed = truncate_to_byte_budget(soul, max_bytes);
-        let s = if trimmed.len() < soul.len() {
-            format!(
-                "{}\n\n[truncated for minimal mode]",
-                trimmed
-            )
+    for section in sections {
+        let label = if section.kind == duduclaw_core::profile_sections::ProfileSectionKind::Soul {
+            "soul_core"
         } else {
-            trimmed.to_string()
+            section.kind.label()
         };
-        audit.push(crate::prompt_audit::PromptSection::new("soul_core", &s));
-        parts.push(s);
+        audit.push(crate::prompt_audit::PromptSection::new(label, &section.content));
+        parts.push(section.content);
     }
 
-    // 2. IDENTITY.md — short by convention; truncate at IDENTITY_MAX_BYTES
-    if let Some(identity) = input.identity {
-        let trimmed = truncate_to_byte_budget(identity, IDENTITY_MAX_BYTES);
-        audit.push(crate::prompt_audit::PromptSection::new("identity", trimmed));
-        parts.push(trimmed.to_string());
-    }
-
-    // 3. CONTRACT — keep verbatim, it's the safety guard
-    if !input.contract.is_empty() {
-        audit.push(crate::prompt_audit::PromptSection::new(
-            "contract",
-            input.contract,
-        ));
-        parts.push(input.contract.to_string());
-    }
+    audit.push(crate::prompt_audit::PromptSection::new(
+        "delegation_guidance",
+        crate::prompt_identity::DELEGATION_GUIDANCE,
+    ));
+    parts.push(crate::prompt_identity::DELEGATION_GUIDANCE.to_string());
 
     // 4. Sender block (RFC-21) — small XML island, always include if present
-    if !input.sender_block.is_empty() {
+    if !sender_block.is_empty() {
         audit.push(crate::prompt_audit::PromptSection::new(
             "sender",
-            input.sender_block,
+            sender_block,
         ));
-        parts.push(input.sender_block.to_string());
+        parts.push(sender_block.to_string());
     }
 
     // 5. MCP tool index — the active-retrieval contract: agent knows what's
@@ -140,19 +143,14 @@ pub(crate) fn build_minimal_inner(input: MinimalInput<'_>) -> String {
     parts.push(mcp_tool_index().to_string());
 
     // 6. Pinned task at the bottom (Anthropic best practice — high-attention tail)
-    if !input.pinned_instructions.is_empty() {
-        let s = format!(
-            "## Pinned Task Instructions\n\
-             The user's core task requirements (ALWAYS follow these throughout the conversation):\n\
-             {pinned}",
-            pinned = input.pinned_instructions
-        );
+    if !pinned_instructions.is_empty() {
+        let s = crate::memory_reference::pinned_task_context(pinned_instructions);
         audit.push(crate::prompt_audit::PromptSection::new("pinned", &s));
         parts.push(s);
     }
 
     crate::prompt_audit::maybe_log_breakdown(
-        input.agent_name,
+        agent_name,
         "prompt_minimal",
         &audit,
         crate::prompt_audit::DEFAULT_EMIT_THRESHOLD_BYTES,
@@ -169,18 +167,9 @@ pub(crate) fn build_minimal_inner(input: MinimalInput<'_>) -> String {
 /// rule across SOUL/IDENTITY and any future minimal section. Pinning the
 /// boundary semantics in tests prevents silent panics if someone swaps
 /// the slice with raw byte indexing later.
+#[cfg(test)]
 pub(crate) fn truncate_to_byte_budget(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    // Walk back from max_bytes to the nearest char boundary so we never
-    // slice mid-codepoint. `is_char_boundary(0)` is always true so this
-    // terminates.
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    duduclaw_core::truncate_bytes(s, max_bytes)
 }
 
 /// The fixed MCP tool index injected in place of inlined wiki/skill bodies.
@@ -222,11 +211,23 @@ mod tests {
             default_language: None,
             soul,
             identity,
+            user: None,
+            instructions: None,
             contract: "",
             sender_block: sender,
             pinned_instructions: pinned,
             minimal_core_kb: core_kb,
         }
+    }
+
+    #[test]
+    fn delegation_guidance_is_short_and_injected_once() {
+        let fragment = crate::prompt_identity::DELEGATION_GUIDANCE;
+        assert!((3..=5).contains(&fragment.lines().count()));
+        let prompt = build_minimal_inner(input(Some("Be helpful."), None, "", "", 2));
+        assert_eq!(prompt.matches(fragment).count(), 1);
+        assert!(prompt.contains("被拒時照工具回傳的原因"));
+        assert!(prompt.contains("排程、提醒等背景工作一律依一般交辦範圍判斷，受保護模式也一樣。"));
     }
 
     #[test]
@@ -309,7 +310,7 @@ mod tests {
     fn minimal_prompt_includes_pinned_at_tail() {
         let prompt = build_minimal_inner(input(Some("soul"), None, "", "Use polite tone.", 5));
         let mcp_pos = prompt.find("Available MCP Tools").unwrap();
-        let pin_pos = prompt.find("Pinned Task Instructions").unwrap();
+        let pin_pos = prompt.find("Conversation task reference").unwrap();
         assert!(
             pin_pos > mcp_pos,
             "pinned instructions must appear after the MCP index (high-attention tail)"
@@ -343,11 +344,11 @@ mod tests {
         let big_id = "id\n".repeat(2000); // ~6 KB
         let prompt = build_minimal_inner(input(Some("soul"), Some(&big_id), "", "", 5));
         // Identity section length is bounded.
-        // The whole prompt minus the SOUL/MCP-index parts should be < 2.5KB.
+        // The identity prefix excludes the separate delegation guidance section.
         // Budget: identity_directive preamble (~190B incl. separator) + soul
         // "soul" + sep + identity 2K (IDENTITY_MAX_BYTES) + sep.
-        let mcp_pos = prompt.find("Available MCP Tools").unwrap();
-        let identity_slice = &prompt[..mcp_pos];
+        let guidance_pos = prompt.find(crate::prompt_identity::DELEGATION_GUIDANCE).unwrap();
+        let identity_slice = &prompt[..guidance_pos];
         assert!(
             identity_slice.len() < 2 * 1024 + 500,
             "identity section ({} bytes) must respect IDENTITY_MAX_BYTES",
@@ -363,6 +364,8 @@ mod tests {
             default_language: Some("zh-TW"),
             soul: Some("Be friendly."),
             identity: None,
+            user: None,
+            instructions: None,
             contract: "",
             sender_block: "",
             pinned_instructions: "",
@@ -376,5 +379,56 @@ mod tests {
             name_pos < soul_pos,
             "identity directive must precede SOUL content"
         );
+    }
+
+    /// The resolved reply language (employee override or global, computed by
+    /// the caller) is what reaches the minimal prompt; `auto` adds no directive.
+    #[test]
+    fn minimal_prompt_language_directive_follows_resolved_setting() {
+        let build = |lang: Option<&'static str>| {
+            build_minimal_inner(MinimalInput {
+                agent_name: "test",
+                display_name: "Alice",
+                default_language: lang,
+                soul: Some("Be friendly."),
+                identity: None,
+                user: None,
+                instructions: None,
+                contract: "",
+                sender_block: "",
+                pinned_instructions: "",
+                minimal_core_kb: 5,
+            })
+        };
+        assert!(build(Some("ja-JP")).contains("Japanese"));
+        assert!(build(Some("zh-CN")).contains("Simplified Chinese"));
+        assert!(!build(Some("auto")).contains("always respond in"));
+        assert!(!build(None).contains("always respond in"));
+    }
+
+    /// Agent-config import: INSTRUCTIONS.md reaches the minimal prompt, after
+    /// SOUL/IDENTITY, cut to the same `minimal_core_kb` budget as SOUL.
+    #[test]
+    fn minimal_prompt_injects_instructions_capped_like_soul() {
+        let long = "工作規則。".repeat(2000); // ~30 KB
+        let prompt = build_minimal_inner(MinimalInput {
+            agent_name: "test",
+            display_name: "Alice",
+            default_language: None,
+            soul: Some("SOUL-BODY"),
+            identity: Some("IDENTITY-BODY"),
+            user: None,
+            instructions: Some(&long),
+            contract: "",
+            sender_block: "",
+            pinned_instructions: "",
+            minimal_core_kb: 2,
+        });
+        let at = prompt.find("# Instructions").expect("instructions injected");
+        assert!(prompt.find("IDENTITY-BODY").unwrap() < at);
+        let section = &prompt[at..];
+        let section = section.split("\n\n---\n\n").next().unwrap();
+        assert!(section.contains("[truncated for minimal mode]"));
+        assert!(section.len() < 2 * 1024 + 200, "{} bytes", section.len());
     }
 }

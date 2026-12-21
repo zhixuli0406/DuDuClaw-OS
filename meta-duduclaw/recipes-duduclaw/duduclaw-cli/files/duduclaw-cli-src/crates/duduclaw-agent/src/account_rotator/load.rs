@@ -63,14 +63,21 @@ pub(super) fn should_autodetect_anthropic_oauth(loaded: &[Account]) -> bool {
 /// the scrub intends — credentials travel as data, not as ambient state.
 pub(super) fn detect_default_oauth_session() -> Option<Account> {
     let claude = duduclaw_core::which_claude()?;
-    let claude_dir = dirs::home_dir()?.join(".claude");
+    let host_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty());
+    let claude_dir = host_config_dir.as_ref().map(|dir| PathBuf::from(dir.as_os_str()))
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
     // Captured before the probe so a token-derived session is never mistaken
     // for a keychain one.
     let env_token = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
         .ok()
         .filter(|t| !t.trim().is_empty());
 
-    let output = duduclaw_core::platform::command_for(&claude)
+    let mut cmd = oauth_status_command(&claude);
+    if let Some(dir) = &host_config_dir { cmd.env("CLAUDE_CONFIG_DIR", dir); }
+    if let Some(token) = &env_token {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+    }
+    let output = cmd
         .args(["auth", "status"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -98,12 +105,15 @@ pub(super) fn detect_default_oauth_session() -> Option<Account> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    info!(subscription, email, "OAuth session detected via `claude auth status`");
+    info!(provider = "anthropic", method = "OAuth", "OAuth session detected via `claude auth status`");
 
     Some(Account {
         id: "oauth-default".to_string(),
         auth_method: AuthMethod::OAuth,
         provider: "anthropic".to_string(),
+        base_url: None,
+        allow_private_network: false,
+        cli_use: false,
         priority: 1, // OAuth preferred over API key
         monthly_budget_cents: 0,
         tags: Vec::new(),
@@ -124,6 +134,7 @@ pub(super) fn detect_default_oauth_session() -> Option<Account> {
         is_healthy: true,
         consecutive_errors: 0,
         spent_this_month: 0,
+        vendor_budget_blocked: false,
         cooldown_until: None,
         last_used: None,
         total_requests: 0,
@@ -135,6 +146,33 @@ pub(super) fn detect_default_oauth_session() -> Option<Account> {
         next_probe_at: None,
         probe_failures: 0,
     })
+}
+
+/// Start from the shared allowlist; callers add only the selected account's auth.
+pub(super) fn oauth_status_command(binary: &str) -> std::process::Command {
+    let mut cmd = duduclaw_core::platform::command_for(binary);
+    duduclaw_core::spawn_env::apply_agent_cli_env_allowlist_std(&mut cmd);
+    cmd
+}
+
+#[cfg(test)]
+mod oauth_status_env_tests {
+    use super::*;
+
+    #[test]
+    fn status_probe_scrubs_ambient_secrets_and_keeps_explicit_account_auth() {
+        let mut cmd = duduclaw_core::platform::command_for("fixture-never-spawned");
+        cmd.env("CLAUDE_CODE_MESSAGING_TOKEN", "fixture-messaging");
+        cmd.env("ANTHROPIC_API_KEY", "fixture-unrelated-key");
+        duduclaw_core::spawn_env::apply_agent_cli_env_allowlist_std(&mut cmd);
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-selected-token");
+        cmd.env("CLAUDE_CONFIG_DIR", "/fixture/selected-profile");
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert!(!env.contains_key(std::ffi::OsStr::new("CLAUDE_CODE_MESSAGING_TOKEN")));
+        assert!(!env.contains_key(std::ffi::OsStr::new("ANTHROPIC_API_KEY")));
+        assert_eq!(env[std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN")], Some(std::ffi::OsStr::new("fixture-selected-token")));
+        assert_eq!(env[std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")], Some(std::ffi::OsStr::new("/fixture/selected-profile")));
+    }
 }
 
 /// Resolve OAuth credentials directory for a named profile.
@@ -188,8 +226,7 @@ async fn load_secret_manager_config(home_dir: &Path) -> SecretManagerConfig {
         .unwrap_or_default()
 }
 
-/// Encrypted-field names an `[[accounts]] type = "api_key"` entry may carry.
-/// Mirrors `resolve_api_key`'s `*_enc` precedence list.
+#[cfg(test)]
 pub(super) const API_KEY_ENC_FIELDS: &[&str] = &["anthropic_api_key_enc", "api_key_enc"];
 
 /// Encrypted-field name an `[[accounts]] type = "oauth"` entry may carry.
@@ -260,7 +297,7 @@ pub(super) async fn resolve_oauth_token(home_dir: &Path, table: &toml::Table) ->
 ///    resolved through the configured secret backend — tries
 ///    `anthropic_api_key` then `api_key`.
 /// 3. A plaintext field used as-is (legacy / dev) — same two names.
-pub(super) async fn resolve_api_key(home_dir: &Path, table: &toml::Table) -> String {
+pub async fn resolve_api_key(home_dir: &Path, table: &toml::Table) -> String {
     let sm_cfg = load_secret_manager_config(home_dir).await;
 
     for key_name in &["anthropic_api_key_enc", "api_key_enc"] {
@@ -457,6 +494,11 @@ pub(super) fn build_account_env(a: &Account) -> AccountEnv {
                     // CLI picks up keychain auth normally. Non-default profile
                     // directories (e.g. `~/.claude/profiles/work`) still get the
                     // env var because they need explicit pointing.
+                    // The rotated spawn path (duduclaw_core::spawn_env::apply_claude_account_env)
+                    // removes every Claude credential selector first, so leaving
+                    // CLAUDE_CONFIG_DIR unset for the default profile means it is
+                    // ABSENT in the child (keychain default), never inherited
+                    // from an ambient tenant.
                     let is_default_home = dirs::home_dir()
                         .map(|h| h.join(".claude"))
                         .is_some_and(|default_dir| default_dir == *dir);
@@ -516,6 +558,8 @@ pub(super) fn build_account_env(a: &Account) -> AccountEnv {
         id: a.id.clone(),
         auth_method: a.auth_method.clone(),
         provider: a.provider.clone(),
+        base_url: a.base_url.clone(),
+        allow_private_network: a.allow_private_network,
         raw_key,
         seat_token,
         env_vars,
@@ -547,6 +591,8 @@ pub(super) fn env_fallback_account_env(provider: &str) -> Option<AccountEnv> {
         id: format!("{provider}-env"),
         auth_method: AuthMethod::ApiKey,
         provider: provider.to_string(),
+        base_url: None,
+        allow_private_network: false,
         raw_key: Some(key),
         seat_token: None,
         env_vars,
@@ -569,7 +615,7 @@ pub fn create_from_config(config: &toml::Table) -> AccountRotator {
 
 /// Missing settings preserve host inheritance; malformed settings must never
 /// turn an intended opt-out back into automatic credential discovery.
-pub(super) fn host_credentials_policy(config: &toml::Table) -> Result<bool, String> {
+pub fn host_credentials_policy(config: &toml::Table) -> Result<bool, String> {
     let Some(section) = config.get("account_loading") else { return Ok(true); };
     let table = section.as_table()
         .ok_or_else(|| "account_loading must be a table".to_string())?;
@@ -578,4 +624,93 @@ pub(super) fn host_credentials_policy(config: &toml::Table) -> Result<bool, Stri
         Some(value) => value.as_bool()
             .ok_or_else(|| "account_loading.inherit_host_credentials must be a boolean".to_string()),
     }
+}
+
+/// Validate account shapes before resolving secrets or discovering host login.
+/// Diagnostics deliberately exclude TOML source and account identifiers.
+pub fn validate_account_config(config: &toml::Table) -> Result<(), String> {
+    let invalid = || "Invalid account configuration".to_owned();
+    if let Some(section) = config.get("secret_manager") {
+        let _: SecretManagerConfig = section.clone().try_into().map_err(|_| invalid())?;
+    }
+    if let Some(section) = config.get("api") {
+        let table = section.as_table().ok_or_else(invalid)?;
+        for key in ["anthropic_api_key", "anthropic_api_key_enc", "api_key", "api_key_enc",
+            "oauth_token", "oauth_token_enc"] {
+            if table.get(key).is_some_and(|value| !value.is_str()) { return Err(invalid()); }
+        }
+    }
+    let Some(section) = config.get("accounts") else { return Ok(()); };
+    for account in section.as_array().ok_or_else(invalid)? {
+        let table = account.as_table().ok_or_else(invalid)?;
+        validate_cli_use_config(table)?;
+        duduclaw_core::base_url_policy::validate_account_endpoint(table).map_err(str::to_owned)?;
+        for key in ["id", "type", "provider", "profile", "email", "subscription", "label", "expires_at",
+            "anthropic_api_key", "anthropic_api_key_enc", "api_key", "api_key_enc", "oauth_token", "oauth_token_enc"] {
+            if table.get(key).is_some_and(|value| !value.is_str()) { return Err(invalid()); }
+        }
+        if table.get("type").and_then(|value| value.as_str())
+            .is_some_and(|value| !matches!(value, "api_key" | "oauth")) { return Err(invalid()); }
+        for key in ["priority", "monthly_budget_cents"] {
+            if table.get(key).is_some_and(|value| value.as_integer().is_none_or(|n| n < 0)) {
+                return Err(invalid());
+            }
+        }
+        if table.get("tags").is_some_and(|value| value.as_array()
+            .is_none_or(|tags| tags.iter().any(|tag| !tag.is_str()))) { return Err(invalid()); }
+    }
+    Ok(())
+}
+
+pub(super) fn has_secret_reference(table: &toml::Table) -> bool {
+    ["anthropic_api_key", "api_key", "oauth_token"].iter().any(|name|
+        table.get(*name).and_then(|value| value.as_str()).is_some_and(|s| s.starts_with("secret://")))
+}
+
+/// Hash only resolved material and policy, never configuration reference strings.
+/// Length prefixes prevent ambiguous concatenation. Mutable health/usage is excluded.
+pub(super) fn resolved_credential_fingerprint(
+    config: &toml::Table, accounts: &[Account], inherit: bool,
+) -> Option<[u8; 32]> {
+    if accounts.iter().any(|a| a.credential_state == CredentialState::Broken) { return None; }
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    fn feed(hash: &mut ring::digest::Context, bytes: &[u8]) {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    feed(&mut hash, b"duduclaw/resolved-account-credentials/v1");
+    feed(&mut hash, &[u8::from(inherit)]);
+    for key in ["account_loading", "rotation"] {
+        feed(&mut hash, config.get(key).map(ToString::to_string).unwrap_or_default().as_bytes());
+    }
+    for account in accounts {
+        for field in [account.id.as_str(), account.provider.as_str(), account.profile.as_str(), account.label.as_str(),
+            account.api_key.as_str(), account.oauth_token.as_deref().unwrap_or(""),
+            account.base_url.as_deref().unwrap_or("")] {
+            feed(&mut hash, field.as_bytes());
+        }
+        feed(&mut hash, match account.auth_method { AuthMethod::ApiKey => b"api_key", AuthMethod::OAuth => b"oauth" });
+        feed(&mut hash, &[u8::from(account.allow_private_network), u8::from(account.cli_use)]);
+        feed(&mut hash, &account.priority.to_le_bytes());
+        feed(&mut hash, &account.monthly_budget_cents.to_le_bytes());
+        feed(&mut hash, account.expires_at.as_deref().unwrap_or("").as_bytes());
+        feed(&mut hash, &serde_json::to_vec(&account.tags).ok()?);
+        feed(&mut hash, account.credentials_dir.as_deref().map(Path::as_os_str)
+            .map(|path| path.as_encoded_bytes()).unwrap_or_default());
+    }
+    hash.finish().as_ref().try_into().ok()
+}
+
+/// Validate the opt-in before credentials are resolved or persisted.
+pub fn validate_cli_use_config(table: &toml::Table) -> Result<(), String> {
+    let enabled = match table.get("cli_use") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("cli_use must be a boolean")?,
+    };
+    if enabled && (!matches!(table.get("provider").and_then(|v| v.as_str()), Some("openai" | "xai"))
+        || table.get("type").and_then(|v| v.as_str()).unwrap_or("api_key") != "api_key"
+        || table.contains_key("base_url")) {
+        return Err("cli_use requires an openai/xai API key with the official endpoint".into());
+    }
+    Ok(())
 }

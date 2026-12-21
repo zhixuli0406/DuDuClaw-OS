@@ -31,9 +31,13 @@ scripts/sync-platform.sh 1.63.0 --check   # 只跑防呆，不改任何東西
 scripts/sync-platform.sh 1.63.0           # 真做
 ```
 
-選項：`--src-root PATH`（平台 checkout 路徑，等同環境變數 `DUDUCLAW_CLI_SRC_ROOT`）、
+選項：`--src-root PATH`（平台 checkout 或來源封存解壓目錄，等同環境變數 `DUDUCLAW_CLI_SRC_ROOT`）、
+`--platform-only`（只更新 CLI 與 sysd 快照、平台版本和對應 recipe）、
 `--check`（只驗證）、`--no-web-build`（dashboard dist 過期時不自動 `npm run build`，改為失敗）、
 `--force`（接受平台 checkout 裡未提交的變更被 vendor 進來）。
+
+從封存檔同步時，先核對封存對應的 Git commit，並將其 SHA 傳入
+`DUDUCLAW_PLATFORM_COMMIT` 供 sysd 快照記錄。平台版本更新保留獨立的回滾下限。
 
 ## 它會擋下什麼（都是 2026-09-08 手動做時真的踩到的）
 
@@ -54,6 +58,26 @@ scripts/sync-platform.sh 1.63.0           # 真做
 `duduclaw-comp`／`duduclaw-sysd` 用各自目錄的 `gen-crates-inc.py`，做完再烤。
 
 腳本可重複執行：同一版本再跑一次不會產生任何差異（每份 refresh 的輸出都是確定性的；sysd 的 flattened Cargo.toml 標的是平台 commit，不是產生時間）。
+
+## v1.88.0 的 spawnd 與 updated 基礎 recipes 評估
+
+以下以平台標籤 v1.88.0（`df4c5a7feca7067fc982d498f58d3fb7de90262c`）為準。
+CLI 的 Linux 建置也要核對 Yocto Rust 工具鏈，啟用的 `ort 2.0.0-rc.15` 要求 Rust 1.92 以上。
+用上游 Cargo.lock 起算，在兩份精簡 workspace 移除 dev-dependencies，以
+`cargo metadata --offline --filter-platform x86_64-unknown-linux-gnu` 解析。
+`Cargo.lock` 的 registry 計數涵蓋跨目標與選用套件，recipe 的離線來源清單須納入這些項目。
+
+| 目標 | Linux 正常及建置閉包 | 精簡 Cargo.lock 的 registry 套件 |
+|---|---|---:|
+| `duduclaw-updated` | 本身、`duduclaw-isolation` 與 58 個 registry 套件 | 63 |
+| `duduclaw-spawnd` | 本身、`duduclaw-isolation`、`duduclaw-isolation-storage`、`duduclaw-mcp-boundary`、`duduclaw-migration`、`duduclaw-run`、`duduclaw-updated` 與 178 個 registry 套件 | 262 |
+
+- 兩份 recipe 以 `inherit cargo cargo-update-recipe-crates` 消費精簡 workspace、保留上游版本的 lock 與帶 SHA-256 的 `crate://` 清單。spawnd 的來源快照還要包含選用 workspace member `duduclaw-execution`，讓 Cargo 讀取 MCP boundary 的路徑相依。spawnd 須保留內嵌的兩份 systemd 探測與自測 unit。
+- updated 固定 `aws-lc-rs 1.18.1`、`aws-lc-sys 0.45.0`、`cmake 0.1.58`。spawnd 在 Linux 也會編入這組。兩份 recipe 都須提供目標 C 工具鏈與 `cmake-native`，供 aws-lc-sys 的 CMake fallback 使用，並把 CMake 平行度和 Cargo 一起設上限。spawnd 透過 migration 使用 `rusqlite 0.41.1` 和 `libsqlite3-sys 0.39.1`，依上游的 `bundled,vtab,fallible_uint` 以目標 C 工具鏈編譯內附 SQLite。這兩個解析閉包的 Rust 最低版本分別為 1.88 與 1.89。
+- 分別選擇 daemon binary 建置。spawnd 上游 unit 從 `/usr/lib/duduclaw/duduclaw-spawnd` 啟動，使用 `duduclaw-spawnd.socket`、system D-Bus、配套 slices、`duduclaw` 群組和 root 擁有的持久狀態。updated 以同一 ELF 出貨 `duduclaw-updated` 與固定路徑 `/usr/libexec/duduclaw-updated-launch`，後者供 systemd 使用。部署前須核對唯讀根檔案系統上的 launcher 路徑、可寫狀態掛載與完整的 protected Linux 元件。
+- updated 的啟用流程須在 Cargo 編譯時匯入獨立發布的 `DUDUCLAW_BOOTSTRAP_ROOT_SHA256`。缺少 pin 的 binary 可以編譯，實際 bootstrap 會拒絕。簽署的 root、manifest 及 artifacts 是發版輸入。啟用前仍需驗證安裝遷移、A/B 啟動與 readiness。
+
+這次只完成依賴解析與包裝條件查核。兩份基礎 recipes、Yocto 離線建置與受保護服務的啟用仍待實作與驗收。
 
 ## 之後
 

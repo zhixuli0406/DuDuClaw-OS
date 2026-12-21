@@ -275,11 +275,16 @@ async fn grant_rpcs_require_admin() {
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
 
     let viewer = UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch: 0,
         user_id: "u1".to_string(),
         email: "u1@test.local".to_string(),
         role: UserRole::Employee,
         agent_access: std::collections::HashMap::new(),
         must_change_password: false,
+        team_access: Default::default(),
+        acl_generation: 0,
     };
     for method in ["db_sources.grants.list", "db_sources.grants.set"] {
         let frame = handler.handle(method, json!({}), &viewer).await;

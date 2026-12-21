@@ -1,11 +1,84 @@
 use super::*;
 
+enum ReviewAdmission {
+    Allowed,
+    Paused,
+}
+
 impl DispatchEngine {
+    /// Return true for a paused review. A live worker finishes its turn before
+    /// the dispatcher parks it; an idle review is parked here with no model call.
+    async fn park_autonomy_paused_review(&self, task: &TaskRow) -> Result<bool, String> {
+        let Some(home) = &self.home_dir else { return Ok(false) };
+        let Err(pause) = duduclaw_core::autonomy_gate::check(
+            home, &task.assigned_to, duduclaw_core::autonomy_gate::AutonomyPath::GoalRound,
+        ) else { return Ok(false) };
+        if !crate::dispatcher::goal_turn_active(home, &task.id).await? {
+            self.store.mark_needs_human_with_pause(
+                &task.id, &pause.to_string(), crate::pause_reason::PauseReason::OperatorPaused,
+            ).await?;
+            self.store.stamp_iteration_pause(&task.id, "operator_paused").await?;
+            self.revoke_task_grants(&task.id).await;
+        }
+        Ok(true)
+    }
+
+    // Preflight only: the scoped transport acquires its own lease for each
+    // send/spawn and releases it at handoff, before reading the model response.
+    async fn admit_review_model(
+        &self, task: &TaskRow,
+    ) -> Result<ReviewAdmission, String> {
+        let Some(home) = &self.home_dir else { return Ok(ReviewAdmission::Allowed) };
+        match duduclaw_core::autonomy_gate::check(
+            home, &task.assigned_to, duduclaw_core::autonomy_gate::AutonomyPath::GoalRound,
+        ) {
+            Ok(()) => Ok(ReviewAdmission::Allowed),
+            Err(pause) => {
+                if !crate::dispatcher::goal_turn_active(home, &task.id).await? {
+                    self.store.mark_needs_human_with_pause(
+                        &task.id, &pause.to_string(), crate::pause_reason::PauseReason::OperatorPaused,
+                    ).await?;
+                    self.store.stamp_iteration_pause(&task.id, "operator_paused").await?;
+                    self.revoke_task_grants(&task.id).await;
+                }
+                Ok(ReviewAdmission::Paused)
+            }
+        }
+    }
+
     /// Evaluate every `review` task through the judge.
     pub(super) async fn review_goal_tasks(&self) -> Result<(), String> {
+        // A completed turn is parked before any judge/model call, including
+        // when no judge is configured. Human conversations remain unaffected.
+        for task in self.store.tasks_in_status("review").await? {
+            self.park_autonomy_paused_review(&task).await?;
+        }
         let Some(judge) = &self.judge else {
             // No evaluator configured — leave review tasks for later / human.
             let pending = self.store.tasks_in_status("review").await?;
+            // The deterministic pause also applies when a restarted gateway
+            // has not configured an acceptance judge yet.
+            if let Some(home) = self.home_dir.as_deref() {
+                let threshold = crate::goal_loop::GoalLoopConfig::from_home(home).tool_streak_pause;
+                for task in &pending {
+                    let detail = match crate::goal_loop::signals::tool_streak_pause_detail(
+                        home, &self.store, task, threshold,
+                    ).await {
+                        Ok(detail) => detail,
+                        Err(error) => {
+                            warn!(task = %task.id, %error, "review: tool streak history unreadable — skipping this task");
+                            continue;
+                        }
+                    };
+                    if let Some(reason) = detail {
+                        self.store.mark_needs_human_sealing_round(
+                            &task.id, &reason, crate::pause_reason::PauseReason::NoProgress,
+                            self.round_knobs_json(task).as_deref(),
+                        ).await?;
+                        self.revoke_task_grants(&task.id).await;
+                    }
+                }
+            }
             if !pending.is_empty() {
                 debug!(
                     count = pending.len(),
@@ -17,6 +90,9 @@ impl DispatchEngine {
 
         let now = Utc::now().to_rfc3339();
         for task in self.store.tasks_in_status("review").await? {
+            if self.park_autonomy_paused_review(&task).await? {
+                continue;
+            }
             // Attribute both adjudication stages to the same open iteration
             // the settle methods seal. A task counter can diverge from the
             // ledger after a repair; do not derive this from dispatch ordinals
@@ -34,7 +110,24 @@ impl DispatchEngine {
                 episode_id: task.id.clone(),
                 round: cost_round,
             };
-            crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(attribution, async {
+            let review = crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(attribution, Box::pin(async {
+            // Read the streak ledger before consuming remove-once native
+            // evidence or updating review state. A task-local read failure
+            // leaves both the task and its evidence available for retry.
+            let streak_detail = if let Some(home) = self.home_dir.as_deref() {
+                let threshold = crate::goal_loop::GoalLoopConfig::from_home(home).tool_streak_pause;
+                match crate::goal_loop::signals::tool_streak_pause_detail(
+                    home, &self.store, &task, threshold,
+                ).await {
+                    Ok(detail) => detail,
+                    Err(error) => {
+                        warn!(task = %task.id, %error, "review: tool streak history unreadable — skipping this task");
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
             // H9-G goal contract freeze (harness-borrowings 2026-08 WP-D):
             // the judge reads the immutable baseline snapshotted at goal
             // creation, not the mutable `acceptance_criteria` field a
@@ -94,7 +187,7 @@ impl DispatchEngine {
             // the cheap first-stage evaluator reads this plus its own
             // transcript, so it never inherits panel-only additions.
             let task_text = format!("{}\n{}", task.title, task.description);
-            let mut task_desc = task_text.clone();
+            let mut task_desc = crate::session_notice::PreparedPrompt::data(&task_text);
             // This round's tool-evidence body, shared between the panel's
             // `<tool_activity>` block and the H1 evaluator transcript.
             let mut tool_activity_body: Option<String> = None;
@@ -102,7 +195,7 @@ impl DispatchEngine {
             // declared artifact, with the sha256 of the bytes on disk), shared
             // by the same two consumers. `None` when the round declared no
             // artifacts — both consumers then look exactly as they did before.
-            let mut artifact_receipts_block: Option<String> = None;
+            let mut artifact_receipts_block: Option<crate::session_notice::PreparedPrompt> = None;
 
             // ── H5 follow-up (WP-B judge-input line, harness-borrowings
             // design §WP-B): fold the bail-pattern hint captured by
@@ -198,6 +291,22 @@ impl DispatchEngine {
                 self.report_removed_judge_mode(&task, judge_mode).await;
             }
 
+            // WP-B: enforce the completed-round streak before any judge can
+            // accept or reject it, including reviews recovered after restart.
+            if let Some(reason) = streak_detail {
+                self.store
+                    .mark_needs_human_sealing_round(
+                        &task.id,
+                        &reason,
+                        crate::pause_reason::PauseReason::NoProgress,
+                        knobs_json.as_deref(),
+                    )
+                    .await?;
+                self.revoke_task_grants(&task.id).await;
+                observed_outcome =
+                    Some(crate::prediction::task_forward::ObservedOutcome::Escalated);
+                judge_feedback_for_settle = Some(reason);
+            }
             // Leftover `human_only`: still never machine-judged. Falling back
             // to `mav` would let the AI panel accept work this deployment had
             // reserved for a person, so every review parks BEFORE any
@@ -206,7 +315,9 @@ impl DispatchEngine {
             // not from anything in the work itself. Uses the WP-A9
             // `observed_outcome` short-circuit (not a bare `continue`) so the
             // A3 settle tail still records the escalation.
-            if judge_mode == crate::judge_mode::JudgeMode::RemovedHumanOnly {
+            if observed_outcome.is_none()
+                && judge_mode == crate::judge_mode::JudgeMode::RemovedHumanOnly
+            {
                 let reason = crate::judge_mode::HUMAN_ONLY_REMOVED_PARK_REASON.to_string();
                 self.store
                     .mark_needs_human_sealing_round(
@@ -424,7 +535,11 @@ impl DispatchEngine {
                     }
 
                     if let Some(block) = format_tool_activity(&records, native_slice) {
-                        task_desc = format!("{task_desc}\n\n{block}");
+                        task_desc = duduclaw_core::prepared_prompt!(
+                            "{task_desc}\n\n{block}",
+                            task_desc = task_desc,
+                            block = block
+                        );
                     }
                     // Live round 8: the deterministic half of the evidence.
                     // Built from the SAME `records` read above (the composer
@@ -440,14 +555,20 @@ impl DispatchEngine {
                         task_desc = match self.home_dir.as_deref() {
                             Some(home) => {
                                 let workspace = home.join("agents").join(&task.assigned_to);
-                                format!(
-                                    "{task_desc}\n\n<workspace>\n{}\n</workspace>\n(receipt \
+                                duduclaw_core::prepared_prompt!(
+                                    "{task_desc}\n\n<workspace>\n{arg0}\n</workspace>\n(receipt \
                                      paths are relative to this directory, which is the \
                                      assignee's working directory)\n{block}",
-                                    workspace.display()
+                                    task_desc = task_desc,
+                                    arg0 = (&workspace.display().to_string()).to_string(),
+                                    block = block
                                 )
                             }
-                            None => format!("{task_desc}\n\n{block}"),
+                            None => duduclaw_core::prepared_prompt!(
+                                "{task_desc}\n\n{block}",
+                                task_desc = task_desc,
+                                block = block
+                            ),
                         };
                     }
                     // H1: the same evidence, un-wrapped, for the first-stage
@@ -464,7 +585,11 @@ impl DispatchEngine {
             // the zero-cost check already verified.
             if let Some(note) = &deterministic_note {
                 task_desc =
-                    format!("{task_desc}\n\n<deterministic_check>{note}</deterministic_check>");
+                    duduclaw_core::prepared_prompt!(
+                        "{task_desc}\n\n<deterministic_check>{note}</deterministic_check>",
+                        task_desc = task_desc,
+                        note = note
+                    );
             }
 
             // ── G2 per-goal risk boundary (design §6, market-belief-loop
@@ -491,14 +616,23 @@ impl DispatchEngine {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| crate::goal_loop::DEFAULT_BASELINE_BOUNDARY.to_string()),
             };
+
             task_desc =
-                format!("{task_desc}\n\n<risk_boundary>\n{risk_boundary}\n</risk_boundary>");
+                duduclaw_core::prepared_prompt!(
+                    "{task_desc}\n\n<risk_boundary>\n{risk_boundary}\n</risk_boundary>",
+                    task_desc = task_desc,
+                    risk_boundary = risk_boundary
+                );
 
             // H5 follow-up: fold the bail-pattern hint (computed above) into
             // the MAV panel's task block — same neutral note the H1
             // transcript item below carries.
             if let Some(note) = &bail_hint_note {
-                task_desc = format!("{task_desc}\n\n<bail_hint>\n{note}\n</bail_hint>");
+                task_desc = duduclaw_core::prepared_prompt!(
+                    "{task_desc}\n\n<bail_hint>\n{note}\n</bail_hint>",
+                    task_desc = task_desc,
+                    note = note
+                );
             }
 
             // System-provided fact (every mode, independent of the ledger):
@@ -513,15 +647,20 @@ impl DispatchEngine {
                     .map(|h| h.join("agents").join(&task.assigned_to))
                     .as_deref(),
             ) {
-                task_desc = format!("{task_desc}\n\n{block}");
+                task_desc = duduclaw_core::prepared_prompt!(
+                    "{task_desc}\n\n{block}",
+                    task_desc = task_desc,
+                    block = block
+                );
             }
 
             // WP-G2: the worker's self-reported ledger as a reference block
             // (report + enforce). Marked as self-report, never evidence.
             if let Some(ledger) = &ledger_after {
-                task_desc = format!(
-                    "{task_desc}\n\n{}",
-                    crate::goal_loop::criteria_ledger::render_judge_reference(&ledger.units)
+                task_desc = duduclaw_core::prepared_prompt!(
+                    "{task_desc}\n\n{arg0}",
+                    task_desc = task_desc,
+                    arg0 = crate::goal_loop::criteria_ledger::render_judge_reference(&ledger.units)
                 );
             }
 
@@ -573,9 +712,9 @@ impl DispatchEngine {
                             })
                             .unwrap_or_default();
                         let transcript = build_evaluator_transcript(&[
-                            ("workspace", workspace_item.as_str()),
-                            ("worker_result", result.as_str()),
-                            ("tool_activity", tool_activity_body.as_deref().unwrap_or("")),
+                            ("workspace", crate::session_notice::PromptPart::Untrusted(workspace_item.as_str())),
+                            ("worker_result", crate::session_notice::PromptPart::Untrusted(result.as_str())),
+                            ("tool_activity", crate::session_notice::PromptPart::Untrusted(tool_activity_body.as_deref().unwrap_or(""))),
                             // Live round 8: the evaluator's single failure mode
                             // is trusting a confident narrator, and the round it
                             // wrongly rejected had real files on disk. This item
@@ -585,11 +724,12 @@ impl DispatchEngine {
                             // item entirely.
                             (
                                 "artifact_receipts",
-                                artifact_receipts_block.as_deref().unwrap_or(""),
+                                artifact_receipts_block.as_ref().map(crate::session_notice::PromptPart::Prepared)
+                                    .unwrap_or(crate::session_notice::PromptPart::Untrusted("")),
                             ),
                             (
                                 "previous_round_feedback",
-                                task.judge_feedback.as_deref().unwrap_or(""),
+                                crate::session_notice::PromptPart::Untrusted(task.judge_feedback.as_deref().unwrap_or("")),
                             ),
                             // H5 follow-up: `build_evaluator_transcript`
                             // already truncates each item to
@@ -597,12 +737,20 @@ impl DispatchEngine {
                             // `duduclaw_core::truncate_bytes` and drops empty
                             // items entirely, so an absent hint contributes
                             // nothing to the transcript.
-                            ("bail_hint", bail_hint_note.as_deref().unwrap_or("")),
+                            ("bail_hint", crate::session_notice::PromptPart::Untrusted(bail_hint_note.as_deref().unwrap_or(""))),
                         ]);
+
+                        match self.admit_review_model(&task).await? {
+                            ReviewAdmission::Allowed => (),
+                            ReviewAdmission::Paused => return Ok::<(), String>(()),
+                        };
                         let eval_fut = evaluator.evaluate(&criteria, &task_text, &transcript);
                         let eval_result =
                             time::timeout(Duration::from_secs(EVALUATOR_TIMEOUT_SECS), eval_fut)
                                 .await;
+                        if self.park_autonomy_paused_review(&task).await? {
+                            return Ok::<(), String>(());
+                        }
                         // A1 ledger: record the first-stage verdict on the
                         // round about to be sealed (NULL stays NULL when the
                         // evaluator errored or timed out). Pure bookkeeping —
@@ -730,19 +878,29 @@ impl DispatchEngine {
                                     judge_mode,
                                     &detail,
                                 );
-                                call_mav(judge, &criteria, &task_desc, &result, &enforce_handles).await
+                                {
+                                    match self.admit_review_model(&task).await? {
+                                        ReviewAdmission::Allowed => (),
+                                        ReviewAdmission::Paused => return Ok::<(), String>(()),
+                                    };
+                                    call_mav(judge, &criteria, &task_desc, &result, &enforce_handles).await
+                                }
                             }
                             Some(cfg) => {
                                 let ext = crate::judge_mode::ExternalAcceptanceJudge::new(cfg);
-                                match ext
+                                match self.admit_review_model(&task).await? {
+                                    ReviewAdmission::Allowed => (),
+                                    ReviewAdmission::Paused => return Ok::<(), String>(()),
+                                };
+                                let external_verdict = ext
                                     .judge_with_context(
                                         &criteria,
                                         &task_desc,
                                         &result,
                                         tool_activity_body.as_deref().unwrap_or(""),
                                     )
-                                    .await
-                                {
+                                    .await;
+                                match external_verdict {
                                     Ok(v) => {
                                         info!(
                                             task = %task.id, passed = v.passed,
@@ -762,14 +920,30 @@ impl DispatchEngine {
                                             judge_mode,
                                             &e,
                                         );
+                                        if self.park_autonomy_paused_review(&task).await? {
+                                            return Ok::<(), String>(());
+                                        }
+                                        match self.admit_review_model(&task).await? {
+                                            ReviewAdmission::Allowed => (),
+                                            ReviewAdmission::Paused => return Ok::<(), String>(()),
+                                        };
                                         call_mav(judge, &criteria, &task_desc, &result, &enforce_handles).await
                                     }
                                 }
                             }
                         }
                     }
-                    _ => call_mav(judge, &criteria, &task_desc, &result, &enforce_handles).await,
+                    _ => {
+                        match self.admit_review_model(&task).await? {
+                            ReviewAdmission::Allowed => (),
+                            ReviewAdmission::Paused => return Ok::<(), String>(()),
+                        };
+                        call_mav(judge, &criteria, &task_desc, &result, &enforce_handles).await
+                    },
                 };
+                if self.park_autonomy_paused_review(&task).await? {
+                    return Ok::<(), String>(());
+                }
                 match verdict {
                     Ok(v) if v.passed => {
                         // P0/WP-C: a judge actually ruled this round.
@@ -1024,7 +1198,13 @@ impl DispatchEngine {
                 }
             }
             Ok::<(), String>(())
-            }).await?;
+            }));
+            if let Some(home) = &self.home_dir {
+                let callers = crate::autonomous_runtime::task_caller(home, &task).into_iter().collect::<Vec<_>>();
+                crate::autonomous_runtime::scope(home, &task.assigned_to, &callers, review).await?;
+            } else {
+                review.await?;
+            }
         }
         Ok(())
     }
@@ -1035,16 +1215,15 @@ impl DispatchEngine {
 async fn call_mav(
     judge: &Arc<dyn AcceptanceJudge>,
     criteria: &str,
-    task_desc: &str,
+    task_desc: &crate::session_notice::PreparedPrompt,
     result: &str,
     handles: &[String],
 ) -> Result<AcceptanceVerdict, String> {
+    // task_desc was composed here from encoded fields and host evidence blocks.
     if handles.is_empty() {
         judge.judge(criteria, task_desc, result).await
     } else {
-        judge
-            .judge_with_criteria(criteria, task_desc, result, handles)
-            .await
+        judge.judge_with_criteria(criteria, task_desc, result, handles).await
     }
 }
 
@@ -1167,13 +1346,16 @@ mod survival_snapshot_tests {
     struct Accept;
     #[async_trait]
     impl AcceptanceJudge for Accept {
-        async fn judge(&self, _: &str, _: &str, _: &str) -> Result<AcceptanceVerdict, String> {
+        async fn judge(&self, _: &str, _: &crate::session_notice::PreparedPrompt, _: &str) -> Result<AcceptanceVerdict, String> {
             Ok(AcceptanceVerdict { passed: true, feedback: "PASS".into(), aspects: None })
         }
     }
     #[tokio::test]
     async fn survival_evidence_sealed_knobs_include_task_retry_cap_without_reclassifying_current_task() {
         let home=tempfile::tempdir().unwrap();
+        let agent_dir = home.path().join("agents/alice");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("agent.toml"), "[agent]\nname = \"alice\"\nstatus = \"active\"\n").unwrap();
         let store=Arc::new(TaskStore::open(home.path()).unwrap());
         let mut task=TaskRow::new("snapshot".into(),"Send report".into(),"".into(),"medium".into(),"alice".into(),"system".into());
         task.goal_mode=true; task.status="pending".into(); task.max_retries=7;

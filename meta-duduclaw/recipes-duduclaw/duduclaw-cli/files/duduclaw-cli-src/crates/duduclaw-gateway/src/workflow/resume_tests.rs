@@ -59,7 +59,9 @@ fn task_evidence(row: &crate::task_store::TaskRow) -> Value {
         "lease_renewed_at": row.lease_renewed_at, "goal_id": row.goal_id,
         "depends_on": crate::task_store::parse_depends_on(&row.depends_on),
         "retry_count": row.retry_count, "max_retries": row.max_retries,
-        "goal_mode": row.goal_mode, "acceptance_criteria": row.acceptance_criteria,
+        "goal_mode": row.goal_mode, "cost_cap_cents": row.cost_cap_cents,
+        "timeout_secs": row.timeout_secs,
+        "acceptance_criteria": row.acceptance_criteria,
         "acceptance_criteria_baseline": row.acceptance_criteria_baseline,
         "result_summary": crate::goal_loop::criteria_ledger::display_result_summary(
             row.criteria_ledger.as_deref(), row.result_summary.as_deref()),
@@ -255,7 +257,11 @@ impl Resume {
         let service = self.pilot.reopen();
         let report = Box::pin(service.sweep()).await;
         assert!(report.errors.is_empty(), "{report:?}");
-        assert_eq!(self.message(&id).await.status, MessageStatus::Pending);
+        let message = self.message(&id).await;
+        assert_eq!(message.status, MessageStatus::Pending);
+        assert_eq!(message.sender, "workflow");
+        assert_eq!(message.sender_agent.as_deref(), Some("workflow"));
+        assert_eq!(message.origin_agent.as_deref(), Some("workflow"));
         id
     }
 
@@ -270,7 +276,7 @@ impl Resume {
     }
 
     pub(super) fn operations(&self, run: &str) -> Vec<(String, String)> {
-        let conn = rusqlite::Connection::open(self.pilot.home.path().join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(self.pilot.home.path())).unwrap();
         let mut q = conn
             .prepare(
                 "SELECT step_key,state FROM approval_operations WHERE run_id=?1 ORDER BY rowid",
@@ -283,7 +289,7 @@ impl Resume {
     }
 
     pub(super) fn cards(&self, run: &str) -> i64 {
-        rusqlite::Connection::open(self.pilot.home.path().join("approvals.db"))
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(self.pilot.home.path()))
             .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM approvals WHERE json_extract(binding_json,'$.run_id')=?1",
@@ -373,6 +379,7 @@ pub(super) async fn activation_card(
     };
     let environment = pilot.service.runner.executor.environment("alice").unwrap();
     let binding = ExecutionBinding {
+        conversation_audience: Default::default(),
         schema_version: 1,
         run_id: format!("{activation_id}-request"),
         run_origin_kind: "workflow".into(),
@@ -544,7 +551,7 @@ async fn resume_after_refusals_and_expiry_ends_the_run_without_an_effect() {
     let run = r.trigger("expired-step").await;
     r.dispatch(&format!("workflow:{run}")).await;
     let card = r.step(&run, "confirm").await.approval_id.unwrap();
-    rusqlite::Connection::open(r.pilot.home.path().join("approvals.db"))
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(r.pilot.home.path()))
         .unwrap()
         .execute(
             "UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",

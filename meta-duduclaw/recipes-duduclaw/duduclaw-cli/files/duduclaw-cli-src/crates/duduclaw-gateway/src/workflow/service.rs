@@ -38,6 +38,9 @@ impl WorkflowService {
             .ok_or("active workflow grant missing")?;
         let (spec, state) = self.broker.inspect_revision_grant(&grant).await?;
         spec.validate()?;
+        duduclaw_core::autonomy_gate::check(
+            &self.home, &spec.actor, duduclaw_core::autonomy_gate::AutonomyPath::Workflow,
+        ).map_err(|e| e.to_string())?;
         if state != "active" || spec.hash() != activation.request.spec.hash() {
             return Err("workflow grant revoked or drifted".into());
         }
@@ -75,6 +78,7 @@ impl WorkflowService {
             return Err("workflow run input byte bound exceeded".into());
         }
         let run = WorkflowRun {
+            on_behalf_of: crate::on_behalf_of::current(),
             run_id: uuid::Uuid::new_v4().to_string(),
             trigger_key: trigger.key(&spec.workflow_id, spec.workflow_revision)?,
             trigger,
@@ -288,6 +292,7 @@ impl WorkflowService {
             execution_creator_grant.allowed_tools.remove(tool);
         }
         let run = WorkflowRun {
+            on_behalf_of: crate::on_behalf_of::current(),
             run_id: run_id.clone(),
             trigger_key: trigger.key(&request.definition.workflow_id, request.revision)?,
             trigger,
@@ -353,7 +358,9 @@ impl WorkflowService {
         match validation {
             Ok(()) => {
                 if let Err(error) = self.runner.execute(&run_id).await {
-                    self.mark_blocked(&run_id, &error).await?;
+                    if error != super::runner::WORKFLOW_AUTONOMY_PAUSED {
+                        self.mark_blocked(&run_id, &error).await?;
+                    }
                 }
             }
             Err(error) => self.mark_blocked(&run_id, &error).await?,

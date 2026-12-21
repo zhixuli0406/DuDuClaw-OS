@@ -31,7 +31,7 @@
 # also resolves there.
 #
 # WHAT IT PRODUCES  (bundle root = /opt/duduclaw/runtimes on the image):
-#   node_modules/   npm --omit=dev tree for the six Node CLIs
+#   node_modules/   npm --omit=dev tree for the five Node CLIs
 #   package.json    + package-lock.json (the exact resolution, for refresh)
 #   bin/            vendor linux-x64 binaries (grok, cursor-agent, opencode)
 #   python/         `pip install --target` tree for mistral-vibe (cp314 /
@@ -46,7 +46,7 @@
 # could not be fetched, or that was deliberately left out, is written into
 # MANIFEST.txt as `skipped: <name> — <reason>` and gets an /usr/bin wrapper
 # that prints the official install command instead of a "command not
-# found". Silently shipping five of six runtimes and calling it six is the
+# found". Silently shipping four of five runtimes and calling it five is the
 # failure mode this file is written to prevent.
 set -euo pipefail
 
@@ -62,7 +62,6 @@ TARBALL="$OUT_DIR/duduclaw-ai-runtimes-${DATE_TAG}.tar.zst"
 # `latest` resolved to on the day someone happened to rebuild.
 V_CLAUDE="${V_CLAUDE:-2.1.261}"
 V_CODEX="${V_CODEX:-0.153.4}"
-V_GEMINI="${V_GEMINI:-0.58.0}"
 V_QWEN="${V_QWEN:-0.23.0}"
 V_KIMI="${V_KIMI:-0.41.0}"
 V_COPILOT="${V_COPILOT:-1.0.83}"
@@ -113,7 +112,7 @@ note "== Node CLIs (npm install --omit=dev) =="
 # @anthropic-ai/claude-code both use a postinstall step to place their
 # platform-native helper, and skipping it produces a tree that installs
 # clean and then cannot run.
-log "[1/7] npm install (six vendor CLIs)"
+log "[1/7] npm install (five vendor CLIs)"
 cd "$ROOT"
 cat >package.json <<EOF
 {
@@ -127,7 +126,6 @@ EOF
 npm install --omit=dev --no-audit --no-fund --loglevel=warn \
     "@anthropic-ai/claude-code@${V_CLAUDE}" \
     "@openai/codex@${V_CODEX}" \
-    "@google/gemini-cli@${V_GEMINI}" \
     "@qwen-code/qwen-code@${V_QWEN}" \
     "@moonshot-ai/kimi-code@${V_KIMI}" \
     "@github/copilot@${V_COPILOT}"
@@ -135,7 +133,6 @@ npm install --omit=dev --no-audit --no-fund --loglevel=warn \
 for spec in \
     "@anthropic-ai/claude-code:claude" \
     "@openai/codex:codex" \
-    "@google/gemini-cli:gemini" \
     "@qwen-code/qwen-code:qwen" \
     "@moonshot-ai/kimi-code:kimi" \
     "@github/copilot:copilot"; do

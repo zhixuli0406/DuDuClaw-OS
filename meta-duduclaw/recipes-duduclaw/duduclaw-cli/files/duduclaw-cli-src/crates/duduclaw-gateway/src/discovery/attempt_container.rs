@@ -91,7 +91,7 @@ fn pinned(image:&str)->bool {
 
 /// Shares the exact sidecar used by workspace copy and retention, with a
 /// bounded wait that is part of the attempt's wall deadline.
-pub(crate) fn quota_lock(root:&Path, deadline:Instant)->io::Result<std::fs::File> {
+pub(crate) fn quota_lock(root:&Path, deadline:Instant)->io::Result<duduclaw_core::owner_lock::OwnerLock> {
     #[cfg(not(unix))]
     { let _=(root,deadline);Err(io::Error::other("quota locking unavailable")) }
     #[cfg(unix)]
@@ -107,7 +107,7 @@ pub(crate) fn quota_lock(root:&Path, deadline:Instant)->io::Result<std::fs::File
         let until=deadline.min(Instant::now()+Duration::from_millis(500));
         loop {
             if Instant::now()>=until {return Err(io::Error::new(io::ErrorKind::TimedOut,"quota lock deadline"));}
-            if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0 {return Ok(file);}
+            if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0 {return Ok(duduclaw_core::owner_lock::OwnerLock::new(file));}
             let error=io::Error::last_os_error();
             if error.kind()!=io::ErrorKind::WouldBlock && error.kind()!=io::ErrorKind::Interrupted {return Err(error);}
             std::thread::sleep(Duration::from_millis(5));
@@ -155,7 +155,7 @@ pub fn prepare(home:&Path, request:&AttemptRequest, settings:&AttemptSettings, q
 }
 
 /// Fixed names the host always writes into `/dudu-runtime`.
-const RESERVED_RUNTIME_FILES: &[&str] = &["empty-mcp.json","gemini.json"];
+const RESERVED_RUNTIME_FILES: &[&str] = &["empty-mcp.json"];
 /// Host-generated `/dudu-runtime` file paths: relative, `[A-Za-z0-9._-]`
 /// components separated by `/`, no empty, `.` or `..` component, at most
 /// eight levels, never one of the reserved names. Anything else is refused.
@@ -216,9 +216,8 @@ pub fn prepare_with_files(home:&Path, request:&AttemptRequest, settings:&Attempt
         sources.push((source,guard));
         if Instant::now()>=deadline {return Err(AttemptInfraError::BudgetExhausted);}
     }
-    let gemini=super::attempt_adapter::gemini_settings(request.max_turns).to_string();
     let expected=total.checked_add(super::agent_spawn::EMPTY_MCP_CONFIG.len() as u64)
-        .and_then(|n|n.checked_add(gemini.len() as u64)).and_then(|n|n.checked_add(extra)).ok_or(AttemptInfraError::IsolationUnavailable)?;
+        .and_then(|n|n.checked_add(extra)).ok_or(AttemptInfraError::IsolationUnavailable)?;
     check_quota(&discovery,&request.run_id,quota,expected).map_err(failure)?;
     let snapshot_parent=discovery.join("attempt-snapshots").join(&request.run_id);
     super::workspace::create_private_directory(&snapshot_parent).map_err(failure)?;
@@ -240,7 +239,6 @@ pub fn prepare_with_files(home:&Path, request:&AttemptRequest, settings:&Attempt
     // The agent cannot rewrite trusted system settings through its shell.
     let config=private_root.join("config");super::workspace::create_private_directory(&config).map_err(failure)?;
     std::fs::write(config.join("empty-mcp.json"),super::agent_spawn::EMPTY_MCP_CONFIG).map_err(failure)?;
-    std::fs::write(config.join("gemini.json"),gemini).map_err(failure)?;
     for (path,bytes) in files {
         let target=config.join(path);
         let mut parent=config.clone();
@@ -281,7 +279,7 @@ pub fn prepare_with_files(home:&Path, request:&AttemptRequest, settings:&Attempt
         "--cap-drop","ALL","--security-opt","no-new-privileges:true","--tmpfs",
         // `exec`: Docker defaults --tmpfs to noexec, but HOME/TMPDIR live here
         // and CLIs extract helper binaries into them (grok tools, Bun native
-        // modules, agy). The node bind mount is already exec-capable, so this
+        // modules). The node bind mount is already exec-capable, so this
         // grants nothing new; nosuid,nodev stay.
         &format!("/tmp:rw,exec,nosuid,nodev,size={},mode=1777",settings.tmp_bytes),"--workdir",&safe_mount(&node)?]);
     for label in super::maintenance::scope_labels(&home,&request.run_id,role).map_err(failure)? { create.args(["--label",&label]); }
@@ -309,24 +307,24 @@ fn client_env(create:&Command)->Vec<(std::ffi::OsString,std::ffi::OsString)> {
     create.get_envs().filter(|(k,_)|!k.to_str().is_some_and(super::attempt_adapter::is_secret_env))
         .filter_map(|(k,v)|v.map(|v|(k.into(),v.into()))).collect()
 }
-struct Cleanup { program:std::ffi::OsString, env:Vec<(std::ffi::OsString,std::ffi::OsString)>, name:String, home:PathBuf, run:String, role:&'static str, result:Option<Result<(),String>> }
+struct Cleanup { launch_context:duduclaw_core::execution_gate::CapturedLaunch, program:std::ffi::OsString, env:Vec<(std::ffi::OsString,std::ffi::OsString)>, name:String, home:PathBuf, run:String, role:&'static str, result:Option<Result<(),String>> }
 impl Cleanup {
     fn command(&self)->Command { let mut c=Command::new(&self.program);c.env_clear().envs(self.env.iter().cloned());c }
     fn stop(&mut self)->Result<(),String> {
         if let Some(result)=&self.result { return result.clone(); }
         let mut command=self.command();command.args(["rm","--force",&self.name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(unix)] { use std::os::unix::process::CommandExt;command.process_group(0); }
-        let result:Result<(),String>=(|| {
-            let mut child=command.spawn().map_err(|_|"attempt cleanup launch failed".to_owned())?;
+        let result:Result<(),String>=self.launch_context.sync_scope(|| {
+            let mut child=duduclaw_core::execution_blocking::spawn(&mut command, duduclaw_core::execution_gate::ExecutionClass::Discovery).map_err(|_|"attempt cleanup launch failed".to_owned())?;
             let until=Instant::now()+Duration::from_secs(5);
             let result=loop { match child.try_wait() {
                 Ok(Some(status))=>break if status.success(){Ok(())}else{Err("attempt cleanup failed".into())},
                 Ok(None) if Instant::now()<until=>std::thread::sleep(Duration::from_millis(10)),
                 _=>break Err("attempt cleanup unconfirmed".into()),
             }};
-            #[cfg(unix)] { let _=duduclaw_core::platform::kill_process_group(child.id()); }
+            #[cfg(unix)] { let _=child.control().start_kill(); }
             if result.is_err(){let _=child.kill();}let _=child.wait();result
-        })();
+        });
         if let Err(reason)=&result { let _=super::maintenance::record_cleanup_failure(&self.home,&self.run,self.role,reason); }
         self.result=Some(result.clone());result
     }
@@ -338,7 +336,7 @@ impl PreparedAttemptContainer {
         let timeout=timeout.min(self.deadline.saturating_duration_since(Instant::now()));
         if timeout.is_zero() {return Err(AttemptInfraError::BudgetExhausted);}
         let started=Instant::now();
-        let mut cleanup=Cleanup {program:self.create.get_program().into(),
+        let mut cleanup=Cleanup {launch_context:duduclaw_core::execution_gate::CapturedLaunch::capture(),program:self.create.get_program().into(),
             env:client_env(&self.create),
             name:self.name.clone(),home:self.home.clone(),run:self.run_id.clone(),role:self.role,result:None};
         let created=super::process::run(self.create,b"",timeout,1024, |_|true).await.map_err(failure)?;

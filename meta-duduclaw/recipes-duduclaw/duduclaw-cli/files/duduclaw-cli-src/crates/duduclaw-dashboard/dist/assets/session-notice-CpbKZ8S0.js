@@ -1,0 +1,3 @@
+function e(e){switch(e){case`owner_question`:return`ownerAsk.noticeQuestion`;case`owner_answer`:return`ownerAsk.noticeAnswer`;case`scheduled_result`:return`chat.notice.scheduledResult`;case`reminder`:return`chat.notice.reminder`;case`proactive`:return`chat.notice.proactive`;case`employee_notice`:return`chat.notice.employeeNotice`;case`agent_message`:return`chat.notice.agentMessage`;case`continued_from`:return`chat.notice.continuedFrom`;default:return}}function t(e,t){if(e!==`scheduled_result`)return[];let n=[];for(let e of t){if(e.t===`text`&&typeof e.v==`string`){let t=e.v.indexOf(`
+
+`);if(t>=0)return t>0&&n.push({...e,v:e.v.slice(0,t)}),n}n.push(e)}return[]}function n(e,n){return t(e,[{t:`text`,v:n}]).map(e=>e.v).join(``)}export{n,t as r,e as t};

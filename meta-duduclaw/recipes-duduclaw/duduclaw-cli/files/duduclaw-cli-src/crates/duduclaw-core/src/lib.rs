@@ -1,9 +1,17 @@
+pub mod module_lease;
+pub mod admin_ai_settings;
+pub mod autonomy_gate;
+pub mod autonomy_handoff;
 pub mod agent_guard;
+pub mod agent_names;
+pub mod agent_profile;
 pub mod agent_rename;
+pub mod agent_seats;
 pub mod agent_trash;
 pub mod agent_toml;
 pub mod appliance;
 pub mod autostart;
+pub mod binary_replace;
 // S15 (2026-09-29): OS-only. Only DuDuClaw OS ships `compat.d` and the shell
 // that launches its runners, so the platform binary leaves this out. Turned on
 // by `duduclaw-cli`'s `app-compat` feature, which the OS recipe passes.
@@ -11,8 +19,13 @@ pub mod autostart;
 pub mod compat_runners;
 pub mod concurrency_gate;
 pub mod gateway_instance;
+pub mod google_identity;
+pub mod employee_incarnation;
+pub mod human_principal;
 pub mod config;
 pub mod container_engine;
+pub mod company_timezone;
+pub mod company_tools;
 pub mod cron_tz;
 // H10 (2026-09 feature audit): the RFC-23 §14.4 data-file guard's decision
 // half, shared by `duduclaw hook data-file-guard` and the gateway installer.
@@ -23,44 +36,80 @@ pub mod department;
 pub mod dispatch_guard;
 pub mod docker_probe;
 pub mod error;
+pub mod fs_safety;
 pub mod fs_lock;
+pub mod standing_send_lease;
+#[doc(hidden)]
+pub mod owner_lock;
 pub mod grounding;
 pub mod identity_token;
+#[cfg(windows)]
+pub mod windows_private_state;
 pub mod keychain;
+pub mod knowledge_agent;
 pub mod lenient;
 pub mod llm_contract;
+pub mod macos_bundle;
 pub mod match_utils;
 pub mod net_addr;
+pub mod mcp_person_tools;
 pub mod mcp_scopes;
+pub mod mcp_tool_scope;
 pub mod org;
+pub mod org_change;
 pub mod org_field_guard;
 pub mod org_store;
+pub mod isolation_policy;
 pub mod pack;
+pub mod publishers;
 pub mod platform;
+pub mod path_compare;
 pub mod preset;
+pub mod profile_sections;
 pub mod protected_section;
 pub mod provider_env;
 pub mod product_profile;
 pub mod relay_protocol;
+pub mod recipient_policy;
 pub mod runtime_catalog;
 pub mod sandbox_image;
+// Credential redaction shared by the gateway and duduclaw-maint-helper
+// (moved from duduclaw-gateway, 2026-10 maintenance SSH P-2).
+pub mod secret_redact;
 pub mod sensitivity;
+// RM-173: legacy archived-conversation classification shared by the gateway
+// migration and the migration importer.
+pub mod session_legacy;
 pub mod spawn_admission;
+pub mod ns_guard;
+pub mod root_key;
 pub mod spawn_env;
+pub mod run_credential;
+pub mod subscription_risk;
 pub mod takeover_state;
 pub mod task_packet;
 pub mod team_gate;
 pub mod text_utils;
 pub mod tool_catalog;
 pub mod tool_effect;
+// RM-130: a tool failure always carries a concrete reason.
+pub mod tool_error_reason;
 pub mod mcp_proxy_rewrite;
 pub mod toml_merge;
 pub mod traits;
 pub mod types;
+pub mod turn_limits;
+pub mod wiki_auto_namespace;
 pub mod zh_variant;
+/// Raw-syscall helpers for glibc wrappers newer than the Linux release
+/// toolchain's glibc (`memfd_create`, `statx`, `renameat2`, `getrandom`).
+#[cfg(target_os = "linux")]
+pub use duduclaw_execution::linux_syscalls;
 
-pub use agent_guard::{check_agent_file_write, check_bash_command, GuardDecision, AGENT_STRUCTURE_FILES};
-pub use agent_rename::{rename_in_markdown, synced_trigger};
+pub use agent_guard::{
+    check_agent_file_write, check_bash_command, GuardDecision, AGENT_STRUCTURE_FILES, INSTRUCTIONS_FILE,
+};
+pub use agent_rename::{rename_in_markdown, synced_trigger, validate_display_name};
 pub use appliance::{appliance_default_bind, appliance_flag, is_appliance, pick_default_bind, APPLIANCE_ENV};
 pub use concurrency_gate::{
     active_count as concurrency_active_count, effective_limit as concurrency_effective_limit,
@@ -70,18 +119,25 @@ pub use concurrency_gate::{
 };
 pub use config::{
     gateway_bind_for_home, gateway_port_for_home, read_gateway_raw_settings, resolve_gateway_bind,
-    resolve_gateway_port, write_minimal_config, GatewaySettingSource,
+    resolve_gateway_port, write_minimal_config, GatewaySettingSource, DEFAULT_GATEWAY_PORT,
 };
 pub use cron_tz::{parse_timezone, should_fire_in_tz};
 pub use delegation_policy::{
-    can_delegate, can_delegate_ext, can_delegate_rules, can_delegate_rules_ext,
+    can_delegate, can_delegate_ext, can_delegate_rules, can_delegate_rules_ext, evaluate_delegation,
+    DelegationAllowSource, DelegationBoundaries, DelegationContext, DelegationOverrides,
+    DelegationRequesterRole, OwnerRoleLookupError, OwnerRoleView, resolve_allow_one_way,
+    UNRESTRICTABLE_ROLE_NAMES, MAX_ONE_WAY_PAIRS,
     delegation_rules_from_home, is_ancestor as is_org_ancestor, is_reserved_agent_id,
     is_reserved_queue_sender, is_system_sender,
-    policy_from_home as delegation_policy_from_home, require_identity_token_from_home,
-    resolve_allow_pairs, DelegationConfig,
-    DelegationDenied, DelegationPolicy, DelegationRules, DenyReason as DelegationDenyReason,
+    policy_from_home as delegation_policy_from_home, read_delegation_config,
+    require_identity_token_from_home, resolve_allow_pairs, DelegationConfig, DelegationConfigRead,
+    DenialAudience, DelegationDenied, DelegationPolicy, DelegationRules, DenyReason as DelegationDenyReason,
     MapOrgView, OrgNode, OrgView, ACP_CLIENT_SENDER, MAX_ANCESTOR_HOPS, RESERVED_QUEUE_SENDERS,
     STANDALONE_CLIENT_PREFIX, SYSTEM_SENDERS,
+};
+pub use human_principal::{
+    host_principal, host_principal_checked, human_right_for_path, HumanPrincipal,
+    HumanPrincipalMode, HumanRight, PrincipalRejection, ENV_ON_BEHALF_OF,
 };
 pub use department::{
     department_of_page, department_page_visible, is_valid_department,
@@ -93,18 +149,22 @@ pub use dispatch_guard::{
     DEFAULT_ROLE_TEAM_MAX_IN_WINDOW, PATH_KIND_ROLE_TEAM,
 };
 pub use error::{DuDuClawError, Result};
-pub use fs_lock::with_file_lock;
+pub use fs_lock::{with_file_lock, with_file_lock_timeout};
 pub use grounding::{
     check_grounded, is_self_echo_tool, matching_result_texts, shares_contiguous_run,
     shares_contiguous_run_excluding_echo, tool_name_matches, GroundingOutcome,
     SELF_ECHO_TOOL_NAMES, ToolEvidence,
 };
 pub use identity_token::{
-    agent_identity_env_vars, agent_identity_env_vars_default, ensure_key as ensure_identity_key,
+    agent_identity_env_vars, agent_identity_env_vars_default, current_agent_token,
+    ensure_key as ensure_identity_key, verify_agent_token,
     identity_key_path, internal_request_signature, load_key as load_identity_key,
     mint_token as mint_identity_token, verify_internal_request_signature,
     verify_claim as verify_identity_claim, verify_env_identity, verify_token as verify_identity_token,
     IdentityVerdict, ENV_AGENT_TOKEN, IDENTITY_KEY_FILE, UNTRUSTED_AGENT_ID,
+    // RM-166 round 2: hook-only identity proof.
+    hook_identity_env_vars, mint_hook_token, verify_hook_claim, verify_hook_token, ENV_HOOK_TOKEN,
+    IDENTITY_TRANSITION_FILE,
 };
 pub use keychain::{resolve_master_key, KeychainError, MasterKeySource};
 pub use match_utils::{is_valid_discord_snowflake, is_valid_egress_host, origin_host_matches, word_contains_ci};
@@ -112,7 +172,7 @@ pub use org_field_guard::{
     check_bash_protected_write, check_bash_protected_write_in, check_caller_scope,
     check_identity_surface_write, check_identity_surface_write_as, resolve_real_path,
     bash_invokes_operator_command, bash_operator_command_decision, OperatorCommand,
-    MCP_KEY_COMMANDS, check_own_contract_write, check_own_soul_write, check_protected_toml_write,
+    MCP_KEY_COMMANDS, EGRESS_LEASE_COMMANDS, check_own_auto_wiki_write, check_own_contract_write, check_own_instructions_write, check_own_soul_write, check_protected_toml_write,
     check_protected_toml_write_as, classify_identity_surface,
     classify_protected_toml, HookCaller, ProtectedSurface, ProtectedTomlKind,
     AGENT_CAPABILITY_SECTION, AGENT_EDITABLE_SECTIONS, AGENT_ORG_FIELDS, AGENT_SECURITY_KEYS,
@@ -126,7 +186,7 @@ pub use platform::{duduclaw_home, duduclaw_instance, expand_tilde, home_dir, mcp
 pub use provider_env::{
     provider_env_key_names, resolve_env_key as resolve_provider_env_key, KNOWN_PROVIDER_IDS,
 };
-pub use sensitivity::{is_private_session, perception_source_sensitivity, Sensitivity};
+pub use sensitivity::{is_private_session, perception_source_sensitivity, session_conversation, Sensitivity};
 // `try_admit_role_member` is `#[deprecated]` (no production caller, superseded
 // by `ephemeral::admit_role_member`); re-exported so the deprecation is visible
 // at the workspace-facing name too, hence the allow on the whole tree.
@@ -149,8 +209,13 @@ pub use takeover_state::{
     BeginOutcome as TakeoverBeginOutcome, BeginRequest as TakeoverBeginRequest, TakeoverConfig,
     TakeoverRecord,
 };
-pub use text_utils::{truncate_bytes, truncate_chars};
+pub use text_utils::{plain_line, truncate_bytes, truncate_chars};
 pub use tool_catalog::{builtin_tool_catalog, ToolCatalogEntry};
+pub use tool_error_reason::{
+    ensure_error_reason, ensure_error_reason_with, is_malformed_frame, lacks_error_reason,
+    missing_error_reason,
+    ErrorDetail as ToolErrorDetail,
+};
 pub use tool_effect::{
     effect_from_annotations, effect_of, effect_of_builtin, effect_of_cli_builtin,
     third_party_tool_ref, ActionRule, CLAUDE_CLI_BUILTIN_TOOLS,
@@ -235,7 +300,7 @@ pub fn set_internal_mcp_api_key(key: String) {
 /// The env vars every spawned `duduclaw mcp-server` child needs forwarded
 /// from the current process, as `(name, value)` pairs (present + non-empty
 /// only). Single source of truth for ALL MCP env assembly points — the
-/// per-runtime config writers (grok/codex/gemini/antigravity), the Claude
+/// per-runtime config writers (grok/codex), the Claude
 /// `.mcp.json` template, and the direct tool-loop client. `DUDUCLAW_AGENT_ID`
 /// is intentionally NOT included (it is per-call, not process-wide).
 ///
@@ -287,6 +352,24 @@ pub fn mcp_forward_env_vars() -> Vec<(String, String)> {
 /// Read by `send_to_agent` MCP tool to record a callback so the
 /// dispatcher can forward sub-agent responses back to the originating channel.
 pub const ENV_REPLY_CHANNEL: &str = "DUDUCLAW_REPLY_CHANNEL";
+
+/// Which bot / app the conversation in [`ENV_REPLY_CHANNEL`] came in
+/// through: the id of the AI employee whose **own** Telegram bot or Google
+/// Chat app received it. Absent = the shared bot / app (or unknown, legacy).
+/// Replies, delegated answers, reminders and approval pushes for that
+/// conversation go out through the same bot / app; the chat id itself never
+/// carries it (B11).
+pub const ENV_REPLY_SENDER: &str = "DUDUCLAW_REPLY_SENDER";
+
+/// RM-124: the full composed WebChat session id
+/// (`webchat:webchat:<owner tag>:<conn>[#agent:<id>][#conv:<nonce>]`) of the
+/// dashboard-chat turn this CLI answers. Set by the gateway ONLY for
+/// `webchat:` turns. The MCP schedule / reminder tools use it as the default
+/// result destination when the model names none, after binding it to the
+/// verified acting employee; a `webchat` target the model supplies is
+/// refused. Deliberately separate from [`ENV_REPLY_CHANNEL`], which drives
+/// outbound pushes WebChat cannot receive.
+pub const ENV_ORIGIN_SESSION: &str = "DUDUCLAW_ORIGIN_SESSION";
 
 /// Wiki RL Trust Feedback context for sub-agent dispatch (v1.10).
 ///
@@ -404,6 +487,17 @@ pub fn resolve_duduclaw_bin() -> std::path::PathBuf {
     {
         return std::path::PathBuf::from(override_path);
     }
+    // macOS: the canonical path (cached), so `.mcp.json` / hooks name the
+    // real file inside `DuDuClaw Gateway.app` rather than a CLI symlink.
+    #[cfg(target_os = "macos")]
+    let exe = {
+        let exe = crate::platform::executable_path();
+        if exe.as_os_str().is_empty() {
+            return std::path::PathBuf::from("duduclaw");
+        }
+        exe
+    };
+    #[cfg(not(target_os = "macos"))]
     let Ok(exe) = std::env::current_exe() else {
         return std::path::PathBuf::from("duduclaw");
     };
@@ -449,6 +543,12 @@ pub fn is_valid_agent_id(s: &str) -> bool {
         && s.len() <= 64
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Internal and hidden directories are never discoverable employee owners.
+/// Shared by registry discovery and session-owner resolution.
+pub fn is_internal_agent_dir(name: &str) -> bool {
+    matches!(name.as_bytes().first(), Some(b'_' | b'.'))
 }
 
 /// Validate a *newly minted* agent id/slug — used when creating an agent via
@@ -633,11 +733,53 @@ fn parse_semver_triple(s: &str) -> Option<(u64, u64, u64)> {
     None
 }
 
+type ClaudeCliVersionCache = std::sync::Mutex<std::collections::HashMap<
+    String, (std::time::SystemTime, Option<(u64, u64, u64)>),
+>>;
+
+fn claude_cli_version_cache() -> &'static ClaudeCliVersionCache {
+    static CACHE: std::sync::OnceLock<ClaudeCliVersionCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Read a current cached version without probing or waiting for an in-flight probe.
+pub fn cached_claude_cli_version(path: &str) -> Option<(u64, u64, u64)> {
+    if execution_gate::isolation_required() {
+        return None;
+    }
+    // Copy the entry under a short lock; probes never hold this mutex.
+    let (cached_mtime, version) = *claude_cli_version_cache().lock().ok()?.get(path)?;
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    (cached_mtime == mtime).then_some(version).flatten()
+}
+
+/// Cached Claude CLI version, keyed by executable path and modification time.
+/// May block on a cold cache; async callers must use `spawn_blocking`.
+/// Protected-mode binaries are root-selected and must never be probed here.
+pub fn claude_cli_version(path: &str) -> Option<(u64, u64, u64)> {
+    if execution_gate::isolation_required() {
+        return None;
+    }
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    {
+        let cache = claude_cli_version_cache().lock().ok()?;
+        if let Some((cached_mtime, version)) = cache.get(path)
+            && *cached_mtime == mtime
+        {
+            return *version;
+        }
+    }
+    let version = probe_binary_version(path);
+    claude_cli_version_cache().lock().ok()?.insert(path.to_owned(), (mtime, version));
+    version
+}
+
 /// Run `<path> --version` with a 2s poll-timeout; a wedged binary is killed
 /// and treated as unversioned rather than hanging gateway startup.
 fn probe_binary_version(path: &str) -> Option<(u64, u64, u64)> {
-    let mut child = std::process::Command::new(path)
-        .arg("--version")
+    let mut cmd = std::process::Command::new(path);
+    spawn_env::apply_agent_cli_env_allowlist_std(&mut cmd);
+    let mut child = cmd.arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -675,6 +817,7 @@ fn pick_newest_version(all: &[String]) -> Option<String> {
     let mut best: Option<(u64, u64, u64)> = None;
     let mut best_path: Option<&String> = None;
     for path in all {
+        // Selection retains its legacy probe even when thinking probes are disabled.
         if let Some(v) = probe_binary_version(path)
             && best.is_none_or(|b| v > b)
         {
@@ -872,7 +1015,7 @@ pub fn which_claude_in_home(home: &std::path::Path) -> Option<String> {
     None
 }
 
-// ── Generic CLI discovery (Codex / Gemini / Antigravity) ──────────────
+// ── Generic CLI discovery (Codex / Grok) ──────────────
 //
 // `which_claude` carries Claude-specific baggage (native-installer paths,
 // Windows `.exe` > `.cmd` BatBadBut precedence). The other multi-runtime CLIs
@@ -882,7 +1025,7 @@ pub fn which_claude_in_home(home: &std::path::Path) -> Option<String> {
 // discovery so a Finder/launchd-launched gateway finds the binary without an
 // interactive `PATH`.
 
-/// Resolve a CLI `bin` (e.g. `"codex"`, `"gemini"`, `"agy"`) via PATH then a
+/// Resolve a CLI `bin` (e.g. `"codex"`, `"grok"`) via PATH then a
 /// HOME-rooted candidate scan. Returns the first match that exists on disk.
 pub fn which_cli(bin: &str) -> Option<String> {
     let lookup_cmd = if cfg!(windows) { "where" } else { "which" };
@@ -910,7 +1053,7 @@ pub fn which_cli_in_home(home: &std::path::Path, bin: &str) -> Option<String> {
 
     #[cfg(not(windows))]
     let candidates = vec![
-        // Antigravity's official installer target (also a common user-local bin).
+        // Common user-local binary directory.
         format!("{home_str}/.local/bin/{bin}"),
         // Homebrew (Apple Silicon, then Intel / Linux).
         format!("/opt/homebrew/bin/{bin}"),
@@ -944,8 +1087,6 @@ pub fn which_cli_in_home(home: &std::path::Path, bin: &str) -> Option<String> {
         let localappdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
         let appdata = std::env::var("APPDATA").unwrap_or_default();
         vec![
-            // Antigravity Windows installer target.
-            format!("{localappdata}\\Antigravity\\{bin}.exe"),
             // User-local + package-manager .exe shims.
             format!("{home_str}\\.local\\bin\\{bin}.exe"),
             format!("{home_str}\\.bun\\bin\\{bin}.exe"),
@@ -1033,26 +1174,6 @@ pub fn which_codex_in_home(home: &std::path::Path) -> Option<String> {
     which_cli_in_home(home, "codex")
 }
 
-/// Resolve the `gemini` CLI binary. See [`which_cli`].
-pub fn which_gemini() -> Option<String> {
-    which_cli("gemini")
-}
-
-/// Resolve the `gemini` CLI from a specific HOME. See [`which_cli_in_home`].
-pub fn which_gemini_in_home(home: &std::path::Path) -> Option<String> {
-    which_cli_in_home(home, "gemini")
-}
-
-/// Resolve the Antigravity `agy` CLI binary. See [`which_cli`].
-pub fn which_agy() -> Option<String> {
-    which_cli("agy")
-}
-
-/// Resolve the `agy` CLI from a specific HOME. See [`which_cli_in_home`].
-pub fn which_agy_in_home(home: &std::path::Path) -> Option<String> {
-    which_cli_in_home(home, "agy")
-}
-
 /// Resolve the xAI Grok CLI binary (R4). Prefers the official `grok` ("Grok
 /// Build") binary — **verified** against docs.x.ai (2026-07-13): installed via
 /// `curl -fsSL https://x.ai/cli/install.sh | bash`, invoked as `grok`. Falls
@@ -1106,16 +1227,16 @@ mod which_cli_tests {
     use super::which_cli_in_home;
 
     #[test]
-    fn finds_agy_in_local_bin() {
+    fn finds_cli_in_local_bin() {
         let tmp = std::env::temp_dir().join("duduclaw-which-cli-test");
         let bin_dir = tmp.join(".local").join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let agy = bin_dir.join("agy");
-        std::fs::write(&agy, b"#!/bin/sh\n").unwrap();
-        let found = which_cli_in_home(&tmp, "agy");
+        let grok = bin_dir.join("grok");
+        std::fs::write(&grok, b"#!/bin/sh\n").unwrap();
+        let found = which_cli_in_home(&tmp, "grok");
         let _ = std::fs::remove_dir_all(&tmp);
         #[cfg(not(windows))]
-        assert_eq!(found.as_deref(), Some(agy.to_string_lossy().as_ref()));
+        assert_eq!(found.as_deref(), Some(grok.to_string_lossy().as_ref()));
         #[cfg(windows)]
         let _ = found; // Windows scans .exe, not the extensionless stub
     }
@@ -1377,6 +1498,85 @@ mod version_pick_tests {
     use super::*;
 
     #[test]
+    fn claude_cli_version_missing_is_unknown() {
+        assert_eq!(claude_cli_version("/nonexistent/claude-version-test"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_cli_version_caches_by_path_and_mtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let count = dir.path().join("probes");
+        let write = |version: &str| {
+            std::fs::write(&binary, format!(
+                "#!/bin/sh\nprintf x >> '{}'\nprintf '%s\\n' '{}'\n",
+                count.display(), version,
+            )).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write("2.1.317 (Claude Code)");
+        let path = binary.to_str().unwrap();
+        assert_eq!(cached_claude_cli_version(path), None);
+        assert!(!count.exists(), "a cache read must never probe the binary");
+        assert_eq!(claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(cached_claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+        write("3.0.0");
+        std::fs::File::options().write(true).open(&binary).unwrap().set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+        )).unwrap();
+        assert_eq!(cached_claude_cli_version(path), None);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+        assert_eq!(claude_cli_version(path), Some((3, 0, 0)));
+        assert_eq!(cached_claude_cli_version(path), Some((3, 0, 0)));
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "xx");
+        write("unknown");
+        std::fs::File::options().write(true).open(&binary).unwrap().set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(20),
+        )).unwrap();
+        assert_eq!(claude_cli_version(path), None);
+        assert_eq!(claude_cli_version(path), None);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "xxx");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_selection_still_picks_newest_and_preserves_ties() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let old = binary("old", "2.1.100");
+        let newest = binary("newest", "2.1.317");
+        let tied = binary("tied", "2.1.317");
+        let unknown = binary("unknown", "unknown");
+        let root = dir.path().join("isolation");
+        std::fs::create_dir_all(root.join("var/lib/duduclaw-spawnd")).unwrap();
+        let marker = dir.path().join("protected");
+        std::fs::write(&marker, "").unwrap();
+        let sources = protected_mode::Sources {
+            env: None,
+            marker,
+            service_home: dir.path().join("service"),
+        };
+        protected_mode::with_thread_sources(sources, || {
+            isolation_install::with_thread_root(root, || {
+                assert!(execution_gate::isolation_required());
+                assert_eq!(claude_cli_version(&newest), None);
+                assert_eq!(pick_newest_version(&[unknown.clone(), old, newest.clone(), tied]), Some(newest));
+                assert_eq!(pick_newest_version(&[unknown.clone(), "/nonexistent/claude".into()]), Some(unknown));
+            });
+        });
+    }
+
+    #[test]
     fn semver_parse_from_claude_version_line() {
         assert_eq!(parse_semver_triple("2.1.173 (Claude Code)"), Some((2, 1, 173)));
         assert_eq!(parse_semver_triple("claude 2.1.104"), Some((2, 1, 104)));
@@ -1446,3 +1646,55 @@ pub mod workflow_mcp;
 
 /// Shared hash of computer-use workspace paths (gateway and MCP audits).
 pub mod workspace_path;
+
+/// Thinking display level (`agent.toml [model] show_thinking`).
+pub mod show_thinking;
+
+/// Strip a leading `<think>…</think>` block from open-model answers.
+pub mod think_tags;
+
+pub mod egress_guard;
+
+/// Cancellation-safe ownership of spawned process trees.
+pub mod process_tree;
+pub mod execution_gate;
+pub mod execution_blocking;
+/// SR5 round 3 N3: the one durable native-Linux protected-mode latch.
+pub mod protected_mode;
+/// Root-owned facts of an installed native-Linux isolation architecture.
+pub mod isolation_install;
+
+pub mod mcp_tool_defs;
+
+pub mod tool_pruning;
+
+pub mod mcp_oauth_store;
+
+/// RM-134 (v1.82): read side of the hashed dashboard MCP key store.
+pub mod mcp_key_store;
+
+/// RM-134 (v1.82): hardened open of private SQLite stores shared by core
+/// readers and the gateway (`mcp_keys.db`, `mcp_keys_usage.db`).
+pub mod private_sqlite;
+
+pub mod mcp_start_status;
+
+pub mod scope_policy;
+pub mod scope_policy_checks;
+
+pub mod authority_coordinator;
+
+#[cfg(unix)]
+pub mod trusted_home;
+
+pub mod prepared_prompt;
+
+/// Vault-free redaction token grammar and display-search projection.
+pub mod redaction_text;
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_sqlite_security;
+
+pub mod model_handoff;
+pub mod base_url_policy;

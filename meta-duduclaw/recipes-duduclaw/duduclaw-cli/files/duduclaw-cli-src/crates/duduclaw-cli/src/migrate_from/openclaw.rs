@@ -213,6 +213,14 @@ pub(super) async fn migrate_with_home(
         }
     };
 
+    let mut profile_drafts: Vec<_> = cfg.agents.iter().map(|spec| {
+        let ws = workspace_dir(&src, spec, cfg.agents.len() == 1);
+        crate::expert::agent_config::adapters::read_workspace(
+            &ws, &src, &spec.id, &mut Vec::new(), &mut Vec::new())
+    }).collect();
+    for draft in &mut profile_drafts { crate::expert::agent_config::credentials::sanitize_draft(draft)?; }
+    review_profiles(ctx, &mut report, &profile_drafts)?;
+
     // ── API keys: ANTHROPIC from env section + .env; others → SKIPPED hint ──
     let mut env = cfg.env.clone();
     let dotenv = src.join(".env");
@@ -223,7 +231,7 @@ pub(super) async fn migrate_with_home(
     }
     let anthropic_key = env.get("ANTHROPIC_API_KEY").cloned().unwrap_or_default();
 
-    let mut config_table = read_config_table(&ctx.home);
+    let (mut config_table,config_expected_hash) = read_config_table(&ctx.home);
     plan_api_key(ctx, &mut report, &mut config_table, &anthropic_key);
     for (k, _) in env.iter() {
         if k.ends_with("_API_KEY") && k != "ANTHROPIC_API_KEY" {
@@ -269,17 +277,17 @@ pub(super) async fn migrate_with_home(
     }
 
     if ctx.apply
-        && let Err(e) = write_config_table(&ctx.home, &config_table)
+        && let Err(e) = write_config_table(&ctx.home,&config_table,&config_expected_hash)
     {
         report.skipped("config", "config.toml", format!("寫入失敗: {e}"));
     }
 
     // ── Agents + workspace persona / memory / skills ──
-    let engine = open_memory(ctx);
     let single = cfg.agents.len() == 1;
-    for spec in &cfg.agents {
+    for (spec, draft) in cfg.agents.iter().zip(&profile_drafts) {
         let ws = workspace_dir(&src, spec, single);
-        let soul_body = std::fs::read_to_string(ws.join("SOUL.md")).ok();
+        let soul_body =
+            scanned_soul(&mut report, &spec.id, draft.soul.as_ref().map(|doc| doc.text.clone()));
         let model_raw = spec.model.clone().or_else(|| cfg.default_model.clone());
         let (preferred, needs_review) = match &model_raw {
             Some(m) => {
@@ -312,44 +320,9 @@ pub(super) async fn migrate_with_home(
             );
         }
 
-        // Memory: bullets from MEMORY.md + memory/*.md + USER.md.
-        let mut facts = Vec::new();
-        for file in ["MEMORY.md", "USER.md"] {
-            if let Ok(c) = std::fs::read_to_string(ws.join(file)) {
-                facts.extend(extract_bullets(&c));
-            }
-        }
-        if let Ok(rd) = std::fs::read_dir(ws.join("memory")) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("md")
-                    && let Ok(c) = std::fs::read_to_string(&p)
-                {
-                    facts.extend(extract_bullets(&c));
-                }
-            }
-        }
-        import_facts(
-            engine.as_ref(),
-            ctx,
-            &mut report,
-            &agent_id,
-            "workspace memory",
-            &facts,
-            &ws.display().to_string(),
-        )
-        .await;
-
-        // Copy persona files verbatim into the agent's memory dir (fidelity).
-        for file in [
-            "IDENTITY.md",
-            "USER.md",
-            "AGENTS.md",
-            "TOOLS.md",
-            "MEMORY.md",
-        ] {
-            let _ = copy_into_agent_memory(ctx, &agent_id, &ws.join(file));
-        }
+        // Persona files → their DuDuClaw slots (IDENTITY.md, INSTRUCTIONS.md,
+        // USER.md data, TOOLS/HEARTBEAT wiki pages, MEMORY + memory/*.md → facts).
+        write_persona_slots(ctx, &mut report, &agent_id, draft, &src).await;
 
         // Skills (scanned + installed).
         let skills = skill_dirs(&src, &ws, home);

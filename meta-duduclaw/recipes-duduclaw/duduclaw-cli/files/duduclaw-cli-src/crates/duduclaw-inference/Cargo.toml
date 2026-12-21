@@ -6,6 +6,7 @@ description = "Local LLM inference engine for DuDuClaw — multi-backend support
 
 [dependencies]
 duduclaw-core = { workspace = true }
+duduclaw-parse-worker = { workspace = true }
 duduclaw-security = { workspace = true }
 # O11: the shared OpenAI-compat provider — this crate's `openai_compat.rs` is a
 # thin `InferenceBackend` shell over it rather than a second reqwest client.
@@ -26,11 +27,21 @@ reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
 futures-util = { workspace = true }
 urlencoding = "2"
 regex-lite = "0.1"
+ferrous-opencc = { workspace = true }
+tempfile = "3"
+libc = "0.2"
+fs2 = "0.4"
 zeroize = "1"
+base64 = { workspace = true }
+sha2 = "0.10"
+jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
+hex = "0.4"
 ucci = { git = "https://github.com/varunkotte6/ucci", rev = "80cd2319cc2b41e3a5c35a64acd6b5dcbf5c217b" }
 
 # ONNX Runtime for Embedding (prediction engine semantic similarity)
-ort = { version = "2.0.0-rc.12", optional = true }
+duduclaw-onnx = { workspace = true, optional = true, features = ["runtime"] }
+# Preserve rc.12 defaults explicitly: rc.15 defaults select api-31.
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["load-dynamic", "ndarray", "tracing", "api-24"] }
 ndarray = { version = "0.17", optional = true }
 
 # Tokenizer for embedding models (BERT WordPiece, etc.)
@@ -50,8 +61,11 @@ whisper-rs = { version = "0.13", optional = true }
 [features]
 default = ["cpu"]
 cpu = []
-onnx = ["dep:ort", "dep:ndarray", "dep:tokenizers"]
+onnx = ["dep:duduclaw-onnx", "dep:ort", "dep:ndarray", "dep:tokenizers"]
 whisper = ["dep:whisper-rs"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -202,11 +202,12 @@ pub fn enabled_from_toml(content: &str) -> bool {
 }
 
 /// The dashboard base URL **only when it is https** — Telegram refuses a
-/// `WebAppInfo.url` that is not. `None` covers both "no public_url configured"
-/// (the `http://localhost:<port>` fallback) and "configured but plain http",
-/// and both mean the same thing to the caller: no Mini App button.
+/// `WebAppInfo.url` that is not. Built on the chat-channel resolver
+/// (`deep_link::public_dashboard_base_url`: the button is sent to a chat).
+/// `None` covers "no valid public_url configured" and "configured but plain
+/// http", and both mean the same thing to the caller: no Mini App button.
 pub(crate) fn https_base_url(home_dir: &Path) -> Option<String> {
-    let base = crate::deep_link::dashboard_base_url(home_dir)?;
+    let base = crate::deep_link::public_dashboard_base_url(home_dir)?;
     https_base(&base)
 }
 
@@ -487,6 +488,7 @@ struct ApprovalDetail {
     trajectory: Option<String>,
     status: String,
     settled: bool,
+    decided_in_dashboard_only: bool,
     expires_at_epoch: Option<i64>,
     ttl_seconds: i64,
 }
@@ -653,7 +655,7 @@ async fn verified_context(
 /// leak with extra steps: the detail IS the thing worth protecting.
 fn authorize_read(home_dir: &Path, rec: &ApprovalRecord, user_id: &str) -> PressAuth {
     let role = crate::decision_notify::mapped_role(home_dir, "telegram", user_id);
-    let identity_active = crate::decision_notify::identity_system_active(home_dir);
+    let identity_active = crate::decision_notify::has_recognisable_approver_identity(home_dir);
     let targets = crate::approval_notify::delivered_targets(rec);
     let destination_match =
         crate::decision_notify::destination_matches_any(&targets, "telegram", user_id);
@@ -706,14 +708,15 @@ async fn detail_handler(
         action: crate::approval_notify::zh_action_kind(&rec.action_kind).to_string(),
         // R-L2: a dashboard-only kind carries a claim and a protected value
         // in its summary; the Mini App shows only the plain notice.
-        summary: detail_summary(&rec),
-        trajectory: if crate::approval_notify::is_dashboard_only_kind(&rec.action_kind) {
+        summary: detail_summary(&state.home_dir, &rec),
+        trajectory: if crate::approval_notify::is_dashboard_only_record(None, &rec) {
             None
         } else {
             trajectory
         },
         status: rec.status.as_str().to_string(),
         settled: rec.status.is_terminal(),
+        decided_in_dashboard_only: crate::approval_notify::is_dashboard_only_record(None, &rec),
         expires_at_epoch: rec.expires_at_epoch(),
         ttl_seconds: rec.ttl_seconds,
     };
@@ -723,9 +726,9 @@ async fn detail_handler(
 /// The summary the Mini App shows. R-L2: a dashboard-only kind carries a
 /// claim and a protected value in its summary, so only the plain notice (the
 /// same text the channel gets) is returned for it.
-fn detail_summary(rec: &crate::approval::ApprovalRecord) -> String {
-    if crate::approval_notify::is_dashboard_only_kind(&rec.action_kind) {
-        crate::approval_notify::dashboard_only_notice_body(rec, false)
+fn detail_summary(home: &Path, rec: &crate::approval::ApprovalRecord) -> String {
+    if crate::approval_notify::is_dashboard_only_record(None, rec) {
+        crate::approval_notify::dashboard_only_notice_body(home, rec, false)
     } else {
         duduclaw_core::truncate_chars(&rec.summary, SUMMARY_MAX_CHARS)
     }
@@ -798,8 +801,10 @@ const APPROVAL_PAGE_HTML: &str = r##"<!DOCTYPE html>
 <script nonce="__CSP_NONCE__" src="https://telegram.org/js/telegram-web-app.js"></script>
 <style nonce="__CSP_NONCE__">
 :root{
-  --bg:#fafaf9; --fg:#1c1917; --hint:#78716c; --card:#ffffff;
-  --line:#e7e5e4; --accent:#f59e0b; --accent-fg:#ffffff; --danger:#e11d48;
+  /* C1 palette outside Telegram (Telegram's themeParams override these):
+     cream page, navy text, navy primary button with cream label. */
+  --bg:#F5F4F0; --fg:#102B48; --hint:#5B6470; --card:#ffffff;
+  --line:#D4D7D8; --accent:#102B48; --accent-fg:#F5F4F0; --danger:#e11d48;
 }
 *{box-sizing:border-box}
 body{
@@ -844,7 +849,7 @@ button:disabled{opacity:.5;cursor:default}
     <div class="block"><h2>內容</h2><p id="summary" class="pre"></p></div>
     <div class="block hide" id="simwrap"><h2>如果同意，接下來會發生什麼</h2><p id="sim" class="pre"></p></div>
     <p class="note">剩餘時間：<span id="countdown" class="countdown">—</span>；逾時未回覆會自動拒絕。</p>
-    <div class="actions">
+    <div class="actions" id="actions">
       <button class="ok" id="approve" type="button">同意這個動作</button>
       <button class="no" id="deny" type="button">拒絕這個動作</button>
     </div>
@@ -947,6 +952,12 @@ button:disabled{opacity:.5;cursor:default}
     if (a.expires_at_epoch) { deadline = a.expires_at_epoch; tickCountdown(); setInterval(tickCountdown, 1000); }
     else { $("countdown").textContent = "—"; }
     $("body").className = "";
+    if (a.decided_in_dashboard_only) {
+      $("actions").className = "hide";
+      $("approve").disabled = true;
+      $("deny").disabled = true;
+      return;
+    }
     if (a.settled) {
       $("approve").disabled = true;
       $("deny").disabled = true;
@@ -1263,7 +1274,7 @@ mod tests {
             Some("HTTPS://Ai.Example.com".to_string()),
             "scheme compare is case-insensitive but the URL is passed through verbatim"
         );
-        assert_eq!(https_base("http://localhost:18789"), None);
+        assert_eq!(https_base("http://localhost:18889"), None);
         // No substring shortcuts: an http URL that merely mentions https fails.
         assert_eq!(https_base("http://evil.test/https://ai.example.com"), None);
         assert_eq!(https_base("https://"), None);
@@ -1339,7 +1350,7 @@ mod tests {
         // http public_url ⇒ None (Telegram requires https).
         std::fs::write(
             &cfg,
-            "[miniapp]\nenabled = true\n\n[gateway]\nport = 18789\n",
+            "[miniapp]\nenabled = true\n\n[gateway]\nport = 18889\n",
         )
         .unwrap();
         assert_eq!(
@@ -1436,11 +1447,20 @@ mod tests {
             binding: None,
             answer: None,
             invalidated_reason: None,
+            on_behalf_of: None,
+            execution_result: None,
         };
-        let s = detail_summary(&rec);
+        let s = detail_summary(tempfile::tempdir().unwrap().path(), &rec);
         assert!(!s.contains("永久退款") && !s.contains("七天"), "{s}");
         assert!(s.contains("儀表板"));
+        rec.action_kind = crate::approval::cli_egress::KIND.into();
+        rec.payload = serde_json::json!({});
+        assert!(!detail_summary(tempfile::tempdir().unwrap().path(), &rec).contains("永久退款"));
+        rec.action_kind = "mcp_call".into();
+        rec.payload = serde_json::json!({"egress_guard":null});
+        assert!(!detail_summary(tempfile::tempdir().unwrap().path(), &rec).contains("永久退款"));
+        rec.payload = serde_json::json!({});
         rec.action_kind = "mcp_install".into();
-        assert!(detail_summary(&rec).contains("永久退款"));
+        assert!(detail_summary(tempfile::tempdir().unwrap().path(), &rec).contains("永久退款"));
     }
 }

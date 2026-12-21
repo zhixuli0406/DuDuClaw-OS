@@ -280,6 +280,11 @@ fn binding_and_admin_role_are_refreshed_and_unknown_usage_stays_unknown() {
     let dir = fixture();
     seed_conversations(dir.path(), 1);
     let (db, ctx) = user(dir.path(), "viewer@test.invalid", UserRole::Manager);
+    // Live revocation of a reader's own history needs a real host origin;
+    // a legacy/unknown fixture correctly has no restricted-reader access.
+    let c=rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+    c.execute_batch("ALTER TABLE sessions ADD COLUMN origin_kind TEXT;ALTER TABLE sessions ADD COLUMN owner_user_id TEXT;ALTER TABLE sessions ADD COLUMN title TEXT;ALTER TABLE sessions ADD COLUMN last_active TEXT;ALTER TABLE sessions ADD COLUMN archived_at TEXT;ALTER TABLE sessions ADD COLUMN archive_reason TEXT;ALTER TABLE sessions ADD COLUMN user_cleared_at TEXT;ALTER TABLE session_messages ADD COLUMN tokens INTEGER DEFAULT 0;").unwrap();
+    c.execute("UPDATE sessions SET origin_kind='webchat_user',owner_user_id=?1,last_active='2026-10-10T02:00:00Z'",[&ctx.user_id]).unwrap();
     let req = request(Dataset::Conversations, ExportFormat::Csv);
     let id = build_now(dir.path(), &ctx, &req);
     db.unbind_agent(&ctx.user_id, "sales").unwrap();
@@ -304,6 +309,18 @@ fn binding_and_admin_role_are_refreshed_and_unknown_usage_stays_unknown() {
         "EXPORT_PERMISSION_DENIED"
     );
 }
+#[test]
+fn usage_export_converts_stored_cents_to_usd() {
+    let dir = fixture();
+    let conn = rusqlite::Connection::open(dir.path().join("cost_telemetry.db")).unwrap();
+    conn.execute_batch("CREATE TABLE token_usage(id INTEGER PRIMARY KEY,agent_id TEXT,created_at TEXT,model TEXT,request_type TEXT,input_tokens INTEGER,cache_read_tokens INTEGER,cache_creation_tokens INTEGER,output_tokens INTEGER,cost_millicents INTEGER); INSERT INTO token_usage VALUES (1,'sales','2026-10-11T00:00:00Z','model','chat',1,0,0,0,500);").unwrap();
+    let ctx = UserContext::admin_fallback();
+    let req = request(Dataset::Usage, ExportFormat::Csv);
+    let table = source::collect(dir.path(), &ctx, &req, || Ok(())).unwrap();
+    assert_eq!(table.rows[0].cells[10], Cell::Number(500));
+    assert_eq!(table.rows[0].cells[11], Cell::from("5.00"));
+}
+
 #[test]
 fn memory_forget_and_wiki_change_invalidate_existing_files() {
     let dir = fixture();
@@ -686,4 +703,114 @@ fn wiki_large_files_and_cancellation_are_checked_before_unbounded_loading() {
         .unwrap(),
         "EXPORT_CANCELLED"
     );
+}
+
+#[test]
+fn bound_conversation_exports_scope_mask_and_recollect_on_privilege_downgrade() {
+    let dir=fixture();
+    let (db,user)=user(dir.path(),"bound-export@test.invalid",UserRole::Employee);
+    std::fs::write(dir.path().join("config.toml"),"[people]\nbound_history_privacy=true").unwrap();
+    let conn=rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+    conn.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY,agent_id TEXT,origin_kind TEXT,owner_user_id TEXT,title TEXT,last_active TEXT,archived_at TEXT,archive_reason TEXT,user_cleared_at TEXT); CREATE TABLE session_messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,timestamp TEXT,tokens INTEGER DEFAULT 0,hidden INTEGER DEFAULT 0,undone_at TEXT,notice_kind TEXT);").unwrap();
+    for (sid,kind,owner) in [("mine","webchat_user",user.user_id.as_str()),("theirs","webchat_user","stranger"),("whatsapp:+886912345678","channel","")] {
+        conn.execute("INSERT INTO sessions(id,agent_id,origin_kind,owner_user_id,title,last_active,archived_at) VALUES (?1,'sales',?2,?3,'PRIVATE TITLE','2026-10-10T02:00:00Z',NULL)",params![sid,kind,owner]).unwrap();
+        conn.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES (?1,'user','phone 0912-345-678 email a@example.com','2026-10-10T02:00:00Z')",[sid]).unwrap();
+    }
+    // Hidden failure rows must not become exported assistant speech.
+    for sid in ["mine", "whatsapp:+886912345678"] {
+        conn.execute("INSERT INTO session_messages(session_id,role,content,timestamp,hidden,notice_kind) VALUES (?1,'assistant','FAILURE_NOTICE_SENTINEL','2026-10-10T02:00:01Z',1,'turn_failure')", [sid]).unwrap();
+    }
+    // 174-P8: stored work process is display-only, never export content.
+    conn.execute("ALTER TABLE session_messages ADD COLUMN process_json TEXT", []).unwrap();
+    conn.execute("UPDATE session_messages SET process_json=?1", ["PROCESS_EXPORT_SENTINEL"]).unwrap();
+    let req=request(Dataset::Conversations,ExportFormat::Csv);
+    let table=source::collect(dir.path(),&user,&req,||Ok(())).unwrap();
+    assert_eq!(table.rows.len(),2);
+    assert!(table.headers.iter().all(|name| !name.contains("process")));
+    assert!(table.rows.iter().all(|row| !format!("{:?}", row.cells).contains("PROCESS_EXPORT_SENTINEL")));
+    assert!(table.rows.iter().all(|row| !format!("{:?}", row.cells).contains("FAILURE_NOTICE_SENTINEL")));
+    let own=table.rows.iter().find(|r|matches!(&r.cells[1],Cell::Text(s) if s=="mine")).unwrap();
+    assert!(matches!(&own.cells[5],Cell::Text(s) if s.contains("0912-345-678")));
+    let external=table.rows.iter().find(|r|r.id!=own.id).unwrap();
+    let cells=format!("{:?}",external.cells);
+    assert!(!cells.contains("886912345678")); assert!(!cells.contains("a@example.com")); assert!(!cells.contains("0912-345-678"));
+    db.bind_agent(&user.user_id,"sales",AccessLevel::Owner).unwrap();
+    let old=build_now(dir.path(),&user,&req);
+    db.bind_agent(&user.user_id,"sales",AccessLevel::Viewer).unwrap();
+    assert!(download(dir.path(),&user,&old).is_err());
+    std::fs::write(dir.path().join("config.toml"),"private_api_key = 'SYNTHETIC-CONFIG-SECRET").unwrap();
+    assert_eq!(source::collect(dir.path(),&user,&req,||Ok(())).err().unwrap(),"EXPORT_MASKING_FAILED");
+}
+
+#[test]
+fn bounded_export_masks_credentials_past_the_message_scan_cap_without_losing_cjk() {
+    let prefix = "中".repeat(32_000);
+    let row = LogicalRow { id: "long-secret".into(), cells: vec![Cell::Text(format!("{prefix}password: fixture-export"))] };
+    let mut table = source::Table { headers: vec!["text"], rows: vec![] };
+    let mut bytes = 0;
+    source::push(&mut table, row.clone(), &mut bytes).unwrap();
+    let Cell::Text(masked) = &table.rows[0].cells[0] else { panic!("expected text") };
+    assert_eq!(masked, &format!("{prefix}password: [已遮罩的密碼]"));
+    let joined: String = writer::physical_rows(&row).iter().map(|part| {
+        let Cell::Text(text) = &part.cells[0] else { panic!("expected text") };
+        text.clone()
+    }).collect();
+    assert_eq!(&joined, masked);
+}
+
+#[test]
+fn shared_wiki_export_filters_department_pages_and_revokes_existing_downloads() {
+    let dir = fixture();
+    let (db, ctx) = user(dir.path(), "wiki-reader@test.invalid", UserRole::Employee);
+    db.set_department(&ctx.user_id, Some("sales")).unwrap();
+    let store = duduclaw_memory::WikiStore::new_shared(dir.path());
+    store.ensure_scaffold().unwrap();
+    for path in ["company.md", "departments/sales/own.md", "departments/hr/secret.md", "restricted/secret.md"] {
+        store.write_page(path, "# Export knowledge\nDepartment content").unwrap();
+    }
+    std::fs::write(dir.path().join("shared/wiki/.scope.toml"), "[namespaces.restricted]\nvisible_to_departments = [\"hr\"]\n").unwrap();
+    let mut req = request(Dataset::Wiki, ExportFormat::Csv);
+    req.agent_id = None;
+    req.scope = Some("shared".into());
+    let table = source::collect(dir.path(), &ctx, &req, || Ok(())).unwrap();
+    assert_eq!(table.rows.len(), 2);
+    assert!(table.rows.iter().all(|row| {
+        row.id.ends_with(":company.md") || row.id.ends_with(":departments/sales/own.md")
+    }));
+    let id = build_now(dir.path(), &ctx, &req);
+    assert!(download(dir.path(), &ctx, &id).is_ok());
+    db.set_department(&ctx.user_id, None).unwrap();
+    assert_eq!(download(dir.path(), &ctx, &id).err().unwrap(), "EXPORT_SOURCE_CHANGED");
+    let table = source::collect(dir.path(), &ctx, &req, || Ok(())).unwrap();
+    assert_eq!(table.rows.len(), 1);
+    assert!(table.rows[0].id.ends_with(":company.md"));
+    std::fs::write(dir.path().join("shared/wiki/.scope.toml"), "[broken").unwrap();
+    assert_eq!(authorize(dir.path(), &ctx, &req).err().unwrap(), "EXPORT_PERMISSION_DENIED");
+    assert!(source::collect(dir.path(), &ctx, &req, || Ok(())).is_err());
+}
+
+#[test]
+fn full_conversation_export_masks_vault_tokens_in_csv_and_xlsx() {
+    let dir = fixture();
+    seed_conversations(dir.path(), 1);
+    let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+    rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap()
+        .execute("UPDATE session_messages SET content=?1", [token]).unwrap();
+    for format in [ExportFormat::Csv, ExportFormat::Xlsx] {
+        let ctx = UserContext::admin_fallback();
+        let req = request(Dataset::Conversations, format);
+        let id = build_now(dir.path(), &ctx, &req);
+        let file = download(dir.path(), &ctx, &id).unwrap();
+        let text = if format == ExportFormat::Csv {
+            String::from_utf8(file.bytes.to_vec()).unwrap()
+        } else {
+            let path = dir.path().join("masked.xlsx");
+            std::fs::write(&path, &file.bytes).unwrap();
+            let mut book: Xlsx<_> = open_workbook(path).unwrap();
+            book.worksheet_range("Sheet1").unwrap().rows().flatten()
+                .map(ToString::to_string).collect::<Vec<_>>().join(" ")
+        };
+        assert!(text.contains("〔已遮蔽·EMAIL〕"));
+        assert!(!text.contains("<REDACT:"));
+    }
 }

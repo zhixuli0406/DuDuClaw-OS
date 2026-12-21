@@ -1,0 +1,1 @@
+import{p as e}from"./auth-store-B9LzrC7o.js";var t={catalog:()=>e.call(`templates.catalog`,{}),get:t=>e.call(`templates.get`,{id:t}),previewCopy:t=>e.call(`templates.copy`,{...t,preview:!0}),copy:t=>e.call(`templates.copy`,{...t}),save:t=>e.call(`templates.save`,t),apply:t=>e.call(`templates.apply`,t)};export{t};

@@ -12,12 +12,10 @@ reports_to = ""  # Set to orchestrator or calling agent
 icon = "shield-check"
 
 # Optional: choose the AI runtime backend (default: claude).
-# Providers: "claude" | "codex" | "gemini" (deprecated in v1.67.0, removed in v1.69.0; use "antigravity") | "antigravity" | "openai_compat".
-# "antigravity" drives Google's `agy` CLI (the 2026-06-18 successor to the
-# personal Gemini CLI; install to ~/.local/bin/agy, Google sign-in via `agy` in a terminal, or `[antigravity] auth = "api_key"` + GEMINI_API_KEY).
-# See docs/todo/TODO-antigravity-cli-migration.md.
+# Providers include "claude", "codex", "grok", and "openai_compat".
+# Choose a matching model in [model] when changing the provider.
 # [runtime]
-# provider = "antigravity"
+# provider = "codex"
 # fallback = "claude"
 
 [model]
@@ -61,7 +59,7 @@ warn_threshold_percent = 80
 hard_stop = false
 
 [permissions]
-can_create_agents = true
+can_create_agents = false     # v1.81: only the main employee creates employees
 can_send_cross_agent = true   # Must reply to delegating agent
 can_modify_own_skills = true
 can_modify_own_soul = false
@@ -74,6 +72,7 @@ skill_security_scan = true
 gvu_enabled = false            # Evaluator doesn't self-evolve
 max_silence_hours = 168.0      # 7 days — evaluator is passive
 skill_token_budget = 500
+skill_budget_unlimited = false
 max_active_skills = 2
 
 [evolution.external_factors]

@@ -9,11 +9,16 @@ fn viewer_ctx(agents: &[&str]) -> UserContext {
         agent_access.insert((*a).to_string(), AccessLevel::Viewer);
     }
     UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch: 0,
         user_id: "u1".to_string(),
         email: "u1@test.local".to_string(),
         role: UserRole::Employee,
         agent_access,
         must_change_password: false,
+        team_access: Default::default(),
+        acl_generation: 0,
     }
 }
 

@@ -114,6 +114,10 @@ pub struct ExpectSpec {
     /// asserted. `[[expect.grounded]]` array-of-tables, zero or more.
     #[serde(default)]
     pub grounded: Vec<GroundedSpec>,
+    /// Knowledge-base citation assertions: the final answer's `[n]` must
+    /// resolve to a passage of the named source (`[[expect.cites]]`).
+    #[serde(default)]
+    pub cites: Vec<super::cites::CitesSpec>,
 }
 
 impl ExpectSpec {
@@ -127,6 +131,7 @@ impl ExpectSpec {
             && self.min_text_blocks.is_none()
             && self.max_tool_calls.is_none()
             && self.grounded.is_empty()
+            && self.cites.is_empty()
     }
 }
 
@@ -183,6 +188,9 @@ impl EvalCaseFile {
             return Err("[case] prompt must not be empty".into());
         }
         if let Some(runtime) = self.case.runtime.as_deref() {
+            if let Some(removed) = duduclaw_core::runtime_catalog::removed_runtime(runtime) {
+                return Err(removed.refusal("[case] runtime"));
+            }
             let provider =
                 duduclaw_core::types::RuntimeType::from_id(runtime).ok_or_else(|| {
                     format!("[case] runtime {runtime:?} is not a runtime on this build")
@@ -222,6 +230,14 @@ impl EvalCaseFile {
                 regex::Regex::new(re).map_err(|e| {
                     format!("[[expect.grounded]] #{i} output_regex does not compile: {e}")
                 })?;
+            }
+        }
+        for (i, c) in self.expect.cites.iter().enumerate() {
+            if c.source.trim().is_empty() {
+                return Err(format!("[[expect.cites]] #{i} source must not be empty"));
+            }
+            if c.page == Some(0) {
+                return Err(format!("[[expect.cites]] #{i} page starts at 1"));
             }
         }
         if let Some(j) = &self.judge {
@@ -371,6 +387,17 @@ mod tests {
         assert_eq!(case.case.timeout_secs, 180);
         assert_eq!(case.case.max_turns, 25);
         assert_eq!(case.model(), DEFAULT_EVAL_MODEL);
+    }
+
+    #[test]
+    fn removed_case_runtimes_are_refused() {
+        for id in ["gemini", "antigravity", "agy"] {
+            let c: EvalCaseFile = toml::from_str(&minimal(&format!(
+                "runtime = \"{id}\"\nmodel = \"gemini-3.7-flash\"\n"
+            ))).unwrap();
+            let err = c.validate().unwrap_err();
+            assert!(err.contains("removed") && err.contains("choose"), "{err}");
+        }
     }
 
     #[test]

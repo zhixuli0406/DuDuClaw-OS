@@ -29,22 +29,24 @@
 //!   `mcp__duduclaw__*` + those built-ins, an explicit allowlist only
 //!   narrowing ([`claude_tools`]); third-party stdio `.mcp.json` servers go
 //!   through the gated proxy.
-//! - **OpenAI-compatible runtime**: has no built-in tools and never starts
-//!   `.mcp.json` servers; its tool loop (`claude_runner::build_mcp_tool_registry`)
-//!   starts the DuDuClaw MCP server with the lane variable ([`lane_env`]) and,
-//!   in the lane, mounts no `agent.toml [mcp.external]` server (those would
-//!   run ungated).
+//! - **OpenAI-compatible runtime**: has no built-in tools; its tool loop
+//!   (`claude_runner::build_mcp_tool_registry`) starts the DuDuClaw MCP server
+//!   with the lane variable ([`lane_env`]), in the lane mounts no `agent.toml
+//!   [mcp.external]` server (those would run ungated), and since 2026-10-20
+//!   mounts the employee's `.mcp.json` servers behind `duduclaw mcp-proxy`
+//!   with the lane variable too (`runtime::third_party_mcp::tool_loop`).
 //! - **Codex** (`runtime::codex`): `-s read-only` + `approval_policy=never`
 //!   ([`codex_sandbox_args`]) whatever the employee's capability level (the
 //!   lane only narrows; the OS sandbox ignores config allow lists and blocks
 //!   writes and network), the DuDuClaw server registered with
-//!   `DUDUCLAW_LANE=explore` in its `-c` env overrides, and no third-party
-//!   server added by the gateway. Codex 0.156.1 rejects every MCP call under
+//!   `DUDUCLAW_LANE=explore` in its `-c` env overrides, and the employee's
+//!   third-party servers behind `duduclaw mcp-proxy` with the same variable
+//!   (2026-10-19, `runtime/codex/third_party.rs`). Codex 0.156.1 rejects every MCP call under
 //!   `-s read-only` (live-verified 2026-09-24), so no MCP tool, DuDuClaw or
 //!   third-party, is callable in the lane; servers in the operator's own
 //!   `~/.codex/config.toml` may still be started by Codex but cannot be used.
 //! - **Refused inside the run** (fail closed, `explore_lane_unsupported`):
-//!   Gemini CLI, Antigravity, Grok and generic CLI `execute`
+//!   Grok and generic CLI `execute`
 //!   ([`refuse_unsupported_runtime`], reachable through failover); a MoA
 //!   model and `inference_mode = "local"` in `claude_runner`. The hybrid
 //!   local offload is skipped.
@@ -73,7 +75,7 @@ pub fn is_explore(raw: Option<&str>) -> bool {
 /// work in the explore lane.
 ///
 /// Claude (tool allowlist + gated MCP), Codex (`-s read-only` OS sandbox) and
-/// OpenAI-compatible (no built-in tools). Antigravity, Gemini CLI, Grok and
+/// OpenAI-compatible (no built-in tools). Grok and
 /// generic CLIs have no mechanism this gateway can show to be read-only and
 /// are refused.
 pub fn runtime_supported(provider: RuntimeType) -> bool {
@@ -209,16 +211,15 @@ mod tests {
         for r in [RuntimeType::Claude, RuntimeType::Codex, RuntimeType::OpenAiCompat] {
             assert!(runtime_supported(r), "{r:?}");
         }
-        for r in [RuntimeType::Gemini, RuntimeType::Antigravity, RuntimeType::Grok] {
-            assert!(!runtime_supported(r), "{r:?}");
-        }
+        let r = RuntimeType::Grok;
+        assert!(!runtime_supported(r), "{r:?}");
         let args = codex_sandbox_args();
         assert_eq!(args[..2], ["-s", "read-only"]);
         assert!(!args.iter().any(|a| a.contains("bypass") || a.contains("approve")));
     }
 
     #[test]
-    fn sandboxed_or_gemini_employee_is_refused() {
+    fn sandboxed_or_grok_employee_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("agents").join("a");
         std::fs::create_dir_all(&a).unwrap();
@@ -232,7 +233,7 @@ mod tests {
         assert!(dispatch_refusal(dir.path(), "a").is_some());
         std::fs::write(
             a.join("agent.toml"),
-            "[agent]\nname = \"a\"\n[runtime]\nprovider = \"gemini\"\n",
+            "[agent]\nname = \"a\"\n[runtime]\nprovider = \"grok\"\n",
         )
         .unwrap();
         assert!(dispatch_refusal(dir.path(), "a")
@@ -251,7 +252,7 @@ mod tests {
         let caps = CapabilitiesConfig::default();
         assert!(claude_tools(&caps).is_none());
         assert!(lane_env().is_none());
-        assert!(refuse_unsupported_runtime("gemini").is_ok());
+        assert!(refuse_unsupported_runtime("grok").is_ok());
         EXPLORE
             .scope(true, async {
                 let (tools, allowed) = claude_tools(&caps).unwrap();
@@ -265,7 +266,7 @@ mod tests {
                     lane_env(),
                     Some(("DUDUCLAW_LANE".to_string(), "explore".to_string()))
                 );
-                assert!(refuse_unsupported_runtime("gemini").is_err());
+                assert!(refuse_unsupported_runtime("grok").is_err());
                 // An explicit allowlist only narrows: Bash and other servers drop out.
                 let mut narrow = CapabilitiesConfig::default();
                 narrow.allowed_tools = vec!["Bash".into(), "Read".into(), "mcp__notion__*".into()];

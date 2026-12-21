@@ -288,6 +288,29 @@ pub(crate) async fn handle_skill_gaps(params: &Value, home_dir: &Path, default_a
 // Fail-closed throughout: broker unavailable, request failure, denial, or TTL
 // expiry all resolve to a DENY — never a silent install.
 
+fn hub_install_approval_details(
+    gated: &duduclaw_gateway::skill_lifecycle::hub_install::GatedManifest,
+    hub: &str, skill_name: &str, owner: Option<&str>, scope: &str,
+) -> (String, Value) {
+    let summary = format!(
+        "安裝技能「{skill_name}」（來源 hub：{hub}，範圍：{scope}，掃描風險：{}，{} 項發現，簽章：{:?}，發布者：{}，內容 SHA-256：{}）",
+        gated.risk_level, gated.findings, gated.signature_status.state,
+        gated.signature_status.publisher.as_deref().unwrap_or("unknown"),
+        duduclaw_agent::skill_hub::sha256_hex(&gated.content)
+    );
+    let payload = serde_json::json!({
+        "tool": "skill_hub_install",
+        "signature_state": gated.signature_status.state,
+        "publisher": gated.signature_status.publisher,
+        "content_sha256": duduclaw_agent::skill_hub::sha256_hex(&gated.content),
+        "hub": hub,
+        "skill_name": skill_name,
+        "owner": owner,
+        "scope": scope,
+    });
+    (summary, payload)
+}
+
 /// Install a skill from a hub — always through the fail-closed scan gate, and
 /// (for non-admin callers) through the admin-approval gate.
 pub(crate) async fn handle_skill_hub_install(
@@ -296,6 +319,9 @@ pub(crate) async fn handle_skill_hub_install(
     default_agent: &str,
     caller_is_admin: bool,
 ) -> Value {
+    if crate::mcp_isolation::current().is_some() {
+        return handle_skill_hub_install_owned(params, home_dir, caller_is_admin).await;
+    }
     let hub = params.get("hub").and_then(|v| v.as_str()).unwrap_or("");
     let skill_name = params
         .get("skill_name")
@@ -342,6 +368,20 @@ pub(crate) async fn handle_skill_hub_install(
 
     use duduclaw_gateway::skill_lifecycle::hub_install;
 
+    // SR5 round 3 follow-up R3-3: an employee scope must name a LIVE employee
+    // (same `live_employee_dir` check as the RPC / install-request paths),
+    // refused before any fetch or approval; `install_gated` re-checks at the
+    // write and passes the checked tree to the loader.
+    if scope != "global" && !scope.starts_with("department:") {
+        if let Err(e) = hub_install::live_employee_scope_dir(home_dir, scope) {
+            return mcp_error(&e);
+        }
+    }
+
+    if let Err(reason) = check_hub_install_delegation(home_dir, default_agent, scope).await {
+        return mcp_error(&reason);
+    }
+
     // ── Phase 1: fetch + security scan (fail-closed) ────────────────────────
     // High-risk / unknown hub / absent content DENY here and never reach the
     // approval queue — approval is only for scanned-and-passed skills.
@@ -351,17 +391,7 @@ pub(crate) async fn handle_skill_hub_install(
     };
 
     // ── Phase 2: admin approval (non-admin install-class or explicit) ───────
-    let summary = format!(
-        "安裝技能「{skill_name}」（來源 hub：{hub}，範圍：{scope}，掃描風險：{}，{} 項發現）",
-        gated.risk_level, gated.findings
-    );
-    let payload = serde_json::json!({
-        "tool": "skill_hub_install",
-        "hub": hub,
-        "skill_name": skill_name,
-        "owner": owner,
-        "scope": scope,
-    });
+    let (summary, payload) = hub_install_approval_details(&gated, hub, skill_name, owner, scope);
     match gate_install_approval(
         home_dir,
         default_agent,
@@ -376,247 +406,258 @@ pub(crate) async fn handle_skill_hub_install(
         InstallApprovalOutcome::Denied(msg) => return mcp_error(&msg),
     }
 
+    // Approval may take time; re-read authority before the install side effect.
+    if let Err(reason) = check_hub_install_delegation(home_dir, default_agent, scope).await {
+        return mcp_error(&reason);
+    }
+
     // ── Phase 3: write the gated skill into the loader root ─────────────────
     match hub_install::install_gated(home_dir, &gated, scope).await {
         Ok(report) => mcp_text(&format!(
-            "Skill '{}' installed from hub '{}' into scope '{}' (scan: risk {}, {} finding(s)).",
-            report.skill_name, report.hub, report.scope, report.risk_level, report.findings
+            "Skill '{}' installed from hub '{}' into scope '{}' (scan: risk {}, {} finding(s); signature: {:?}; publisher: {}; content SHA-256: {}).",
+            report.skill_name, report.hub, report.scope, report.risk_level, report.findings,
+            report.signature_status.state, report.signature_status.publisher.as_deref().unwrap_or("unknown"),
+            report.content_sha256
         )),
         Err(e) => mcp_error(&e),
     }
 }
 
-/// Report curator lifecycle state; optionally force a pass.
-pub(crate) async fn handle_skill_curator_status(params: &Value, home_dir: &Path) -> Value {
-    use duduclaw_gateway::custom_skills::{CurationStatus, CustomSkillStore};
-    use duduclaw_gateway::skill_lifecycle::curator;
-
-    let store = match CustomSkillStore::open(home_dir) {
-        Ok(s) => s,
-        Err(e) => return mcp_error(&format!("curation store: {e}")),
-    };
-
-    let force_run = params.get("run").and_then(|v| v.as_bool()).unwrap_or(false);
-    let cfg = curator::CuratorConfig::load_from_home(home_dir);
-    let mut pass_summary = String::new();
-    if force_run {
-        match curator::run_pass(home_dir, &store, &cfg, chrono::Utc::now()).await {
-            Ok(report) => {
-                pass_summary = format!(
-                    "Pass executed: {} newly stale, {} archived, {} reactivated, {} error(s).\n\n",
-                    report.newly_stale.len(),
-                    report.newly_archived.len(),
-                    report.reactivated.len(),
-                    report.errors.len()
-                );
-            }
-            Err(e) => return mcp_error(&format!("curator pass failed: {e}")),
-        }
+/// Strict preflight prevents the legacy delegation snapshot's mirror fallback
+/// from treating an unreadable organization/config as install authority.
+async fn check_hub_install_delegation(
+    home: &Path,
+    caller: &str,
+    scope: &str,
+) -> std::result::Result<(), String> {
+    if scope == "global" || scope.strip_prefix("department:").is_some() || scope == caller {
+        return Ok(());
     }
-
-    let rows = match store.curation_list().await {
-        Ok(r) => r,
-        Err(e) => return mcp_error(&e),
-    };
-
-    let mut stale = Vec::new();
-    let mut archived = Vec::new();
-    let mut unmanaged = Vec::new();
-    let mut pinned = Vec::new();
-    for r in &rows {
-        let key = format!("{} [{}]", r.skill_name, r.scope);
-        if r.pinned {
-            pinned.push(key.clone());
-        }
-        match r.status {
-            CurationStatus::Stale => stale.push(key),
-            CurationStatus::Archived => archived.push(key),
-            // Nested layouts the curator can't manage — tracked, never
-            // archived (flagged once by the pass).
-            CurationStatus::Unmanaged => unmanaged.push(key),
-            CurationStatus::Active => {}
-        }
-    }
-
-    fn block(title: &str, items: &[String]) -> String {
-        if items.is_empty() {
-            format!("**{title}**: (none)\n")
-        } else {
-            format!(
-                "**{title}** ({}):\n{}\n",
-                items.len(),
-                items.iter().map(|i| format!("- {i}\n")).collect::<String>()
-            )
-        }
-    }
-
-    let text = format!(
-        "{}Curator status — {} tracked skill(s) (enabled: {}, stale ≥ {}d, archive ≥ {}d)\n\n{}{}{}{}",
-        pass_summary,
-        rows.len(),
-        cfg.enabled,
-        cfg.stale_days,
-        cfg.archive_days,
-        block("Stale", &stale),
-        block("Archived (recoverable via skill_pin)", &archived),
-        block(
-            "Unmanaged layout (tracked only, never auto-archived)",
-            &unmanaged
-        ),
-        block("Pinned", &pinned),
-    );
-    mcp_text(&text)
+    std::fs::read_to_string(home.join("org.toml"))
+        .map_err(|_| "無法讀取組織資料，已拒絕技能安裝。".to_owned())?;
+    duduclaw_core::org_store::load_for_write(home)
+        .map_err(|_| "無法讀取組織資料，已拒絕技能安裝。".to_owned())?;
+    let raw = std::fs::read_to_string(home.join("config.toml"))
+        .map_err(|_| "無法讀取委派設定，已拒絕技能安裝。".to_owned())?;
+    toml::from_str::<toml::Table>(&raw)
+        .map_err(|_| "無法讀取委派設定，已拒絕技能安裝。".to_owned())?;
+    check_delegation_allowed(home, caller, scope, "skill_hub_install").await
 }
 
-/// Pin / unpin a skill (pin exempts from stale+archive; pinning an archived
-/// skill restores it).
-pub(crate) async fn handle_skill_pin(params: &Value, home_dir: &Path) -> Value {
-    use duduclaw_gateway::custom_skills::CustomSkillStore;
-    use duduclaw_gateway::skill_lifecycle::curator;
-
-    let skill_name = params
-        .get("skill_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let scope_raw = params
-        .get("scope")
-        .and_then(|v| v.as_str())
-        .unwrap_or("global");
-    let pinned = params
-        .get("pinned")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    if skill_name.is_empty() {
-        return mcp_error("skill_name is required");
-    }
-    if !is_safe_path_component(skill_name) {
-        return mcp_error("invalid skill_name (alphanumeric, hyphens, underscores only)");
-    }
-    let scope = if scope_raw == "global" {
-        "global".to_string()
-    } else {
-        if !is_safe_path_component(scope_raw) {
-            return mcp_error("invalid scope (use 'global' or a valid agent id)");
-        }
-        format!("agent:{scope_raw}")
+/// H12b: protected (isolated) hub install. The subject is the capability-bound
+/// employee of this call (never `scope`/`owner`, which the protected schema
+/// refuses); the host fetches the hub archive, E expands and scans it, the
+/// existing install approval gate runs, and the skill lands only in the
+/// employee's own SKILLS.
+async fn handle_skill_hub_install_owned(params: &Value, home_dir: &Path, caller_is_admin: bool) -> Value {
+    use duduclaw_gateway::skill_lifecycle::hub_install_owned;
+    let refused = || mcp_error("無法確認這次技能安裝的資源授權，已拒絕執行。");
+    let Some(current) = crate::mcp_isolation::current() else { return refused(); };
+    let Ok(call) = crate::mcp_isolation::authorize_gateway_handler(home_dir, "skill_hub_install", params).await else {
+        return refused();
     };
-
-    let store = match CustomSkillStore::open(home_dir) {
-        Ok(s) => s,
-        Err(e) => return mcp_error(&format!("curation store: {e}")),
+    if call.context().record() != current.context.record() { return refused(); }
+    let agent = current.agent.as_str();
+    let gated = match hub_install_owned::fetch_owned(home_dir, &call, agent).await {
+        Ok(gated) => gated,
+        Err(e) => return mcp_error(&e),
     };
-    match curator::set_pin(home_dir, &store, skill_name, &scope, pinned).await {
-        Ok(msg) => mcp_text(&msg),
+    let (summary, payload) = hub_install_approval_details(&gated, &gated.hub, &gated.skill_name, None, agent);
+    match gate_install_approval(home_dir, agent, "skill_hub_install", &summary, payload, caller_is_admin).await {
+        InstallApprovalOutcome::Proceed => {}
+        InstallApprovalOutcome::Denied(msg) => return mcp_error(&msg),
+    }
+    match hub_install_owned::install_owned(home_dir, &call, agent, &gated).await {
+        Ok(report) => mcp_text(&format!(
+            "Skill '{}' installed from hub '{}' into your own skills (scan: risk {}, {} finding(s); signature: {:?}; content SHA-256: {}).",
+            report.skill_name, report.hub, report.risk_level, report.findings, report.signature_status.state,
+            report.content_sha256
+        )),
         Err(e) => mcp_error(&e),
     }
 }
 
-/// List all skills installed for a specific agent, including global skills.
-pub(crate) async fn handle_skill_list(params: &Value, home_dir: &Path) -> Value {
-    let agent_id = params
-        .get("agent_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    let agent_name = if agent_id.is_empty() {
+/// List the skills an employee actually loads: company-wide, department and
+/// own layers composed with the registry's precedence (own > department >
+/// global), minus the skills switched off for that employee (B8 — anything
+/// not loaded is not listed). Defaults to the calling employee, then to the
+/// main agent when the caller has no identity.
+pub(crate) async fn handle_skill_list(params: &Value, home_dir: &Path, default_agent: &str) -> Value {
+    let requested = params.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+    let agent_name = if !requested.is_empty() {
+        requested.to_string()
+    } else if !default_agent.is_empty() {
+        default_agent.to_string()
+    } else {
         resolve_main_agent_name(home_dir).await
-    } else {
-        agent_id.to_string()
     };
-
-    // Collect global skills from ~/.duduclaw/skills/.
-    //
-    // 2026-05-11: switched from flat `read_dir` to the recursive
-    // `AgentRegistry::load_skills` so the Anthropic Skills spec
-    // (`<skill-name>/SKILL.md`) is honoured alongside the legacy flat
-    // `<skill>.md` layout. The only thing we need on top of `load_skills`
-    // is the per-skill `description` for display — re-parse it from the
-    // already-loaded content, no second `read_dir` round-trip.
-    let global_skills_dir = home_dir.join("skills");
-    let mut global_skills = Vec::new();
-    let mut global_names = std::collections::HashSet::new();
-
-    for sk in duduclaw_agent::registry::AgentRegistry::load_skills(&global_skills_dir).await {
-        // WP8: show the localised (zh-TW default) name/description so
-        // non-English-reading employees can tell what a skill does; the
-        // registry key (sk.name) stays the machine identity for override dedup.
-        let meta =
-            duduclaw_agent::skill_loader::parse_skill_meta_from_content(&sk.content, &sk.name);
-        let locale = duduclaw_agent::skill_loader::DEFAULT_SKILL_LOCALE;
-        global_names.insert(sk.name.clone());
-        global_skills.push(format!(
-            "- {}: {} (global)",
-            meta.display_name(locale),
-            meta.display_description(locale)
-        ));
+    if !duduclaw_core::is_valid_agent_id(&agent_name) {
+        return mcp_error(&format!("invalid agent id '{agent_name}'"));
     }
-
-    // Collect agent-local skills from ~/.duduclaw/agents/<agent>/SKILLS/
-    let skills_dir = home_dir.join("agents").join(&agent_name).join("SKILLS");
-    let mut agent_skills = Vec::new();
-
-    for sk in duduclaw_agent::registry::AgentRegistry::load_skills(&skills_dir).await {
-        let meta =
-            duduclaw_agent::skill_loader::parse_skill_meta_from_content(&sk.content, &sk.name);
-        let locale = duduclaw_agent::skill_loader::DEFAULT_SKILL_LOCALE;
-        let suffix = if global_names.contains(&sk.name) {
-            " (override)"
-        } else {
-            ""
-        };
-        agent_skills.push(format!(
-            "- {}: {}{}",
-            meta.display_name(locale),
-            meta.display_description(locale),
-            suffix
-        ));
+    let entries = listed_skills(home_dir, &agent_name).await;
+    if entries.is_empty() {
+        return mcp_text(&format!("No skills installed for agent '{agent_name}'."));
     }
+    let mut parts = Vec::new();
+    for (layer, title) in [
+        ("global", "**Global skills**".to_string()),
+        ("department", "**Department skills**".to_string()),
+        ("agent", format!("**Agent '{agent_name}' skills**")),
+    ] {
+        let lines: Vec<&str> = entries.iter().filter(|e| e.0 == layer).map(|e| e.1.as_str()).collect();
+        if !lines.is_empty() {
+            parts.push(format!("{title} ({}):\n{}", lines.len(), lines.join("\n")));
+        }
+    }
+    mcp_text(&format!("Total {} skill(s):\n\n{}", entries.len(), parts.join("\n\n")))
+}
 
-    // Remove global skills that are overridden by agent-local
-    let agent_local_names: std::collections::HashSet<String> = agent_skills
+/// `(layer, display line)` for every skill `agent_name` loads.
+async fn listed_skills(home_dir: &Path, agent_name: &str) -> Vec<(&'static str, String)> {
+    use duduclaw_agent::registry::AgentRegistry;
+    let agent_dir = home_dir.join("agents").join(agent_name);
+    let global = AgentRegistry::load_skills(&home_dir.join("skills")).await;
+    let dept = duduclaw_agent::skill_loader::authoritative_department(home_dir, agent_name);
+    let dept_skills = match &dept {
+        Some(d) => AgentRegistry::load_skills(&duduclaw_agent::skill_loader::department_skills_dir(home_dir, d)).await,
+        None => Vec::new(),
+    };
+    let local = AgentRegistry::load_skills(&agent_dir.join("SKILLS")).await;
+    let global_names: std::collections::HashSet<String> = global.iter().map(|s| s.name.clone()).collect();
+    let dept_names: std::collections::HashSet<String> = dept_skills.iter().map(|s| s.name.clone()).collect();
+    let local_names: std::collections::HashSet<String> = local.iter().map(|s| s.name.clone()).collect();
+    let state = duduclaw_agent::skill_state::read_disabled(home_dir, agent_name);
+    let composed = state.filter(AgentRegistry::compose_skill_layers(&global, dept_skills, local));
+    let locale = duduclaw_agent::skill_loader::DEFAULT_SKILL_LOCALE;
+    composed
         .iter()
-        .filter_map(|s| {
-            s.strip_prefix("- ")
-                .and_then(|s| s.split(':').next())
-                .map(String::from)
+        .map(|sk| {
+            // WP8: localised (zh-TW default) name/description; the registry
+            // key (sk.name) stays the machine identity.
+            let meta = duduclaw_agent::skill_loader::parse_skill_meta_from_content(&sk.content, &sk.name);
+            let layer = if local_names.contains(&sk.name) {
+                "agent"
+            } else if dept_names.contains(&sk.name) {
+                "department"
+            } else {
+                "global"
+            };
+            let suffix = if layer != "global" && global_names.contains(&sk.name) { " (override)" } else { "" };
+            let tag = if layer == "global" { " (global)" } else { "" };
+            (layer, format!("- {}: {}{}{}", meta.display_name(locale), meta.display_description(locale), tag, suffix))
         })
-        .collect();
-    global_skills.retain(|s| {
-        let name = s
-            .strip_prefix("- ")
-            .and_then(|s| s.split(':').next())
-            .unwrap_or("");
-        !agent_local_names.contains(name)
-    });
+        .collect()
+}
 
-    let total = global_skills.len() + agent_skills.len();
-    if total == 0 {
-        serde_json::json!({
-            "content": [{"type": "text", "text": format!(
-                "No skills installed for agent '{agent_name}'."
-            )}]
-        })
-    } else {
-        let mut parts = Vec::new();
-        if !global_skills.is_empty() {
-            parts.push(format!(
-                "**Global skills** ({}):\n{}",
-                global_skills.len(),
-                global_skills.join("\n")
-            ));
+#[cfg(test)]
+mod skill_list_b8_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hub_approval_binds_signature_publisher_and_exact_content_hash() {
+        use duduclaw_core::publishers::{SignatureState, SignatureStatus};
+        let gated = duduclaw_gateway::skill_lifecycle::hub_install::GatedManifest {
+            hub: "hub".into(), skill_name: "notes".into(), content: "exact bytes\r\n".into(),
+            manifest_name: "notes".into(), publisher: Some("alice".into()), signature: Some("fixture".into()),
+            risk_level: "Low".into(), findings: 0,
+            signature_status: SignatureStatus { state: SignatureState::Verified, publisher: Some("alice".into()) },
+            trust_floor: duduclaw_agent::trust_tier::TrustTier::Active, source_verdict: None,
+        };
+        let (summary, payload) = hub_install_approval_details(&gated, "hub", "notes", None, "global");
+        let hash = duduclaw_agent::skill_hub::sha256_hex(&gated.content);
+        assert_eq!(payload["signature_state"], "verified");
+        assert_eq!(payload["publisher"], "alice");
+        assert_eq!(payload["content_sha256"], hash);
+        assert!(summary.contains("Verified") && summary.contains("alice") && summary.contains(&hash));
+    }
+
+    fn text(v: &Value) -> String {
+        v["content"][0]["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn agent(home: &Path, id: &str, dept: &str) {
+        let dir = home.join("agents").join(id);
+        std::fs::create_dir_all(dir.join("SKILLS")).unwrap();
+        std::fs::write(dir.join("agent.toml"), format!("[agent]\nname = \"{id}\"\ndepartment = \"{dept}\"\n")).unwrap();
+    }
+
+    /// Listing matches loading: all three layers, minus the switched-off ones,
+    /// for the calling employee by default.
+    #[tokio::test]
+    async fn lists_what_the_employee_loads() {
+        let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let home = tmp.path();
+        agent(home, "alice", "sales");
+        agent(home, "bob", "");
+        std::fs::write(home.join("org.toml"), "schema = 1\n[agents.alice]\ndepartment = 'sales'\n").unwrap();
+        std::fs::create_dir_all(home.join("skills")).unwrap();
+        std::fs::write(home.join("skills/tone.md"), "company voice").unwrap();
+        let dept = duduclaw_agent::skill_loader::department_skills_dir(home, "sales");
+        std::fs::create_dir_all(&dept).unwrap();
+        std::fs::write(dept.join("pricing.md"), "dept pricing").unwrap();
+        std::fs::write(home.join("agents/alice/SKILLS/quote.md"), "own quote").unwrap();
+        std::fs::write(home.join("agents/bob/SKILLS/quote.md"), "bob quote").unwrap();
+
+        let out = text(&handle_skill_list(&json!({}), home, "alice").await);
+        for name in ["tone", "pricing", "quote"] {
+            assert!(out.contains(&format!("- {name}:")), "{name} missing: {out}");
         }
-        if !agent_skills.is_empty() {
-            parts.push(format!(
-                "**Agent '{}' skills** ({}):\n{}",
-                agent_name,
-                agent_skills.len(),
-                agent_skills.join("\n")
-            ));
+
+        duduclaw_agent::skill_state::set_disabled(home, "alice", &["tone".into(), "quote".into()], true).unwrap();
+        let out = text(&handle_skill_list(&json!({}), home, "alice").await);
+        assert!(!out.contains("- tone:") && !out.contains("- quote:"), "{out}");
+        assert!(out.contains("- pricing:"), "{out}");
+        // Bob is unaffected.
+        let out = text(&handle_skill_list(&json!({ "agent_id": "bob" }), home, "alice").await);
+        assert!(out.contains("- tone:") && out.contains("- quote:"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_path_shaped_agent_id() {
+        let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let v = handle_skill_list(&json!({ "agent_id": "../x" }), tmp.path(), "").await;
+        assert_eq!(v["isError"], true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        for id in ["sender", "target"] {
+            super::super::tests::create_test_agent(&home.path().join("agents"), id, "");
         }
-        let text = format!("Total {} skill(s):\n\n{}", total, parts.join("\n\n"));
-        serde_json::json!({
-            "content": [{"type": "text", "text": text}]
-        })
+        std::fs::write(home.path().join("config.toml"), "[delegation]\npolicy = 'hierarchy'\n").unwrap();
+        std::fs::write(home.path().join("org.toml"),
+            "schema = 1\n[agents.sender]\nreports_to = ''\ndepartment = 'sales'\n[agents.target]\nreports_to = ''\ndepartment = 'mfg'\n").unwrap();
+        home
+    }
+
+    async fn install(home: &Path) -> Value {
+        handle_skill_hub_install(&json!({"hub": "unconfigured", "skill_name": "safe", "scope": "target"}),
+            home, "sender", false).await
+    }
+
+    #[tokio::test]
+    async fn hub_install_outside_delegation_refused() {
+        let home = home();
+        let reason = check_hub_install_delegation(home.path(), "sender", "target").await.unwrap_err();
+        assert_eq!(install(home.path()).await, mcp_error(&reason));
+        assert!(!home.path().join("install_requests.db").exists());
+    }
+
+    #[tokio::test]
+    async fn org_unreadable_refused() {
+        let home = home();
+        // Even an otherwise permissive policy cannot use an unknown org.
+        std::fs::write(home.path().join("config.toml"), "[delegation]\npolicy = 'open'\n").unwrap();
+        std::fs::write(home.path().join("org.toml"), "invalid = [").unwrap();
+        assert_eq!(install(home.path()).await, mcp_error("無法讀取組織資料，已拒絕技能安裝。"));
+        std::fs::remove_file(home.path().join("org.toml")).unwrap();
+        assert_eq!(install(home.path()).await, mcp_error("無法讀取組織資料，已拒絕技能安裝。"));
     }
 }

@@ -412,7 +412,7 @@ impl std::str::FromStr for TeamGateMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct RoleSpec {
-    /// Runtime id (or catalog alias, e.g. `agy`). Raw `String` — the
+    /// Runtime id (or catalog alias, e.g. `grok-cli`). Raw `String` — the
     /// allowlist and canonicalisation happen in [`validate_team`], which can
     /// report *which role* was wrong; a strict serde enum here would fail the
     /// whole `agent.toml` and take the employee out of the registry.
@@ -676,8 +676,7 @@ pub fn cascade_unbound_roles(
 /// `openai_compat`) are **not** allowed yet — not because they cannot answer,
 /// but because a role that silently loses its tools produces confident
 /// tool-free narration, which the verifier cannot distinguish from work.
-pub const TEAM_ROLE_RUNTIME_ALLOWLIST: &[&str] =
-    &["claude", "codex", "gemini", "antigravity", "grok"];
+pub const TEAM_ROLE_RUNTIME_ALLOWLIST: &[&str] = &["claude", "codex", "grok"];
 
 /// `"low, medium, high, xhigh, max"` — built from [`crate::effort::Effort::ALL`]
 /// so a new level never has to be remembered in an error message here.
@@ -767,6 +766,8 @@ impl std::fmt::Display for TeamNote {
 /// partial team.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TeamConfigError {
+    /// A configuration file could not be read or parsed. Dispatch must refuse.
+    ConfigUnreadable { detail: String },
     /// The role's runtime is not in [`TEAM_ROLE_RUNTIME_ALLOWLIST`] (or is
     /// not a runtime id at all).
     RuntimeNotAllowed { role: Role, runtime: String },
@@ -795,6 +796,7 @@ impl TeamConfigError {
     /// (`McpOnly` → `"mcponly"`).
     pub fn code(&self) -> &'static str {
         match self {
+            TeamConfigError::ConfigUnreadable { .. } => "team_config_unreadable",
             TeamConfigError::RuntimeNotAllowed { .. } => "runtime_not_allowed",
             TeamConfigError::ModelRuntimeMismatch { .. } => "model_runtime_mismatch",
             TeamConfigError::VerifierSameFamily { .. } => "verifier_same_family",
@@ -810,7 +812,7 @@ impl TeamConfigError {
             | TeamConfigError::ModelRuntimeMismatch { role, .. }
             | TeamConfigError::InvalidEffort { role, .. }
             | TeamConfigError::Incomplete { role } => Some(*role),
-            TeamConfigError::VerifierSameFamily { .. } => None,
+            TeamConfigError::ConfigUnreadable { .. } | TeamConfigError::VerifierSameFamily { .. } => None,
         }
     }
 }
@@ -818,11 +820,17 @@ impl TeamConfigError {
 impl std::fmt::Display for TeamConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TeamConfigError::RuntimeNotAllowed { role, runtime } => write!(
-                f,
-                "[team.roles.{role}] runtime `{runtime}` cannot back a team role (allowed: {})",
-                TEAM_ROLE_RUNTIME_ALLOWLIST.join(", ")
-            ),
+            TeamConfigError::ConfigUnreadable { detail } => f.write_str(detail),
+            TeamConfigError::RuntimeNotAllowed { role, runtime } => {
+                if let Some(removed) = crate::runtime_catalog::removed_runtime(runtime) {
+                    return f.write_str(&removed.refusal(&format!("agent.toml [team.roles.{role}] runtime")));
+                }
+                write!(
+                    f,
+                    "[team.roles.{role}] runtime `{runtime}` cannot back a team role (allowed: {})",
+                    TEAM_ROLE_RUNTIME_ALLOWLIST.join(", ")
+                )
+            },
             TeamConfigError::ModelRuntimeMismatch {
                 role,
                 runtime,
@@ -862,8 +870,7 @@ impl std::error::Error for TeamConfigError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRole {
     pub role: Role,
-    /// Canonical catalog id (an alias such as `agy` is resolved to
-    /// `antigravity`).
+    /// Canonical catalog id (an alias such as `grok-cli` resolves to `grok`).
     pub runtime: &'static str,
     /// `None` ⇒ the caller cascades to the employee's `[model] preferred`.
     pub model: Option<String>,
@@ -932,13 +939,8 @@ impl ResolvedTeam {
 /// * without a model, the family is whichever catalog entry claims the
 ///   runtime's *own* first declared prefix.
 ///
-/// The second rule is what makes `antigravity` and `gemini` collapse onto one
-/// family, which is correct and load-bearing: both serve `gemini-*` models,
-/// so pairing them as executor and verifier would buy zero decorrelation
-/// while looking, in the config, like two different vendors.
-///
 /// Falls back to the runtime id for a runtime that claims no family at all
-/// (none of the allowlisted five do today; this keeps the function total).
+/// (none of the allowlisted runtimes do today; this keeps the function total).
 pub fn team_model_family(
     runtime: &'static crate::runtime_catalog::RuntimeSpec,
     model: Option<&str>,
@@ -1100,15 +1102,15 @@ fn resolve_role(
         (Some(rt), None) => (rt, None),
         // Both: the model's family must be one this runtime serves.
         //
-        // Checked against the runtime's OWN declared prefixes rather than
-        // `runtime_for_model(model).id == rt.id`, because catalog order
-        // breaks the `gemini` prefix tie in favour of the Gemini CLI — so the
-        // strict identity check would reject the perfectly legal
-        // `runtime = "antigravity", model = "gemini-3.7-flash"`.
+        // Checked against the runtime's own declared prefixes so a runtime
+        // serving multiple model families can use each supported model.
         (Some(rt), Some(model)) => {
             let lower = model.to_ascii_lowercase();
             let bare = lower.rsplit('/').next().unwrap_or(&lower).to_string();
-            let serves = rt.model_prefixes.iter().any(|p| bare.starts_with(*p));
+            // The family resolver also owns exact aliases (the bare Claude CLI
+            // names), which no prefix expresses.
+            let serves = rt.model_prefixes.iter().any(|p| bare.starts_with(*p))
+                || crate::runtime_catalog::runtime_for_model(model).is_some_and(|s| s.id == rt.id);
             if !serves {
                 return Err(TeamConfigError::ModelRuntimeMismatch {
                     role,
@@ -1147,13 +1149,23 @@ macro_rules! runtime_types {
         /// [runtime] provider`. Defaults to [`RuntimeType::Claude`].
         /// Per-runtime facts live in [`crate::runtime_catalog::CATALOG`];
         /// reach them with [`RuntimeType::spec`].
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
         pub enum RuntimeType {
             $(
                 $(#[$meta])*
                 #[serde(rename = $id)]
                 $variant,
             )+
+        }
+
+        impl<'de> Deserialize<'de> for RuntimeType {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let id = String::deserialize(deserializer)?;
+                if let Some(removed) = crate::runtime_catalog::removed_runtime(&id) {
+                    return Err(serde::de::Error::custom(removed.refusal("runtime")));
+                }
+                Self::from_id(&id).ok_or_else(|| serde::de::Error::unknown_variant(&id, &[$($id),+]))
+            }
         }
 
         impl RuntimeType {
@@ -1181,10 +1193,6 @@ runtime_types! {
     #[default]
     Claude => "claude",
     Codex => "codex",
-    Gemini => "gemini",
-    /// Google Antigravity CLI (`agy`) — the 2026-06-18 successor to the
-    /// personal-tier Gemini CLI. Same model lineage, distinct binary/flags.
-    Antigravity => "antigravity",
     /// xAI Grok CLI ("Grok Build", beta 2026-05) — terminal coding agent driving
     /// `grok-build-0.1` behind a SuperGrok / X Premium+ subscription. MCP-native,
     /// `-p` headless mode. R4 phase 1 wired CLI detection + headless spawn;
@@ -1225,7 +1233,7 @@ impl RuntimeType {
     }
 
     /// Parse a runtime identifier. Canonical ids and the catalog's documented
-    /// aliases (`agy`, `grok-cli`, `cursor-agent`, `openai`, …) both resolve —
+    /// aliases (`grok-cli`, `cursor-agent`, `openai`, …) both resolve —
     /// the alias list lives in [`crate::runtime_catalog`], so adding one no
     /// longer means editing this function.
     ///
@@ -1243,7 +1251,7 @@ impl RuntimeType {
         crate::runtime_catalog::spec_for(s).and_then(|spec| Self::from_id(spec.id))
     }
 
-    /// `claude|codex|gemini|…` — the accepted-values list for an error
+    /// `claude|codex|grok|…` — the accepted-values list for an error
     /// message, built from the catalog so it can never go stale.
     pub fn valid_values() -> String {
         crate::runtime_catalog::id_list_pipe()
@@ -1267,20 +1275,18 @@ impl RuntimeType {
 /// tier (which controls which `commercial/` modules unlock) and to the
 /// CE/Pro source split.
 ///
-/// `EditionProfile` only changes **defaults and UI presentation** — it never
-/// gates a core feature (design rule "畫法 A"). A [`Personal`] deployment hides
-/// the multi-seat / audit-management surfaces by default; an [`Enterprise`]
-/// deployment shows them. Both run the exact same Apache-2.0 core.
+/// `EditionProfile` controls defaults, UI presentation and management RPC gates.
+/// A [`Personal`] deployment refuses multi-seat management surfaces; an
+/// [`Enterprise`] deployment enables them. Overrides can only narrow
+/// the edition derived from the verified license.
 ///
 /// The `Personal` profile is also the *unit of tenancy* for managed ("代管")
 /// personal hosting — a managed personal instance is the same artifact a user
 /// could self-host.
 ///
-/// Resolution precedence (see [`EditionProfile::resolve`]):
-/// `DUDUCLAW_EDITION` env  >  license tier  >  default ([`Personal`]).
-/// `resolve` also takes an explicit override between the two (the gateway's
-/// `GatewayConfig.edition`, meant for an embedding host); the shipped CLI
-/// always passes `None`, and no `agent.toml` key feeds it.
+/// Resolution: license tier (default [`Personal`]) is the ceiling.
+/// Within that ceiling, `DUDUCLAW_EDITION` precedes `GatewayConfig.edition`.
+/// The shipped CLI passes no config override, and no `agent.toml` key feeds it.
 ///
 /// [`Personal`]: EditionProfile::Personal
 /// [`Enterprise`]: EditionProfile::Enterprise
@@ -1353,25 +1359,43 @@ impl EditionProfile {
         }
     }
 
-    /// Resolve the active edition using the documented precedence:
-    /// env override > explicit override > license tier > default.
+    /// Resolve the active edition, always capped by the verified license.
+    /// Env precedes config; an elevation attempt is ignored with a warning
+    /// once per source per process, regardless of build profile or test features.
     ///
     /// - `env`: value of `DUDUCLAW_EDITION` (`None` if unset).
-    /// - `config`: an explicit override from the caller (the gateway passes
-    ///   `GatewayConfig.edition`, which the shipped CLI leaves `None`; no
-    ///   `agent.toml` key is read for it).
-    /// - `tier_key`: the active license tier's TOML key (`None` for open-source).
+    /// - `config`: `GatewayConfig.edition`; no `agent.toml` key is read.
+    /// - `tier_key`: verified license tier (`None` for no valid license).
     pub fn resolve(env: Option<&str>, config: Option<&str>, tier_key: Option<&str>) -> Self {
-        if let Some(e) = env.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self::parse(e);
-        }
-        if let Some(c) = config.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self::parse(c);
-        }
-        if let Some(t) = tier_key.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self::from_tier_key(t);
-        }
-        Self::Personal
+        Self::resolve_with_policy(env, config, tier_key, false)
+    }
+
+    /// Explicit fixture-only elevation; never used by the production resolver.
+    #[cfg(all(feature = "test-edition-override", debug_assertions))]
+    pub fn resolve_for_test(env: Option<&str>, config: Option<&str>, tier_key: Option<&str>) -> Self {
+        Self::resolve_with_policy(env, config, tier_key, true)
+    }
+
+    fn resolve_with_policy(
+        env: Option<&str>, config: Option<&str>, tier_key: Option<&str>, allow_elevation: bool,
+    ) -> Self {
+        static ENV_ELEVATION_WARNING: std::sync::Once = std::sync::Once::new();
+        static CONFIG_ELEVATION_WARNING: std::sync::Once = std::sync::Once::new();
+        let licensed = tier_key.map(Self::from_tier_key).unwrap_or_default();
+        let narrow = |value: Option<&str>, warning: &std::sync::Once, source: &str| {
+            let requested = value.map(str::trim).filter(|s| !s.is_empty()).map(Self::parse)?;
+            if !allow_elevation && licensed.is_personal() && !requested.is_personal() {
+                warning.call_once(|| {
+                    tracing::warn!(source, "edition override exceeds the verified license; ignoring override");
+                });
+                None
+            } else {
+                Some(requested)
+            }
+        };
+        let env = narrow(env, &ENV_ELEVATION_WARNING, "DUDUCLAW_EDITION");
+        let config = narrow(config, &CONFIG_ELEVATION_WARNING, "GatewayConfig.edition");
+        env.or(config).unwrap_or(licensed)
     }
 
     /// Convenience wrapper reading `DUDUCLAW_EDITION` from the process env as
@@ -1418,6 +1442,40 @@ impl EditionProfile {
 #[cfg(test)]
 mod edition_cap_tests {
     use super::EditionProfile;
+
+    #[test]
+    fn edition_release_precedence_matrix() {
+        use EditionProfile::{Enterprise, Personal};
+        for (env, config, tier, expected) in [
+            (Some("enterprise"), None, Some("personal_pro_self_host"), Personal),
+            (Some("team"), None, Some("personal_pro_self_host"), Personal),
+            (Some("team"), None, None, Personal),
+            (Some("personal"), None, Some("business"), Personal),
+            (Some("enterprise"), None, None, Personal),
+            (None, Some("enterprise"), None, Personal),
+            (None, Some("enterprise"), Some("personal_pro_self_host"), Personal),
+            (None, Some("personal"), Some("business"), Personal),
+            (Some("enterprise"), Some("personal"), Some("business"), Enterprise),
+            (Some("personal"), Some("enterprise"), Some("business"), Personal),
+            (Some("enterprise"), Some("enterprise"), Some("invalid"), Personal),
+            (Some("team"), None, Some("business"), Personal),
+            (Some("invalid"), None, Some("business"), Personal),
+            (Some(" "), Some("personal"), Some("business"), Personal),
+            (None, None, Some("business"), Enterprise),
+            (None, None, None, Personal),
+        ] {
+            assert_eq!(EditionProfile::resolve(env, config, tier), expected,
+                "env={env:?}, config={config:?}, tier={tier:?}");
+        }
+    }
+
+    #[cfg(all(feature = "test-edition-override", debug_assertions))]
+    #[test]
+    fn edition_test_elevation_requires_explicit_api() {
+        assert_eq!(EditionProfile::resolve_for_test(Some("enterprise"), None, None), EditionProfile::Enterprise);
+        assert_eq!(EditionProfile::resolve_for_test(None, Some("enterprise"), None), EditionProfile::Enterprise);
+        assert_eq!(EditionProfile::resolve(Some("enterprise"), None, None), EditionProfile::Personal);
+    }
 
     #[test]
     fn personal_cap_default_is_unlimited() {
@@ -1565,10 +1623,40 @@ pub struct HeartbeatConfig {
     pub cron_timezone: String,
 }
 
+/// Policy for a budget check whose configuration or spend cannot be read.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetWhenUnavailable {
+    #[default]
+    Allow,
+    Deny,
+}
+
+impl<'de> Deserialize<'de> for BudgetWhenUnavailable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input { Text(String), Other(serde::de::IgnoredAny) }
+        match Input::deserialize(deserializer)? {
+            Input::Text(value) if value == "allow" => Ok(Self::Allow),
+            Input::Text(value) if value == "deny" => Ok(Self::Deny),
+            _ => {
+                static UNKNOWN_POLICY_WARNING: std::sync::Once = std::sync::Once::new();
+                UNKNOWN_POLICY_WARNING.call_once(|| {
+                    tracing::warn!("budget.when_unavailable must be allow or deny; using deny");
+                });
+                Ok(Self::Deny)
+            }
+        }
+    }
+}
+
 /// Budget limits and warnings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BudgetConfig {
+    #[serde(default)]
+    pub when_unavailable: BudgetWhenUnavailable,
     pub monthly_limit_cents: u64,
     pub warn_threshold_percent: u8,
     pub hard_stop: bool,
@@ -1600,6 +1688,10 @@ pub struct PermissionsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CapabilitiesConfig {
+    /// Discovery filter only; authorization gates are unchanged.
+    #[serde(default)]
+    pub tool_pruning: crate::tool_pruning::Mode,
+
     /// Allow the `computer_*` MCP tools (screenshot + mouse + keyboard in a
     /// gateway-owned container session).
     #[serde(default)]
@@ -1834,12 +1926,20 @@ pub struct CapabilitiesConfig {
     #[serde(default, skip_serializing_if = "crate::tool_effect::ActionRules::is_absent")]
     pub action_rules: crate::tool_effect::ActionRules,
 
-    /// Third-party MCP servers (`.mcp.json` keys) whose `readOnlyHint`
-    /// annotation is believed (2026-10-08). For any other server a tool that
-    /// says it is read-only is still classed `modify`, because a server can
-    /// claim anything about itself. Exact names; read fail-closed by
-    /// [`crate::agent_toml::load_third_party_policy`] (a malformed value
-    /// trusts no server). See [`crate::tool_effect::ThirdPartyPolicy`].
+    /// Optional narrowing of the global egress guard; raw values survive round trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_guard: Option<toml::Value>,
+
+    /// Optional narrowing of the global recipient guard; preserve malformed values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_guard: Option<toml::Value>,
+
+    /// Extra channel recipients. Raw values keep invalid policy fail-closed on reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipients: Option<toml::Value>,
+
+    /// Legacy third-party server trust list, retained for configuration compatibility.
+    /// This field no longer lowers tool risk: upstream read-only claims remain Modify.
     #[serde(default, deserialize_with = "crate::lenient::string_vec")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trusted_read_hint_servers: Vec<String>,
@@ -1908,6 +2008,60 @@ pub struct ToolPolicy {
     pub when: Vec<ArgCondition>,
 }
 
+/// Runtime tool names in the PolicyKernel's `fs_write` family.
+pub const POLICY_FS_WRITE_TOOLS: &[&str] = &[
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "apply_patch",
+    "write_file",
+    "write_to_file",
+];
+
+/// Runtime tool names in the PolicyKernel's `shell_exec` family.
+pub const POLICY_SHELL_EXEC_TOOLS: &[&str] = &["Bash", "shell", "run_shell_command", "run_command"];
+
+/// Shell-capable tool names shared by hooks and task-change tracking.
+pub const SHELL_TOOLS: &[&str] = &[
+    "Bash", "Shell", "shell", "run_shell_command", "run_terminal_cmd",
+    "run_terminal_command", "run_command", "shell_exec",
+];
+
+/// Map a runtime-specific tool name to its PolicyKernel canonical family
+/// (`fs_write` / `shell_exec` / `mcp_call`).
+///
+/// RM-103 S3 (Daybreak round 2 #3): the single definition behind both
+/// `duduclaw_security::policy_kernel` and
+/// [`CapabilitiesConfig::native_tool_constraints`], so the native-runtime
+/// classifier can never disagree with the kernel on what a rule matches.
+pub fn policy_canonical_tool(name: &str) -> &'static str {
+    if POLICY_FS_WRITE_TOOLS.contains(&name) {
+        "fs_write"
+    } else if POLICY_SHELL_EXEC_TOOLS.contains(&name) {
+        "shell_exec"
+    } else {
+        "mcp_call"
+    }
+}
+
+impl ToolPolicy {
+    /// Does this rule's `tool` selector apply to `tool`? THE PolicyKernel
+    /// selector matcher: exactly `"*"` (any tool), the exact name, or the
+    /// name's canonical family ([`policy_canonical_tool`]). Exact, untrimmed
+    /// and case-sensitive — `" * "` or `"bash"` match nothing but their own
+    /// literal name.
+    pub fn selector_matches(&self, tool: &str) -> bool {
+        self.tool == "*" || self.tool == tool || self.tool == policy_canonical_tool(tool)
+    }
+
+    /// An unconditional wildcard as the PolicyKernel sees it: selector exactly
+    /// `"*"` and no argument conditions (matches every call of every tool).
+    pub fn is_unconditional_wildcard(&self) -> bool {
+        self.tool == "*" && self.when.is_empty()
+    }
+}
+
 /// Computer use execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1958,6 +2112,10 @@ pub struct ComputerUseCapConfig {
     /// or wrong-typed = false.
     #[serde(deserialize_with = "crate::lenient::or_default")]
     pub workspace: bool,
+    /// Preserve allowlisted browser login state only when the gateway's
+    /// `[computer_use.profiles] enabled` switch is also on. Default off.
+    #[serde(deserialize_with = "crate::lenient::or_default")]
+    pub persist_login: bool,
     /// Keep an idle tool-driven session for this many minutes with its
     /// container paused (`docker pause`) instead of ending it after the
     /// idle timeout; resumed on the next tool call or dashboard viewer.
@@ -2078,6 +2236,7 @@ impl Default for ComputerUseCapConfig {
             auto_confirm_trusted: false,
             allowed_domains: Vec::new(),
             workspace: false,
+            persist_login: false,
             keep_alive_minutes: 0,
             takeover_idle_minutes: 0,
         }
@@ -2091,6 +2250,7 @@ fn default_wiki_visible_to() -> Vec<String> {
 impl Default for CapabilitiesConfig {
     fn default() -> Self {
         Self {
+            tool_pruning: crate::tool_pruning::Mode::default(),
             computer_use: false,
             computer_use_mode: ComputerUseMode::default(),
             computer_use_config: ComputerUseCapConfig::default(),
@@ -2114,6 +2274,9 @@ impl Default for CapabilitiesConfig {
             autonomy_level: None,
             auto_approve_install: None,
             action_rules: crate::tool_effect::ActionRules::default(),
+            egress_guard: None,
+            recipient_guard: None,
+            recipients: None,
             trusted_read_hint_servers: Vec::new(),
         }
     }
@@ -2316,27 +2479,39 @@ impl CapabilitiesConfig {
     ///
     /// - Allowlist mode (`allowed_tools` non-empty): a write tool must appear
     ///   in the allowlist (bare or qualified) and not be bare-denied.
-    /// - Denylist mode: write tools are allowed unless EVERY write tool is
-    ///   bare-denied (a qualified deny such as `Bash(rm:*)` does not count as
-    ///   fully denying Bash).
+    /// - Denylist mode: write tools are allowed unless EVERY Claude write
+    ///   tool is bare-denied (a qualified deny such as `Bash(rm:*)` does not
+    ///   count as fully denying Bash).
+    ///
+    /// RM-103 S3 (round 3 #1): family-aware, on the native classifier's
+    /// family definition. A write tool is any spelling of the write or shell
+    /// family (`apply_patch`, `write_file`, `shell`, `run_shell_command`, …
+    /// and the canonical `fs_write` / `shell_exec`), so an allowlist naming
+    /// another runtime's tool counts; a bare deny of the canonical name
+    /// denies every spelling of its family. In denylist mode a bare deny of a
+    /// non-Claude spelling (`shell`, `apply_patch`) does not make the level
+    /// read-only — it is a constraint the coarse runtime cannot honour, and
+    /// [`Self::native_tool_constraints`] reports it (refusal / read-only).
     pub fn write_tools_allowed(&self) -> bool {
         const WRITE_TOOLS: [&str; 5] = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"];
-        fn base(entry: &str) -> &str {
-            entry.split('(').next().unwrap_or(entry).trim()
-        }
         let bare_denied = |tool: &str| {
-            self.denied_tools
-                .iter()
-                .any(|d| d.trim().eq_ignore_ascii_case(tool))
+            let canonical = NativeFamily::of(tool).map(NativeFamily::canonical);
+            self.denied_tools.iter().any(|d| {
+                let d = d.trim();
+                d.eq_ignore_ascii_case(tool) || canonical.is_some_and(|c| d.eq_ignore_ascii_case(c))
+            })
         };
         if !self.allowed_tools.is_empty() {
-            WRITE_TOOLS.iter().any(|tool| {
-                !bare_denied(tool)
-                    && self
-                        .allowed_tools
-                        .iter()
-                        .any(|a| base(a).eq_ignore_ascii_case(tool))
-            })
+            NativeFamily::ALL
+                .into_iter()
+                .flat_map(NativeFamily::write_capable_names)
+                .any(|tool| {
+                    !bare_denied(tool)
+                        && self
+                            .allowed_tools
+                            .iter()
+                            .any(|a| entry_base(a).eq_ignore_ascii_case(tool))
+                })
         } else {
             WRITE_TOOLS.iter().any(|tool| !bare_denied(tool))
         }
@@ -2358,6 +2533,374 @@ impl CapabilitiesConfig {
         }
         SandboxLevel::WorkspaceWrite
     }
+
+    /// RM-103 S3 (v1.81, Daybreak #2): the restrictions on the native
+    /// write / shell tools that only a per-tool gate can enforce.
+    ///
+    /// A coarse-grained runtime (Codex, Grok, a generic print-mode CLI) runs
+    /// its own native file-edit and shell tools; they never pass through the
+    /// MCP dispatch gate, the ApprovalBroker or the PolicyKernel, and
+    /// [`Self::sandbox_level`] only looks at *which* tools exist. So an
+    /// inherited `action_rules` `modify = ask`, an approval list naming
+    /// `Write`, a parameter-level `policy`, or a packet narrowing such as
+    /// `Bash(git:*)` used to collapse into `workspace-write` with an
+    /// unrestricted native shell. The spawn sites read this and either force
+    /// [`SandboxLevel::ReadOnly`] ([`NativeToolConstraints::no_write`] only)
+    /// or refuse to run ([`NativeToolConstraints::no_exec`]: none of those
+    /// runtimes has a mode without a native shell).
+    ///
+    /// Write family: `Write` / `Edit` / `MultiEdit` / `NotebookEdit`, the
+    /// PolicyKernel's other spellings ([`POLICY_FS_WRITE_TOOLS`]:
+    /// `apply_patch`, `write_file`, `write_to_file`) and the canonical
+    /// `fs_write`; shell family: `Bash` / `BashOutput` / `KillShell`,
+    /// [`POLICY_SHELL_EXEC_TOOLS`] (`shell`, `run_shell_command`,
+    /// `run_command`) and `shell_exec`. Every list and `action_rules` are
+    /// matched against all of them by one family-aware matcher (round 3 #1).
+    /// What counts:
+    /// - an `action_rules` verdict of `ask` or `block` for any spelling of
+    ///   either family, resolved with the family's effect class (`modify` /
+    ///   `admin`) unless Claude classes the name itself (a malformed list
+    ///   counts: it raises every side-effecting call to `ask`);
+    /// - an `approval_required_tools` / `irreversible_tools` /
+    ///   `maybe_irreversible_tools` entry covering one (wildcards included);
+    /// - (Daybreak round 2 #2) a `scoped_tools` entry covering one, wildcards
+    ///   included: a scoped tool needs an active task grant, and no grant
+    ///   context exists at spawn, so the native family is restricted
+    ///   (conservative). A server-qualified `mcp__<server>__…` entry names
+    ///   MCP tools only and never restricts a native family;
+    /// - (Daybreak round 2 #3/#4) a `policy` that speaks about the native
+    ///   tools — some rule's selector names a native shell / write tool, its
+    ///   canonical family (`shell_exec` / `fs_write`), `*`, or is not a plain
+    ///   tool name at all (`" * "`, `mcp__x__*`: the kernel matches it only
+    ///   literally, so its intent is unknown). Such a policy is then read the
+    ///   way the PolicyKernel would read a native call with unknown arguments,
+    ///   per family: restricted unless no `forbid` / `ask` rule could match it
+    ///   (trimmed, case-insensitive — broader than the kernel, so never
+    ///   weaker) and an unconditional `allow` matches every family member by
+    ///   the kernel's own selector matcher ([`ToolPolicy::selector_matches`]).
+    ///   A policy whose rules all name MCP tools (`allow "*"` +
+    ///   `forbid "mail_send"`, or an allow-only `memory_search`) does not
+    ///   affect the native runtimes — exactly as on Claude, whose native tools
+    ///   never reach the kernel either;
+    /// - a qualified `allowed_tools` / `denied_tools` entry (`Bash(git:*)`,
+    ///   `Write(src/**)`, `shell(git:*)`) — the argument part cannot be
+    ///   enforced natively; an allowlist that also holds the same tool bare
+    ///   is not narrowed by it (a bare grant of another spelling is not the
+    ///   same tool and does not lift it);
+    /// - a bare `denied_tools` entry covering one of them while the level
+    ///   would still be writable (the documented coarse mapping already
+    ///   turns "no write tool at all" into read-only, whose read-only shell
+    ///   is the accepted cost of that mapping).
+    ///
+    /// A server-qualified entry (`mcp__…`) in `scoped_tools`,
+    /// `allowed_tools` or `denied_tools` names MCP tools only and never
+    /// restricts a native family (round 3 #2); the approval lists keep the
+    /// broader, fail-safe reading.
+    ///
+    /// Not counted (unchanged coarse mapping): a tool merely absent from a
+    /// non-empty `allowed_tools`.
+    pub fn native_tool_constraints(&self) -> NativeToolConstraints {
+        use crate::tool_effect::ActionVerdict;
+        fn qualified(entry: &str) -> bool {
+            entry.contains('(')
+        }
+        fn push(list: &mut Vec<String>, reason: String) {
+            if !list.contains(&reason) {
+                list.push(reason);
+            }
+        }
+        let mut out = NativeToolConstraints::default();
+        let add = |out: &mut NativeToolConstraints, family: NativeFamily, reason: String| match family {
+            NativeFamily::Write => push(&mut out.no_write, reason),
+            NativeFamily::Shell => push(&mut out.no_exec, reason),
+        };
+
+        // Round 3 #1: every spelling of the family — Claude's, the
+        // PolicyKernel's (`apply_patch`, `shell`, `run_shell_command`, …) and
+        // the canonical `fs_write` / `shell_exec` — is resolved against the
+        // rules, each with its family's effect class. One reason per family,
+        // naming the spellings that matched.
+        for family in NativeFamily::ALL {
+            let held: Vec<String> = family
+                .names()
+                .filter(|tool| {
+                    self.action_rules
+                        .resolve(tool, family.effect_of(tool))
+                        .is_some_and(|v| v >= ActionVerdict::Ask)
+                })
+                .map(|tool| format!("`{tool}`"))
+                .collect();
+            if !held.is_empty() {
+                add(&mut out, family, format!("action_rules: {} needs approval or is blocked", held.join(", ")));
+            }
+        }
+
+        for (key, list) in [
+            ("approval_required_tools", &self.approval_required_tools),
+            ("irreversible_tools", &self.irreversible_tools),
+            ("maybe_irreversible_tools", &self.maybe_irreversible_tools),
+            // Daybreak round 2 #2: a scoped tool needs an active task grant;
+            // none can be known at spawn, so restrict the family.
+            ("scoped_tools", &self.scoped_tools),
+        ] {
+            for entry in list {
+                // A server-qualified entry (`mcp__duduclaw__*`, `mcp__x__foo`,
+                // `mcp__duduclaw`) names MCP tools, never a native CLI tool
+                // ([`server_qualified_entry`]). (Approval lists keep the
+                // broader, fail-safe reading.)
+                if key == "scoped_tools" && server_qualified_entry(entry) {
+                    continue;
+                }
+                for family in NativeFamily::ALL {
+                    if native_entry_covers(entry, family) {
+                        add(&mut out, family, format!("{key}: `{}`", entry.trim()));
+                    }
+                }
+            }
+        }
+
+        let (policy_shell, policy_write) = policy_restricts_native(&self.policy);
+        if policy_shell {
+            push(&mut out.no_exec, "policy: rule(s) restrict the native shell (`shell_exec`)".to_string());
+        }
+        if policy_write {
+            push(&mut out.no_write, "policy: rule(s) restrict native writes (`fs_write`)".to_string());
+        }
+
+        // Round 3 #1/#2: `allowed_tools` / `denied_tools` go through the same
+        // family-aware matcher as the approval / scoped lists (so `shell(…)`,
+        // `apply_patch`, `fs_write`, `shell_exec` count), and a
+        // server-qualified entry never names a native tool.
+        for entry in self
+            .allowed_tools
+            .iter()
+            .filter(|e| qualified(e) && !server_qualified_entry(e))
+        {
+            // The narrowing is lifted only by a bare grant of the very same
+            // tool (`Bash` + `Bash(git:*)`). A bare grant of another spelling
+            // of the family (`Bash` + `shell(git:*)`) does not lift it: the
+            // operator narrowed that spelling explicitly, and Claude Code
+            // itself would keep `Bash(git:*)` narrowed next to a bare `shell`.
+            let b = entry_base(entry);
+            let bare_too = self
+                .allowed_tools
+                .iter()
+                .any(|a| !qualified(a) && a.trim() == b);
+            if bare_too {
+                continue;
+            }
+            for family in NativeFamily::ALL {
+                if native_entry_covers(entry, family) {
+                    add(&mut out, family, format!("allowed_tools narrows `{}`", entry.trim()));
+                }
+            }
+        }
+        let writable = self.sandbox_level() != SandboxLevel::ReadOnly;
+        for entry in &self.denied_tools {
+            if server_qualified_entry(entry) || (!qualified(entry) && !writable) {
+                continue;
+            }
+            for family in NativeFamily::ALL {
+                if native_entry_covers(entry, family) {
+                    add(&mut out, family, format!("denied_tools: `{}`", entry.trim()));
+                }
+            }
+        }
+        out
+    }
+
+    /// A copy of this config whose [`Self::sandbox_level`] is
+    /// [`SandboxLevel::ReadOnly`]: every write-class native tool bare-denied,
+    /// no `computer_use` / `browser_via_bash` widening. Only for choosing a
+    /// coarse runtime's sandbox; never written back or used for MCP gates.
+    pub fn read_only_native_view(&self) -> Self {
+        let mut view = self.clone();
+        view.computer_use = false;
+        view.browser_via_bash = false;
+        // The canonical names deny every other runtime's spelling too
+        // (`write_tools_allowed` is family-aware).
+        for tool in ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "fs_write", "shell_exec"] {
+            if !view.denied_tools.iter().any(|d| d.trim().eq_ignore_ascii_case(tool)) {
+                view.denied_tools.push(tool.to_string());
+            }
+        }
+        debug_assert_eq!(view.sandbox_level(), SandboxLevel::ReadOnly);
+        view
+    }
+}
+
+/// What [`CapabilitiesConfig::native_tool_constraints`] found. Each list
+/// holds human-readable reasons (config keys and entries, never values).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeToolConstraints {
+    /// Native writes must not run unchecked: the sandbox must be read-only.
+    pub no_write: Vec<String>,
+    /// Native command execution must not run unchecked: the runtime needs a
+    /// mode without a native shell (implies [`Self::no_write`]).
+    pub no_exec: Vec<String>,
+}
+
+impl NativeToolConstraints {
+    /// Nothing the coarse sandbox mapping cannot already express.
+    pub fn is_empty(&self) -> bool {
+        self.no_write.is_empty() && self.no_exec.is_empty()
+    }
+
+    /// The native sandbox must be read-only.
+    pub fn needs_read_only(&self) -> bool {
+        !self.is_empty()
+    }
+
+    /// The runtime must have no native shell at all.
+    pub fn needs_no_shell(&self) -> bool {
+        !self.no_exec.is_empty()
+    }
+
+    /// Every reason, shell ones first, joined for a log line or an error.
+    pub fn reasons(&self) -> String {
+        self.no_exec
+            .iter()
+            .chain(self.no_write.iter())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// Claude Code's native write built-ins.
+const CLAUDE_NATIVE_WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+/// Claude Code's native shell built-ins.
+const CLAUDE_NATIVE_SHELL_TOOLS: &[&str] = &["Bash", "BashOutput", "KillShell"];
+
+/// RM-103 S3 (round 3 #1): a native tool family as the coarse-runtime
+/// classifier ([`CapabilitiesConfig::native_tool_constraints`],
+/// [`CapabilitiesConfig::write_tools_allowed`]) sees it. Its spellings are
+/// Claude Code's built-ins plus the PolicyKernel's own family lists
+/// ([`POLICY_FS_WRITE_TOOLS`] / [`POLICY_SHELL_EXEC_TOOLS`], the ones
+/// [`policy_canonical_tool`] maps) plus the canonical name — one definition,
+/// so every list, `action_rules` and the kernel agree on what is a native
+/// write or shell tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeFamily {
+    Write,
+    Shell,
+}
+
+impl NativeFamily {
+    const ALL: [Self; 2] = [Self::Write, Self::Shell];
+
+    /// The PolicyKernel canonical family name.
+    fn canonical(self) -> &'static str {
+        match self {
+            Self::Write => "fs_write",
+            Self::Shell => "shell_exec",
+        }
+    }
+
+    /// Every spelling: Claude's, the kernel's other runtimes', the canonical.
+    fn names(self) -> impl Iterator<Item = &'static str> {
+        let (claude, policy) = match self {
+            Self::Write => (CLAUDE_NATIVE_WRITE_TOOLS, POLICY_FS_WRITE_TOOLS),
+            Self::Shell => (CLAUDE_NATIVE_SHELL_TOOLS, POLICY_SHELL_EXEC_TOOLS),
+        };
+        claude
+            .iter()
+            .copied()
+            .chain(policy.iter().copied().filter(move |t| !claude.contains(t)))
+            .chain(std::iter::once(self.canonical()))
+    }
+
+    /// The spellings that can mutate the workspace (`BashOutput` /
+    /// `KillShell` only observe or stop a shell).
+    fn write_capable_names(self) -> impl Iterator<Item = &'static str> {
+        self.names().filter(|t| !matches!(*t, "BashOutput" | "KillShell"))
+    }
+
+    /// The family a tool name belongs to (exact spelling).
+    fn of(tool: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.names().any(|t| t == tool))
+    }
+
+    /// The effect class `action_rules` resolve a family member with: the
+    /// Claude built-in class when it has one, otherwise the family's
+    /// (`Write` ⇒ modify, `Bash` ⇒ admin) — so `apply_patch` / `fs_write` are
+    /// judged like `Write`, `shell` / `shell_exec` like `Bash`.
+    fn effect_of(self, tool: &str) -> crate::tool_effect::ToolEffect {
+        use crate::tool_effect::{effect_of_cli_builtin, effect_of_native};
+        effect_of_native(tool).unwrap_or_else(|| {
+            effect_of_cli_builtin(match self {
+                Self::Write => "Write",
+                Self::Shell => "Bash",
+            })
+        })
+    }
+}
+
+/// Base name of a capability list entry: before an optional `(` qualifier,
+/// trimmed (`Bash(git:*)` → `Bash`).
+fn entry_base(entry: &str) -> &str {
+    entry.split('(').next().unwrap_or(entry).trim()
+}
+
+/// A server-qualified entry (`mcp__duduclaw__*`, `mcp__x__foo`,
+/// `mcp__duduclaw`) names MCP tools only, never a native CLI tool. Same
+/// prefix test as `tool_catalog::split_tool_ref`; needed because
+/// `tool_entry_matches` reads a bare native name (`Bash`) as a duduclaw tool.
+fn server_qualified_entry(entry: &str) -> bool {
+    entry_base(entry).starts_with("mcp__")
+}
+
+/// THE family-aware list-entry matcher of the native classifier: does a
+/// capability list entry cover any spelling of `family`? Base name,
+/// ASCII-case-insensitive, or the shared anchored matcher
+/// ([`crate::tool_catalog::tool_entry_matches`]: `*`, `Bash*`, `fs_*`).
+/// Callers decide whether a server-qualified entry is skipped.
+fn native_entry_covers(entry: &str, family: NativeFamily) -> bool {
+    let b = entry_base(entry);
+    family
+        .names()
+        .any(|tool| b.eq_ignore_ascii_case(tool) || crate::tool_catalog::tool_entry_matches(b, tool))
+}
+
+/// RM-103 S3 (Daybreak round 2 #3/#4): does a `policy` restrict the native
+/// shell / native writes of a runtime whose native tools bypass the
+/// PolicyKernel? Returns `(shell, write)`. See
+/// [`CapabilitiesConfig::native_tool_constraints`] for the rule.
+fn policy_restricts_native(policy: &[ToolPolicy]) -> (bool, bool) {
+    const SHELL: (&[&str], &str) = (POLICY_SHELL_EXEC_TOOLS, "shell_exec");
+    const WRITE: (&[&str], &str) = (POLICY_FS_WRITE_TOOLS, "fs_write");
+    // A plain tool name the kernel matches literally (`memory_search`,
+    // `mcp__duduclaw__wiki_read`); anything else has unknown intent.
+    fn plain_name(selector: &str) -> bool {
+        !selector.is_empty()
+            && selector
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    }
+    // Restricting-side match: trimmed and case-insensitive, so it is never
+    // narrower than the kernel's own (exact) matcher.
+    fn broadly_names(rule: &ToolPolicy, (family, canonical): (&[&str], &str)) -> bool {
+        let s = rule.tool.trim();
+        s == "*" || s.eq_ignore_ascii_case(canonical) || family.iter().any(|t| s.eq_ignore_ascii_case(t))
+    }
+    let speaks_native = policy
+        .iter()
+        .any(|r| !plain_name(&r.tool) || broadly_names(r, SHELL) || broadly_names(r, WRITE));
+    if !speaks_native {
+        return (false, false);
+    }
+    let restricted = |family: (&[&str], &str)| {
+        let held = policy
+            .iter()
+            .any(|r| r.effect != PolicyEffect::Allow && broadly_names(r, family));
+        let unconditionally_allowed = family.0.iter().all(|tool| {
+            policy
+                .iter()
+                .any(|r| r.effect == PolicyEffect::Allow && r.when.is_empty() && r.selector_matches(tool))
+        });
+        held || !unconditionally_allowed
+    };
+    (restricted(SHELL), restricted(WRITE))
 }
 
 /// Coarse sandbox level for CLI runtimes that cannot enforce per-tool
@@ -2427,18 +2970,10 @@ pub struct EvolutionConfig {
 
     /// Enable GVU (Generator-Verifier-Updater) loop for evolution proposals.
     ///
-    /// **Default `false` (WP0.1, 2026-08-06 — fixes root cause R3).** Before
-    /// this fix the struct default was `true` while the actual runtime gate
-    /// (`gvu::trigger::agent_gvu_enabled` in duduclaw-gateway, which reads
-    /// `agent.toml` directly rather than through this struct) defaulted a
-    /// missing/absent key to `false`. The two defaults pointed opposite
-    /// directions: dashboard code paths that render this struct's default
-    /// showed GVU as "on", while the agent silently never ran it — 19 of 20
-    /// production template agents were affected. Fail-closed opt-in wins:
-    /// GVU only runs for agents whose `agent.toml` explicitly sets
-    /// `gvu_enabled = true`. Template/scaffold generators must write the key
-    /// explicitly (even when `false`) so the toggle is visible, not implicit.
-    #[serde(default)]
+    /// Defaults to `true`, including a missing key (owner decision, 2026-11-06).
+    /// An explicit `false` opts out; `enabled = false` remains the master switch.
+    /// Scaffolds write the key explicitly so the toggle is visible in agent.toml.
+    #[serde(default = "default_true")]
     pub gvu_enabled: bool,
 
     /// DEPRECATED (D7, 2026-08-04): the cognitive memory layer is now a
@@ -2458,9 +2993,15 @@ pub struct EvolutionConfig {
     pub max_silence_hours: f64,
 
     // ── Skill lifecycle ──
-    /// Token budget for skills in system prompt (default 2500).
+    /// Token budget for progressive skill content (default 2500; 0 excludes Layer 1/2).
+    /// Ignored when `skill_budget_unlimited` is true.
     #[serde(default = "default_skill_token_budget")]
     pub skill_token_budget: u32,
+
+    /// Include all selected skill content without a length cap (default false).
+    /// Raises token cost and latency and may exceed the model context limit.
+    #[serde(default)]
+    pub skill_budget_unlimited: bool,
 
     /// Maximum concurrently active skills per agent (default 5).
     #[serde(default = "default_max_active_skills")]
@@ -2605,12 +3146,11 @@ impl Default for EvolutionConfig {
             skill_auto_activate: false,
             skill_security_scan: true,
             external_factors: Default::default(),
-            // WP0.1 (2026-08-06): default false — see field doc on
-            // `gvu_enabled` above for the R3 root-cause writeup.
-            gvu_enabled: false,
+            gvu_enabled: true,
             cognitive_memory: true,
             max_silence_hours: 12.0,
             skill_token_budget: 2500,
+            skill_budget_unlimited: false,
             max_active_skills: 5,
             // Skill lifecycle knobs with live readers (H3)
             skill_synthesis_enabled: false,
@@ -2936,6 +3476,335 @@ mod sandbox_level_tests {
         );
     }
 
+    /// RM-103 S3 (Daybreak #2): what a coarse runtime cannot enforce on its
+    /// native write / shell tools.
+    #[test]
+    fn native_tool_constraints_classify_write_and_shell_restrictions() {
+        let rules = |json: serde_json::Value| {
+            let mut c = caps(false, false, &[], &[]);
+            c.action_rules = crate::tool_effect::ActionRules::from_value(json);
+            c
+        };
+        // Unconstrained / plain coarse mappings: nothing.
+        for c in [
+            caps(false, false, &[], &[]),
+            caps(false, false, &["Read", "Grep"], &[]),
+            caps(true, false, &[], &[]),
+            caps(false, false, &["Read", "Bash", "Bash(git:*)"], &[]),
+            caps(false, false, &[], &["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"]),
+            caps(false, false, &[], &["mail_send"]),
+            rules(serde_json::json!([{ "effect": "send", "verdict": "ask" }])),
+            rules(serde_json::json!([{ "tool": "mail_send", "verdict": "block" }])),
+            CapabilitiesConfig {
+                policy: vec![ToolPolicy { tool: "*".into(), effect: PolicyEffect::Allow, when: vec![] }],
+                ..Default::default()
+            },
+        ] {
+            assert!(c.native_tool_constraints().is_empty(), "{c:?}: {:?}", c.native_tool_constraints());
+        }
+        // Writes only ⇒ read-only.
+        for c in [
+            rules(serde_json::json!([{ "effect": "modify", "verdict": "ask" }])),
+            rules(serde_json::json!([{ "tool": "Write", "verdict": "block" }])),
+            CapabilitiesConfig { approval_required_tools: vec!["Edit".into()], ..Default::default() },
+            CapabilitiesConfig { maybe_irreversible_tools: vec!["fs_write".into()], ..Default::default() },
+            caps(false, false, &["Read", "Write(src/**)"], &[]),
+            caps(false, false, &[], &["Write"]),
+        ] {
+            let n = c.native_tool_constraints();
+            assert!(n.needs_read_only() && !n.needs_no_shell(), "{c:?}: {n:?}");
+        }
+        // The shell ⇒ no native shell at all.
+        for c in [
+            rules(serde_json::json!([{ "effect": "admin", "verdict": "ask" }])),
+            rules(serde_json::json!([{ "tool": "Bash", "verdict": "block" }])),
+            rules(serde_json::json!("not a list")), // malformed ⇒ ask
+            CapabilitiesConfig { approval_required_tools: vec!["*".into()], ..Default::default() },
+            CapabilitiesConfig { irreversible_tools: vec!["shell_exec".into()], ..Default::default() },
+            caps(false, false, &["Read", "Write", "Bash(git:*)"], &[]),
+            caps(false, false, &[], &["Bash(rm:*)"]),
+            caps(false, false, &["Read", "Write", "Bash"], &["Bash"]),
+        ] {
+            let n = c.native_tool_constraints();
+            assert!(n.needs_no_shell() && n.needs_read_only(), "{c:?}: {n:?}");
+            assert!(!n.reasons().is_empty());
+        }
+    }
+
+    fn rule(tool: &str, effect: PolicyEffect) -> ToolPolicy {
+        ToolPolicy { tool: tool.into(), effect, when: vec![] }
+    }
+
+    fn with_policy(policy: Vec<ToolPolicy>) -> CapabilitiesConfig {
+        CapabilitiesConfig { policy, ..Default::default() }
+    }
+
+    /// A bare grant lifts a qualified narrowing only on an exact spelling
+    /// match: `bash` does not lift `Bash(git:*)`.
+    #[test]
+    fn bare_grant_lifts_qualified_narrowing_only_on_exact_case() {
+        let allowed = |entries: &[&str]| CapabilitiesConfig {
+            allowed_tools: entries.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let n = allowed(&["bash", "Bash(git:*)"]).native_tool_constraints();
+        assert!(n.needs_no_shell(), "case-mismatched bare grant must not lift: {n:?}");
+        let n = allowed(&["Bash", "Bash(git:*)"]).native_tool_constraints();
+        assert!(!n.needs_no_shell(), "exact bare grant lifts the narrowing: {n:?}");
+    }
+
+    /// Daybreak round 2 #2: `scoped_tools` copied to a member restricts the
+    /// native families it covers (no grant context exists at spawn).
+    #[test]
+    fn native_tool_constraints_classify_scoped_tools() {
+        let scoped = |entries: &[&str]| CapabilitiesConfig {
+            scoped_tools: entries.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        for c in [scoped(&["Bash"]), scoped(&["Bash(git:*)"]), scoped(&["shell_exec"]), scoped(&["run_command"]), scoped(&["*"])] {
+            let n = c.native_tool_constraints();
+            assert!(n.needs_no_shell(), "{c:?}: {n:?}");
+            assert!(n.reasons().contains("scoped_tools"), "{n:?}");
+        }
+        for c in [scoped(&["Write"]), scoped(&["Edit"]), scoped(&["fs_write"]), scoped(&["apply_patch"])] {
+            let n = c.native_tool_constraints();
+            assert!(n.needs_read_only() && !n.needs_no_shell(), "{c:?}: {n:?}");
+        }
+        // MCP-only scoped entries leave the native tools alone — a
+        // server-qualified entry names MCP tools, never a native CLI tool.
+        for c in [
+            scoped(&["mail_send"]),
+            scoped(&["mcp__duduclaw__*"]),
+            scoped(&["mcp__duduclaw"]),
+            scoped(&["mcp__other__Bash"]),
+            scoped(&["memory_*"]),
+            scoped(&["team_handoff"]),
+        ] {
+            assert!(c.native_tool_constraints().is_empty(), "{c:?}");
+        }
+    }
+
+    /// Round 3 #1: `denied_tools`, qualified `allowed_tools` and
+    /// `action_rules` recognise every spelling of the native families — the
+    /// PolicyKernel's (`apply_patch`, `shell`, `run_shell_command`, …) and
+    /// the canonical `fs_write` / `shell_exec` — exactly as the approval /
+    /// scoped lists do. Each of these used to yield no constraint, so Codex
+    /// spawned workspace-write with its own shell / apply_patch.
+    #[test]
+    fn native_tool_constraints_recognise_every_family_spelling() {
+        let rules = |json: serde_json::Value| CapabilitiesConfig {
+            action_rules: crate::tool_effect::ActionRules::from_value(json),
+            ..Default::default()
+        };
+        let block = |tool: &str| rules(serde_json::json!([{ "tool": tool, "verdict": "block" }]));
+        let ask = |tool: &str| rules(serde_json::json!([{ "tool": tool, "verdict": "ask" }]));
+        // The shell ⇒ refused.
+        for c in [
+            caps(false, false, &[], &["shell"]),
+            caps(false, false, &[], &["shell_exec"]),
+            caps(false, false, &[], &["run_shell_command"]),
+            caps(false, false, &[], &["run_command"]),
+            caps(false, false, &[], &["shell(rm:*)"]),
+            caps(false, false, &[], &["run_*"]),
+            caps(false, false, &["Read", "Write", "shell(git:*)"], &[]),
+            caps(false, false, &["Read", "Write", "run_shell_command(git *)"], &[]),
+            // A bare grant of another spelling does not lift the narrowing.
+            caps(false, false, &["Read", "Write", "Bash", "shell(git:*)"], &[]),
+            block("shell"),
+            block("shell_exec"),
+            ask("run_shell_command"),
+            ask("run_command"),
+        ] {
+            let n = c.native_tool_constraints();
+            assert!(n.needs_no_shell() && n.needs_read_only(), "{c:?}: {n:?}");
+        }
+        // Writes only ⇒ read-only, the shell stays.
+        for c in [
+            caps(false, false, &[], &["apply_patch"]),
+            caps(false, false, &[], &["fs_write"]),
+            caps(false, false, &[], &["write_file"]),
+            caps(false, false, &[], &["write_to_file"]),
+            caps(false, false, &[], &["apply_patch(secrets/**)"]),
+            caps(false, false, &["Read", "Bash", "apply_patch(src/**)"], &[]),
+            caps(false, false, &["Read", "Bash", "fs_write(src/**)"], &[]),
+            block("apply_patch"),
+            block("fs_write"),
+            ask("write_file"),
+            ask("write_to_file"),
+        ] {
+            let n = c.native_tool_constraints();
+            assert!(n.needs_read_only() && !n.needs_no_shell(), "{c:?}: {n:?}");
+        }
+        // Unchanged: the same tool bare and qualified; MCP-only rules / lists.
+        for c in [
+            caps(false, false, &["Read", "shell", "shell(git:*)"], &[]),
+            caps(false, false, &["Read", "apply_patch", "apply_patch(src/**)"], &[]),
+            // Every write spelling denied by canonical name ⇒ read-only by
+            // the coarse mapping, like denying Claude's five write tools.
+            caps(false, false, &[], &["shell_exec", "fs_write"]),
+            block("mail_send"),
+            rules(serde_json::json!([{ "effect": "send", "verdict": "ask" }])),
+        ] {
+            assert!(c.native_tool_constraints().is_empty(), "{c:?}: {:?}", c.native_tool_constraints());
+        }
+        // The family effect class: `modify = ask` reaches `apply_patch` /
+        // `fs_write` (writes only), `admin = ask` the shell spellings.
+        let n = rules(serde_json::json!([{ "effect": "modify", "verdict": "ask" }])).native_tool_constraints();
+        assert!(n.no_exec.is_empty() && n.reasons().contains("`apply_patch`") && n.reasons().contains("`fs_write`"), "{n:?}");
+        let n = rules(serde_json::json!([{ "effect": "admin", "verdict": "ask" }])).native_tool_constraints();
+        assert!(n.reasons().contains("`shell`") && n.reasons().contains("`shell_exec`"), "{n:?}");
+        assert_eq!(n.no_exec.len(), 1, "one action_rules reason per family: {n:?}");
+    }
+
+    /// Round 3 #1: `write_tools_allowed` (the coarse mapping) is family-aware
+    /// on the same family definition.
+    #[test]
+    fn write_tools_allowed_is_family_aware() {
+        let allowlists: [&[&str]; 5] = [
+            &["Read", "apply_patch"],
+            &["Read", "shell"],
+            &["Read", "fs_write"],
+            &["Read", "shell_exec"],
+            &["Read", "write_file(src/**)"],
+        ];
+        for allowed in allowlists {
+            let c = caps(false, false, allowed, &[]);
+            assert!(c.write_tools_allowed(), "{allowed:?}");
+            assert_eq!(c.sandbox_level(), SandboxLevel::WorkspaceWrite, "{allowed:?}");
+            let view = c.read_only_native_view();
+            assert_eq!(view.sandbox_level(), SandboxLevel::ReadOnly, "{allowed:?}");
+        }
+        let not_writable: [(&[&str], &[&str]); 6] = [
+            (&["Read", "BashOutput", "KillShell"], &[]),
+            (&["Read", "apply_patch"], &["fs_write"]),
+            (&["Read", "shell"], &["shell"]),
+            (&["Read", "Bash", "Write"], &["shell_exec", "fs_write"]),
+            (&[], &["shell_exec", "fs_write"]),
+            (&[], &["Bash", "fs_write"]),
+        ];
+        for (allowed, denied) in not_writable {
+            let c = caps(false, false, allowed, denied);
+            assert!(!c.write_tools_allowed(), "{allowed:?} / {denied:?}");
+        }
+        // Denying another runtime's spellings bare keeps the Claude tools, so
+        // the level stays writable — and the constraint refuses the coarse
+        // runtime instead.
+        let c = caps(false, false, &[], &["shell", "apply_patch"]);
+        assert!(c.write_tools_allowed());
+        let n = c.native_tool_constraints();
+        assert!(n.needs_no_shell() && !n.no_write.is_empty(), "{n:?}");
+    }
+
+    /// Round 3 #2: a server-qualified `denied_tools` / `allowed_tools` entry
+    /// names MCP tools only. `denied_tools = ["mcp__duduclaw__*"]` used to
+    /// refuse Codex. The approval lists keep the broader reading.
+    #[test]
+    fn server_qualified_list_entries_never_restrict_native_tools() {
+        for c in [
+            caps(false, false, &[], &["mcp__duduclaw__*"]),
+            caps(false, false, &[], &["mcp__duduclaw"]),
+            caps(false, false, &[], &["mcp__duduclaw__Bash"]),
+            caps(false, false, &[], &["mcp__other__shell", "mcp__other__apply_patch"]),
+            caps(false, false, &["Read", "Write", "Bash", "mcp__duduclaw__*"], &["mcp__duduclaw__*"]),
+            caps(false, false, &["Read", "Write", "Bash", "mcp__duduclaw__memory_search(x)"], &[]),
+        ] {
+            assert!(c.native_tool_constraints().is_empty(), "{c:?}: {:?}", c.native_tool_constraints());
+        }
+        let c = CapabilitiesConfig { approval_required_tools: vec!["mcp__duduclaw__*".into()], ..Default::default() };
+        assert!(c.native_tool_constraints().needs_no_shell(), "approval lists keep the fail-safe reading");
+    }
+
+    /// Daybreak round 2 #3: the classifier and the PolicyKernel share one
+    /// selector matcher. `" * "` is not an unconditional wildcard for the
+    /// kernel (it is default-deny there), so it is not allow-all natively.
+    #[test]
+    fn native_policy_classifier_uses_the_kernels_selector_matcher() {
+        assert!(rule("*", PolicyEffect::Allow).is_unconditional_wildcard());
+        for not_wild in [" * ", "* ", "\t*"] {
+            let r = rule(not_wild, PolicyEffect::Allow);
+            assert!(!r.is_unconditional_wildcard(), "{not_wild:?}");
+            assert!(!r.selector_matches("Bash") && !r.selector_matches("memory_search"), "{not_wild:?}");
+            let n = with_policy(vec![r]).native_tool_constraints();
+            assert!(n.needs_no_shell(), "{not_wild:?} must not count as allow-all: {n:?}");
+            let n = with_policy(vec![rule(not_wild, PolicyEffect::Allow), rule("mail_send", PolicyEffect::Forbid)])
+                .native_tool_constraints();
+            assert!(n.needs_no_shell(), "{not_wild:?}: {n:?}");
+        }
+        // The family mapping is the kernel's.
+        assert_eq!(policy_canonical_tool("Bash"), "shell_exec");
+        assert_eq!(policy_canonical_tool("apply_patch"), "fs_write");
+        assert_eq!(policy_canonical_tool("memory_store"), "mcp_call");
+        assert!(rule("shell_exec", PolicyEffect::Allow).selector_matches("run_shell_command"));
+        assert!(!rule("bash", PolicyEffect::Allow).selector_matches("Bash"));
+        // Conditional `*` allow is not unconditional.
+        let mut conditional = rule("*", PolicyEffect::Allow);
+        conditional.when = vec![ArgCondition { arg: "command".into(), op: ArgOp::StartsWith, value: "git ".into() }];
+        assert!(!conditional.is_unconditional_wildcard());
+        let n = with_policy(vec![conditional]).native_tool_constraints();
+        assert!(n.needs_no_shell() && n.needs_read_only(), "{n:?}");
+    }
+
+    /// Daybreak round 2 #4: a policy restricts a native runtime only when a
+    /// rule can match a native tool or its family; MCP-only rules do not.
+    #[test]
+    fn native_policy_restricts_only_what_reaches_native_tools() {
+        use super::PolicyEffect::{Allow, Ask, Forbid};
+        // Not restricted: every rule names MCP tools, or `*` allows all and
+        // only MCP tools are held.
+        for policy in [
+            vec![rule("*", Allow)],
+            vec![rule("*", Allow), rule("mail_send", Forbid)],
+            vec![rule("*", Allow), rule("mcp_call", Ask), rule("mcp__other__*", Forbid)],
+            vec![rule("memory_search", Allow)],
+            vec![rule("memory_search", Allow), rule("mail_send", Ask)],
+            vec![rule("shell_exec", Allow), rule("fs_write", Allow), rule("mail_send", Forbid)],
+        ] {
+            let c = with_policy(policy);
+            assert!(c.native_tool_constraints().is_empty(), "{:?}: {:?}", c.policy, c.native_tool_constraints());
+        }
+        // The shell only.
+        for policy in [
+            vec![rule("*", Allow), rule("shell_exec", Forbid)],
+            vec![rule("*", Allow), rule("Bash", Ask)],
+            vec![rule("*", Allow), rule(" bash ", Forbid)],
+            vec![rule("*", Allow), rule("run_command", Forbid)],
+            vec![rule("fs_write", Allow)],
+        ] {
+            let n = with_policy(policy.clone()).native_tool_constraints();
+            assert!(n.needs_no_shell(), "{policy:?}: {n:?}");
+            assert!(n.no_write.is_empty(), "{policy:?}: {n:?}");
+        }
+        // Writes only ⇒ read-only, the shell stays.
+        for policy in [
+            vec![rule("*", Allow), rule("fs_write", Forbid)],
+            vec![rule("*", Allow), rule("Write", Ask)],
+            vec![rule("*", Allow), rule("apply_patch", Forbid)],
+            vec![rule("shell_exec", Allow)],
+        ] {
+            let n = with_policy(policy.clone()).native_tool_constraints();
+            assert!(n.needs_read_only() && !n.needs_no_shell(), "{policy:?}: {n:?}");
+        }
+        // Both: `*` held, or a conditional `*` rule.
+        let mut conditional_forbid = rule("*", Forbid);
+        conditional_forbid.when = vec![ArgCondition { arg: "path".into(), op: ArgOp::Contains, value: "secret".into() }];
+        for policy in [vec![rule("*", Ask)], vec![rule("*", Allow), conditional_forbid]] {
+            let n = with_policy(policy.clone()).native_tool_constraints();
+            assert!(n.needs_no_shell() && !n.no_write.is_empty(), "{policy:?}: {n:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_native_view_is_read_only_and_keeps_the_rest() {
+        let mut c = caps(true, true, &["Read", "Write"], &["mail_send"]);
+        c.native_sandbox = true;
+        let view = c.read_only_native_view();
+        assert_eq!(view.sandbox_level(), SandboxLevel::ReadOnly);
+        assert!(view.native_sandbox);
+        assert_eq!(view.allowed_tools, c.allowed_tools);
+        assert!(view.denied_tools.iter().any(|d| d == "mail_send"));
+        assert_eq!(c.sandbox_level(), SandboxLevel::FullAccess, "the original is untouched");
+    }
+
     #[test]
     fn codex_flag_values() {
         assert_eq!(SandboxLevel::ReadOnly.as_codex_flag(), "read-only");
@@ -3022,6 +3891,19 @@ mod stagnation_tests {
     }
 
     #[test]
+    fn evolution_gvu_defaults_on_and_respects_explicit_false() {
+        assert!(EvolutionConfig::default().gvu_enabled);
+        let missing: EvolutionConfig = toml::from_str("").unwrap();
+        assert!(missing.gvu_enabled);
+        let disabled: EvolutionConfig = toml::from_str("gvu_enabled = false").unwrap();
+        assert!(!disabled.gvu_enabled);
+        let frozen: EvolutionConfig = toml::from_str("enabled = false").unwrap();
+        assert!(frozen.gvu_enabled);
+        assert!(!frozen.is_any_evolution_enabled());
+        assert!(toml::from_str::<EvolutionConfig>("gvu_enabled = 'true'").is_err());
+    }
+
+    #[test]
     fn test_evolution_config_has_stagnation_detection() {
         let cfg = EvolutionConfig::default();
         // stagnation_detection field must be present with defaults.
@@ -3072,6 +3954,15 @@ pub struct ExternalFactorsConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct ChannelsConfig {
+    /// Whether a messaging-app sender with no verified dashboard identity
+    /// (any LINE friend, any Telegram user, a public web-widget visitor) may
+    /// call this employee by `@name`. Default `false`: such senders reach only
+    /// the conversation's default employee, and calling anyone else is
+    /// refused. Senders mapped to a dashboard account follow that account's
+    /// employee bindings instead. Lives in `[channels]`, which employees
+    /// cannot edit themselves (`org_field_guard`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub public_trigger: bool,
     pub discord: Option<DiscordChannelConfig>,
     pub telegram: Option<TelegramChannelConfig>,
     pub line: Option<LineChannelConfig>,
@@ -3228,20 +4119,92 @@ pub struct DingTalkChannelConfig {
 
 /// Per-agent Google Chat channel settings.
 ///
-/// The Chat app is configured in the Google Cloud console with an HTTP
-/// endpoint URL pointing at `POST /webhook/googlechat`. Inbound requests
+/// The Chat app uses an HTTP endpoint or a Pub/Sub pull subscription.
+/// HTTP requests to `POST /webhook/googlechat`
 /// carry a JWT issued by `chat@system.gserviceaccount.com` whose audience
 /// is the Cloud **project number**. Outbound (async) sends authenticate
-/// with a service-account key (scope `chat.bot`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "snake_case")]
-#[derive(Default)]
+/// with a service-account key (scope `chat.bot`). Pub/Sub notifications are
+/// re-read through the Chat API before the sender and content are trusted.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub struct GoogleChatChannelConfig {
+    pub connection: String,
+    pub pubsub_subscription: String,
     /// Google Cloud project number (JWT audience for inbound verification).
     pub project_number: String,
     /// Service-account JSON key (full JSON content, encrypted at rest).
     pub service_account_json: String,
     pub service_account_json_enc: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for GoogleChatChannelConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct Fields {
+            #[serde(default = "default_googlechat_connection")]
+            connection: String,
+            pubsub_subscription: String,
+            project_number: String,
+            service_account_json: String,
+            service_account_json_enc: Option<String>,
+            #[serde(flatten)]
+            unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+        }
+        impl Default for Fields {
+            fn default() -> Self {
+                Self { connection: default_googlechat_connection(), pubsub_subscription: String::new(), project_number: String::new(), service_account_json: String::new(), service_account_json_enc: None, unknown: Default::default() }
+            }
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        if let Some(field) = fields.unknown.keys().next() {
+            return Err(serde::de::Error::custom(format!("Google Chat 設定包含不支援的欄位「{field}」，請移除後再試。")));
+        }
+        if !matches!(fields.connection.as_str(), "http" | "pubsub") {
+            return Err(serde::de::Error::custom("Google Chat 連線類型必須是 http 或 pubsub。"));
+        }
+        Ok(Self {
+            connection: fields.connection,
+            pubsub_subscription: fields.pubsub_subscription,
+            project_number: fields.project_number,
+            service_account_json: fields.service_account_json,
+            service_account_json_enc: fields.service_account_json_enc,
+        })
+    }
+}
+
+fn default_googlechat_connection() -> String { "http".into() }
+
+impl Default for GoogleChatChannelConfig {
+    fn default() -> Self {
+        Self { connection: default_googlechat_connection(), pubsub_subscription: String::new(), project_number: String::new(), service_account_json: String::new(), service_account_json_enc: None }
+    }
+}
+
+#[cfg(test)]
+mod googlechat_config_tests {
+    use super::GoogleChatChannelConfig;
+
+    #[test]
+    fn googlechat_transport_config_defaults_and_roundtrips() {
+        let http: GoogleChatChannelConfig = toml::from_str("project_number = \"123456789\"").unwrap();
+        assert_eq!(http.connection, "http");
+        assert!(http.pubsub_subscription.is_empty());
+        let raw = "connection = \"pubsub\"\npubsub_subscription = \"projects/test-project/subscriptions/chat-events\"";
+        let config: GoogleChatChannelConfig = toml::from_str(raw).unwrap();
+        let roundtrip: GoogleChatChannelConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(roundtrip.connection, "pubsub");
+        assert_eq!(roundtrip.pubsub_subscription, config.pubsub_subscription);
+    }
+
+    #[test]
+    fn googlechat_transport_config_refuses_unknown_fields_modes_and_wrong_types() {
+        for raw in ["connection = \"other\"", "connection = 123", "pubsub_subscription = false", "unknown = \"value\""] {
+            assert!(toml::from_str::<GoogleChatChannelConfig>(raw).is_err(), "{raw}");
+        }
+        let error = toml::from_str::<GoogleChatChannelConfig>("unknown = \"value\"").unwrap_err();
+        assert!(error.to_string().contains("不支援的欄位「unknown」"));
+    }
 }
 
 /// Per-agent Microsoft Teams channel settings.
@@ -3297,8 +4260,8 @@ pub struct AgentInfo {
 //
 // 1. **Missing-key defaults are reproduced exactly, never "corrected".**
 //    Several of these directions contradict each other (`[guardrails]
-//    enabled` ⇒ false but `block_secrets` ⇒ true; `[evolution] enabled` ⇒
-//    true but `gvu_enabled` ⇒ false). That inconsistency is historical fact.
+//    enabled` ⇒ false but `block_secrets` ⇒ true). Evolution's `gvu_enabled`
+//    was deliberately changed to true by the owner on 2026-11-06.
 //    Changing it is a separate, deliberate decision — not a side effect of a
 //    schema refactor. The `default_direction_*` tests lock each one down.
 // 2. **Tolerance is preserved.** Every field uses `crate::lenient`, so a
@@ -3317,10 +4280,10 @@ pub struct AgentInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct RuntimeSection {
-    /// Raw provider string. Kept as `String` (not [`RuntimeType`]) because
-    /// [`RuntimeType::parse`] is deliberately lenient — an unrecognised value
-    /// warns and falls back to Claude rather than erroring, and a strict serde
-    /// enum here would turn a provider typo into total agent loss.
+    /// Raw provider string. Kept as `String` (not [`RuntimeType`]) so stale
+    /// identifiers remain visible for diagnosis and explicit dispatch refusal.
+    /// [`RuntimeType::parse`] returns `None` for unsupported identifiers; a
+    /// strict serde enum here would hide the whole agent on a provider typo.
     #[serde(deserialize_with = "crate::lenient::opt")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -3328,6 +4291,23 @@ pub struct RuntimeSection {
     #[serde(deserialize_with = "crate::lenient::opt")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// Additional ordered runtime hops after the legacy singular fallback.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    /// Per-run CLI or per-request OpenAI-compatible API limit in seconds.
+    /// Applies to Claude and other runtimes. Missing or wrong-typed values use
+    /// the runtime/global default; resolution clamps to the global ceiling.
+    #[serde(deserialize_with = "crate::agent_toml::deserialize_timeout_secs")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<i64>,
+    /// Event-silence limit; zero disables, absent inherits the global policy.
+    #[serde(deserialize_with = "crate::agent_toml::deserialize_timeout_secs")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<i64>,
+    /// Optional bounded step budget; absent uses the global default (API loops: 10).
+    #[serde(deserialize_with = "crate::agent_toml::deserialize_max_turns")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<i64>,
     /// Minimal-context spawn optimization (WP-7A). When applied, the spawned
     /// official CLI drops the operator's *user*-global settings and memory
     /// (`--setting-sources project,local` — keeps the agent's own
@@ -3341,9 +4321,29 @@ pub struct RuntimeSection {
     #[serde(deserialize_with = "crate::lenient::opt")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimal_context: Option<bool>,
+    /// Admin-only opt-in to native conversation resume. Effective only for
+    /// Codex/Grok with a sandbox; a malformed value always disables it.
+    #[serde(deserialize_with = "crate::lenient::or_default")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_resume: bool,
 }
 
 impl RuntimeSection {
+    /// Validate the entire ordered chain before publishing a configuration.
+    pub fn validate_fallbacks(&self) -> Result<(), String> {
+        let primary = self.provider.as_deref().map(|v| RuntimeType::parse(v)
+            .ok_or_else(|| format!("unknown runtime.provider: {v}"))).transpose()?.unwrap_or_default();
+        let mut seen = Vec::new();
+        for value in self.fallback.iter().chain(&self.fallbacks) {
+            let runtime = RuntimeType::parse(value).ok_or_else(|| format!("unknown runtime fallback: {value}"))?;
+            if runtime == primary { return Err("runtime fallback repeats primary".into()); }
+            if seen.contains(&runtime) { return Err("duplicate runtime fallback".into()); }
+            seen.push(runtime);
+        }
+        if seen.len() > 3 { return Err("runtime fallback chain allows at most 3 hops".into()); }
+        Ok(())
+    }
+
     /// True when nothing was written — lets `AgentConfig` skip serializing the
     /// whole section so an absent `[runtime]` stays absent on rewrite.
     pub fn is_empty(&self) -> bool {
@@ -3604,6 +4604,41 @@ pub struct AgentConfig {
     /// `agent_update` round-trip cannot drop the section.
     #[serde(default, skip_serializing_if = "TeamConfig::is_default")]
     pub team: TeamConfig,
+    /// `[knowledge]` — which document-knowledge collections this employee
+    /// uses (narrowing only); see [`crate::knowledge_agent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge: Option<crate::knowledge_agent::KnowledgeAgentConfig>,
+    /// `[isolation]` — native Linux protected-mode switches; see
+    /// [`IsolationSection`]. Admin-only (frozen against the employee's own
+    /// writes by `org_field_guard`).
+    #[serde(default, skip_serializing_if = "IsolationSection::is_default")]
+    pub isolation: IsolationSection,
+}
+
+/// `agent.toml [isolation]` — per-employee switches that only native Linux
+/// protected mode reads. Every key defaults to "no extra authority".
+///
+/// ```toml
+/// [isolation]
+/// public_web = false
+/// ```
+///
+/// `public_web` (owner decision 2026-11-08): whether this employee's
+/// protected runs may use the public-web tools (`web_fetch_cached`,
+/// `web_extract`) through the signed "any public HTTPS site" grant. It is
+/// separate from `[container] network_access`, which only controls the task
+/// sandbox's network. Only an admin sets it (the employee's own Write/Edit of
+/// `agent.toml` is refused for the whole `[isolation]` section).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct IsolationSection {
+    pub public_web: bool,
+}
+
+impl IsolationSection {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// How the system prompt is assembled.
@@ -3653,6 +4688,12 @@ pub struct PromptConfig {
     ///
     /// See [#15 in commercial/docs/plans/TODO-runtime-health-fixes-202605.md].
     pub cli_bare_mode: bool,
+    /// Per-employee reply language override (`[prompt] reply_language`).
+    /// One of `auto` / `zh-TW` / `zh-CN` / `en` / `ja-JP`; `auto` follows the
+    /// user's input language. Absent ⇒ inherit `config.toml [general]
+    /// default_language`. See `profile_sections::resolve_reply_language_setting`.
+    #[serde(default, deserialize_with = "crate::lenient::opt", skip_serializing_if = "Option::is_none")]
+    pub reply_language: Option<String>,
 }
 
 impl Default for PromptConfig {
@@ -3661,6 +4702,7 @@ impl Default for PromptConfig {
             mode: PromptMode::Full,
             minimal_core_kb: 5,
             cli_bare_mode: false,
+            reply_language: None,
         }
     }
 }
@@ -3675,6 +4717,12 @@ impl Default for PromptConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct MemoryConfig {
+    /// Conversation task reference: off or first_message. An agent can only narrow.
+    #[serde(default, deserialize_with = "crate::lenient::opt", skip_serializing_if = "Option::is_none")]
+    pub pinned_task: Option<String>,
+    /// Language for automatically generated memories; auto inherits the next level.
+    #[serde(default, deserialize_with = "crate::lenient::opt", skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     // ── Formerly-untyped `[memory]` keys (R2 unification) ───────────────
     //
     // These ARE consumed at runtime (RFC-24 decision continuity); they were
@@ -3697,6 +4745,8 @@ pub struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
+            language: None,
+            pinned_task: None,
             decision_continuity: None,
             decision_ttl_days: None,
         }
@@ -3870,6 +4920,8 @@ impl Default for ProactiveConfig {
     }
 }
 
+pub const MAX_PROACTIVE_TURNS: u32 = 64;
+
 impl ProactiveConfig {
     /// Clamp values to valid ranges after deserialization.
     pub fn sanitize(&mut self) {
@@ -3891,12 +4943,12 @@ impl ProactiveConfig {
             tracing::warn!("proactive.max_turns is 0, bumping to default (8)");
             self.max_turns = 8;
         }
-        if self.max_turns > 64 {
+        if self.max_turns > MAX_PROACTIVE_TURNS {
             tracing::warn!(
                 value = self.max_turns,
                 "proactive.max_turns unusually high, clamping to 64"
             );
-            self.max_turns = 64;
+            self.max_turns = MAX_PROACTIVE_TURNS;
         }
     }
 }
@@ -4309,6 +5361,18 @@ mod tests {
         assert!(cfg.cognitive_memory_enabled());
     }
 
+    #[test]
+    fn skill_budget_unlimited_defaults_false_and_round_trips() {
+        let mut cfg: EvolutionConfig = toml::from_str("skill_token_budget = 0").unwrap();
+        assert!(!cfg.skill_budget_unlimited);
+        assert!(!EvolutionConfig::default().skill_budget_unlimited);
+        assert_eq!(cfg.skill_token_budget, 0);
+        cfg.skill_budget_unlimited = true;
+        let decoded: EvolutionConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(decoded.skill_budget_unlimited);
+        assert_eq!(decoded.skill_token_budget, 0);
+    }
+
     // ── R4: Grok runtime type ──────────────────────────────────────
 
     #[test]
@@ -4381,12 +5445,11 @@ mod tests {
         }
         // The pre-WP-B wire values must be byte-identical (persisted configs).
         assert_eq!(RuntimeType::OpenAiCompat.as_str(), "openai_compat");
-        assert_eq!(RuntimeType::Antigravity.as_str(), "antigravity");
     }
 
     #[test]
     fn runtime_type_parse_accepts_catalog_aliases() {
-        assert_eq!(RuntimeType::parse("agy"), Some(RuntimeType::Antigravity));
+        assert_eq!(RuntimeType::parse("grok-cli"), Some(RuntimeType::Grok));
         assert_eq!(RuntimeType::parse("openai"), Some(RuntimeType::OpenAiCompat));
         assert_eq!(
             RuntimeType::parse("openai-compat"),
@@ -4396,7 +5459,7 @@ mod tests {
         assert_eq!(RuntimeType::parse("cursor-agent"), Some(RuntimeType::Cursor));
         assert_eq!(RuntimeType::parse("  KIMI  "), Some(RuntimeType::Kimi));
         // `from_id` is strict about ALIASES too (canonical ids only).
-        assert!(RuntimeType::from_id("agy").is_none());
+        assert!(RuntimeType::from_id("grok-cli").is_none());
     }
 
     /// The hole this closes: `parse` used to map ANY unknown string to
@@ -4741,15 +5804,14 @@ mod tests {
 
     #[test]
     fn edition_profile_resolve_precedence() {
-        // env wins over everything
+        // Production resolution never elevates, even in debug fixtures.
         assert_eq!(
             EditionProfile::resolve(Some("enterprise"), Some("personal"), Some("solo")),
-            EditionProfile::Enterprise
+            EditionProfile::Personal
         );
-        // config wins over tier when env absent
         assert_eq!(
             EditionProfile::resolve(None, Some("enterprise"), Some("solo")),
-            EditionProfile::Enterprise
+            EditionProfile::Personal
         );
         // tier used when env + config absent
         assert_eq!(
@@ -4807,8 +5869,8 @@ model = "gpt-5.5"
 effort = "medium"
 
 [roles.verifier]
-runtime = "gemini"
-model = "gemini-3.7-flash"
+runtime = "grok"
+model = "grok-4-fast"
 effort = "low"
 
 [roles.utility]
@@ -4886,7 +5948,7 @@ model = "claude-haiku-4-5"
         assert_eq!(c.roles.planner.model.as_deref(), Some("claude-fable-5-1"));
         assert_eq!(c.roles.planner.effort.as_deref(), Some("high"));
         assert_eq!(c.roles.executor.model.as_deref(), Some("gpt-5.5"));
-        assert_eq!(c.roles.verifier.runtime.as_deref(), Some("gemini"));
+        assert_eq!(c.roles.verifier.runtime.as_deref(), Some("grok"));
         assert_eq!(c.roles.utility.model.as_deref(), Some("claude-haiku-4-5"));
         assert!(c.roles.utility.effort.is_none());
     }
@@ -5088,13 +6150,13 @@ model = "gpt-5.5"
 [roles.executor]
 effort = "high"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         let (cfg, cascaded) = cascade_unbound_roles(&c, Some("claude"), Some("claude-sonnet-4-6"));
         assert_eq!(cascaded, vec![Role::Executor]);
         assert_eq!(cfg.roles.executor.effort.as_deref(), Some("high"));
-        let r = validate_team(&cfg).expect("claude executor + gemini verifier decorrelates");
+        let r = validate_team(&cfg).expect("claude executor + Grok verifier decorrelates");
         assert_eq!(r.executor.effort, Some(crate::effort::Effort::High));
     }
 
@@ -5107,8 +6169,8 @@ runtime = "gemini"
 runtime = "codex"
 model = "gpt-5.5"
 [roles.verifier]
-runtime = "gemini"
-model = "gemini-3-pro-preview"
+runtime = "grok"
+model = "grok-4"
 "#,
         );
         let (cfg, cascaded) = cascade_unbound_roles(&c, Some("claude"), Some("claude-opus-5"));
@@ -5136,8 +6198,8 @@ model = "gemini-3-pro-preview"
         assert_eq!(resolved.executor.family, "codex");
         assert_eq!(resolved.executor.effort, Some(Effort::Medium));
 
-        assert_eq!(resolved.verifier.runtime, "gemini");
-        assert_eq!(resolved.verifier.family, "gemini");
+        assert_eq!(resolved.verifier.runtime, "grok");
+        assert_eq!(resolved.verifier.family, "grok");
 
         let utility = resolved.utility.as_ref().unwrap();
         assert_eq!(utility.model.as_deref(), Some("claude-haiku-4-5"));
@@ -5156,16 +6218,16 @@ model = "gemini-3-pro-preview"
 runtime = "codex"
 model = "gpt-5.5"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         let r = validate_team(&c).unwrap();
         assert!(r.planner.is_none(), "planner cascades to [model] preferred");
         assert!(r.utility.is_none());
         // A verifier with only a runtime still resolves; its model cascades.
-        assert_eq!(r.verifier.runtime, "gemini");
+        assert_eq!(r.verifier.runtime, "grok");
         assert!(r.verifier.model.is_none());
-        assert_eq!(r.verifier.family, "gemini");
+        assert_eq!(r.verifier.family, "grok");
     }
 
     #[test]
@@ -5176,11 +6238,11 @@ runtime = "gemini"
 runtime = "claude"
 model = "claude-sonnet-4-6"
 [roles.verifier]
-runtime = "agy"
+runtime = "grok-cli"
 "#,
         );
         let r = validate_team(&c).unwrap();
-        assert_eq!(r.verifier.runtime, "antigravity");
+        assert_eq!(r.verifier.runtime, "grok");
     }
 
     #[test]
@@ -5203,7 +6265,7 @@ model = "claude-sonnet-4-6"
 [roles.executor]
 model = "deepseek-v3.2"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         assert_eq!(
@@ -5216,28 +6278,6 @@ runtime = "gemini"
         );
     }
 
-    #[test]
-    fn antigravity_may_declare_a_gemini_model_despite_the_catalog_tie() {
-        // `runtime_for_model("gemini-…")` resolves to the Gemini CLI because
-        // catalog order breaks the tie — so a strict identity check would
-        // reject this perfectly legal pairing.
-        let c = team(
-            r#"
-[roles.executor]
-runtime = "claude"
-model = "claude-sonnet-4-6"
-[roles.verifier]
-runtime = "antigravity"
-model = "gemini-3.1-pro"
-"#,
-        );
-        let r = validate_team(&c).unwrap();
-        assert_eq!(r.verifier.runtime, "antigravity");
-        // …and its FAMILY still collapses onto gemini, which is what the
-        // decorrelation rule must see.
-        assert_eq!(r.verifier.family, "gemini");
-    }
-
     // ── validation: refusals ────────────────────────────────────────────
 
     #[test]
@@ -5248,7 +6288,7 @@ model = "gemini-3.1-pro"
 [roles.executor]
 runtime = "{runtime}"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#
             ));
             assert_eq!(
@@ -5263,7 +6303,7 @@ runtime = "gemini"
         // The allowlist is exactly decision D.
         assert_eq!(
             TEAM_ROLE_RUNTIME_ALLOWLIST,
-            &["claude", "codex", "gemini", "antigravity", "grok"]
+            &["claude", "codex", "grok"]
         );
     }
 
@@ -5277,7 +6317,7 @@ runtime = "gemini"
 runtime = "claude"
 model = "gpt-5.5"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         assert_eq!(
@@ -5303,13 +6343,13 @@ runtime = "gemini"
                 "claude-haiku-4-5",
                 "claude",
             ),
-            // two runtimes, one family: antigravity also serves gemini-*
+            // the same runtime serves multiple Grok models
             (
-                "gemini",
-                "gemini-3.7-flash",
-                "antigravity",
-                "gemini-3.1-pro",
-                "gemini",
+                "grok",
+                "grok-4-fast",
+                "grok",
+                "grok-4",
+                "grok",
             ),
         ];
         for (e_rt, e_model, v_rt, v_model, family) in same_family {
@@ -5362,7 +6402,7 @@ runtime = "codex"
 runtime = "   "
 model = ""
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         assert_eq!(
@@ -5381,7 +6421,7 @@ runtime = "gemini"
 runtime = "codex"
 model = "gpt-5.5"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         validate_team(&base).expect("the base spec is valid before the effort typo");
@@ -5417,7 +6457,7 @@ enabled = false
 [roles.executor]
 runtime = "codex"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         let r = validate_team(&c).unwrap();
@@ -5432,7 +6472,7 @@ runtime = "gemini"
 [roles.executor]
 runtime = "codex"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#;
         for (written, applied) in [(0i64, 1u8), (-4, 1), (1, 1), (3, 3), (9, 3), (999, 3)] {
             let c = team(&format!("executor_fanout = {written}\n{base}"));
@@ -5462,7 +6502,7 @@ gate = "always-team-ish"
 [roles.executor]
 runtime = "codex"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         let r = validate_team(&c).unwrap();
@@ -5482,7 +6522,7 @@ gate = "always_solo"
 [roles.executor]
 runtime = "codex"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         let r = validate_team(&c).unwrap();
@@ -5500,7 +6540,7 @@ effort = "high"
 [roles.executor]
 runtime = "codex"
 [roles.verifier]
-runtime = "gemini"
+runtime = "grok"
 "#,
         );
         let r = validate_team(&c).unwrap();
@@ -5575,43 +6615,36 @@ runtime = "gemini"
         assert_eq!(ncodes.len(), n);
     }
 
-    /// R1 (2026-10): a role on the deprecated Gemini CLI still validates and
-    /// leaves `notes` untouched; the deprecation surfaces only through the
-    /// derived `deprecation_notes()`.
+    /// Removed identifiers and aliases never select another runtime.
     #[test]
-    fn a_gemini_role_resolves_unchanged_and_yields_a_derived_deprecation_note() {
-        let c = team(
-            r#"
-[roles.executor]
-runtime = "codex"
-[roles.verifier]
-runtime = "gemini"
-"#,
-        );
-        let r = validate_team(&c).unwrap();
-        assert_eq!(r.verifier.runtime, "gemini");
-        assert!(r.notes.is_empty(), "deprecation must not alter notes");
-        let dn = r.deprecation_notes();
-        assert_eq!(
-            dn,
-            vec![TeamNote::DeprecatedRuntime {
-                role: Role::Verifier,
-                runtime: "gemini"
-            }]
-        );
-        assert_eq!(dn[0].code(), "deprecated_runtime");
-        let text = dn[0].to_string();
-        assert!(text.contains("antigravity") && text.contains("v1.74.0"), "{text}");
+    fn removed_runtimes_have_explicit_serde_refusals() {
+        for removed in crate::runtime_catalog::REMOVED_RUNTIMES {
+            let json = serde_json::to_string(removed.id).unwrap();
+            let error = serde_json::from_str::<RuntimeType>(&json).unwrap_err().to_string();
+            assert!(error.contains(removed.display_name), "{error}");
+            assert!(error.contains(removed.removed_in), "{error}");
+            assert!(error.contains("choose a supported runtime and model"), "{error}");
+        }
+        // Serde keeps its canonical-id contract for supported runtimes.
+        assert!(serde_json::from_str::<RuntimeType>(r#""grok-cli""#).is_err());
+        assert!(serde_json::from_str::<RuntimeType>(r#""GROK""#).is_err());
+    }
 
-        let c = team(
-            r#"
-[roles.executor]
-runtime = "codex"
-[roles.verifier]
-runtime = "antigravity"
-"#,
-        );
-        assert!(validate_team(&c).unwrap().deprecation_notes().is_empty());
+    #[test]
+    fn removed_runtimes_are_refused_in_team_roles() {
+        for removed in crate::runtime_catalog::REMOVED_RUNTIMES {
+            let c = team(&format!(
+                "[roles.executor]\nruntime = \"codex\"\n[roles.verifier]\nruntime = \"{}\"\n",
+                removed.id
+            ));
+            let error = validate_team(&c).unwrap_err();
+            assert_eq!(error, TeamConfigError::RuntimeNotAllowed {
+                role: Role::Verifier,
+                runtime: removed.id.to_string(),
+            });
+            assert!(error.to_string().contains(removed.display_name));
+            assert!(error.to_string().contains(removed.removed_in));
+        }
     }
 
     // ── agent.toml round-trip ───────────────────────────────────────────
@@ -5677,7 +6710,7 @@ max_active_skills = 2
         let with_team = format!(
             "{base}\n[team]\nenabled = true\nexecutor_fanout = 2\n\
              [team.roles.executor]\nruntime = \"codex\"\nmodel = \"gpt-5.5\"\n\
-             [team.roles.verifier]\nruntime = \"gemini\"\n"
+             [team.roles.verifier]\nruntime = \"grok\"\n"
         );
         let cfg: AgentConfig = toml::from_str(&with_team).expect("parses with [team]");
         assert_eq!(cfg.team.enabled, Some(true));
@@ -5800,5 +6833,48 @@ credit_rate = 2.0
         assert!(caps.computer_use_config.allowed_domains.is_empty());
         // Absent = empty.
         assert!(ComputerUseCapConfig::default().navigation_hosts().hosts.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod runtime_timeout_tests {
+    use super::RuntimeSection;
+
+    #[test]
+    fn optional_timeout_preserves_existing_runtime_shape() {
+        let absent: RuntimeSection = toml::from_str("provider = \"codex\"\n").unwrap();
+        assert!(!toml::to_string(&absent).unwrap().contains("timeout_secs"));
+        let configured: RuntimeSection = toml::from_str("timeout_secs = 900\n").unwrap();
+        assert_eq!(configured.timeout_secs, Some(900));
+        assert!(toml::to_string(&configured).unwrap().contains("timeout_secs = 900"));
+        for value in ["\"bad\"", "1.5", "true", "[]", "{}"] {
+            let parsed: RuntimeSection = toml::from_str(&format!("provider = \"codex\"\ntimeout_secs = {value}\n")).unwrap();
+            assert_eq!(parsed.timeout_secs, None);
+            assert_eq!(parsed.provider.as_deref(), Some("codex"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_native_resume_tests {
+    use super::RuntimeSection;
+
+    #[test]
+    fn native_resume_defaults_off() {
+        let cfg: RuntimeSection = toml::from_str("").unwrap();
+        assert!(!cfg.native_resume);
+        assert!(!toml::to_string(&cfg).unwrap().contains("native_resume"));
+        let on: RuntimeSection = toml::from_str("native_resume = true").unwrap();
+        assert!(on.native_resume);
+        let back: RuntimeSection = toml::from_str(&toml::to_string(&on).unwrap()).unwrap();
+        assert!(back.native_resume);
+    }
+
+    #[test]
+    fn native_resume_wrong_type_is_off() {
+        for value in ["42", "1.5", "[]", "{}", "\"true\""] {
+            let cfg: RuntimeSection = toml::from_str(&format!("native_resume = {value}")).unwrap();
+            assert!(!cfg.native_resume, "{value}");
+        }
     }
 }

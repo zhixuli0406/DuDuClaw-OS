@@ -1,4 +1,4 @@
-SUMMARY = "Vendored AI coding CLIs (Claude Code / Codex / Gemini / Qwen / Kimi / Copilot / Grok / Cursor / OpenCode / Mistral Vibe) under /opt/duduclaw/runtimes"
+SUMMARY = "Vendored AI coding CLIs (Claude Code / Codex / Qwen / Kimi / Copilot / Grok / Cursor / OpenCode / Mistral Vibe) under /opt/duduclaw/runtimes"
 DESCRIPTION = "${SUMMARY}. WP-F of the platform repo's docs/todo/TODO-ai-runtimes-2026-09.md \
 (§1 決策 2 '全部'): the appliance ships every runtime it claims to support, \
 so a factory-fresh box can be handed an API key and put to work with no \
@@ -11,8 +11,8 @@ access and an amd64 container, neither of which belongs in a do_fetch \
 sandbox). \
 \
 Installs to /opt/duduclaw/runtimes/{node_modules,bin,cursor-agent,python} \
-and drops eleven /usr/bin symlinks covering ten runtimes (claude codex \
-gemini qwen kimi copilot \
+and drops ten /usr/bin symlinks covering nine runtimes (claude codex \
+qwen kimi copilot \
 grok agent cursor-agent opencode vibe) onto one dispatcher, \
 files/duduclaw-runtime-exec -- crates/duduclaw-core's which_cli searches \
 /usr/bin, so these symlinks are what makes `duduclaw` detect the bundled \
@@ -49,7 +49,7 @@ HOMEPAGE = "https://github.com/duduclaw/duduclaw"
 # own LICENSE out of its tree), and files/LICENSE-MANIFEST is the in-repo
 # index of them with the version each statement was read against.
 #
-#   Apache-2.0   @openai/codex, @google/gemini-cli, mistral-vibe
+#   Apache-2.0   @openai/codex, mistral-vibe
 #   MIT          @moonshot-ai/kimi-code, opencode
 #   proprietary  @anthropic-ai/claude-code (Anthropic Commercial ToS -- the
 #                package's own `license` field reads "SEE LICENSE IN
@@ -69,7 +69,7 @@ HOMEPAGE = "https://github.com/duduclaw/duduclaw"
 # this image can be surprised by what is in it. LICENSE_FLAGS gates the
 # build on an explicit distro-level opt-in for exactly that reason.
 LICENSE = "Apache-2.0 & MIT & Proprietary"
-LIC_FILES_CHKSUM = "file://LICENSE-MANIFEST;md5=c7dde8f76251a40b53a3b025f839810f"
+LIC_FILES_CHKSUM = "file://LICENSE-MANIFEST;md5=0e428a66b11adfe0800eb06119c1cf6e"
 LICENSE_FLAGS = "duduclaw-ai-runtimes-vendor-terms"
 
 # Native zstd, not the build host's tar: same reasoning as
@@ -82,7 +82,7 @@ DEPENDS = "zstd-native"
 # as duduclaw-flatpak-offline-repo's): ~2 GB of third-party binaries does
 # not belong in git history, and it is reproducible from the generator plus
 # the pinned versions in MANIFEST.txt.
-DUDUCLAW_AI_RUNTIMES_DATE ?= "20260905"
+DUDUCLAW_AI_RUNTIMES_DATE ?= "20261222"
 SRC_URI = "file://duduclaw-ai-runtimes-${DUDUCLAW_AI_RUNTIMES_DATE}.tar.zst;unpack=0 \
            file://duduclaw-runtime-exec \
            file://LICENSE-MANIFEST \
@@ -140,11 +140,11 @@ PACKAGE_ARCH = "${MACHINE_ARCH}"
 
 AI_RUNTIMES_DIR = "/opt/duduclaw/runtimes"
 
-# The eleven /usr/bin names -- ten runtimes, because `agent` and
+# The ten /usr/bin names -- nine runtimes, because `agent` and
 # `cursor-agent` are the same tool and both point at Cursor (its installer
 # creates both). No `kiro-cli`: see the DESCRIPTION -- a stub would be
 # detected as an installed runtime.
-AI_RUNTIME_CLIS = "claude codex gemini qwen kimi copilot grok opencode agent cursor-agent vibe"
+AI_RUNTIME_CLIS = "claude codex qwen kimi copilot grok opencode agent cursor-agent vibe"
 
 do_install() {
     install -d ${D}${AI_RUNTIMES_DIR}
@@ -202,7 +202,7 @@ FILES:${PN} += " \
     /lib64 \
 "
 
-# node: the six npm CLIs' .bin entries are either `#!/usr/bin/env node`
+# node: the five npm CLIs' .bin entries are either `#!/usr/bin/env node`
 # scripts or ELF binaries that still spawn node for their own workers.
 # meta-oe's nodejs_22.23.2 provides both `nodejs` and `nodejs-npm`; only the
 # runtime is a hard requirement here (npm is in the image for the user's own

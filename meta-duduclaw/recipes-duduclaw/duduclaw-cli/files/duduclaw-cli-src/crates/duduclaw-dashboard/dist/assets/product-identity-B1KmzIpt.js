@@ -1,0 +1,1 @@
+import{f as e}from"./auth-store-B9LzrC7o.js";var t=`DuDuClaw`,n=`🐾`;function r(){return e.getState().brand?.product_name??`DuDuClaw`}function i(){return e(e=>e.brand?.product_name??`DuDuClaw`)}export{i,t as n,r,n as t};

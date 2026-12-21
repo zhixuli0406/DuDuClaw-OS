@@ -8,15 +8,9 @@
 //!
 //! ## Pool key
 //!
-//! The pool key is `(agent_id, profile)`:
-//! - **Without** an override: every agent shares profile `"default"`, so the
-//!   pool collapses to a single slot keyed by `(agent_id, "default")`.
-//!   Two different agents *still* get separate connector slots — they may
-//!   share the same global credentials but the pool key is distinct, which
-//!   makes the audit trail and connector lifecycle per-agent.
-//! - **With** an override: profile is whatever the operator set in
-//!   `agent.toml [odoo].profile`, and credentials come from the override
-//!   (`username` / `api_key_enc` / `password_enc`).
+//! A gateway decision is mandatory: personal uses `person:<user>:<rev>:<server_fp>`,
+//! company uses `company`, and an agent account uses its configured profile.
+//! Reserved personal/company profiles cannot be selected by agent config.
 //!
 //! ## Locking
 //!
@@ -33,12 +27,23 @@ use std::sync::Arc;
 use duduclaw_odoo::{AgentOdooConfig, OdooConfig, OdooConfigResolver, OdooConnector};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
+use zeroize::Zeroizing;
+use crate::mcp::odoo_identity_client::{IdentityCache, IdentityKind, OdooIdentity};
+
+// NUL is not a valid employee id. Employee APIs also reject this slot explicitly.
+pub(crate) const PERSON_KEY_SLOT: &str = "\0person-key";
 
 /// Resolved credentials ready to hand to [`OdooConnector::connect`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ResolvedCredentials {
     config: OdooConfig,
-    credential: String,
+    credential: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for ResolvedCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResolvedCredentials([REDACTED])")
+    }
 }
 
 /// One slot in the pool. Wrapped in a `Mutex` so concurrent first-use
@@ -46,17 +51,36 @@ struct ResolvedCredentials {
 #[derive(Default)]
 struct PoolSlot {
     connector: Option<Arc<OdooConnector>>,
+    /// Effective `(url, db)` the cached connector was opened against. A cached
+    /// connector is reused only while the agent's current effective endpoint
+    /// still equals this, so a changed server never reuses the old session.
+    endpoint: Option<(String, String)>,
+}
+
+impl PoolSlot {
+    /// The cached connector, only when it targets `endpoint`.
+    fn connector_for(&self, endpoint: &(String, String)) -> Option<Arc<OdooConnector>> {
+        match (&self.connector, &self.endpoint) {
+            (Some(conn), Some(ep)) if ep == endpoint => Some(conn.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Per-agent Odoo connector pool. Cheap to clone — backed by `Arc`.
 pub struct OdooConnectorPool {
     pool: RwLock<HashMap<(String, String), Arc<Mutex<PoolSlot>>>>,
     resolver: RwLock<OdooConfigResolver>,
+    global_loaded: std::sync::atomic::AtomicBool,
+    cache_home: RwLock<Option<std::path::PathBuf>>,
+    pub(crate) identity_cache: Mutex<IdentityCache>,
 }
 
 impl Default for OdooConnectorPool {
     fn default() -> Self {
-        Self::new(OdooConfig::default())
+        let pool = Self::new(OdooConfig::default());
+        pool.global_loaded.store(false, std::sync::atomic::Ordering::Release);
+        pool
     }
 }
 
@@ -65,6 +89,9 @@ impl OdooConnectorPool {
         Self {
             pool: RwLock::new(HashMap::new()),
             resolver: RwLock::new(OdooConfigResolver::new(global)),
+            global_loaded: std::sync::atomic::AtomicBool::new(true),
+            cache_home: RwLock::new(None),
+            identity_cache: Mutex::new(IdentityCache::default()),
         }
     }
 
@@ -73,22 +100,31 @@ impl OdooConnectorPool {
     /// that hot-reload the global block typically want existing `agent.toml
     /// [odoo]` overrides to stay registered.
     ///
-    /// Credentials doctrine P2 (zero-restart rotation): every cached
-    /// connector is dropped here. A per-agent override only replaces the
-    /// fields it sets — `merge_credentials` falls back to the global
-    /// `api_key_enc` / `password_enc` for anything an override leaves unset —
-    /// so *any* pool slot may be resting on the credential that was just
-    /// replaced, not only the caller's own. Leaving other agents' connectors
-    /// cached would mean "rotate the Odoo password" silently keeps every
-    /// other agent authenticated on the old session until something else
-    /// disconnects them, which is exactly the "changed the credential, still
-    /// need a restart" gap this line exists to close. The next call per
-    /// agent re-authenticates and picks up whatever `resolve` now decrypts
-    /// to — no explicit [`disconnect`] / [`disconnect_all`] call required by
-    /// the caller.
+    /// Credential rotation evicts affected slots; unchanged effective settings retain theirs.
     pub async fn set_global(&self, global: OdooConfig) {
-        self.resolver.write().await.set_global(global);
-        self.disconnect_all().await;
+        let mut pool = self.pool.write().await;
+        let mut resolver = self.resolver.write().await;
+        if resolver.global() != &global {
+            // Keep slots whose effective connection settings did not change.
+            pool.retain(|(agent, profile), _| {
+                let mut old = resolver.global().clone();
+                let mut new = global.clone();
+                if profile != "company" && profile.split_once(':').map(|(kind, _)| kind) != Some("person")
+                    && let Some(over) = resolver.for_agent(agent) {
+                    if over.apply_to(&mut old).is_err() || over.apply_to(&mut new).is_err() { return false; }
+                }
+                Self::same_connection_config(&old, &new)
+            });
+            resolver.set_global(global);
+        }
+        self.global_loaded.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn same_connection_config(a: &OdooConfig, b: &OdooConfig) -> bool {
+        a.url == b.url && a.db == b.db && a.username == b.username
+            && a.api_key_enc == b.api_key_enc && a.password_enc == b.password_enc
+            && a.protocol == b.protocol && a.auth_method == b.auth_method
+            && a.allow_private_network == b.allow_private_network && a.unblock_models == b.unblock_models
     }
 
     /// Drop every cached connector. Useful after a global config edit when
@@ -117,8 +153,19 @@ impl OdooConnectorPool {
             profile = %cfg.profile_or_default(),
             "Odoo per-agent override registered"
         );
+        if self.agent_override(&id).await.as_ref() == Some(&cfg) { return; }
         let old_key = self.pool_key(&id).await;
         self.resolver.write().await.upsert_agent(id, cfg);
+        self.drop_slot(&old_key).await;
+    }
+
+    /// Forget `agent_id`'s override (its `agent.toml [odoo]` block was removed
+    /// or became unusable) and drop its cached connector, so a stale override
+    /// registered earlier cannot keep steering the agent to its old server.
+    pub async fn unregister_agent(&self, agent_id: &str) {
+        if self.agent_override(agent_id).await.is_none() { return; }
+        let old_key = self.pool_key(agent_id).await;
+        self.resolver.write().await.remove_agent(agent_id);
         self.drop_slot(&old_key).await;
     }
 
@@ -133,50 +180,86 @@ impl OdooConnectorPool {
         self.resolver.read().await.for_agent(agent_id).cloned()
     }
 
+    /// Load configuration for local gates only; never evict connections or dial Odoo.
+    pub async fn load_global_for_gate(&self, home: &std::path::Path) -> Result<(), String> {
+        *self.cache_home.write().await = Some(home.to_path_buf());
+        if self.global_loaded.load(std::sync::atomic::Ordering::Acquire) { return Ok(()); }
+        let raw = tokio::fs::read_to_string(home.join("config.toml")).await.map_err(|_| "Odoo not connected. Call odoo_connect first.".to_string())?;
+        let table: toml::Table = raw.parse().map_err(|_| "Odoo not connected. Call odoo_connect first.".to_string())?;
+        let section = table.get("odoo").ok_or("Odoo not connected. Call odoo_connect first.")?;
+        let config: OdooConfig = section.clone().try_into().map_err(|_| "Odoo not connected. Call odoo_connect first.".to_string())?;
+        let mut resolver = self.resolver.write().await;
+        if !self.global_loaded.load(std::sync::atomic::Ordering::Acquire) {
+            resolver.set_global(config);
+            self.global_loaded.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// `config.toml [odoo] features_*` gate for `model` (global switches;
     /// `Err(module)` when that module is switched off).
     pub async fn feature_gate(&self, model: &str) -> Result<(), &'static str> {
         self.resolver.read().await.global().feature_allows_model(model)
     }
 
-    /// Effective `unblock_models` opt-out for `agent_id`. When the agent has an
-    /// `agent.toml [odoo]` override block, that block's `unblock_models` is
-    /// authoritative (even if empty — a deliberate "none"); otherwise the
-    /// global `config.toml [odoo].unblock_models` baseline applies.
-    pub async fn unblock_models(&self, agent_id: &str) -> Vec<String> {
-        let resolver = self.resolver.read().await;
-        match resolver.for_agent(agent_id) {
-            Some(cfg) => cfg.unblock_models.clone(),
-            None => resolver.global().unblock_models.clone(),
-        }
+    /// Clone of the global `[odoo]` block the gates use (after
+    /// [`Self::load_global_for_gate`]).
+    pub async fn global_config(&self) -> OdooConfig {
+        self.resolver.read().await.global().clone()
     }
 
-    /// Decrypted credentials for the given agent. Falls back to the global
-    /// `[odoo]` block when no per-agent override sets the relevant fields.
-    /// `decrypt` is invoked lazily so a miss in either pool slot never
-    /// surfaces a decryption error to handlers that don't actually need a
-    /// credential (e.g. `odoo_status` on an unconnected pool).
+    /// An absent unblock list inherits global settings; an explicit empty list unblocks nothing.
+    pub async fn unblock_models(&self, agent_id: &str) -> Vec<String> {
+        let resolver = self.resolver.read().await;
+        resolver.for_agent(agent_id).and_then(|cfg| cfg.unblock_models.clone())
+            .unwrap_or_else(|| resolver.global().unblock_models.clone())
+    }
+
+    /// Read-time filter for snapshot-derived schema metadata (Daybreak (a)).
+    pub async fn schema_visibility(&self, agent_id: &str) -> SchemaVisibility {
+        let resolver = self.resolver.read().await;
+        SchemaVisibility::new(resolver.global(), resolver.for_agent(agent_id).cloned())
+    }
+
+    /// Effective `(url, db)` for an agent: global overlaid with its override
+    /// through the same `apply_to` merge the connection itself uses.
+    fn effective_endpoint(
+        global: &OdooConfig,
+        override_cfg: Option<&AgentOdooConfig>,
+    ) -> Result<(String, String), String> {
+        let mut config = global.clone();
+        if let Some(o) = override_cfg {
+            o.apply_to(&mut config)?;
+        }
+        Ok((config.url, config.db))
+    }
+
+    /// Only an explicit Company decision may resolve a global secret. Agent
+    /// configuration starts with empty credential fields before its overlay.
     async fn merge_credentials<F, Fut>(
         global: &OdooConfig,
         override_cfg: Option<&AgentOdooConfig>,
+        kind: IdentityKind,
         resolve: F,
     ) -> Result<ResolvedCredentials, String>
     where
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<String, String>>,
     {
-        // Username merge.
         let mut config = global.clone();
-        if let Some(o) = override_cfg {
-            if let Some(u) = &o.username {
-                config.username = u.clone();
+        match kind {
+            IdentityKind::Company => {},
+            IdentityKind::Agent => {
+                config.username.clear();
+                config.api_key_enc.clear();
+                config.password_enc.clear();
+                let over = override_cfg.ok_or("Odoo agent credentials are missing")?;
+                over.apply_to(&mut config)?;
+                if config.username.trim().is_empty() {
+                    return Err("Odoo agent username is missing".into());
+                }
             }
-            if let Some(k) = &o.api_key_enc {
-                config.api_key_enc = k.clone();
-            }
-            if let Some(p) = &o.password_enc {
-                config.password_enc = p.clone();
-            }
+            IdentityKind::Personal => return Err("Personal credentials require a gateway handoff".into()),
         }
 
         // Pick which credential source to resolve. Prefer api_key over
@@ -194,34 +277,107 @@ impl OdooConnectorPool {
         };
 
         let credential = resolve(enc).await?;
-        Ok(ResolvedCredentials { config, credential })
+        Ok(ResolvedCredentials { config, credential: Zeroizing::new(credential) })
     }
 
-    /// Get-or-connect the connector for `agent_id`. The decrypt closure is
-    /// invoked at most once per slot — the cached `Arc<OdooConnector>` is
-    /// returned by every subsequent call until [`disconnect`] is invoked.
-    pub async fn get_or_connect<F, Fut>(
+    pub(crate) async fn key_for_identity(&self, agent: &str, identity: &OdooIdentity)
+        -> Result<(String, String), String> {
+        if agent == PERSON_KEY_SLOT { return Err("Reserved person-key pool namespace".into()); }
+        let profile = match identity.kind {
+            IdentityKind::Company => "company".to_owned(),
+            IdentityKind::Personal => identity.personal_profile()?,
+            IdentityKind::Agent => {
+                let profile = self.pool_key(agent).await.1;
+                if profile == "company" || profile.split_once(':').map(|(kind, _)| kind) == Some("person") {
+                    return Err("Odoo agent profile uses a reserved identity name".into());
+                }
+                profile
+            }
+        };
+        Ok((agent.to_owned(), profile))
+    }
+
+    /// Resolve current credentials before reuse, including rotated secret references.
+    /// Only a changed connection identity causes another Odoo handshake.
+    pub(crate) async fn get_or_connect<F, Fut>(
         &self,
         agent_id: &str,
+        identity: &OdooIdentity,
         resolve: F,
     ) -> Result<Arc<OdooConnector>, String>
     where
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<String, String>>,
     {
-        let key = self.pool_key(agent_id).await;
+        let key = self.key_for_identity(agent_id, identity).await?;
+        let resolver = self.resolver.read().await;
+        let global = resolver.global().clone();
+        let agent_override = resolver.for_agent(agent_id).cloned();
+        drop(resolver);
 
-        // Outer fast path — read lock, see if a connector is already cached.
+        let creds = if identity.kind == IdentityKind::Personal {
+            // Never decrypt a config secret or apply agent url/db to a person.
+            let (url, db, _) = identity.personal_endpoint()?;
+            let mut config = global;
+            config.url = url.to_owned();
+            config.db = db.to_owned();
+            config.auth_method = "api_key".into();
+            config.username = identity.login.clone().ok_or("Missing personal login")?;
+            config.api_key_enc.clear();
+            config.password_enc.clear();
+            let credential = identity.secret.clone().ok_or("Missing personal credential")?;
+            ResolvedCredentials { config, credential }
+        } else {
+            Self::merge_credentials(&global, agent_override.as_ref(), identity.kind, resolve).await?
+        };
+        let companies: Vec<i64> = agent_override.as_ref().map(|cfg| cfg.company_ids.iter().map(|&id| id as i64).collect()).unwrap_or_default();
+        let expected_uid = if identity.kind == IdentityKind::Personal { identity.odoo_uid } else { None };
+        self.connect_resolved(key, creds, companies, expected_uid).await
+    }
+
+    /// Person-key entry: no resolver, employee override or secret-resolution closure.
+    /// Only the gateway-issued personal login/key can reach connect_resolved.
+    pub(crate) async fn connect_person_key(&self, mut config: OdooConfig, identity: &OdooIdentity)
+        -> Result<Arc<OdooConnector>, String> {
+        use crate::mcp::odoo_identity_client::IdentityPermission;
+        if identity.kind != IdentityKind::Personal || identity.permission == IdentityPermission::Engine {
+            return Err("Personal Odoo identity required".into());
+        }
+        let user = identity.user_id.as_deref().ok_or("Missing personal user")?;
+        let (url, db, _) = identity.personal_endpoint()?;
+        config.url = url.to_owned();
+        config.db = db.to_owned();
+        let uid = identity.odoo_uid.filter(|uid| *uid > 0).ok_or("Missing personal uid")?;
+        config.auth_method = "api_key".into();
+        config.username = identity.login.clone().ok_or("Missing personal login")?;
+        config.api_key_enc.clear();
+        config.password_enc.clear();
+        let credential = identity.secret.clone().ok_or("Missing personal credential")?;
+        let key = (PERSON_KEY_SLOT.to_owned(), identity.personal_profile()?);
+        // Serialized by identity_cache at the actor boundary. Retire old revisions
+        // and cap this namespace without touching any employee's entries.
         {
-            let pool = self.pool.read().await;
-            if let Some(slot) = pool.get(&key) {
-                let guard = slot.lock().await;
-                if let Some(conn) = &guard.connector {
-                    return Ok(conn.clone());
-                }
+            let mut pool = self.pool.write().await;
+            pool.retain(|(slot, profile), _| slot != PERSON_KEY_SLOT
+                || !profile.strip_prefix("person:").and_then(|s| s.rsplit_once(':')).and_then(|(s, _)| s.rsplit_once(':')).is_some_and(|(u, _)| u == user) || profile == &key.1);
+            if !pool.contains_key(&key) && pool.keys().filter(|(slot, _)| slot == PERSON_KEY_SLOT).count() >= 32 {
+                let evict = pool.keys().find(|(slot, _)| slot == PERSON_KEY_SLOT).cloned();
+                if let Some(evict) = evict { pool.remove(&evict); }
             }
         }
+        self.connect_resolved(key, ResolvedCredentials { config, credential }, vec![], Some(uid)).await
+    }
 
+    pub(crate) async fn forget_person_key(&self, user: &str) {
+        self.pool.write().await.retain(|(slot, profile), _|
+            slot != PERSON_KEY_SLOT || !profile.strip_prefix("person:").and_then(|s| s.rsplit_once(':')).and_then(|(s, _)| s.rsplit_once(':')).is_some_and(|(u, _)| u == user));
+    }
+
+    async fn connect_resolved(&self, key: (String, String), creds: ResolvedCredentials,
+        companies: Vec<i64>, expected_uid: Option<i64>) -> Result<Arc<OdooConnector>, String> {
+        let endpoint = (creds.config.url.clone(), creds.config.db.clone());
+        if !creds.config.is_configured() { return Err("Odoo not configured: url and db are required".into()); }
+        if creds.credential.is_empty() { return Err("Odoo credential is empty".into()); }
         // Slow path — acquire the slot, holding only the inner Mutex during
         // the connect call so other agents can still progress.
         let slot = {
@@ -232,46 +388,49 @@ impl OdooConnectorPool {
         };
 
         let mut guard = slot.lock().await;
-        if let Some(conn) = &guard.connector {
-            // Lost the race — another task connected first.
-            return Ok(conn.clone());
+        let home = self.cache_home.read().await.clone();
+        if let Some(conn) = guard.connector_for(&endpoint) {
+            if conn.matches_connection(&creds.config, &creds.credential, &companies)
+                && (expected_uid.is_none() || conn.status().uid == expected_uid) { return Ok(conn); }
         }
-
-        let resolver = self.resolver.read().await;
-        let global = resolver.global().clone();
-        let agent_override = resolver.for_agent(agent_id).cloned();
-        drop(resolver);
-
-        let creds = Self::merge_credentials(&global, agent_override.as_ref(), resolve).await?;
-        let mut conn = OdooConnector::connect(&creds.config, &creds.credential).await?;
-        // M18: apply the agent's cross-company scoping so every subsequent call
-        // carries `allowed_company_ids` / `company_id`. Without this the builder
-        // was never invoked and per-agent company isolation had no effect.
-        if let Some(cfg) = agent_override.as_ref()
-            && !cfg.company_ids.is_empty()
-        {
-            let ids: Vec<i64> = cfg.company_ids.iter().map(|&id| id as i64).collect();
-            conn = conn.with_company_ids(ids);
+        guard.connector = None;
+        guard.endpoint = None;
+        let conn = OdooConnector::connect_cached(&creds.config, &creds.credential, home.as_deref(), companies).await
+            .map_err(|error| error.replace(creds.credential.as_str(), "[REDACTED]"))?;
+        if expected_uid.is_some() && expected_uid != conn.status().uid {
+            return Err("Odoo 本人帳號驗證結果已變更，請重新連接。".into());
         }
         let arc = Arc::new(conn);
         guard.connector = Some(arc.clone());
+        guard.endpoint = Some((creds.config.url.clone(), creds.config.db.clone()));
         info!(
-            agent_id = %agent_id,
+            actor = %key.0,
             profile = %key.1,
             "Odoo connector established"
         );
         Ok(arc)
     }
 
+    /// Status-only lookup; never resolve credentials or open a connection.
+    pub(crate) async fn cached_connector(&self, agent_id: &str, identity: &OdooIdentity) -> Result<Arc<OdooConnector>, String> {
+        let key = self.key_for_identity(agent_id, identity).await?;
+        let endpoint = {
+            let resolver = self.resolver.read().await;
+            Self::effective_endpoint(resolver.global(), if identity.kind == IdentityKind::Agent { resolver.for_agent(agent_id) } else { None })?
+        };
+        let pool = self.pool.read().await;
+        let slot = pool.get(&key).ok_or("Odoo connector not cached")?;
+        let connector = slot.lock().await.connector_for(&endpoint);
+        connector.ok_or_else(|| "Odoo connector not cached".into())
+    }
+
     /// Probe whether an `agent_id`'s slot already holds a live connector.
     pub async fn is_connected(&self, agent_id: &str) -> bool {
-        let key = self.pool_key(agent_id).await;
         let pool = self.pool.read().await;
-        if let Some(slot) = pool.get(&key) {
-            slot.lock().await.connector.is_some()
-        } else {
-            false
+        for ((agent, _), slot) in pool.iter() {
+            if agent == agent_id && slot.lock().await.connector.is_some() { return true; }
         }
+        false
     }
 
     /// Drop the cached connector for `agent_id`. The next call will
@@ -284,7 +443,7 @@ impl OdooConnectorPool {
     /// Drop the cached connector at an already-resolved pool key. Shared by
     /// [`disconnect`] (resolves the key itself) and [`register_agent`] (needs
     /// the *pre-update* key — see its doc comment).
-    async fn drop_slot(&self, key: &(String, String)) {
+    pub(crate) async fn drop_slot(&self, key: &(String, String)) {
         if let Some(slot) = self.pool.write().await.remove(key) {
             // Hold the slot lock briefly so any in-flight call sees the
             // explicit disconnect rather than a stale Arc.
@@ -309,6 +468,36 @@ impl OdooConnectorPool {
     }
 }
 
+// ── Schema metadata visibility ───────────────────────────────────────────────
+
+/// Which models' names / fields a caller may see in schema metadata. A model
+/// is visible only when its 功能模組 switch is on, it clears the security block
+/// list under the caller's effective `unblock_models` (an absent per-agent list
+/// inherits the global one), and the caller's `allowed_models` /
+/// `allowed_actions` permit reading it. Shares [`ScanPolicy`] with the
+/// gateway scan so both layers apply the same rules.
+///
+/// [`ScanPolicy`]: duduclaw_odoo::schema::ScanPolicy
+#[derive(Debug, Clone)]
+pub struct SchemaVisibility {
+    policy: duduclaw_odoo::schema::ScanPolicy,
+    agent: Option<AgentOdooConfig>,
+}
+
+impl SchemaVisibility {
+    pub fn new(global: &OdooConfig, agent: Option<AgentOdooConfig>) -> Self {
+        let mut effective = global.clone();
+        if let Some(models) = agent.as_ref().and_then(|cfg| cfg.unblock_models.clone()) {
+            effective.unblock_models = models;
+        }
+        Self { policy: duduclaw_odoo::schema::ScanPolicy::from_config(&effective), agent }
+    }
+
+    pub fn allows(&self, model: &str) -> bool {
+        self.policy.allows(model) && check_action_permission(self.agent.as_ref(), "read", model).is_ok()
+    }
+}
+
 // ── Action / model permission helpers ────────────────────────────────────────
 
 /// RFC-21 §2 acceptance: defence-in-depth. Even if the operator mis-provisions
@@ -328,12 +517,12 @@ pub fn check_action_permission(
     };
     if !cfg.permits_model(model) {
         return Err(format!(
-            "model '{model}' is not in this agent's allowed_models list"
+            "allowed_models gate: model '{model}' is not in allowed_models in the agent's Odoo settings (dashboard: Odoo → employee permissions)"
         ));
     }
     if !cfg.permits(verb, model) {
         return Err(format!(
-            "action '{verb}' on model '{model}' is not in this agent's allowed_actions list"
+            "allowed_actions gate: action '{verb}' on model '{model}' is not in allowed_actions in the agent's Odoo settings (dashboard: Odoo → employee permissions)"
         ));
     }
     Ok(())
@@ -345,6 +534,39 @@ pub fn check_action_permission(
 mod tests {
     use super::*;
     use duduclaw_odoo::AgentOdooConfig;
+
+    fn company_identity() -> OdooIdentity {
+        OdooIdentity { kind: IdentityKind::Company,
+            permission: crate::mcp::odoo_identity_client::IdentityPermission::Engine,
+            user_id: None, url: None, db: None, server_fp: None, odoo_uid: None, login: None, rev: None, secret: None }
+    }
+    fn agent_identity() -> OdooIdentity {
+        OdooIdentity { kind: IdentityKind::Agent, ..company_identity() }
+    }
+
+    #[tokio::test]
+    async fn agent_profiles_cannot_alias_person_or_company_slots() {
+        let pool = OdooConnectorPool::default();
+        for profile in ["company", "person:alice:1"] {
+            pool.register_agent("bot", AgentOdooConfig { profile: Some(profile.into()), ..Default::default() }).await;
+            assert!(pool.key_for_identity("bot", &agent_identity()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_or_partial_agent_account_never_resolves_global_secret() {
+        let global = global_with("https://company.example.com");
+        for over in [None, Some(AgentOdooConfig::default()),
+            Some(AgentOdooConfig { username: Some("own".into()), ..Default::default() }),
+            Some(AgentOdooConfig { api_key_enc: Some("own-key".into()), ..Default::default() })] {
+            assert!(OdooConnectorPool::merge_credentials(&global, over.as_ref(), IdentityKind::Agent,
+                |_| async { panic!("must not resolve credentials") }).await.is_err());
+        }
+        let over = AgentOdooConfig { username: Some("own".into()), password_enc: Some("own-password".into()), ..Default::default() };
+        let creds = OdooConnectorPool::merge_credentials(&global, Some(&over), IdentityKind::Agent, dec).await.unwrap();
+        assert!(creds.config.api_key_enc.is_empty());
+        assert_eq!(creds.credential.as_str(), "dec(own-password)");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn pool_key_uses_default_for_unregistered_agent() {
@@ -394,8 +616,7 @@ mod tests {
 
     /// `set_global` must drop EVERY cached slot, not just the caller's own —
     /// a per-agent override only replaces the fields it sets, so any slot
-    /// may still be resting on the global credential that was just rotated
-    /// (`merge_credentials` falls back to it). A real connector needs live
+    /// may be using the company credential that was just rotated. A real connector needs live
     /// network I/O to establish, so slots are seeded directly here — the
     /// property under test is "does `set_global` clear the pool map", not
     /// "can we actually connect".
@@ -419,7 +640,7 @@ mod tests {
             "precondition: two seeded slots"
         );
 
-        pool.set_global(OdooConfig::default()).await;
+        pool.set_global(OdooConfig { api_key_enc: "rotated".into(), ..Default::default() }).await;
 
         assert!(
             pool.slots().await.is_empty(),
@@ -509,16 +730,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn merge_credentials_falls_back_to_global() {
+    async fn merge_credentials_uses_global_only_for_company() {
         let mut global = OdooConfig::default();
         global.api_key_enc = "ENC_GLOBAL".into();
 
-        let creds = OdooConnectorPool::merge_credentials(&global, None, |enc: String| async move {
+        let creds = OdooConnectorPool::merge_credentials(&global, None, IdentityKind::Company, |enc: String| async move {
             Ok(format!("dec({enc})"))
         })
         .await
         .unwrap();
-        assert_eq!(creds.credential, "dec(ENC_GLOBAL)");
+        assert_eq!(creds.credential.as_str(), "dec(ENC_GLOBAL)");
         assert_eq!(creds.config.api_key_enc, "ENC_GLOBAL");
     }
 
@@ -537,18 +758,19 @@ mod tests {
         let creds = OdooConnectorPool::merge_credentials(
             &global,
             Some(&agent_cfg),
+            IdentityKind::Agent,
             |enc: String| async move { Ok(format!("dec({enc})")) },
         )
         .await
         .unwrap();
-        assert_eq!(creds.credential, "dec(ENC_ALPHA)");
+        assert_eq!(creds.credential.as_str(), "dec(ENC_ALPHA)");
         assert_eq!(creds.config.username, "alpha_user");
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn merge_credentials_errors_when_no_credential_present() {
         let global = OdooConfig::default(); // empty
-        let err = OdooConnectorPool::merge_credentials(&global, None, |_: String| async {
+        let err = OdooConnectorPool::merge_credentials(&global, None, IdentityKind::Company, |_: String| async {
             Ok(String::new())
         })
         .await
@@ -564,13 +786,215 @@ mod tests {
         global.api_key_enc = "secret://vault/odoo-api-key".into();
 
         let creds =
-            OdooConnectorPool::merge_credentials(&global, None, |cred: String| async move {
+            OdooConnectorPool::merge_credentials(&global, None, IdentityKind::Company, |cred: String| async move {
                 assert!(cred.starts_with("secret://"));
                 Ok(format!("resolved({cred})"))
             })
             .await
             .unwrap();
-        assert_eq!(creds.credential, "resolved(secret://vault/odoo-api-key)");
+        assert_eq!(creds.credential.as_str(), "resolved(secret://vault/odoo-api-key)");
+    }
+
+    // ── B1: per-agent url / db override ──────────────────────────────────
+
+    /// Minimal fake Odoo JSON-RPC endpoint on 127.0.0.1 (plain HTTP is
+    /// allowed for strict localhost). Every request gets `result: 7`; the
+    /// returned counter is the number of requests served.
+    async fn fake_odoo() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":7}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (url, hits)
+    }
+
+    fn global_with(url: &str) -> OdooConfig {
+        OdooConfig {
+            url: url.into(),
+            db: "global_db".into(),
+            username: "u".into(),
+            api_key_enc: "ENC".into(),
+            ..OdooConfig::default()
+        }
+    }
+
+    async fn dec(enc: String) -> Result<String, String> {
+        Ok(format!("dec({enc})"))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn merge_credentials_applies_url_and_db_override() {
+        let global = global_with("https://global.example.com");
+        let over = AgentOdooConfig {
+            username: Some("agent-user".into()), api_key_enc: Some("AGENT".into()),
+            url: Some("https://alpha.example.com".into()),
+            db: Some("alpha_db".into()),
+            ..Default::default()
+        };
+        let creds = OdooConnectorPool::merge_credentials(&global, Some(&over), IdentityKind::Agent, dec)
+            .await
+            .unwrap();
+        assert_eq!(creds.config.url, "https://alpha.example.com");
+        assert_eq!(creds.config.db, "alpha_db");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn merge_credentials_refuses_ssrf_url_override() {
+        let global = global_with("https://global.example.com");
+        for bad in ["https://169.254.169.254", "http://erp.example.com", "https://192.168.1.9"] {
+            let over = AgentOdooConfig { username: Some("agent-user".into()), api_key_enc: Some("AGENT".into()), url: Some(bad.into()), ..Default::default() };
+            let err = OdooConnectorPool::merge_credentials(&global, Some(&over), IdentityKind::Agent, dec)
+                .await
+                .unwrap_err();
+            assert!(err.contains("Odoo 網址"), "{bad}: {err}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unblock_inheritance_and_explicit_overrides() {
+        let pool = OdooConnectorPool::new(OdooConfig { unblock_models: vec!["res.partner".into()], ..Default::default() });
+        pool.register_agent("own", AgentOdooConfig { username: Some("own".into()), ..Default::default() }).await;
+        assert_eq!(pool.unblock_models("own").await, vec!["res.partner"]);
+        pool.register_agent("own", AgentOdooConfig { unblock_models: Some(vec![]), ..Default::default() }).await;
+        assert!(pool.unblock_models("own").await.is_empty());
+        pool.register_agent("own", AgentOdooConfig { unblock_models: Some(vec!["hr.employee".into()]), ..Default::default() }).await;
+        assert_eq!(pool.unblock_models("own").await, vec!["hr.employee"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unchanged_global_and_override_preserve_connection() {
+        let (url, hits) = fake_odoo().await;
+        let config = global_with(&url);
+        let pool = OdooConnectorPool::new(config.clone());
+        let over = AgentOdooConfig { username: Some("own".into()), api_key_enc: Some("OWN".into()), ..Default::default() };
+        pool.register_agent("alpha", over.clone()).await;
+        let first = pool.get_or_connect("alpha", &agent_identity(), dec).await.unwrap();
+        let count = hits.load(std::sync::atomic::Ordering::SeqCst);
+        pool.set_global(config.clone()).await;
+        let mut feature_edit = config.clone();
+        feature_edit.features_project = true;
+        pool.set_global(feature_edit).await;
+        pool.register_agent("alpha", over).await;
+        assert!(Arc::ptr_eq(&first, &pool.get_or_connect("alpha", &agent_identity(), dec).await.unwrap()));
+        let mut rotated = config;
+        rotated.api_key_enc = "NEW-GLOBAL".into();
+        pool.set_global(rotated).await;
+        assert!(Arc::ptr_eq(&first, &pool.get_or_connect("alpha", &agent_identity(), dec).await.unwrap()));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), count);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rotated_resolved_secret_invalidates_unchanged_reference() {
+        let (url, hits) = fake_odoo().await;
+        let mut config = global_with(&url);
+        config.api_key_enc = "secret://vault/odoo".into();
+        let pool = OdooConnectorPool::new(config);
+        let first = pool.get_or_connect("alpha", &company_identity(), |_| async { Ok("key-one".into()) }).await.unwrap();
+        let count = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let second = pool.get_or_connect("alpha", &company_identity(), |_| async { Ok("key-two".into()) }).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_ne!(first.connection_identity(), second.connection_identity());
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > count);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_override_connects_to_its_own_server_not_global() {
+        let (global_url, global_hits) = fake_odoo().await;
+        let (agent_url, agent_hits) = fake_odoo().await;
+        let pool = OdooConnectorPool::new(global_with(&global_url));
+        pool.register_agent(
+            "alpha",
+            AgentOdooConfig { username: Some("agent-user".into()), api_key_enc: Some("AGENT".into()), url: Some(agent_url.clone()), db: Some("alpha_db".into()), ..Default::default() },
+        )
+        .await;
+        let conn = pool.get_or_connect("alpha", &agent_identity(), dec).await.expect("connect");
+        assert_eq!(conn.status().url, agent_url);
+        assert_eq!(conn.status().db, "alpha_db");
+        assert!(agent_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(global_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Only an explicit company decision uses the global server.
+        let other = pool.get_or_connect("beta", &company_identity(), dec).await.expect("connect");
+        assert_eq!(other.status().url, global_url);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn changed_url_never_reuses_cached_connector() {
+        let (url_a, _) = fake_odoo().await;
+        let (url_b, hits_b) = fake_odoo().await;
+        let pool = OdooConnectorPool::new(global_with(&url_a));
+        pool.register_agent(
+            "alpha",
+            AgentOdooConfig { username: Some("agent-user".into()), api_key_enc: Some("AGENT".into()), url: Some(url_a.clone()), ..Default::default() },
+        )
+        .await;
+        let first = pool.get_or_connect("alpha", &agent_identity(), dec).await.unwrap();
+        assert_eq!(first.status().url, url_a);
+        // Same endpoint ⇒ cached connector is reused.
+        let again = pool.get_or_connect("alpha", &agent_identity(), dec).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+
+        // Change only the URL, keeping the profile (so the pool key is
+        // unchanged): the slot must not hand back the old session.
+        pool.register_agent(
+            "alpha",
+            AgentOdooConfig { username: Some("agent-user".into()), api_key_enc: Some("AGENT".into()), url: Some(url_b.clone()), ..Default::default() },
+        )
+        .await;
+        let moved = pool.get_or_connect("alpha", &agent_identity(), dec).await.unwrap();
+        assert_eq!(moved.status().url, url_b);
+        assert!(hits_b.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_slot_is_replaced_even_without_re_registration() {
+        // Defence in depth: swap the resolver's global url under a live slot
+        // via a path that does not clear the pool (`register_agent` clears,
+        // so go through the resolver directly).
+        let (url_a, _) = fake_odoo().await;
+        let (url_b, _) = fake_odoo().await;
+        let pool = OdooConnectorPool::new(global_with(&url_a));
+        let first = pool.get_or_connect("alpha", &company_identity(), dec).await.unwrap();
+        assert_eq!(first.status().url, url_a);
+        pool.resolver.write().await.set_global(global_with(&url_b));
+        let second = pool.get_or_connect("alpha", &company_identity(), dec).await.unwrap();
+        assert_eq!(second.status().url, url_b);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsafe_override_url_fails_closed_even_with_cached_connector() {
+        let (url_a, _) = fake_odoo().await;
+        let pool = OdooConnectorPool::new(global_with(&url_a));
+        pool.register_agent("alpha", AgentOdooConfig {
+            username: Some("agent-user".into()), api_key_enc: Some("AGENT".into()), ..Default::default()
+        }).await;
+        pool.get_or_connect("alpha", &agent_identity(), dec).await.unwrap();
+        pool.register_agent(
+            "alpha",
+            AgentOdooConfig { username: Some("agent-user".into()), api_key_enc: Some("AGENT".into()), url: Some("https://169.254.169.254".into()), ..Default::default() },
+        )
+        .await;
+        let err = pool.get_or_connect("alpha", &agent_identity(), dec).await.err().expect("must refuse");
+        assert!(err.contains("Odoo 網址"), "{err}");
     }
 
     #[test]

@@ -9,39 +9,17 @@
 //! line to `bus_queue.jsonl`. Before this module, none of those were checked.
 //!
 //! The decision itself lives in `duduclaw_core::delegation_policy`
-//! ([`can_delegate_ext`]); this module only supplies the two things the
+//! ([`evaluate_delegation`]); this module only supplies the two things the
 //! predicate needs from the gateway — an [`OrgView`] over the agent registry
 //! and the effective policy — plus the DENY consequences: fail the task, write
 //! the reason back, record an audit event, never spawn.
 //!
-//! ## Sender resolution and the v1.52 legacy window
+//! ## Sender resolution
 //!
-//! The sender is `sender_agent`, falling back to `origin_agent`. A task
-//! carrying *neither* predates this field pair (or came from a producer that
-//! never stamped it); it is logged with a WARN and **allowed** for one release
-//! so an upgrade does not strand in-flight work.
-//!
-//! **v1.53 (planned): the legacy branch becomes a DENY.** As of v1.52 every
-//! in-tree producer stamps a sender, so the flip is unblocked — the branch now
-//! only covers rows written before the upgrade and hand-written queue lines.
-//! Inventory (re-verified in the v1.52 debt-wave review):
-//!
-//! - `mcp.rs` `send_to_agent` / `spawn_agent` — caller / parent agent id.
-//! - `acp/message_send.rs` — [`duduclaw_core::ACP_CLIENT_SENDER`].
-//! - `handlers.rs` (dashboard) / `webhook.rs` / `autopilot_engine.rs` /
-//!   `goal_loop.rs` — the matching [`duduclaw_core::SYSTEM_SENDERS`] spelling.
-//! - `dispatcher.rs` re-queues — the originating agent, or
-//!   `__deferred_gvu__` ([`GATEWAY_INTERNAL_SENDERS`]).
-//! - `duduclaw-agent/src/heartbeat.rs` `poll_assigned_tasks` — **fixed**: both
-//!   INSERTs now stamp `sender_agent`/`origin_agent = "heartbeat"` (the
-//!   `SYSTEM_SENDERS` spelling; the `sender` column keeps its legacy
-//!   `heartbeat-scheduler` value for existing queries/UI).
-//!
-//! Before flipping, re-run that inventory (`rg 'sender_agent'` over the
-//! producers) — a new producer added after this note would otherwise start
-//! being denied. Until it flips, note what the branch costs: a hand-written
-//! `bus_queue.jsonl` line that simply *omits* `sender_agent` is allowed. The
-//! gate stops forged senders, not absent ones.
+//! `sender_agent`, falling back to `origin_agent`, is required on both queue
+//! rails. Missing or blank senders are refused and audited. Principal-free
+//! work targeting Main/default additionally requires an established system
+//! sender; employee delegation cannot manufacture Background authority.
 //!
 //! ## Why the org view is registry-first, then lazy file reads
 //!
@@ -63,9 +41,10 @@ use tokio::sync::RwLock;
 use tracing::warn;
 
 use duduclaw_agent::registry::AgentRegistry;
-use duduclaw_core::delegation_policy::delegation_rules_from_table;
+use duduclaw_core::delegation_policy::{delegation_config_read_from_table, DelegationConfigRead,
+    evaluate_delegation, DelegationContext, DelegationBoundaries, DelegationAllowSource};
 use duduclaw_core::{
-    DelegationDenied, OrgNode, OrgView, can_delegate_rules_ext, is_valid_agent_id, truncate_chars,
+    DelegationDenied, OrgNode, OrgView, is_valid_agent_id, truncate_chars,
 };
 use duduclaw_security::audit::{AuditEvent, Severity};
 
@@ -77,9 +56,14 @@ use duduclaw_security::audit::{AuditEvent, Severity};
 /// agent's *own* deferred GVU retry to itself (see `poll_deferred_gvu`), a
 /// synthetic id that never crosses an org boundary. It is listed here — not in
 /// core — because it is a gateway implementation detail, and passing it through
-/// [`can_delegate_ext`] keeps the core predicate unchanged (design doc §2.3
+/// [`evaluate_delegation`] keeps the system-sender list explicit (design doc §2.3
 /// leaves the constant set closed).
 const GATEWAY_INTERNAL_SENDERS: [&str; 1] = ["__deferred_gvu__"];
+
+pub(crate) fn is_background_system_sender(sender: &str) -> bool {
+    duduclaw_core::is_system_sender(sender)
+        || GATEWAY_INTERNAL_SENDERS.contains(&sender.trim())
+}
 
 /// Read + parse `<home>/config.toml` once.
 ///
@@ -92,16 +76,43 @@ const GATEWAY_INTERNAL_SENDERS: [&str; 1] = ["__deferred_gvu__"];
 /// every `gate_bus_dispatch` call, so a config write still takes effect on
 /// the very next message, exactly as before.
 ///
-/// A missing file or a file that fails to parse as TOML resolves to an empty
-/// table — same fail-closed default every extractor here already assumed
-/// (missing/malformed `[delegation]` ⇒ department policy + empty whitelist;
-/// missing/malformed `[acp]` ⇒ `trusted = false`).
-fn read_config_table(home_dir: &Path) -> toml::Table {
+/// A missing file resolves to an empty table (department policy, empty
+/// whitelist, `[acp] trusted = false`, human_principal record). A file that
+/// exists but cannot be read or parsed resolves to the fail-closed answer for
+/// every extractor: delegation policy `none` (RM-137, v1.82 — it used to fall
+/// back to `department`), `trusted = false`, human_principal enforce.
+fn read_config_table(
+    home_dir: &Path,
+) -> (DelegationConfigRead, toml::Table, duduclaw_core::HumanPrincipalMode) {
     let path = home_dir.join("config.toml");
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| content.parse::<toml::Table>().ok())
-        .unwrap_or_default()
+    let table = match std::fs::read_to_string(&path) {
+        Ok(content) => content.parse::<toml::Table>().ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let table = toml::Table::new();
+            return (
+                delegation_config_read_from_table(&table),
+                table,
+                duduclaw_core::HumanPrincipalMode::Record,
+            );
+        }
+        Err(_) => None,
+    };
+    let Some(table) = table else {
+        warn!("config.toml unreadable or malformed; human_principal treated as enforce");
+        duduclaw_core::delegation_policy::warn_policy_once(
+            "config.toml 無法讀取或不是有效的 TOML;在修正前 AI 員工之間一律不能委派(視為 [delegation] policy = \"none\")。",
+        );
+        let mut denied_table = toml::Table::new();
+        let mut section = toml::Table::new();
+        section.insert("policy".into(), toml::Value::String("none".into()));
+        denied_table.insert("delegation".into(), toml::Value::Table(section));
+        return (delegation_config_read_from_table(&denied_table), toml::Table::new(), duduclaw_core::HumanPrincipalMode::Enforce);
+    };
+    let (mode, warning) = duduclaw_core::HumanPrincipalMode::from_table(&table);
+    if let Some(warning) = warning {
+        warn!("{warning}");
+    }
+    (delegation_config_read_from_table(&table), table, mode)
 }
 
 /// `config.toml [acp] trusted` — WP21 T7, design doc §2.6.
@@ -111,7 +122,7 @@ fn read_config_table(home_dir: &Path) -> toml::Table {
 /// deliberately absent from [`duduclaw_core::SYSTEM_SENDERS`] — so by default
 /// this gate denies every A2A-originated delegation (fail-closed, per the
 /// module docs). Setting `trusted = true` adds `ACP_CLIENT_SENDER` to the
-/// extra-system-senders list passed to `can_delegate_rules_ext`, which grants
+/// extra-system-senders list passed to `evaluate_delegation`, which grants
 /// it the *same reach as a system sender*: dispatch to any agent in this
 /// home, bypassing the org-tree hierarchy/department checks entirely.
 ///
@@ -143,9 +154,6 @@ fn acp_trusted_from_table(table: &toml::Table) -> bool {
 pub(crate) enum GateOutcome {
     /// Cleared — dispatch as usual.
     Allow,
-    /// No `sender_agent` and no `origin_agent` (v1.52 transitional): allowed,
-    /// already logged. Becomes a DENY in v1.53.
-    LegacyNoSender,
     /// Refused. The caller must fail the task, write the reason back, and not
     /// spawn anything. The audit event has already been recorded.
     Deny(DelegationDenied),
@@ -284,7 +292,7 @@ impl OrgView for DispatchOrgView<'_> {
 // ── The gate ────────────────────────────────────────────────────────────────
 
 /// Pick the sender to judge: `sender_agent`, else `origin_agent`, else nothing.
-fn resolve_sender<'a>(
+pub(crate) fn resolve_sender<'a>(
     sender_agent: Option<&'a str>,
     origin_agent: Option<&'a str>,
 ) -> Option<&'a str> {
@@ -303,6 +311,7 @@ fn resolve_sender<'a>(
 ///
 /// Denials are logged and audited here; the caller owns the task-status
 /// write-back because the two rails record failure differently.
+#[allow(clippy::too_many_arguments)] // Keeps both durable queue rails on the same gate.
 pub(crate) async fn gate_bus_dispatch(
     home_dir: &Path,
     registry: &Arc<RwLock<AgentRegistry>>,
@@ -311,26 +320,54 @@ pub(crate) async fn gate_bus_dispatch(
     target: &str,
     task_id: &str,
     path_kind: &str,
+    on_behalf_of: Option<&str>,
 ) -> GateOutcome {
     let Some(sender) = resolve_sender(sender_agent, origin_agent) else {
-        // v1.52 transitional window — see the module docs. Loud, not silent:
-        // this line is the inventory of producers that must be fixed before
-        // the branch turns into a DENY.
-        warn!(
-            task_id = %truncate_chars(task_id, 64),
-            target = %truncate_chars(target, 64),
-            path_kind,
-            "Bus task carries neither sender_agent nor origin_agent — delegation \
-             check skipped (legacy task, allowed in v1.52; will be DENIED from v1.53)"
-        );
-        return GateOutcome::LegacyNoSender;
+        let denied = DelegationDenied {
+            sender: String::new(),
+            target: target.to_string(),
+            policy: duduclaw_core::delegation_policy_from_home(home_dir),
+            reason: duduclaw_core::DelegationDenyReason::InvalidAgentId,
+        };
+        warn!(task_id = %truncate_chars(task_id, 64), path_kind,
+            "Queue task without a sender refused");
+        audit_denial(home_dir, &denied, task_id, path_kind, on_behalf_of);
+        return GateOutcome::Deny(denied);
     };
-
+    // Residual: queue files have no authenticated admission signature. A same-UID
+    // writer can forge a system sender; gateway-signed admission is v1.80 work.
+    let background_system = is_background_system_sender(sender);
+    // This restriction is independent of delegation mode and sender type:
+    // old bindings and queued goal/heartbeat work must be checked at use.
+    let machine_access = {
+        let guard = registry.read().await;
+        let target_id = DispatchOrgView::new(home_dir, Some(&guard)).canonical_id(target);
+        match guard.get(&target_id) {
+            Some(agent) => {
+                crate::on_behalf_of::access::check_loaded_queue_main_target(home_dir, on_behalf_of, agent, background_system)
+                    .await.and_then(|()| crate::machine_employee::check_loaded(home_dir, agent, on_behalf_of))
+            }
+            None => {
+                crate::on_behalf_of::access::check_queue_main_target(home_dir, on_behalf_of, &target_id, background_system)
+                    .await.and_then(|()| crate::machine_employee::check_target(home_dir, &target_id, on_behalf_of))
+            }
+        }
+    };
+    if machine_access.is_err() {
+        let denied = DelegationDenied {
+            sender: sender.to_string(),
+            target: target.to_string(),
+            policy: duduclaw_core::delegation_policy_from_home(home_dir),
+            reason: duduclaw_core::DelegationDenyReason::HumanPrincipalNotPermitted,
+        };
+        audit_denial(home_dir, &denied, task_id, path_kind, on_behalf_of);
+        return GateOutcome::Deny(denied);
+    }
     // WP21 欠帳⑤: one read + one parse of config.toml serves both extractors
     // below — previously `delegation_rules_from_home` and
     // `acp_trusted_from_home` each re-read and re-parsed the whole file.
-    let config_table = read_config_table(home_dir);
-    let rules = delegation_rules_from_table(&config_table);
+    let (read, config_table, human_mode) = read_config_table(home_dir);
+    let rules = &read.rules;
     // WP21 T7: `[acp] trusted = true` widens the extra-system-senders list for
     // this decision only — see `acp_trusted_from_table` for the risk this opts
     // into. Default (false) leaves `GATEWAY_INTERNAL_SENDERS` untouched, which
@@ -339,15 +376,105 @@ pub(crate) async fn gate_bus_dispatch(
     if acp_trusted_from_table(&config_table) {
         extra_senders.push(duduclaw_core::ACP_CLIENT_SENDER);
     }
+    // H13b: the only self-delegation that is not refused — a protected
+    // `spawn_ephemeral` child, released from `isolation-ephemeral-jobs.db`,
+    // whose employee id + incarnation equal the live ones. It replaces only
+    // the org-tree predicate; the person check below still applies. Boxed:
+    // the queue poll futures have a stack budget (`dispatcher_stack_tests`).
+    let ephemeral_child = !background_system && sender.trim() == target.trim()
+        && Box::pin(crate::isolation_ephemeral_start::self_delegation_allowed(
+            home_dir, task_id, target.trim(), on_behalf_of)).await;
     let guard = registry.read().await;
     let view = DispatchOrgView::new(home_dir, Some(&guard));
     let sender_id = view.canonical_id(sender);
     let target_id = view.canonical_id(target);
-    let decision = can_delegate_rules_ext(&rules, &view, &sender_id, &target_id, &extra_senders);
+    // RM-137: under `none` the protected child is not released either —
+    // `spawn_ephemeral` is employee-created work, and the policy stops it.
+    let ephemeral_release = ephemeral_child && sender_id == target_id;
+    // RM-137 H3: an ACP session is not bound to one agent (the server is
+    // started with the home only and `contextId` names the target per
+    // message), so under `none` a trusted `a2a-client` row may reach only the
+    // installation's ACP default agent — the Main-role agent `"default"`
+    // resolves to. No Main-role agent ⇒ no target qualifies (fail closed).
+    let acp_cross_target_under_none = rules.policy == duduclaw_core::DelegationPolicy::Disabled
+        && sender_id == duduclaw_core::ACP_CLIENT_SENDER
+        && guard.main_agent().map(|m| m.config.agent.name.trim()) != Some(target_id.trim());
+    let mut requester_account = None;
+    let boundaries = DelegationBoundaries {
+        personal_target_allowed: crate::personal_visibility::fire_time_refusal(home_dir,
+            crate::runtime_readiness::isolation_active(), &[on_behalf_of], Some(&sender_id), &target_id).is_none(),
+        // The live registry/main and machine checks above already succeeded.
+        main_target_allowed: true,
+        // The MCP permission gate checks can_send_cross_agent before enqueue.
+        can_send_cross_agent: true,
+    };
+    let evaluate = |roles: Option<&dyn duduclaw_core::delegation_policy::OwnerRoleView>| (if acp_cross_target_under_none {
+            Err(DelegationDenied {
+                sender: sender_id.clone(),
+                target: target_id.clone(),
+                policy: rules.policy,
+                reason: duduclaw_core::DelegationDenyReason::DelegationDisabled,
+            })
+        } else if ephemeral_release && rules.policy == duduclaw_core::DelegationPolicy::Disabled {
+            Err(DelegationDenied {
+                sender: sender_id.clone(),
+                target: target_id.clone(),
+                policy: rules.policy,
+                reason: duduclaw_core::DelegationDenyReason::DelegationDisabled,
+            })
+        } else if ephemeral_release { Ok(DelegationAllowSource::Mode) }
+        else { evaluate_delegation(rules, &view, &sender_id, &target_id, &DelegationContext {
+            overrides: &read.overrides, owner_roles: roles, boundaries,
+            extra_system_senders: &extra_senders,
+        }) })
+        .and_then(|source| {
+            // The employee tree allowed it; in enforce mode the person the
+            // work is for must be allowed too. System and gateway-internal
+            // senders (goal rounds, heartbeat wake-ups, cron) are not an
+            // employee handing work on, so they add no person check here:
+            // their task was authorized when it was created.
+            if duduclaw_core::is_system_sender(&sender_id)
+                || extra_senders.iter().any(|s| s.trim() == sender_id)
+            {
+                return Ok(source);
+            }
+            let principal = on_behalf_of
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|value| duduclaw_core::HumanPrincipal::parse(value).inspect_err(|rejection| {
+                    crate::on_behalf_of::audit_rejected(home_dir, &sender_id, path_kind, rejection);
+                }))
+                .transpose();
+            crate::on_behalf_of::access::check(
+                home_dir,
+                human_mode,
+                &principal,
+                &sender_id,
+                &target_id,
+                path_kind,
+                rules.policy,
+            ).map(|()| source)
+        });
+    // Ordinary mode/pair/system allows leave an unused receipt intact.
+    let ordinary = evaluate(None);
+    let decision = if ordinary.is_ok() { ordinary } else {
+        crate::delegation_roles::initiators::consume_if(home_dir, task_id, &sender_id, &target_id,
+            on_behalf_of, |requester| {
+                let roles = crate::delegation_roles::GatewayOwnerRoles::new(home_dir, requester);
+                let source = evaluate(Some(&roles)).ok()?;
+                if source != DelegationAllowSource::UnrestrictedRole { return None; }
+                requester_account = roles.snapshot(&sender_id).ok()?.requester_account_id;
+                Some(source)
+            }).map(Ok).unwrap_or(ordinary)
+    };
     drop(guard);
 
     match decision {
-        Ok(()) => GateOutcome::Allow,
+        Ok(source) => {
+            crate::delegation_roles::audit_allow(home_dir, &sender_id, &target_id, source,
+                requester_account.as_deref(), path_kind);
+            GateOutcome::Allow
+        },
         Err(denied) => {
             warn!(
                 task_id = %truncate_chars(task_id, 64),
@@ -358,7 +485,7 @@ pub(crate) async fn gate_bus_dispatch(
                 path_kind,
                 "Delegation denied — task failed, no agent spawned (WP21 C1)"
             );
-            audit_denial(home_dir, &denied, task_id, path_kind);
+            audit_denial(home_dir, &denied, task_id, path_kind, on_behalf_of);
             GateOutcome::Deny(denied)
         }
     }
@@ -368,7 +495,13 @@ pub(crate) async fn gate_bus_dispatch(
 ///
 /// Uses the project's existing audit writer, which takes an exclusive advisory
 /// lock around the append (cross-process safety, project convention #3).
-fn audit_denial(home_dir: &Path, denied: &DelegationDenied, task_id: &str, path_kind: &str) {
+fn audit_denial(
+    home_dir: &Path,
+    denied: &DelegationDenied,
+    task_id: &str,
+    path_kind: &str,
+    on_behalf_of: Option<&str>,
+) {
     let event = AuditEvent::new(
         "delegation_denied",
         truncate_chars(&denied.target, 64),
@@ -381,40 +514,15 @@ fn audit_denial(home_dir: &Path, denied: &DelegationDenied, task_id: &str, path_
             "path_kind": path_kind,
             "task_id": truncate_chars(task_id, 64),
             "message": denied.message_zh(),
+            "on_behalf_of": on_behalf_of.map(|v| truncate_chars(v, 96)),
         }),
     );
     crate::security_autopilot::audit_and_emit(home_dir, &event);
 }
 
-/// zh-TW text written back to the task / forwarded to the requester when a
-/// delegation is refused.
-///
-/// Deliberately **not** [`DelegationDenied::message_zh()`] — that text names
-/// `config.toml [delegation] policy`, `reports_to`, `agent.toml`, and the
-/// three exact ways to reconfigure the rule. That is operator vocabulary for
-/// this AI Agent Platform's own admin console; it must never reach a Telegram
-/// / Discord / Slack / LINE / ... end user through `forward_delegation_response`
-/// or a task-status write-back (project convention: internal implementation
-/// details — file names, config keys, technical terms — do not leak into
-/// user-facing surfaces). This is the short, human sentence for that path.
-/// The full `message_zh()` text, reason code, and policy stay reserved for
-/// `audit_denial`'s `security_audit.jsonl` record and the `warn!` log line in
-/// [`gate_bus_dispatch`] — both operator-only surfaces, unchanged.
+/// Short shared explanation written back to the task or requester.
 pub(crate) fn denial_notice(denied: &DelegationDenied) -> String {
-    let s = truncate_chars(denied.sender.trim(), 64);
-    let t = truncate_chars(denied.target.trim(), 64);
-    match denied.reason {
-        duduclaw_core::DelegationDenyReason::SelfDelegation => {
-            "⛔ 這項委派未執行：AI 員工不能把工作指派給自己。".to_string()
-        }
-        duduclaw_core::DelegationDenyReason::InvalidAgentId => {
-            "⛔ 這項委派未執行：委派對象資訊不完整，請確認後重試。".to_string()
-        }
-        _ => format!(
-            "⛔ 這項委派未執行：「{s}」沒有指派工作給「{t}」的權限。\
-             如需開通，請管理員到儀表板「委派權限」設定。"
-        ),
-    }
+    denied.explain(duduclaw_core::DenialAudience::User)
 }
 
 /// Effective policy for this home — re-exported for call sites that need to
@@ -433,18 +541,11 @@ mod tests {
     ///     └ mkt_lead   ─ mkt_rep                  (department 行銷)
     fn seed_home() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
+        // Main-target admission requires readable gateway configuration.
+        std::fs::write(tmp.path().join("config.toml"), "").unwrap();
         let agents = tmp.path().join("agents");
         let write = |name: &str, reports_to: &str, department: &str| {
-            let dir = agents.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("agent.toml"),
-                format!(
-                    "[agent]\nname = \"{name}\"\nrole = \"worker\"\n\
-                     reports_to = \"{reports_to}\"\ndepartment = \"{department}\"\n"
-                ),
-            )
-            .unwrap();
+            write_agent(&agents, name, reports_to, department);
         };
         write("ceo", "", "");
         write("sales_lead", "ceo", "業務");
@@ -453,6 +554,15 @@ mod tests {
         write("mkt_lead", "ceo", "行銷");
         write("mkt_rep", "mkt_lead", "行銷");
         tmp
+    }
+
+    fn write_agent(root: &Path, name: &str, reports_to: &str, department: &str) {
+        crate::trigger_route::tests::write_agent(root, name, name, "", "worker", "");
+        let path = root.join(name).join("agent.toml");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, raw.replace("reports_to = \"\"",
+            &format!("reports_to = \"{reports_to}\"\ndepartment = \"{department}\""))
+            .replace("can_send_cross_agent = false", "can_send_cross_agent = true")).unwrap();
     }
 
     fn registry_for(home: &Path) -> Arc<RwLock<AgentRegistry>> {
@@ -475,6 +585,7 @@ mod tests {
             target,
             "task-1",
             "bus_dispatch",
+            None,
         )
         .await
     }
@@ -509,12 +620,7 @@ mod tests {
         let home = tmp.path();
         duduclaw_core::org_store::seed_if_absent(home).unwrap();
 
-        std::fs::write(
-            home.join("agents").join("sales_rep").join("agent.toml"),
-            "[agent]\nname = \"sales_rep\"\nrole = \"worker\"\n\
-             reports_to = \"mkt_lead\"\ndepartment = \"行銷\"\n",
-        )
-        .unwrap();
+        write_agent(&home.join("agents"), "sales_rep", "mkt_lead", "行銷");
 
         assert!(
             !allows_dispatch(&gate(home, Some("sales_rep"), "mkt_rep").await),
@@ -540,7 +646,7 @@ mod tests {
         // never got a record) — the realistic shape of the fallback case.
         duduclaw_core::org_store::seed_if_absent(home).unwrap();
         for stray in ["mkt_lead", "mkt_rep"] {
-            duduclaw_core::org_store::remove(home, stray).unwrap();
+            duduclaw_core::org_store::with_org_lock(home, |org| duduclaw_core::org_store::remove(org, stray)).unwrap();
         }
         assert!(allows_dispatch(
             &gate(home, Some("mkt_lead"), "mkt_rep").await
@@ -554,7 +660,7 @@ mod tests {
     async fn parent_grandparent_and_same_department_are_allowed() {
         let tmp = seed_home();
         let home = tmp.path();
-        // Default policy (no config.toml at all) = department.
+        // Default policy (no delegation section) = department.
         assert_eq!(effective_policy(home), DelegationPolicy::Department);
 
         for (sender, target, what) in [
@@ -592,8 +698,8 @@ mod tests {
             "notice should still name both parties: {notice}"
         );
         assert!(
-            notice.contains("委派權限"),
-            "should point at the dashboard tab: {notice}"
+            notice.contains("部門模式") && notice.contains("不同部門"),
+            "should explain the effective rule and reason: {notice}"
         );
         for leaked_term in [
             "config.toml",
@@ -608,7 +714,7 @@ mod tests {
             );
         }
 
-        // The full operator-facing explanation still lands in the audit trail.
+        // The shared AI explanation still lands in the audit trail.
         let events = audit_lines(home);
         assert_eq!(events.len(), 1, "exactly one audit event");
         let e = &events[0];
@@ -622,8 +728,8 @@ mod tests {
         assert_eq!(e["details"]["task_id"], "task-1");
         let audited_message = e["details"]["message"].as_str().unwrap_or("");
         assert!(
-            audited_message.contains("委派遭拒") && audited_message.contains("config.toml"),
-            "audit record must keep the full message_zh() detail: {audited_message}"
+            audited_message == denied.explain(duduclaw_core::DenialAudience::Ai),
+            "audit record must keep the shared AI explanation: {audited_message}"
         );
     }
 
@@ -693,13 +799,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_task_without_sender_warns_and_passes() {
+    async fn missing_sender_is_refused_and_audited() {
         let tmp = seed_home();
         let home = tmp.path();
 
         assert!(matches!(
             gate(home, None, "mkt_rep").await,
-            GateOutcome::LegacyNoSender
+            GateOutcome::Deny(DelegationDenied { reason: DelegationDenyReason::InvalidAgentId, .. })
         ));
         // Blank strings count as absent, not as an unknown agent.
         assert!(matches!(
@@ -711,12 +817,14 @@ mod tests {
                 "mkt_rep",
                 "task-legacy",
                 "bus_dispatch",
+                None,
             )
             .await,
-            GateOutcome::LegacyNoSender
+            GateOutcome::Deny(DelegationDenied { reason: DelegationDenyReason::InvalidAgentId, .. })
         ));
-        // A legacy pass is not a denial, so nothing is audited.
-        assert!(audit_lines(home).is_empty());
+        let events = audit_lines(home);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e["details"]["reason"] == "invalid_agent_id"));
         // ...but origin_agent alone is enough to be judged.
         let outcome = gate_bus_dispatch(
             home,
@@ -726,6 +834,7 @@ mod tests {
             "mkt_rep",
             "task-origin",
             "bus_dispatch",
+            None,
         )
         .await;
         assert!(matches!(outcome, GateOutcome::Deny(_)));
@@ -745,6 +854,72 @@ mod tests {
             &gate(home, Some(duduclaw_core::ACP_CLIENT_SENDER), "mkt_rep").await
         ));
         assert!(audit_lines(home).is_empty());
+    }
+
+    /// RM-137: `none` refuses every employee pair at C1 — parent→child,
+    /// same department, and an explicit allow pair — with the
+    /// `delegation_disabled` reason and the short user-facing notice; people
+    /// and schedules still dispatch.
+    #[tokio::test]
+    async fn none_policy_refuses_every_employee_pair_but_not_system_senders() {
+        let tmp = seed_home();
+        let home = tmp.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "[delegation]\npolicy = \"none\"\nallow = [[\"sales_lead\", \"mkt_lead\"]]\n",
+        )
+        .unwrap();
+
+        for (sender, target) in [
+            ("sales_lead", "sales_rep"),
+            ("sales_rep", "sales_lead"),
+            ("sales_rep", "sales_rep2"),
+            ("sales_lead", "mkt_lead"),
+            ("mkt_lead", "sales_lead"),
+        ] {
+            let GateOutcome::Deny(d) = gate(home, Some(sender), target).await else {
+                panic!("{sender} -> {target} must be denied under none");
+            };
+            assert_eq!(d.reason, DelegationDenyReason::DelegationDisabled, "{sender} -> {target}");
+            let notice = denial_notice(&d);
+            assert!(notice.contains("不允許委派") && !notice.contains("config.toml"), "{notice}");
+        }
+        let events = audit_lines(home);
+        assert_eq!(events.len(), 5);
+        assert!(events.iter().all(|e| e["details"]["reason"] == "delegation_disabled"
+            && e["details"]["policy"] == "none"));
+
+        for sender in ["dashboard", "cron", "heartbeat", "goal-loop-driver", "__deferred_gvu__"] {
+            assert!(allows_dispatch(&gate(home, Some(sender), "mkt_rep").await), "{sender}");
+        }
+    }
+
+    /// RM-137: an unrecognised value and an unreadable config are enforced
+    /// as `none` at C1 (they used to fall back to `department`, which let
+    /// same-department peers through).
+    #[tokio::test]
+    async fn unknown_policy_and_unreadable_config_are_none_at_c1() {
+        let tmp = seed_home();
+        let home = tmp.path();
+        for body in [
+            "[delegation]\npolicy = \"closed\"\n",
+            "[delegation]\npolicy = 1\n",
+            "delegation = \"open\"\n",
+            "[delegation\npolicy = \"open\"\n",
+        ] {
+            std::fs::write(home.join("config.toml"), body).unwrap();
+            let GateOutcome::Deny(d) = gate(home, Some("sales_rep"), "sales_rep2").await else {
+                panic!("{body:?} must be enforced as none");
+            };
+            assert_eq!(effective_policy(home), DelegationPolicy::Disabled, "{body:?}");
+            // Parseable configs only for the exact reason and the schedule
+            // check: other admission checks may refuse first on an
+            // unparsable file (still a denial, which is what matters).
+            if body.parse::<toml::Table>().is_ok() {
+                assert_eq!(d.reason, DelegationDenyReason::DelegationDisabled, "{body:?}");
+                assert!(allows_dispatch(&gate(home, Some("cron"), "sales_rep").await), "{body:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -770,18 +945,8 @@ mod tests {
         let tmp = seed_home();
         let home = tmp.path();
         let eph_id = "eph-abc123def456";
-        let dir = home
-            .join("agents")
-            .join(crate::ephemeral::EPHEMERAL_DIR_NAME)
-            .join(eph_id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("agent.toml"),
-            format!(
-                "[agent]\nname = \"{eph_id}\"\nrole = \"worker\"\nreports_to = \"sales_rep\"\n"
-            ),
-        )
-        .unwrap();
+        write_agent(&home.join("agents").join(crate::ephemeral::EPHEMERAL_DIR_NAME),
+            eph_id, "sales_rep", "");
 
         // Parent spawning its own ephemeral worker: allowed.
         assert!(allows_dispatch(
@@ -859,6 +1024,72 @@ mod tests {
         assert!(matches!(outcome, GateOutcome::Deny(_)));
     }
 
+    /// RM-137 H3: under `none`, even a trusted `a2a-client` row reaches only
+    /// the ACP default (Main-role) agent; every other target is refused
+    /// `delegation_disabled`. ACP sessions have no per-agent binding.
+    #[tokio::test]
+    async fn none_refuses_trusted_a2a_client_rows_for_any_non_default_target() {
+        let tmp = seed_home();
+        let home = tmp.path();
+        // `ceo` is the Main-role agent (the ACP default).
+        let ceo = home.join("agents").join("ceo").join("agent.toml");
+        let raw = std::fs::read_to_string(&ceo).unwrap();
+        std::fs::write(&ceo, raw.replace("role = \"worker\"", "role = \"main\"")).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[delegation]\npolicy = \"none\"\n[acp]\ntrusted = true\n",
+        )
+        .unwrap();
+        let mut reg = AgentRegistry::new(home.join("agents"));
+        reg.scan().await.unwrap();
+        let registry = Arc::new(RwLock::new(reg));
+        let run = |target: &'static str| {
+            let registry = registry.clone();
+            async move {
+                gate_bus_dispatch(
+                    home,
+                    &registry,
+                    Some(duduclaw_core::ACP_CLIENT_SENDER),
+                    None,
+                    target,
+                    "task-acp",
+                    "bus_dispatch",
+                    None,
+                )
+                .await
+            }
+        };
+        for target in ["mkt_rep", "sales_rep", "sales_lead"] {
+            match run(target).await {
+                GateOutcome::Deny(d) => {
+                    assert_eq!(d.reason, DelegationDenyReason::DelegationDisabled, "{target}")
+                }
+                GateOutcome::Allow => panic!("{target}: a2a-client must not reach it under none"),
+            }
+        }
+        // The default agent is not refused by this rule (other gates may
+        // still apply to it).
+        assert!(!matches!(
+            run("ceo").await,
+            GateOutcome::Deny(ref d) if d.reason == DelegationDenyReason::DelegationDisabled
+        ));
+
+        // A registry with no Main-role agent resolved (the unscanned one the
+        // other tests use): nothing qualifies (fail closed).
+        assert!(matches!(
+            gate(home, Some(duduclaw_core::ACP_CLIENT_SENDER), "mkt_rep").await,
+            GateOutcome::Deny(ref d) if d.reason == DelegationDenyReason::DelegationDisabled
+        ));
+
+        // Under another policy the trusted client keeps its reach.
+        std::fs::write(
+            home.join("config.toml"),
+            "[delegation]\npolicy = \"department\"\n[acp]\ntrusted = true\n",
+        )
+        .unwrap();
+        assert!(allows_dispatch(&run("mkt_rep").await));
+    }
+
     #[test]
     fn sender_resolution_prefers_sender_agent() {
         assert_eq!(resolve_sender(Some("a"), Some("b")), Some("a"));
@@ -867,4 +1098,150 @@ mod tests {
         assert_eq!(resolve_sender(Some(" "), None), None);
         assert_eq!(resolve_sender(None, None), None);
     }
+    #[tokio::test]
+    async fn rm183_roles_none_and_one_way_pairs_at_queue_gate() {
+        let tmp = seed_home();
+        let home = tmp.path();
+        let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let admin = db.create_user("admin@test.invalid", "Admin", "test-password", duduclaw_auth::UserRole::Admin).unwrap().id;
+        let employee = db.create_user("employee@test.invalid", "Employee", "test-password", duduclaw_auth::UserRole::Employee).unwrap().id;
+        let conn = rusqlite::Connection::open(home.join("users.db")).unwrap();
+        conn.execute("UPDATE users SET avatar_agent_id='sales_rep' WHERE id=?1", [&admin]).unwrap();
+        let reg = registry_for(home);
+        let principal = format!("user:{admin}");
+        duduclaw_core::ensure_identity_key(home).unwrap();
+        std::fs::write(home.join("config.toml"), "[delegation]\npolicy='none'\nunrestricted_roles=['admin']").unwrap();
+        for (id, sender, target, principal) in [
+            ("rm183", "sales_rep", "mkt_rep", principal.clone()),
+            ("rm183-reverse", "mkt_rep", "sales_rep", principal.clone()),
+            ("ordinary", "sales_rep", "mkt_rep", format!("user:{employee}")),
+            ("disabled", "sales_rep", "mkt_rep", principal.clone()),
+        ] {
+            crate::delegation_roles::initiators::record(home, "message", sender, target, id,
+                &crate::delegation_roles::Requester::attended(
+                    duduclaw_core::HumanPrincipal::parse(&principal).unwrap().user_id().unwrap())).unwrap();
+        }
+        for policy in ["hierarchy", "none"] {
+            std::fs::write(home.join("config.toml"), format!("[delegation]\npolicy='{policy}'\nunrestricted_roles=['admin']")).unwrap();
+            crate::delegation_roles::initiators::record(home, "message", "sales_rep", "mkt_rep", "rm183",
+                &crate::delegation_roles::Requester::attended(&admin)).unwrap();
+            for (sender, target) in [("mkt_rep", "mkt_rep"), ("sales_rep", "sales_mgr")] {
+                let _ = gate_bus_dispatch(home, &reg, Some(sender), None, target,
+                    "rm183", "bus_dispatch", Some(&principal)).await;
+                assert!(crate::delegation_roles::initiators::lookup(home, "message", "rm183", Some("sales_rep"),
+                    "mkt_rep", Some(&principal)).is_some());
+            }
+            let outcome = gate_bus_dispatch(home, &reg, Some("sales_rep"), None, "mkt_rep",
+                "rm183", "bus_dispatch", Some(&principal)).await;
+            assert!(allows_dispatch(&outcome));
+            assert!(crate::delegation_roles::initiators::lookup(home, "message", "rm183", Some("sales_rep"),
+                "mkt_rep", Some(&principal)).is_none());
+            assert!(!allows_dispatch(&gate_bus_dispatch(home, &reg, Some("sales_rep"), None, "mkt_rep",
+                "rm183", "bus_dispatch", Some(&principal)).await));
+            assert!(!allows_dispatch(&gate_bus_dispatch(home, &reg, Some("sales_rep"), None, "mkt_rep",
+                "forged-unrecorded", "bus_dispatch", Some(&principal)).await));
+            let reverse = gate_bus_dispatch(home, &reg, Some("mkt_rep"), None, "sales_rep",
+                "rm183-reverse", "bus_dispatch", Some(&principal)).await;
+            assert!(!allows_dispatch(&reverse));
+            let ordinary = format!("user:{employee}");
+            assert!(!allows_dispatch(&gate_bus_dispatch(home, &reg, Some("sales_rep"), None, "mkt_rep",
+                "ordinary", "bus_dispatch", Some(&ordinary)).await));
+        }
+        let audit = std::fs::read_to_string(home.join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("unrestricted_role") && audit.contains(&admin));
+        for config in [
+            "[delegation]\npolicy='open'\nunrestricted_roles=['admin']",
+            "[delegation]\npolicy='hierarchy'\nunrestricted_roles=['admin']\nallow_one_way=[['sales_rep','mkt_rep']]",
+        ] {
+            std::fs::write(home.join("config.toml"), config).unwrap();
+            assert!(allows_dispatch(&gate_bus_dispatch(home, &reg, Some("sales_rep"), None, "mkt_rep",
+                "disabled", "bus_dispatch", Some(&principal)).await));
+            assert!(crate::delegation_roles::initiators::lookup(home, "message", "disabled", Some("sales_rep"),
+                "mkt_rep", Some(&principal)).is_some());
+        }
+        std::fs::write(home.join("config.toml"), "[delegation]\npolicy='none'\nunrestricted_roles=['admin']").unwrap();
+        conn.execute("UPDATE users SET status='disabled' WHERE id=?1", [&admin]).unwrap();
+        assert!(!allows_dispatch(&gate_bus_dispatch(home, &reg, Some("sales_rep"), None, "mkt_rep",
+            "disabled", "bus_dispatch", Some(&principal)).await));
+        std::fs::write(home.join("config.toml"), "[delegation]\npolicy='hierarchy'\nallow_one_way=[['sales_rep','mkt_rep']]").unwrap();
+        assert!(allows_dispatch(&gate(home, Some("sales_rep"), "mkt_rep").await));
+        let reverse = gate(home, Some("mkt_rep"), "sales_rep").await;
+        assert!(matches!(reverse, GateOutcome::Deny(DelegationDenied { reason: DelegationDenyReason::ReversePairOnly, .. })));
+        let path = home.join("agents/sales_rep/agent.toml");
+        let mut table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        table.entry("permissions".to_string()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut().unwrap().insert("can_send_cross_agent".into(), toml::Value::Boolean(false));
+        std::fs::write(path, toml::to_string(&table).unwrap()).unwrap();
+        // C1 preserves v1.85: permissions are checked at the MCP front door.
+        assert!(allows_dispatch(&gate(home, Some("sales_rep"), "mkt_rep").await));
+    }
+
+    #[tokio::test]
+    async fn rm183_manager_pass_never_bypasses_main_boundary() {
+        let tmp = seed_home();
+        let home = tmp.path();
+        let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let manager = db.create_user("manager@test.invalid", "Manager", "test-password", duduclaw_auth::UserRole::Manager).unwrap().id;
+        rusqlite::Connection::open(home.join("users.db")).unwrap()
+            .execute("UPDATE users SET avatar_agent_id='sales_rep' WHERE id=?1", [&manager]).unwrap();
+        let path = home.join("agents/ceo/agent.toml");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, raw.replace("role = \"worker\"", "role = \"main\"")).unwrap();
+        std::fs::write(home.join("config.toml"), "[delegation]\npolicy='none'\nunrestricted_roles=['manager']").unwrap();
+        duduclaw_core::ensure_identity_key(home).unwrap();
+        let principal = format!("user:{manager}");
+        crate::delegation_roles::initiators::record(home, "message", "sales_rep", "ceo", "main-test",
+            &crate::delegation_roles::Requester::attended(
+                    duduclaw_core::HumanPrincipal::parse(&principal).unwrap().user_id().unwrap())).unwrap();
+        let outcome = gate_bus_dispatch(home, &registry_for(home), Some("sales_rep"), None, "ceo",
+            "main-test", "bus_dispatch", Some(&principal)).await;
+        assert!(matches!(outcome, GateOutcome::Deny(DelegationDenied {
+            reason: DelegationDenyReason::HumanPrincipalNotPermitted, .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rm183_admin_pass_never_bypasses_personal_queue_boundary() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = seed_home();
+        let home = tmp.path();
+        let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let admin = db.create_user("admin@test.invalid", "Admin", "test-password", duduclaw_auth::UserRole::Admin).unwrap().id;
+        let owner = db.create_user("owner@test.invalid", "Owner", "test-password", duduclaw_auth::UserRole::Employee).unwrap().id;
+        let mut conn = rusqlite::Connection::open(home.join("users.db")).unwrap();
+        conn.execute("UPDATE users SET avatar_agent_id='sales_rep' WHERE id=?1", [&admin]).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert!(duduclaw_auth::db::insert_personal_agent_in_transaction(&tx, "mkt_rep", &owner).unwrap());
+        assert!(duduclaw_auth::db::bind_personal_owner_in_transaction(&tx, "mkt_rep", &owner).unwrap());
+        tx.commit().unwrap();
+        drop(conn);
+        drop(db);
+        for name in ["users.db", "users.db-wal", "users.db-shm", "users.db-journal"] {
+            let file = home.join(name);
+            if file.exists() { std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap(); }
+        }
+        std::fs::write(home.join("config.toml"), "[delegation]\npolicy='none'\nunrestricted_roles=['admin']").unwrap();
+        duduclaw_core::ensure_identity_key(home).unwrap();
+        let principal = format!("user:{admin}");
+        crate::delegation_roles::initiators::record(home, "message", "sales_rep", "mkt_rep", "personal-test",
+            &crate::delegation_roles::Requester::attended(
+                    duduclaw_core::HumanPrincipal::parse(&principal).unwrap().user_id().unwrap())).unwrap();
+        let isolation = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(isolation.path().join("opt/duduclaw-isolated")).unwrap();
+        std::os::unix::fs::symlink("generations/missing", isolation.path().join("opt/duduclaw-isolated/current")).unwrap();
+        let marker = isolation.path().join("protected-mode");
+        std::fs::write(&marker, "native-systemd\n").unwrap();
+        let sources = duduclaw_core::protected_mode::Sources { env: None, marker,
+            service_home: isolation.path().join("no-service-home") };
+        duduclaw_core::protected_mode::with_thread_sources(sources, || {
+            duduclaw_core::isolation_install::with_thread_root(isolation.path().to_path_buf(), || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let outcome = rt.block_on(gate_bus_dispatch(home, &registry_for(home), Some("sales_rep"), None,
+                    "mkt_rep", "personal-test", "bus_dispatch", Some(&principal)));
+                assert!(matches!(outcome, GateOutcome::Deny(DelegationDenied {
+                    reason: DelegationDenyReason::PersonalTargetNotPermitted, .. })));
+            });
+        });
+    }
+
 }

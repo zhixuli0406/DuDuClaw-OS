@@ -5,22 +5,28 @@ use super::*;
 
 impl TaskStore {
     pub fn open(home_dir: &Path) -> Result<Self, String> {
+        verify_live_io()?;
         let db_path = home_dir.join("tasks.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("open task store: {e}"))?;
+        // Inspect the original schema before migrations can hide lost tombstones.
+        Self::validate_task_access_schema(&conn)?;
         Self::init_schema(&conn)?;
-        info!(?db_path, "TaskStore initialized");
+        debug!(?db_path, "TaskStore initialized");
         Ok(Self {
             conn: Mutex::new(conn),
             db_path,
         })
     }
 
-    fn init_schema(conn: &Connection) -> Result<(), String> {
+    fn init_schema(connection: &Connection) -> Result<(), String> {
+        verify_live_io()?;
+        connection.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")
+            .map_err(|e| format!("configure task store: {e}"))?;
+        verify_live_io()?;
+        let tx = connection.unchecked_transaction().map_err(|e| format!("begin task schema: {e}"))?;
+        let conn = &tx;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;
-
-             CREATE TABLE IF NOT EXISTS tasks (
+            "CREATE TABLE IF NOT EXISTS tasks (
                  id              TEXT PRIMARY KEY,
                  title           TEXT NOT NULL,
                  description     TEXT NOT NULL DEFAULT '',
@@ -39,6 +45,7 @@ impl TaskStore {
 
              CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
              CREATE INDEX IF NOT EXISTS idx_tasks_assigned ON tasks(assigned_to);
+             CREATE INDEX IF NOT EXISTS idx_tasks_a2a_creator_id ON tasks(created_by, id);
              CREATE INDEX IF NOT EXISTS idx_tasks_priority ON tasks(priority);
 
              CREATE TABLE IF NOT EXISTS discovery_decision_receipts (
@@ -94,6 +101,7 @@ impl TaskStore {
         // rewrite. Each ALTER is guarded by a column-existence check so re-running
         // is a no-op (rusqlite has no `ADD COLUMN IF NOT EXISTS`).
         Self::add_dispatch_columns(conn)?;
+        Self::init_task_access_schema(conn)?;
         Self::init_authority_schema(conn)?;
         // ── U4 co-edited plans: idempotent table creation ──
         Self::init_plan_schema(conn)?;
@@ -102,6 +110,13 @@ impl TaskStore {
         Self::init_survival_evidence_schema(conn)?;
         // ── P2-A responsibilities / steering / stop (new tables only) ──
         Self::init_responsibility_schema(conn)?;
+        // ── Scheduled assignments (new table only) ──
+        Self::init_assign_schedule_schema(conn)?;
+        Self::init_a2a_schema(conn)?;
+        // ── v1.81 P1e: link legacy goal_created rows once (no title matching) ──
+        Self::backfill_goal_creators(conn)?;
+        verify_live_io()?;
+        tx.commit().map_err(|e| format!("commit task schema: {e}"))?;
         Ok(())
     }
 
@@ -128,10 +143,8 @@ impl TaskStore {
         };
         if !existing.contains("difficulty_dispatches") {
             conn.execute_batch(
-                "BEGIN IMMEDIATE;
-                 ALTER TABLE task_survival_evidence ADD COLUMN difficulty_dispatches INTEGER NOT NULL DEFAULT 0 CHECK(difficulty_dispatches >= 0);
-                 UPDATE task_survival_evidence SET difficulty=NULL;
-                 COMMIT;"
+                "ALTER TABLE task_survival_evidence ADD COLUMN difficulty_dispatches INTEGER NOT NULL DEFAULT 0 CHECK(difficulty_dispatches >= 0);
+                 UPDATE task_survival_evidence SET difficulty=NULL;"
             ).map_err(|e| format!("migrate survival difficulty completeness: {e}"))?;
         }
         if !existing.contains("human_approved_iteration_id") {
@@ -322,6 +335,7 @@ impl TaskStore {
             // P5 goal-loop source write-back (v1.37).
             ("source_channel", "source_channel TEXT"),
             ("source_chat_id", "source_chat_id TEXT"),
+            ("source_turn_id", "source_turn_id TEXT"),
             // Iterative Kanban (v1.45): revision-round cache columns.
             (
                 "revision_round",
@@ -336,6 +350,14 @@ impl TaskStore {
             // Goal assignment form v2 (design-market-belief-loop-2026-08.md
             // §6, G1, 2026-08-14): per-goal deadline + risk boundary.
             ("deadline_at", "deadline_at TEXT"),
+            ("cost_cap_cents", "cost_cap_cents INTEGER CHECK (cost_cap_cents > 0)"),
+            // Per-goal run limit (2026-10-30): replaces the employee's
+            // `[runtime] timeout_secs` for this goal's rounds. Nullable — old
+            // rows read back as "the employee's own limit".
+            (
+                "timeout_secs",
+                "timeout_secs INTEGER CHECK (timeout_secs BETWEEN 30 AND 3600)",
+            ),
             ("risk_boundary", "risk_boundary TEXT"),
             // H9-G goal contract freeze (harness-borrowings 2026-08 WP-D):
             // immutable snapshot of acceptance_criteria at goal-creation time.
@@ -351,7 +373,9 @@ impl TaskStore {
             // approval, surviving `resolve_needs_human`'s retry write (which
             // overwrites `judge_feedback`) so the approved plan reaches the
             // first execution round.
+            ("pending_question_json", "pending_question_json TEXT"),
             ("plan_pending", "plan_pending TEXT"),
+            ("plan_review", "plan_review TEXT"),
             // I-3b task list operations (dashboard-ux-workbuddy 2026-08):
             // archive/pin flags for the `/goals` board. `archived` is
             // filtered out of the default list queries; `pinned` sorts
@@ -378,6 +402,16 @@ impl TaskStore {
                 "authority_revision",
                 "authority_revision INTEGER NOT NULL DEFAULT 1 CHECK(authority_revision >= 1)",
             ),
+            // Chat assignment (2026-10): who a person handed the task over
+            // for and where. Nullable, never backfilled — every older row
+            // reads back as "not assigned by a person".
+            ("on_behalf_of", "on_behalf_of TEXT"),
+            ("created_via", "created_via TEXT"),
+            ("a2a_owner", "a2a_owner TEXT"),
+            // v1.82: gateway proof of the human behind an AI-created goal's
+            // source conversation, re-verified before every goal push.
+            // Nullable — every older row reads back as "no proof".
+            ("source_origin_proof", "source_origin_proof TEXT"),
         ];
         for (col, ddl) in migrations {
             if !existing.contains(*col) {
@@ -387,8 +421,27 @@ impl TaskStore {
         }
         conn.execute("UPDATE tasks SET kind='goal' WHERE kind='task' AND goal_mode=1", [])
             .map_err(|e| format!("migrate goal kind: {e}"))?;
+        // A goal's run limit was approved for its assignee (only an Admin may
+        // exceed that employee's own limit). Whatever path hands the goal to
+        // someone else — dashboard or MCP update, archive reassignment, a
+        // claim — the limit is dropped, so the new assignee runs under its
+        // own limit and a non-Admin can never carry a wider one across.
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS task_timeout_follows_assignee
+             AFTER UPDATE OF assigned_to ON tasks
+             WHEN OLD.assigned_to IS NOT NEW.assigned_to AND NEW.timeout_secs IS NOT NULL
+             BEGIN
+                 UPDATE tasks SET timeout_secs = NULL WHERE id = NEW.id;
+             END;",
+        )
+        .map_err(|e| format!("task timeout trigger: {e}"))?;
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_discovery_run ON tasks(discovery_run_id) WHERE discovery_run_id IS NOT NULL", [])
             .map_err(|e| format!("index discovery run: {e}"))?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_employee_health ON tasks(assigned_to, goal_mode, status)",
+            [],
+        ).map_err(|e| format!("create employee health index: {e}"))?;
+
         // Index for the dispatcher's zombie scan (status + lease).
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(status, lease_expires_at)",
@@ -402,6 +455,19 @@ impl TaskStore {
             [],
         )
         .map_err(|e| format!("create idx_tasks_archived: {e}"))?;
+        // Bounded employee reads can stop in creation order without sorting a board.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_employee_created ON tasks(assigned_to, created_at DESC, id ASC) WHERE archived = 0",
+            [],
+        ).map_err(|e| format!("create idx_tasks_employee_created: {e}"))?;
+        // "Tasks I assigned" (`/交辦 狀態`, `tasks.list_page on_behalf_of`):
+        // a partial index, so the many rows without a principal cost nothing.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_on_behalf_of ON tasks(on_behalf_of, updated_at) \
+             WHERE on_behalf_of IS NOT NULL",
+            [],
+        )
+        .map_err(|e| format!("create idx_tasks_on_behalf_of: {e}"))?;
         Ok(())
     }
 

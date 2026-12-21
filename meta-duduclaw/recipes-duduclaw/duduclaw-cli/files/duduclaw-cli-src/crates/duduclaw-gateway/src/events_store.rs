@@ -66,8 +66,34 @@ pub struct EventBusStore {
 }
 
 impl EventBusStore {
+    pub(crate) fn home_dir(&self) -> &Path {
+        self.db_path.parent().expect("event store home")
+    }
+
+    /// Remove only lifecycle rows for this approval, including withdrawal's
+    /// terminal event. The exact id tombstone fences delayed cross-process
+    /// appends after a scrub; it stores no source identifiers or card text.
+    pub async fn delete_approval_lifecycle(&self, approval_id: &str) -> Result<usize, String> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin approval events scrub: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO scrubbed_approval_events (approval_id) VALUES (?1)",
+            params![approval_id],
+        ).map_err(|e| format!("fence approval events: {e}"))?;
+        let deleted = tx.execute(
+            "DELETE FROM events
+             WHERE event IN ('approval.created', 'approval.decided', 'approval.expired')
+               AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.id') END = ?1",
+            params![approval_id],
+        ).map_err(|e| format!("scrub approval events: {e}"))?;
+        tx.commit().map_err(|e| format!("commit approval events scrub: {e}"))?;
+        Ok(deleted)
+    }
+
     /// Open (or create) the event bus at `<home>/events.db`.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
         let db_path = home_dir.join("events.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("open event bus: {e}"))?;
         Self::init_schema(&conn)?;
@@ -89,6 +115,17 @@ impl EventBusStore {
                  event    TEXT NOT NULL,
                  payload  TEXT NOT NULL,
                  ts       TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS person_notices (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 user_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+                 actor_id TEXT NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS person_notices_user ON person_notices(user_id, id);
+
+             CREATE TABLE IF NOT EXISTS scrubbed_approval_events (
+                 approval_id TEXT PRIMARY KEY NOT NULL
              );
 
              CREATE INDEX IF NOT EXISTS idx_events_id ON events(id);
@@ -119,10 +156,50 @@ impl EventBusStore {
         Ok(())
     }
 
+    /// Private dashboard notices share the durable store, never the public
+    /// event stream. The authenticated reader supplies their own user id.
+    pub(crate) async fn person_notice(&self, user: &str, agent: &str, actor: &str, kind: &str) -> Result<(), String> {
+        let conn = self.conn.lock().await;
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO person_notices(user_id,agent_id,actor_id,kind,ts) VALUES (?1,?2,?3,?4,?5)",
+            params![user, agent, actor, kind, Utc::now().to_rfc3339()]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) async fn person_notices(&self, user: &str) -> Result<Vec<serde_json::Value>, String> {
+        let conn = self.conn.lock().await;
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT id,agent_id,actor_id,kind,ts FROM person_notices WHERE user_id=?1 ORDER BY id DESC LIMIT 50")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([user], |r| Ok(serde_json::json!({
+            "id":r.get::<_, i64>(0)?, "agent_id":r.get::<_, String>(1)?, "actor_id":r.get::<_, String>(2)?,
+            "kind":r.get::<_, String>(3)?, "timestamp":r.get::<_, String>(4)?
+        }))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     /// Append one event. Payload is an already-serialized JSON string.
     pub async fn append(&self, event: &str, payload: &str) -> Result<(), String> {
         self.append_with_ts(event, payload, &Utc::now().to_rfc3339())
             .await
+    }
+
+    /// Pre-outbox Drive receipts are no longer used. Retire them on maintenance
+    /// so deleted watches from the draft JSON store cannot leave orphan rows.
+    pub(crate) fn retire_legacy_drive_receipts(home: &Path) -> Result<(), String> {
+        let path = home.join("events.db");
+        if !path.exists() { return Ok(()); }
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|_| "Drive receipt access denied")?;
+        let mut conn = Connection::open(path).map_err(|_| "cannot open legacy Drive receipts")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| "cannot open legacy Drive receipts")?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "cannot begin legacy Drive receipt cleanup")?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='drive_watch_page_events')",
+            [], |r| r.get(0)).map_err(|_| "cannot inspect legacy Drive receipts")?;
+        if exists {
+            tx.execute("DELETE FROM drive_watch_page_events", []).map_err(|_| "cannot retire legacy Drive receipts")?;
+        }
+        tx.commit().map_err(|_| "cannot commit legacy Drive receipt cleanup".into())
     }
 
     /// Append one event with an explicit RFC3339 timestamp. Lets an
@@ -152,12 +229,26 @@ impl EventBusStore {
         ts_rfc3339: &str,
         source: Option<&str>,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().await;
-        conn.execute(
-            "INSERT INTO events (event, payload, ts, source) VALUES (?1, ?2, ?3, ?4)",
+        let mut conn = self.conn.lock().await;
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin event append: {e}"))?;
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO events (event, payload, ts, source)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM scrubbed_approval_events
+                 WHERE approval_id = CASE
+                     WHEN ?1 IN ('approval.created', 'approval.decided', 'approval.expired')
+                          AND json_valid(?2) THEN json_extract(?2, '$.id')
+                     END
+             )",
             params![event, payload, ts_rfc3339, source],
         )
         .map_err(|e| format!("append event: {e}"))?;
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| format!("commit event append: {e}"))?;
         Ok(())
     }
 
@@ -322,10 +413,52 @@ impl EventBusStore {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn isolation_event_append_rechecks_after_mutex_wait() {
+        use std::{future::Future, sync::{Arc, atomic::{AtomicBool, Ordering}}, task::Poll};
+        let home = tempfile::tempdir().unwrap();
+        let store = EventBusStore::open(home.path()).unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        let held = store.conn.lock().await;
+        let request = duduclaw_mcp_boundary::io_authority::scope(
+            crate::isolation_io_test_support::context(active.clone()), store.append("task.updated", "{}"));
+        tokio::pin!(request);
+        std::future::poll_fn(|cx| { assert!(request.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        active.store(false, Ordering::SeqCst);
+        drop(held);
+        assert!(request.await.is_err());
+        assert_eq!(store.max_id().await.unwrap(), 0);
+    }
+
+
     fn fresh_home() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("duduclaw-eventbus-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[tokio::test]
+    async fn approval_lifecycle_scrub_is_exact_and_retryable() {
+        let home = tempfile::tempdir().unwrap();
+        let store = EventBusStore::open(home.path()).unwrap();
+        for event in ["approval.created", "approval.decided", "approval.expired"] {
+            store.append(event, r#"{"id":"card-1"}"#).await.unwrap();
+            store.append(event, r#"{"id":"card-10"}"#).await.unwrap();
+        }
+        store.append("task.updated", r#"{"id":"card-1"}"#).await.unwrap();
+        store.append("approval.created", "malformed").await.unwrap();
+        assert_eq!(store.delete_approval_lifecycle("card-1").await.unwrap(), 3);
+        assert_eq!(store.delete_approval_lifecycle("card-1").await.unwrap(), 0);
+        // A writer that committed an approval before the scrub can finish
+        // emitting later, including through a newly opened process handle.
+        let late_writer = EventBusStore::open(home.path()).unwrap();
+        for event in ["approval.created", "approval.decided", "approval.expired"] {
+            late_writer.append(event, r#"{"id":"card-1"}"#).await.unwrap();
+        }
+        let rows = store.fetch_since(0, 100).await.unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.iter().filter(|row| row.payload.contains("card-10")).count(), 3);
+        assert!(rows.iter().any(|row| row.event == "task.updated"));
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -169,3 +169,17 @@ fn test_parse_scopes_unknown_returns_invalid_scope() {
 /// Scope vocabulary, the tool → scope table, and the cross-crate drift
 /// guards that pin both against `duduclaw_core`.
 mod scope_table;
+
+/// RM-134: the hashed key store — success, expired / disabled / deleted /
+/// unknown, unreadable store, the legacy read path and the throttled
+/// `last_used_at`.
+mod key_store;
+
+#[test]
+fn member_and_status_prefixes_are_never_mcp_keys() {
+    for prefix in ["ddc_member_", "ddc_status_"] {
+        for suffix in ["", "0123456789abcdef0123456789abcdef", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+            assert!(!super::is_valid_key_format(&format!("{prefix}{suffix}")));
+        }
+    }
+}

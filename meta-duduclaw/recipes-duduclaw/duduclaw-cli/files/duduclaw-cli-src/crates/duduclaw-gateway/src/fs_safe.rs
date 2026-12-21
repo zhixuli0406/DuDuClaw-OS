@@ -1,6 +1,6 @@
 //! Symlink-safe file operations inside a directory another party can write.
 //!
-//! Shared by the Antigravity runtime (`<work_root>/.agents/mcp_config.json`,
+//! Shared by the Grok runtime (`<work_root>/.grok/config.toml`,
 //! written into an agent-writable tree) and the computer-use workspaces
 //! (`<home>/computer_workspaces/<id>/data/`, mounted read-only into a
 //! container). In both a planted symlink must never redirect the gateway's
@@ -12,11 +12,73 @@
 //! between "check" and "use" cannot redirect the operation. Temp files get a
 //! random name and `O_CREAT|O_EXCL|O_NOFOLLOW`.
 //!
-//! Other platforms: best-effort path checks with `symlink_metadata` plus a
-//! canonical-containment check (no fd-relative API in std).
+//! Windows: open children relative to pinned directory handles with NtCreateFile;
+//! enumerate, rename and delete by handle. Reject reparse points on opened handles.
+//! Directory and data handles deny delete sharing; write sharing is needed by native rename.
+//! Only the attribute-only opens behind `entry`, `modified` and listing also share
+//! delete, so inspecting a name never makes a concurrent replace or delete fail.
+//! Other platforms retain best-effort path checks and canonical containment.
 
 use std::io;
-use std::path::Path;
+
+#[path = "fs_safe/sqlite.rs"]
+pub(crate) mod sqlite;
+
+/// Test homes must satisfy the same ownership/mode contract as production.
+/// tempfile's default directory mode is 0777 & !umask, not necessarily 0700.
+#[cfg(test)]
+pub(crate) fn private_test_home() -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    // Resolve only the OS-selected temporary root (e.g. macOS /var), never
+    // a production database path or an untrusted path supplied by a caller.
+    builder.tempdir_in(std::env::temp_dir().canonicalize()?)
+}
+
+/// A gateway home with a protected Windows ACL and unchanged Unix tempdir semantics.
+#[cfg(test)]
+pub(crate) struct GatewayTestHome {
+    #[cfg(windows)]
+    inner: sqlite::ExistingTestHome,
+    #[cfg(not(windows))]
+    inner: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl GatewayTestHome {
+    pub(crate) fn path(&self) -> &std::path::Path { self.inner.path() }
+
+    #[cfg(windows)]
+    pub(crate) fn keep(self) -> std::path::PathBuf {
+        let path = self.path().to_path_buf();
+        // Keep the protected parent alive for the test's lifetime. Callers
+        // retain their existing remove_dir_all cleanup for the home itself.
+        std::mem::forget(self);
+        path
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn gateway_test_home() -> GatewayTestHome {
+    #[cfg(windows)]
+    let inner = sqlite::existing_test_home();
+    #[cfg(not(windows))]
+    let inner = tempfile::tempdir().unwrap();
+    GatewayTestHome { inner }
+}
+
+#[cfg(test)]
+pub(crate) fn gateway_private_test_home() -> GatewayTestHome {
+    #[cfg(windows)]
+    let inner = sqlite::existing_test_home();
+    #[cfg(not(windows))]
+    let inner = private_test_home().unwrap();
+    GatewayTestHome { inner }
+}
 
 pub(crate) fn refused(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, msg.into())
@@ -32,6 +94,17 @@ fn check_name(name: &str) -> io::Result<()> {
         || name.contains('\0')
     {
         return Err(refused(format!("invalid path component {name:?}")));
+    }
+    #[cfg(windows)]
+    {
+        let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix).is_some_and(|suffix|
+                matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")));
+        if name.contains([':', '<', '>', '"', '|', '?', '*']) || name.chars().any(|c| c.is_ascii_control())
+            || name.ends_with(['.', ' ']) || device {
+            return Err(refused(format!("invalid Windows path component {name:?}")));
+        }
     }
     Ok(())
 }
@@ -78,6 +151,42 @@ fn no_fault(_: WriteStep) -> io::Result<()> {
     Ok(())
 }
 
+/// The `limit` smallest names offered (each with a payload), for
+/// `SafeDir::list_after`: at most `limit + 1` names are held at any time, and
+/// it remembers whether any offered name was left out.
+struct Smallest<T> {
+    limit: usize,
+    heap: std::collections::BinaryHeap<(String, T)>,
+    dropped: bool,
+}
+
+impl<T: Ord> Smallest<T> {
+    fn new(limit: usize) -> Self {
+        Self { limit, heap: std::collections::BinaryHeap::new(), dropped: false }
+    }
+
+    fn offer(&mut self, name: &str, payload: T) {
+        if self.heap.len() < self.limit {
+            self.heap.push((name.to_string(), payload));
+            return;
+        }
+        self.dropped = true;
+        if self.heap.peek().is_some_and(|(largest, _)| name < largest.as_str()) {
+            self.heap.pop();
+            self.heap.push((name.to_string(), payload));
+        }
+    }
+
+    /// The kept names in ascending order, and the resume cursor (the last
+    /// kept name) when some offered name sorted after it was left out.
+    fn finish(self) -> (Vec<(String, T)>, Option<String>) {
+        let Self { heap, dropped, .. } = self;
+        let sorted = heap.into_sorted_vec();
+        let next = if dropped { sorted.last().map(|(name, _)| name.clone()) } else { None };
+        (sorted, next)
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use super::{EntryInfo, EntryKind, WriteStep, check_name, refused, tmp_name};
@@ -110,6 +219,22 @@ mod imp {
         fd: OwnedFd,
     }
 
+    #[cfg(target_os = "macos")]
+    fn macos_system_path(path: &Path) -> io::Result<std::borrow::Cow<'_, Path>> {
+        use std::os::unix::fs::MetadataExt;
+        for (alias, target) in [("/var", "/private/var"), ("/tmp", "/private/tmp"), ("/etc", "/private/etc")] {
+            if let Ok(tail) = path.strip_prefix(alias) {
+                let metadata = std::fs::symlink_metadata(alias)?;
+                if metadata.file_type().is_symlink() && metadata.uid() == 0
+                    && Path::new("/").join(std::fs::read_link(alias)?) == Path::new(target) {
+                    return Ok(std::borrow::Cow::Owned(Path::new(target).join(tail)));
+                }
+                break;
+            }
+        }
+        Ok(std::borrow::Cow::Borrowed(path))
+    }
+
     impl SafeDir {
         /// Open a trusted root chosen by the gateway (symlinks in the root path
         /// itself are followed: the root is not agent-planted).
@@ -125,6 +250,49 @@ mod imp {
             Ok(Self {
                 fd: unsafe { OwnedFd::from_raw_fd(raw) },
             })
+        }
+
+        /// Walk from the filesystem root without resolving any symlink. Unlike
+        /// open_root, this is for paths whose parent components are untrusted.
+        pub(crate) fn open_nofollow(path: &Path, create: bool) -> io::Result<Self> {
+            use std::path::Component;
+            let absolute = if path.is_absolute() { path.to_owned() } else { std::env::current_dir()?.join(path) };
+            // Resolve only macOS root-owned system aliases; the target and
+            // entire suffix still use O_NOFOLLOW, never untrusted symlinks.
+            #[cfg(target_os = "macos")]
+            let absolute = macos_system_path(&absolute)?;
+            let mut dir = Self::open_root(Path::new("/"))?;
+            for component in absolute.components() {
+                match component {
+                    Component::RootDir => {}
+                    Component::Normal(name) => {
+                        let name = name.to_str().ok_or_else(|| refused("non-UTF-8 directory"))?;
+                        dir = dir.child_dir(name, create)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                    }
+                    _ => return Err(refused("invalid directory component")),
+                }
+            }
+            Ok(dir)
+        }
+
+        pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+            // Duplicate the descriptor; never reopen the directory by name.
+            std::fs::File::from(self.fd.try_clone()?).metadata()
+        }
+
+        /// Device and inode of this pinned directory. The clone is the same
+        /// open handle; the path is not resolved again.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+
+        /// A duplicate of the pinned descriptor (same open directory), for a
+        /// descriptor-relative walk that must not reopen anything by path
+        /// (F6 quarantine seal).
+        pub(crate) fn duplicate_fd(&self) -> io::Result<OwnedFd> {
+            self.fd.try_clone()
         }
 
         fn stat(&self, name: &str) -> io::Result<Option<FileStat>> {
@@ -205,6 +373,23 @@ mod imp {
             max_bytes: u64,
             single_link: bool,
         ) -> io::Result<Option<Vec<u8>>> {
+            let Some(file) = self.open_read_checked(name, single_link)? else { return Ok(None) };
+            let meta = file.metadata()?;
+            if meta.len() > max_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+            }
+            let mut out = Vec::new();
+            file.take(max_bytes.saturating_add(1))
+                .read_to_end(&mut out)?;
+            if out.len() as u64 > max_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+            }
+            Ok(Some(out))
+        }
+
+        /// Return the already-open, no-follow descriptor. Callers must stream
+        /// this handle, never reopen a checked path.
+        pub(crate) fn open_read_checked(&self, name: &str, single_link: bool) -> io::Result<Option<std::fs::File>> {
             check_name(name)?;
             match self.stat(name)? {
                 None => return Ok(None),
@@ -239,16 +424,7 @@ mod imp {
             if single_link && std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
                 return Err(refused(format!("{name} has several hard links")));
             }
-            if meta.len() > max_bytes {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
-            }
-            let mut out = Vec::new();
-            file.take(max_bytes.saturating_add(1))
-                .read_to_end(&mut out)?;
-            if out.len() as u64 > max_bytes {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
-            }
-            Ok(Some(out))
+            Ok(Some(file))
         }
 
         /// Read regular file `name` as UTF-8 text (no size cap). `Ok(None)`
@@ -260,6 +436,37 @@ mod imp {
                     .map(Some)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8")),
             }
+        }
+
+        /// Create a new 0600 file relative to this pinned directory. The caller
+        /// owns the descriptor and may hand it to an asynchronous writer.
+        pub(crate) fn open_create_new(&self, name: &str) -> io::Result<std::fs::File> {
+            check_name(name)?;
+            let raw = openat(
+                Some(self.fd.as_raw_fd()), name,
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::S_IRUSR | Mode::S_IWUSR,
+            ).map_err(to_io)?;
+            // SAFETY: openat returned a fresh descriptor owned only here.
+            Ok(unsafe { std::fs::File::from_raw_fd(raw) })
+        }
+
+        /// Create only: never overwrite an operator file or follow a link.
+        pub(crate) fn create_file_new(&self, name: &str, contents: &[u8]) -> io::Result<bool> {
+            let mut file = match self.open_create_new(name) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return match self.entry(name)? {
+                        Some(entry) if entry.kind == EntryKind::File && entry.nlink == 1 => Ok(false),
+                        _ => Err(refused("existing file is not a regular, single-link file")),
+                    };
+                }
+                Err(e) => return Err(e),
+            };
+            file.write_all(contents)?;
+            file.sync_all()?;
+            self.sync_dir();
+            Ok(true)
         }
 
         /// Replace regular file `name` atomically through temp file `tmp`
@@ -350,8 +557,85 @@ mod imp {
             unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir).map_err(to_io)
         }
 
+        /// Remove an empty child directory without resolving its path.
+        pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
+            check_name(name)?;
+            unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::RemoveDir).map_err(to_io)
+        }
+
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            self.remove_dir(name)
+        }
+
+        /// Move entry `name` of this directory (whatever it is; a symlink is
+        /// moved, never followed) to `target_name` in `target`, both relative
+        /// to the pinned descriptors, and never replace an existing entry:
+        /// Linux `renameat2(RENAME_NOREPLACE)`, macOS
+        /// `renameatx_np(RENAME_EXCL)`. An existing target (even an empty
+        /// directory, which plain `rename(2)` would replace) is `AlreadyExists`;
+        /// a cross-filesystem move is `EXDEV`. Other Unix platforms refuse
+        /// (fail closed). Both directories are synced after the move.
+        pub(crate) fn rename_noreplace(&self, name: &str, target: &SafeDir, target_name: &str) -> io::Result<()> {
+            check_name(name)?;
+            check_name(target_name)?;
+            let from = std::ffi::CString::new(name).map_err(|_| refused("invalid path component"))?;
+            let to = std::ffi::CString::new(target_name).map_err(|_| refused("invalid path component"))?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: both descriptors are open for the lifetime of `self` /
+            // `target`; both names are NUL-terminated and outlive the call.
+            // RENAME_NOREPLACE == 1 (linux/fs.h).
+            let status = unsafe {
+                libc::syscall(libc::SYS_renameat2, self.fd.as_raw_fd(), from.as_ptr(),
+                    target.fd.as_raw_fd(), to.as_ptr(), 1 as libc::c_uint)
+            } as i64;
+            #[cfg(target_os = "macos")]
+            // SAFETY: as above. RENAME_EXCL == 0x4 (sys/stdio.h).
+            let status = i64::from(unsafe {
+                libc::renameatx_np(self.fd.as_raw_fd(), from.as_ptr(), target.fd.as_raw_fd(), to.as_ptr(), 0x4)
+            });
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            let status: i64 = {
+                let _ = (&from, &to, target);
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "no-replace rename unavailable"));
+            };
+            if status != 0 { return Err(io::Error::last_os_error()); }
+            target.sync_dir();
+            self.sync_dir();
+            Ok(())
+        }
+
+        /// `fchmod` this directory through its descriptor (never by name).
+        pub(crate) fn set_mode(&self, mode: u32) -> io::Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::File::from(self.fd.try_clone()?).set_permissions(std::fs::Permissions::from_mode(mode))
+        }
+
+        /// Modification time of entry `name` itself (`lstat`, never
+        /// followed). `Ok(None)` when absent. A time before the epoch is
+        /// reported as the epoch.
+        #[allow(clippy::unnecessary_cast)] // st_mtime / st_mtime_nsec widths vary by target.
+        pub(crate) fn modified(&self, name: &str) -> io::Result<Option<std::time::SystemTime>> {
+            check_name(name)?;
+            Ok(self.stat(name)?.map(|st| {
+                let secs = (st.st_mtime as i64).max(0) as u64;
+                let nanos = (st.st_mtime_nsec as i64).clamp(0, 999_999_999) as u32;
+                std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::new(secs, nanos))
+                    .unwrap_or(std::time::UNIX_EPOCH)
+            }))
+        }
+
         /// Every entry of this directory except `.` and `..`, never followed.
         pub(crate) fn list(&self) -> io::Result<Vec<EntryInfo>> {
+            self.list_bounded(usize::MAX).map(|(entries, _)| entries)
+        }
+
+        /// [`Self::list`] reading at most `limit` entries (besides `.` and
+        /// `..`) from the directory stream, so memory and work stay bounded
+        /// however large the directory is. The flag is `true` when entries
+        /// were left unread. Readdir order picks the subset; the returned
+        /// subset is sorted by name like [`Self::list`].
+        pub(crate) fn list_bounded(&self, limit: usize) -> io::Result<(Vec<EntryInfo>, bool)> {
             // A second handle on the same directory for `fdopendir`, which
             // takes ownership of it (closed by `closedir`).
             let raw = openat(
@@ -367,7 +651,8 @@ mod imp {
             if dir.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let mut names = Vec::new();
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            let mut truncated = false;
             loop {
                 // SAFETY: `dir` is a valid open stream until `closedir` below.
                 let ent = unsafe { libc::readdir(dir) };
@@ -375,16 +660,20 @@ mod imp {
                     break;
                 }
                 // SAFETY: `d_name` is NUL-terminated per readdir(3).
-                let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
-                names.push(name.to_bytes().to_vec());
+                let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                if names.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                names.push(name.to_vec());
             }
             // SAFETY: `dir` came from `fdopendir` and is closed exactly once.
             unsafe { libc::closedir(dir) };
             let mut out = Vec::new();
             for raw_name in names {
-                if raw_name == b"." || raw_name == b".." {
-                    continue;
-                }
                 // A name that is not UTF-8 or not a plain component (it may
                 // hold `\\`), or one that cannot be stat'ed, is reported as an
                 // unnamed `Other` entry: it never fails the whole listing.
@@ -405,12 +694,584 @@ mod imp {
                 }
             }
             out.sort_by(|a, b| a.name.cmp(&b.name));
-            Ok(out)
+            Ok((out, truncated))
+        }
+
+        /// A resumable bounded listing: the (at most `limit`) smallest names
+        /// sorting strictly after `after` (byte order), sorted, never
+        /// followed. Every name in the stream is compared, but only the kept
+        /// ones are allocated and stat'ed, so memory and per-entry work stay
+        /// bounded by `limit`. Names that are not UTF-8 or not a plain
+        /// component are skipped. The second value is the cursor for the next
+        /// call (the last kept name) when names after it were left unread,
+        /// `None` once the end of the directory was reached.
+        pub(crate) fn list_after(&self, after: Option<&str>, limit: usize) -> io::Result<(Vec<EntryInfo>, Option<String>)> {
+            let raw = openat(
+                Some(self.fd.as_raw_fd()),
+                ".",
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(to_io)?;
+            // SAFETY: freshly returned fd; ownership moves to the DIR stream.
+            let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+            let dir = unsafe { libc::fdopendir(owned.into_raw_fd()) };
+            if dir.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut kept = super::Smallest::new(limit);
+            loop {
+                // SAFETY: `dir` is a valid open stream until `closedir` below.
+                let ent = unsafe { libc::readdir(dir) };
+                if ent.is_null() {
+                    break;
+                }
+                // SAFETY: `d_name` is NUL-terminated per readdir(3).
+                let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+                let Ok(name) = std::str::from_utf8(name) else { continue };
+                if check_name(name).is_err() || after.is_some_and(|after| name <= after) {
+                    continue;
+                }
+                kept.offer(name, ());
+            }
+            // SAFETY: `dir` came from `fdopendir` and is closed exactly once.
+            unsafe { libc::closedir(dir) };
+            let (names, next) = kept.finish();
+            let mut out = Vec::with_capacity(names.len());
+            for (name, ()) in names {
+                match self.entry(&name) {
+                    Ok(Some(info)) => out.push(info),
+                    Ok(None) => {}
+                    // Keep the name so a caller can still advance past it.
+                    Err(_) => out.push(EntryInfo { name, kind: EntryKind::Other, size: 0, nlink: 1 }),
+                }
+            }
+            Ok((out, next))
         }
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod imp {
+    use super::{EntryInfo, EntryKind, WriteStep, check_name, refused, tmp_name};
+    use std::fs::{File, Metadata, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::{AsRawHandle, FromRawHandle}};
+    use std::path::{Component, Path, PathBuf, Prefix};
+    use std::sync::{Arc, Mutex};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{NtCreateFile, NtSetInformationFile,
+        FILE_CREATE, FILE_OPEN, FILE_OPEN_IF, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FILE_RENAME_INFORMATION, FileRenameInformation};
+    use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, UNICODE_STRING, ERROR_NO_MORE_FILES};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,
+        GetFileInformationByHandleEx, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+        FILE_DISPOSITION_INFO, FileDispositionInfo, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        DELETE, SYNCHRONIZE};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    // Every child access is a single-component NtCreateFile relative to an
+    // already opened directory handle. Enumeration and rename use handles too;
+    // pathname checks or share flags are not the reparse-race boundary.
+    pub(crate) struct SafeDir {
+        dir: Arc<File>,
+        ancestors: Vec<Arc<File>>,
+        enumeration: Mutex<()>,
+    }
+
+    fn nt_result(status: i32) -> io::Result<()> {
+        if status < 0 {
+            return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+        }
+        Ok(())
+    }
+
+    fn link_count(file: &File) -> io::Result<u64> {
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: live handle and writable output buffer; read only after success.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(u64::from(unsafe { info.assume_init() }.nNumberOfLinks))
+    }
+
+    fn real_file(file: &File, directory: bool, single_link: bool) -> io::Result<Metadata> {
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.is_dir() != directory {
+            return Err(refused("reparse point or wrong file type"));
+        }
+        if !directory && !meta.is_file() { return Err(refused("regular file required")); }
+        if single_link && link_count(file)? != 1 { return Err(refused("single-link file required")); }
+        Ok(meta)
+    }
+
+    fn delete(file: &File) -> io::Result<()> {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: live handle with DELETE access and a correctly sized input buffer.
+        if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of_val(&disposition) as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    impl SafeDir {
+        pub(crate) fn open_root(path: &Path) -> io::Result<Self> {
+            Self::open_nofollow(&path.canonicalize()?, false)
+        }
+
+        pub(crate) fn open_nofollow(path: &Path, create: bool) -> io::Result<Self> {
+            let absolute = if path.is_absolute() { path.to_owned() } else { std::env::current_dir()?.join(path) };
+            let mut parts = absolute.components();
+            let prefix = match parts.next() {
+                Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => prefix,
+                _ => return Err(refused("directory must be on a local drive")),
+            };
+            if parts.next() != Some(Component::RootDir) { return Err(refused("directory must be absolute")); }
+            let mut root = PathBuf::from(prefix.as_os_str());
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            // Only the drive root is opened by path. Keep no delete sharing.
+            // Native rename opens its target directory with FILE_WRITE_DATA, so
+            // denying write sharing would break replacement (FILE_RENAME_INFORMATION
+            // RootDirectory contract). Handle-relative access is the race boundary.
+            let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(root)?;
+            real_file(&file, true, false)?;
+            let mut dir = Self { dir: Arc::new(file), ancestors: Vec::new(), enumeration: Mutex::new(()) };
+            for part in parts {
+                let Component::Normal(name) = part else { return Err(refused("invalid directory component")) };
+                let name = name.to_str().ok_or_else(|| refused("non-UTF-8 directory"))?;
+                dir = dir.child_dir(name, create)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            }
+            Ok(dir)
+        }
+
+        /// Read-only metadata of the pinned directory handle. Never reopens the
+        /// path, and is available in non-test Windows builds.
+        pub(crate) fn metadata(&self) -> io::Result<Metadata> { self.dir.metadata() }
+
+        /// Volume serial and 64-bit file index from the pinned handle
+        /// (`GetFileInformationByHandle`). A missing index refuses the caller;
+        /// creation time is not an identity.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            let metadata = self.metadata()?;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_dir() {
+                return Err(refused("reparse point or wrong file type"));
+            }
+            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            // SAFETY: live directory handle and writable output buffer; read only after success.
+            if unsafe { GetFileInformationByHandle(self.dir.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let info = unsafe { info.assume_init() };
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            if index == 0 {
+                return Err(refused("directory identity unavailable"));
+            }
+            Ok((u64::from(info.dwVolumeSerialNumber), index))
+        }
+
+        pub(super) fn directory_file(&self) -> &File { &self.dir }
+
+        /// The pinned directory followed by its ancestors, nearest first.
+        pub(super) fn pinned_directories(&self) -> impl Iterator<Item = &File> {
+            std::iter::once(self.dir.as_ref()).chain(self.ancestors.iter().rev().map(Arc::as_ref))
+        }
+
+        fn relative(&self, value: &str, access: u32, disposition: u32, options: u32) -> io::Result<File> {
+            self.relative_secure(value, access, disposition, options, None)
+        }
+
+        // The descriptor is borrowed only for this synchronous NtCreateFile call.
+        pub(super) fn relative_secure(&self, value: &str, access: u32, disposition: u32,
+            options: u32, security: Option<&windows_sys::Win32::Security::SECURITY_DESCRIPTOR>) -> io::Result<File> {
+            // Native rename needs a target-directory writer; data handles never share DELETE.
+            self.nt_open(value, access, disposition, options, security, FILE_SHARE_READ | FILE_SHARE_WRITE)
+        }
+
+        /// Migration owns DELETE access before snapshotting. Deny both write
+        /// and delete sharing until deletion is marked on these same handles.
+        pub(super) fn migration_pin(&self, name: &str) -> io::Result<File> {
+            self.nt_open(name, FILE_GENERIC_READ | DELETE | windows_sys::Win32::Storage::FileSystem::READ_CONTROL,
+                FILE_OPEN, FILE_NON_DIRECTORY_FILE, None, FILE_SHARE_READ)
+        }
+
+        /// The attribute-only open behind `entry`, `modified` and listing:
+        /// `FILE_READ_ATTRIBUTES` only, sharing read, write AND delete, so the
+        /// short-lived handle can never make a concurrent replace (rename onto
+        /// `name`) or delete of `name` fail with a sharing violation. Same
+        /// no-follow rules as every other open: one validated component,
+        /// relative to the re-validated pinned directory, with
+        /// `FILE_OPEN_REPARSE_POINT` (the leaf is never followed; callers
+        /// inspect the reparse attribute on the handle). Data handles keep
+        /// the strict share mode of [`Self::relative_secure`].
+        fn relative_metadata(&self, name: &str) -> io::Result<File> {
+            self.nt_open(name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0, None,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        }
+
+        fn nt_open(&self, value: &str, access: u32, disposition: u32, options: u32,
+            security: Option<&windows_sys::Win32::Security::SECURITY_DESCRIPTOR>, share: u32) -> io::Result<File> {
+            check_name(value)?;
+            real_file(&self.dir, true, false)?;
+            let mut wide: Vec<u16> = value.encode_utf16().collect();
+            let length = u16::try_from(wide.len() * 2).map_err(|_| refused("name too long"))?;
+            let name = UNICODE_STRING { Length: length, MaximumLength: length, Buffer: wide.as_mut_ptr() };
+            let attributes = OBJECT_ATTRIBUTES {
+                Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: self.dir.as_raw_handle(), ObjectName: &name,
+                // entry() must inspect the final reparse point itself. Typed opens
+                // also use OBJ_DONT_REPARSE, as in skill_loader::safe_dir.
+                Attributes: 0x40 | if options == 0 { 0 } else { 0x1000 },
+                SecurityDescriptor: security.map_or(std::ptr::null(), |sd| std::ptr::from_ref(sd).cast()), SecurityQualityOfService: std::ptr::null(),
+            };
+            let mut handle = std::ptr::null_mut();
+            let mut status_block = std::mem::MaybeUninit::<IO_STATUS_BLOCK>::zeroed();
+            // SAFETY: live parent, single-component counted UTF-16 name and live
+            // output buffers. FILE_OPEN_REPARSE_POINT never follows the leaf.
+            let status = unsafe { NtCreateFile(&mut handle, access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                &attributes, status_block.as_mut_ptr(), std::ptr::null(), 0,
+                share,
+                disposition, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | options,
+                std::ptr::null(), 0) };
+            nt_result(status)?;
+            // SAFETY: NtCreateFile returned a new, uniquely owned successful handle.
+            Ok(unsafe { File::from_raw_handle(handle) })
+        }
+
+        /// What `name` is, never followed, through the delete-sharing
+        /// attribute-only open ([`Self::relative_metadata`]).
+        pub(crate) fn entry(&self, name: &str) -> io::Result<Option<EntryInfo>> {
+            let file = match self.relative_metadata(name) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let meta = file.metadata()?;
+            let kind = if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { EntryKind::Other }
+                else if meta.is_file() { EntryKind::File }
+                else if meta.is_dir() { EntryKind::Dir } else { EntryKind::Other };
+            Ok(Some(EntryInfo { name: name.to_string(), kind, size: meta.len(), nlink: link_count(&file)? }))
+        }
+
+        pub(crate) fn child_dir(&self, name: &str, create: bool) -> io::Result<Option<Self>> {
+            let file = match self.relative(name, FILE_GENERIC_READ,
+                if create { FILE_OPEN_IF } else { FILE_OPEN }, FILE_DIRECTORY_FILE) {
+                Ok(file) => file,
+                Err(e) if !create && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            self.pinned_child(file).map(Some)
+        }
+
+        pub(super) fn child_dir_secure(&self, name: &str,
+            security: &windows_sys::Win32::Security::SECURITY_DESCRIPTOR) -> io::Result<Self> {
+            let file = self.relative_secure(name, FILE_GENERIC_READ, FILE_OPEN_IF,
+                FILE_DIRECTORY_FILE, Some(security))?;
+            self.pinned_child(file)
+        }
+
+        fn pinned_child(&self, file: File) -> io::Result<Self> {
+            real_file(&file, true, false)?;
+            let mut ancestors = self.ancestors.clone();
+            ancestors.push(self.dir.clone());
+            Ok(Self { dir: Arc::new(file), ancestors, enumeration: Mutex::new(()) })
+        }
+
+        pub(crate) fn open_read_checked(&self, name: &str, single_link: bool) -> io::Result<Option<File>> {
+            let file = match self.relative(name, FILE_GENERIC_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            real_file(&file, false, single_link)?;
+            Ok(Some(file))
+        }
+
+        pub(crate) fn read_bytes(&self, name: &str, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+            self.read_bytes_checked(name, max_bytes, false)
+        }
+
+        pub(crate) fn read_bytes_checked(&self, name: &str, max_bytes: u64, single_link: bool) -> io::Result<Option<Vec<u8>>> {
+            let Some(file) = self.open_read_checked(name, single_link)? else { return Ok(None) };
+            if file.metadata()?.len() > max_bytes { return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large")); }
+            let mut out = Vec::new();
+            file.take(max_bytes.saturating_add(1)).read_to_end(&mut out)?;
+            if out.len() as u64 > max_bytes { return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large")); }
+            Ok(Some(out))
+        }
+
+        pub(crate) fn read_file(&self, name: &str) -> io::Result<Option<String>> {
+            self.read_bytes(name, u64::MAX)?.map(|bytes| String::from_utf8(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))).transpose()
+        }
+
+        pub(crate) fn open_create_new(&self, name: &str) -> io::Result<File> {
+            let file = self.relative(name, FILE_GENERIC_WRITE, FILE_CREATE, FILE_NON_DIRECTORY_FILE)?;
+            real_file(&file, false, true)?;
+            Ok(file)
+        }
+
+        pub(crate) fn create_file_new(&self, name: &str, contents: &[u8]) -> io::Result<bool> {
+            let mut file = match self.open_create_new(name) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return match self.entry(name)? {
+                        Some(entry) if entry.kind == EntryKind::File && entry.nlink == 1 => Ok(false),
+                        _ => Err(refused("existing file is not a regular, single-link file")),
+                    };
+                }
+                Err(e) => return Err(e),
+            };
+            file.write_all(contents)?;
+            file.sync_all()?;
+            Ok(true)
+        }
+
+        fn target_permissions(&self, name: &str) -> io::Result<Option<std::fs::Permissions>> {
+            let file = match self.relative(name, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_NON_DIRECTORY_FILE) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            Ok(Some(real_file(&file, false, false)?.permissions()))
+        }
+
+        fn rename(&self, file: &File, name: &str) -> io::Result<()> {
+            self.rename_with_replace(file, name, true)
+        }
+
+        fn rename_with_replace(&self, file: &File, name: &str, replace: bool) -> io::Result<()> {
+            check_name(name)?;
+            real_file(&self.dir, true, false)?;
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            let name_bytes = u32::try_from(wide.len() * 2).map_err(|_| refused("name too long"))?;
+            let size = std::mem::size_of::<FILE_RENAME_INFORMATION>() + name_bytes as usize;
+            // u64 storage supplies native alignment and room for the variable name.
+            let mut storage = vec![0u64; size.div_ceil(8)];
+            let rename = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+            // SAFETY: aligned, zeroed buffer large enough for the header and name;
+            // the source and target parent handles stay live for the synchronous call.
+            unsafe {
+                (*rename).Anonymous.ReplaceIfExists = u8::from(replace);
+                (*rename).RootDirectory = self.dir.as_raw_handle();
+                (*rename).FileNameLength = name_bytes;
+                let target = storage.as_mut_ptr().cast::<u8>()
+                    .add(std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName)).cast::<u16>();
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+                let mut status = std::mem::MaybeUninit::<IO_STATUS_BLOCK>::zeroed();
+                nt_result(NtSetInformationFile(file.as_raw_handle(), status.as_mut_ptr(),
+                    rename.cast(), size as u32, FileRenameInformation))
+            }
+        }
+
+        pub(crate) fn write_bytes_atomic_with(&self, name: &str, contents: &[u8], tmp: &str,
+            fault: &dyn Fn(WriteStep) -> io::Result<()>) -> io::Result<()> {
+            check_name(name)?;
+            check_name(tmp)?;
+            let perms = self.target_permissions(name)?;
+            let mut file = self.relative(tmp, FILE_GENERIC_WRITE | DELETE, FILE_CREATE, FILE_NON_DIRECTORY_FILE)?;
+            let res = (|| -> io::Result<()> {
+                real_file(&file, false, true)?;
+                fault(WriteStep::Write)?;
+                file.write_all(contents)?;
+                if let Some(perms) = perms { file.set_permissions(perms)?; }
+                fault(WriteStep::Sync)?;
+                file.sync_all()?;
+                fault(WriteStep::Rename)?;
+                // Repeat the no-follow target check immediately before replacement.
+                // A later leaf swap cannot redirect the handle-relative rename.
+                self.target_permissions(name)?;
+                self.rename(&file, name)
+            })();
+            if res.is_err() {
+                // A copied read-only attribute must not prevent deleting our temp.
+                if let Ok(meta) = file.metadata() {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = file.set_permissions(perms);
+                    }
+                }
+                let _ = delete(&file);
+                return res;
+            }
+            let _ = fault(WriteStep::AfterRename);
+            Ok(())
+        }
+
+        pub(crate) fn write_file_atomic(&self, name: &str, contents: &str) -> io::Result<()> {
+            self.write_bytes_atomic_with(name, contents.as_bytes(), &tmp_name(name), &super::no_fault)
+        }
+
+        pub(crate) fn remove_file(&self, name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE)?;
+            real_file(&file, false, false)?;
+            delete(&file)
+        }
+
+        /// Handle-relative, no-replace move for files and directories.
+        pub(crate) fn rename_noreplace(&self, name: &str, target: &SafeDir, target_name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, 0)?;
+            let meta = file.metadata()?;
+            real_file(&file, meta.is_dir(), !meta.is_dir())?;
+            target.rename_with_replace(&file, target_name, false)
+        }
+
+        pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+            real_file(&file, true, false)?;
+            delete(&file)
+        }
+
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            self.remove_dir(name)
+        }
+
+        /// Modification time of entry `name` itself (never followed).
+        /// `Ok(None)` when absent. Opened attribute-only and sharing DELETE
+        /// ([`Self::relative_metadata`]), so it never makes a concurrent
+        /// replace or delete of `name` fail.
+        pub(crate) fn modified(&self, name: &str) -> io::Result<Option<std::time::SystemTime>> {
+            let file = match self.relative_metadata(name) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            file.metadata()?.modified().map(Some)
+        }
+
+        pub(crate) fn list(&self) -> io::Result<Vec<EntryInfo>> {
+            self.list_bounded(usize::MAX).map(|(entries, _)| entries)
+        }
+
+        /// [`Self::list`] reading at most `limit` entries (besides `.` and
+        /// `..`); the enumeration buffer is fixed, so work and memory stay
+        /// bounded. The flag is `true` when entries were left unread.
+        pub(crate) fn list_bounded(&self, limit: usize) -> io::Result<(Vec<EntryInfo>, bool)> {
+            let mut out = Vec::new();
+            let mut seen = 0usize;
+            let mut truncated = false;
+            self.each_name(&mut |value, attributes| {
+                if seen >= limit {
+                    truncated = true;
+                    return false;
+                }
+                seen += 1;
+                let unnamed = EntryInfo { name: String::new(), kind: EntryKind::Other, size: 0, nlink: 1 };
+                match value {
+                    Ok(name) if check_name(&name).is_ok() => {
+                        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                            out.push(EntryInfo { name, ..unnamed });
+                        } else {
+                            match self.entry(&name) {
+                                Ok(Some(info)) => out.push(info),
+                                Ok(None) => {},
+                                Err(_) => out.push(unnamed),
+                            }
+                        }
+                    }
+                    _ => out.push(unnamed),
+                }
+                true
+            })?;
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok((out, truncated))
+        }
+
+        /// A resumable bounded listing: the (at most `limit`) smallest names
+        /// sorting strictly after `after`, sorted, never followed. Every name
+        /// is compared, but only the kept ones are stat'ed (through the
+        /// delete-sharing attribute open), so per-entry work and memory stay
+        /// bounded by `limit`. Names that are not UTF-16 text or not a plain
+        /// component are skipped. The second value is the cursor for the next
+        /// call when names after the last kept one were left unread, `None`
+        /// once the end of the directory was reached.
+        pub(crate) fn list_after(&self, after: Option<&str>, limit: usize) -> io::Result<(Vec<EntryInfo>, Option<String>)> {
+            let mut kept = super::Smallest::new(limit);
+            self.each_name(&mut |value, attributes| {
+                if let Ok(name) = value {
+                    if check_name(&name).is_ok() && !after.is_some_and(|after| name.as_str() <= after) {
+                        kept.offer(&name, attributes);
+                    }
+                }
+                true
+            })?;
+            let (names, next) = kept.finish();
+            let mut out = Vec::with_capacity(names.len());
+            for (name, attributes) in names {
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    out.push(EntryInfo { name, kind: EntryKind::Other, size: 0, nlink: 1 });
+                    continue;
+                }
+                match self.entry(&name) {
+                    Ok(Some(info)) => out.push(info),
+                    Ok(None) => {}
+                    // Keep the name so a caller can still advance past it.
+                    Err(_) => out.push(EntryInfo { name, kind: EntryKind::Other, size: 0, nlink: 1 }),
+                }
+            }
+            Ok((out, next))
+        }
+
+        /// Enumerate this directory by handle, calling `visit` with each
+        /// name except `.` and `..` (decoded from UTF-16) and its attributes
+        /// from the enumeration record. `visit` returns `false` to stop. The
+        /// enumeration buffer is fixed.
+        fn each_name(&self, visit: &mut dyn FnMut(Result<String, std::string::FromUtf16Error>, u32) -> bool) -> io::Result<()> {
+            // Restart/continuation share a handle cursor, so serialize each full scan.
+            let _guard = self.enumeration.lock().map_err(|_| io::Error::other("directory enumeration poisoned"))?;
+            real_file(&self.dir, true, false)?;
+            let mut storage = vec![0u64; 8192];
+            let bytes_len = storage.len() * 8;
+            let mut first = true;
+            loop {
+                storage.fill(0);
+                // SAFETY: live directory and aligned writable enumeration buffer.
+                let ok = unsafe { GetFileInformationByHandleEx(self.dir.as_raw_handle(),
+                    if first { FileIdBothDirectoryRestartInfo } else { FileIdBothDirectoryInfo },
+                    storage.as_mut_ptr().cast(), bytes_len as u32) };
+                first = false;
+                if ok == 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { break; }
+                    return Err(error);
+                }
+                let mut offset = 0;
+                loop {
+                    let header = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                    if offset + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() > bytes_len {
+                        return Err(io::Error::other("invalid directory enumeration"));
+                    }
+                    // SAFETY: aligned offset and checked header/name bounds in this buffer.
+                    let entry = unsafe { &*(storage.as_ptr().cast::<u8>().add(offset).cast::<FILE_ID_BOTH_DIR_INFO>()) };
+                    let length = entry.FileNameLength as usize;
+                    if length % 2 != 0 || offset + header + length > bytes_len {
+                        return Err(io::Error::other("invalid directory name length"));
+                    }
+                    let wide = unsafe { std::slice::from_raw_parts(
+                        storage.as_ptr().cast::<u8>().add(offset + header).cast::<u16>(), length / 2) };
+                    let value = String::from_utf16(wide);
+                    if !matches!(value.as_deref(), Ok("." | "..")) && !visit(value, entry.FileAttributes) {
+                        return Ok(());
+                    }
+                    let next = entry.NextEntryOffset as usize;
+                    if next == 0 { break; }
+                    if next < header + length || next % 8 != 0 || offset + next >= bytes_len {
+                        return Err(io::Error::other("invalid directory entry offset"));
+                    }
+                    offset += next;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::{EntryInfo, EntryKind, WriteStep, check_name, refused, tmp_name};
     use std::io::{self, Read, Write};
@@ -451,6 +1312,15 @@ mod imp {
                 path: canon.clone(),
                 root: canon,
             })
+        }
+
+        pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> { std::fs::metadata(&self.path) }
+
+        /// This platform has no pinned-handle device identity. Callers must
+        /// refuse the operation instead of guessing from a timestamp.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            let _ = self.metadata()?;
+            Err(refused("directory identity unavailable"))
         }
 
         fn meta(&self, name: &str) -> io::Result<Option<std::fs::Metadata>> {
@@ -505,28 +1375,34 @@ mod imp {
             &self,
             name: &str,
             max_bytes: u64,
-            _single_link: bool,
+            single_link: bool,
         ) -> io::Result<Option<Vec<u8>>> {
-            check_name(name)?;
-            match self.meta(name)? {
-                None => Ok(None),
-                Some(m) if m.file_type().is_symlink() || !m.is_file() => {
-                    Err(refused(format!("{name} is not a regular file")))
+            let file = {
+                let _ = single_link;
+                check_name(name)?;
+                match self.meta(name)? {
+                    None => return Ok(None),
+                    Some(m) if m.file_type().is_symlink() || !m.is_file() => return Err(refused(format!("{name} is not a regular file"))),
+                    Some(_) => std::fs::File::open(self.path.join(name))?,
                 }
-                Some(m) if m.len() > max_bytes => {
-                    Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"))
-                }
-                Some(_) => {
-                    let mut out = Vec::new();
-                    std::fs::File::open(self.path.join(name))?
-                        .take(max_bytes.saturating_add(1))
-                        .read_to_end(&mut out)?;
-                    if out.len() as u64 > max_bytes {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
-                    }
-                    Ok(Some(out))
-                }
+            };
+            if file.metadata()?.len() > max_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
             }
+            let mut out = Vec::new();
+            file.take(max_bytes.saturating_add(1)).read_to_end(&mut out)?;
+            if out.len() as u64 > max_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+            }
+            Ok(Some(out))
+        }
+
+        pub(crate) fn open_nofollow(_path: &Path, _create: bool) -> io::Result<Self> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "secure attachment directories require no-follow handles"))
+        }
+
+        pub(crate) fn open_read_checked(&self, _name: &str, _single_link: bool) -> io::Result<Option<std::fs::File>> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "secure attachment reads require no-follow directory handles"))
         }
 
         pub(crate) fn read_file(&self, name: &str) -> io::Result<Option<String>> {
@@ -536,6 +1412,27 @@ mod imp {
                     .map(Some)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8")),
             }
+        }
+
+        pub(crate) fn open_create_new(&self, _name: &str) -> io::Result<std::fs::File> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "secure attachment creation requires no-follow directory handles"))
+        }
+
+        /// Refuse creation where fd-relative no-follow operations are unavailable.
+        pub(crate) fn create_file_new(&self, name: &str, contents: &[u8]) -> io::Result<bool> {
+            let mut file = match self.open_create_new(name) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return match self.entry(name)? {
+                        Some(entry) if entry.kind == EntryKind::File && entry.nlink == 1 => Ok(false),
+                        _ => Err(refused("existing file is not a regular, single-link file")),
+                    };
+                }
+                Err(e) => return Err(e),
+            };
+            file.write_all(contents)?;
+            file.sync_all()?;
+            Ok(true)
         }
 
         pub(crate) fn write_bytes_atomic_with(
@@ -563,7 +1460,7 @@ mod imp {
                 fault(WriteStep::Write)?;
                 f.write_all(contents)?;
                 if let Some(p) = perms {
-                    std::fs::set_permissions(&tmp, p)?;
+                    f.set_permissions(p)?;
                 }
                 fault(WriteStep::Sync)?;
                 f.sync_all()?;
@@ -592,10 +1489,41 @@ mod imp {
             std::fs::remove_file(self.path.join(name))
         }
 
+        pub(crate) fn rename_noreplace(&self, _: &str, _: &SafeDir, _: &str) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "safe no-replace rename unavailable"))
+        }
+
+        pub(crate) fn remove_dir(&self, _: &str) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "safe directory removal unavailable"))
+        }
+
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            self.remove_dir(name)
+        }
+
+        /// Modification time of entry `name` itself (`symlink_metadata`).
+        pub(crate) fn modified(&self, name: &str) -> io::Result<Option<std::time::SystemTime>> {
+            check_name(name)?;
+            self.meta(name)?.map(|m| m.modified()).transpose()
+        }
+
         pub(crate) fn list(&self) -> io::Result<Vec<EntryInfo>> {
+            self.list_bounded(usize::MAX).map(|(entries, _)| entries)
+        }
+
+        /// [`Self::list`] reading at most `limit` entries; the flag is `true`
+        /// when entries were left unread.
+        pub(crate) fn list_bounded(&self, limit: usize) -> io::Result<(Vec<EntryInfo>, bool)> {
             let mut out = Vec::new();
+            let mut seen = 0usize;
+            let mut truncated = false;
             for entry in std::fs::read_dir(&self.path)? {
                 let Ok(entry) = entry else { continue };
+                if seen >= limit {
+                    truncated = true;
+                    break;
+                }
+                seen += 1;
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     out.push(EntryInfo {
                         name: String::new(),
@@ -605,8 +1533,9 @@ mod imp {
                     });
                     continue;
                 };
-                match std::fs::symlink_metadata(entry.path()) {
-                    Ok(m) => out.push(info(&name, &m)),
+                match self.entry(&name) {
+                    Ok(Some(info)) => out.push(info),
+                    Ok(None) => {},
                     Err(_) => out.push(EntryInfo {
                         name: String::new(),
                         kind: EntryKind::Other,
@@ -616,14 +1545,73 @@ mod imp {
                 }
             }
             out.sort_by(|a, b| a.name.cmp(&b.name));
-            Ok(out)
+            Ok((out, truncated))
+        }
+
+        /// The (at most `limit`) smallest names after `after`, and the resume
+        /// cursor when more remain (see the Unix implementation).
+        pub(crate) fn list_after(&self, after: Option<&str>, limit: usize) -> io::Result<(Vec<EntryInfo>, Option<String>)> {
+            let mut kept = super::Smallest::new(limit);
+            for entry in std::fs::read_dir(&self.path)? {
+                let Ok(entry) = entry else { continue };
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+                if check_name(&name).is_ok() && !after.is_some_and(|after| name.as_str() <= after) {
+                    kept.offer(&name, ());
+                }
+            }
+            let (names, next) = kept.finish();
+            let mut out = Vec::with_capacity(names.len());
+            for (name, ()) in names {
+                match self.entry(&name) {
+                    Ok(Some(info)) => out.push(info),
+                    Ok(None) => {}
+                    Err(_) => out.push(EntryInfo { name, kind: EntryKind::Other, size: 0, nlink: 1 }),
+                }
+            }
+            Ok((out, next))
         }
     }
 }
 
 pub(crate) use imp::SafeDir;
 
+#[cfg(all(test, windows))]
+#[path = "fs_safe/windows_tests.rs"]
+mod windows_tests;
+
 impl SafeDir {
+    /// Create a private child at birth; never repair permissions on an existing
+    /// unsafe directory. Windows uses the same protected DACL as secure-db.
+    pub(crate) fn private_child_dir(&self, name: &str, create: bool) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some(dir) = self.child_dir(name, create)? else { return Ok(None); };
+            let meta = dir.metadata()?;
+            if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+                return Err(refused("private directory permissions required"));
+            }
+            Ok(Some(dir))
+        }
+        #[cfg(windows)]
+        {
+            use duduclaw_core::windows_sqlite_security::*;
+            let user = token_information(windows_sys::Win32::Security::TokenUser)?;
+            let dir = if create {
+                let security = descriptor(&user, true)?;
+                self.child_dir_secure(name, &security.descriptor)?
+            } else {
+                let Some(dir) = self.child_dir(name, false)? else { return Ok(None); };
+                dir
+            };
+            validate_entry(dir.directory_file(), true)?;
+            validate_security(dir.directory_file(), &user, true)?;
+            Ok(Some(dir))
+        }
+        #[cfg(not(any(unix, windows)))]
+        { let _ = (name, create); Err(refused("private directories unavailable")) }
+    }
+
     /// Walk `components` from this directory, never following a symlink.
     /// `create` makes missing directories (0700). `Ok(None)` when a component
     /// is absent and `create` is false.
@@ -650,17 +1638,26 @@ impl SafeDir {
     }
 }
 
-/// Convenience: is `path` itself a symlink (without following it)?
-pub(crate) fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_aliases_keep_the_suffix_nofollow() {
+        for parent in [std::env::temp_dir(), std::path::PathBuf::from("/tmp")] {
+            let temp = tempfile::tempdir_in(parent).unwrap();
+            let root = temp.path();
+            let dir = SafeDir::open_nofollow(root, false).unwrap();
+            let real = dir.child_dir("real", true).unwrap().unwrap();
+            real.child_dir("nested", true).unwrap().unwrap();
+            assert!(SafeDir::open_nofollow(&root.join("real"), false).is_ok());
+            symlink("real", root.join("linked")).unwrap();
+            assert!(SafeDir::open_nofollow(&root.join("linked"), false).is_err());
+            assert!(SafeDir::open_nofollow(&root.join("linked/nested"), false).is_err());
+        }
+    }
 
     #[test]
     fn symlinked_child_dir_is_refused_and_nothing_is_created_outside() {
@@ -683,7 +1680,7 @@ mod tests {
         assert!(dir.read_file("f.json").is_err());
         assert!(dir.write_file_atomic("f.json", "{}").is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "SECRET");
-        assert!(is_symlink(&root.path().join("f.json")));
+        assert!(std::fs::symlink_metadata(root.path().join("f.json")).unwrap().file_type().is_symlink());
     }
 
     #[test]
@@ -795,5 +1792,40 @@ mod tests {
         assert!(dir.open_path(&["sub"], false).unwrap().is_some());
         assert!(dir.open_path(&["link"], false).is_err());
         assert!(dir.open_path(&["nope", "x"], false).unwrap().is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod attachment_dir_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn attachment_creation_pins_every_directory_before_name_swap() {
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let outside = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let path = root.path().join("agents/sales/attachments");
+        let directory = SafeDir::open_nofollow(&path, true).unwrap();
+        let original = root.path().join("old-agent");
+        std::fs::rename(path.parent().unwrap(), &original).unwrap();
+        symlink(outside.path(), path.parent().unwrap()).unwrap();
+        assert!(directory.create_file_new("upload.txt", b"pinned").unwrap());
+        assert_eq!(std::fs::read(original.join("attachments/upload.txt")).unwrap(), b"pinned");
+        assert_eq!(std::fs::metadata(original.join("attachments/upload.txt")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+        assert!(SafeDir::open_nofollow(&path, true).is_err());
+    }
+
+    #[test]
+    fn attachment_creation_rejects_symlink_in_each_parent_without_creating_children() {
+        for part in ["agents", "agents/sales", "agents/sales/attachments"] {
+            let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let outside = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let planted = root.path().join(part);
+            std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+            symlink(outside.path(), &planted).unwrap();
+            assert!(SafeDir::open_nofollow(&root.path().join("agents/sales/attachments"), true).is_err());
+            assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none(), "{part}");
+        }
     }
 }

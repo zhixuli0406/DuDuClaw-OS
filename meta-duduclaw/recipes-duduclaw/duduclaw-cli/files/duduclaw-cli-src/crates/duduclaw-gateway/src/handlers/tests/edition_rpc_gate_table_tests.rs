@@ -6,6 +6,13 @@
 /// `tests/edition_rpc_gate_test.rs`, which runs in its own process.
 use super::*;
 
+#[test]
+fn odoo_permission_metadata_has_the_schema_scan_edition_gate() {
+    for method in ["odoo.schema_scan", "odoo.permission_options"] {
+        assert!(!is_enterprise_only_method(method));
+    }
+}
+
 /// Every ➖ (Personal-hidden) unit in 09-edition-split-features.md §1 that
 /// owns a dashboard RPC is gated.
 #[test]
@@ -20,7 +27,15 @@ fn enterprise_surfaces_are_listed() {
         "users.unbind_agent",
         "users.offboard",
         "users.subordinates",
+        "users.my_team",
+        "users.my_history_views",
         "users.audit_log",
+        // 主管唯讀團隊對話 + RM-173 還原 / 保存設定
+        "users.team_history.list",
+        "users.team_history.get",
+        "users.team_history.restore",
+        "users.org_settings.get",
+        "users.org_settings.update",
         // 部門
         "departments.list",
         "departments.create",
@@ -44,6 +59,46 @@ fn enterprise_surfaces_are_listed() {
         "wiki.trust_override",
         // 可靠性報告
         "audit.reliability_summary",
+        "compliance.generate",
+        // 隔離連線帳號（受保護模式＝Linux 團隊版）
+        "isolation.connector_list",
+        "isolation.connector_step_up",
+        "isolation.connector_provision",
+        "isolation.connector_revoke",
+        "isolation.connector_import_legacy",
+        // 受保護員工配置提案（A4）
+        "isolation.employee_list",
+        "isolation.employee_propose",
+        "isolation.employee_tombstone",
+        "isolation.employee_purge_requests",
+        // v1.81 F5 UI-RPC
+        "isolation.employee_tombstone_preview",
+        "google.delegation.tenant_settings_set",
+        // SR4 item 1
+        "google.delegation.attest_subject",
+        "google.delegation.revoke_attestation",
+        "me.isolation.request_personal_employee",
+        "me.isolation.list_personal_employee_requests",
+        // SR2: Personal → Shared delegation owner cards
+        "me.isolation.list_personal_delegations",
+        "me.isolation.decide_personal_delegation",
+        // F6d restore RPCs
+        "me.isolation.list_restorable",
+        "me.isolation.restore_challenge",
+        "me.isolation.request_restore",
+        "me.isolation.cancel_restore",
+        "isolation.employee_restore_decide",
+        "isolation.employee_restore_cancel",
+        "isolation.employee_restore_regrant",
+        "isolation.employee_retire_propose",
+        // F6g adoption request RPCs (F6d surface)
+        "me.isolation.request_adoption",
+        "isolation.shared_adoption_request",
+        // F6fa2 Admin filing for an owner without a second factor
+        "isolation.employee_restore_request_for_owner",
+        "isolation.adoption_request_for_owner",
+        // F6i quarantine cleanup
+        "isolation.quarantine_purge",
     ] {
         assert!(
             is_enterprise_only_method(method),
@@ -58,27 +113,53 @@ fn enterprise_surfaces_are_listed() {
 #[test]
 fn personal_surfaces_are_untouched() {
     for method in [
+        // 設定檔編輯 (agent_files.*) — a Personal owner edits their own employees too
+        "agent_files.list",
+        "agent_files.get",
+        "agent_files.runtime_files",
+        "agent_files.diff",
+        "agent_files.history",
+        "agent_files.save",
+        "agent_files.rollback",
+        "agent_files.withdraw",
+        "agent_files.pending_get",
+        "contract.get",
+        "contract.update",
         // Self-service account management (§1.6 帳號與密碼 ✅)
         "users.me",
         "users.change_password",
         "users.change_email",
+        // RM-064 外部查詢憑證 — 個人版擁有者也要能讓 Odoo 查自己的員工
+        "me.status_tokens.list",
+        "me.status_tokens.create",
+        "me.status_tokens.revoke",
+        "status_tokens.admin_list",
+        "status_tokens.admin_revoke",
         // 委派權限 — 跨 agent 不是跨人 (§1.6)
+        "admin_ai.get",
+        "admin_ai.set",
         "delegation.get",
         "delegation.set",
+        "delegation.effective",
         // 授權：升級路徑本身，擋掉就再也升不了級
         "license.status",
         "license.fingerprint",
         "license.activate",
+        "license.sync",
         // 審批 / 稽核 / 日誌 / kill switch (D9)
         "approvals.list",
         "approvals.decide",
         "audit.unified_log",
         "audit.evolution_query",
         "security.status",
+        "security.egress_shadow_report",
         "security.audit_log",
         "security.credential_hygiene",
         "security.credential_inventory",
         "security.credential_cleanup",
+        "security.credential_protection",
+        "security.credential_protection_enable",
+        "security.credential_protection_disable",
         "killswitch.get",
         "killswitch.update",
         // 帳務：同一 RPC 服務個人版預算檢視，分區隱藏在前端
@@ -97,14 +178,25 @@ fn personal_surfaces_are_untouched() {
         "wiki_scope.update",
         // 組織架構 — D6 改為漸進揭露，兩版皆可讀
         "topology.list",
+        // 組織圖編輯 (RM-027) — 跨 agent，不是跨人
+        "org.propose_change",
+        "org.apply_change",
+        "org.pending_changes",
+        "org.placement",
         // 日常主軌
         "agents.list",
         "agents.create",
         "agents.update",
+        "agents.permission_history",
         "tasks.list",
         "plans.list",
+        // 自己的對話紀錄：列出 / 已收起 / 還原 (RM-173)
+        "chat.sessions.list",
+        "chat.sessions.history",
+        "chat.sessions.restore",
         "evolution.status",
         "autopilot.list",
+        "autopilot.breakers",
         "channels.add",
         "system.status",
         "connect",
@@ -162,4 +254,13 @@ fn reject_frame_is_coded_and_leak_free() {
         }
         other => panic!("expected structured error response, got {other:?}"),
     }
+}
+
+#[test]
+fn mfa_recovery_edition_exceptions_are_exact() {
+    for method in ["users.mfa_reset", "users.mfa_enrollment_code"] {
+        assert!(!is_enterprise_only_method(method));
+        assert!(is_enterprise_only_method(&format!("{method}_extra")));
+    }
+    assert!(is_enterprise_only_method("users.update"));
 }

@@ -136,7 +136,7 @@ pub(super) fn build_system_prompt(
     // `crate::prompt_identity` for the rationale. `None` preserves the
     // pre-existing "follow the user's input language" behaviour.
     default_language: Option<&str>,
-) -> String {
+) -> std::io::Result<String> {
     // #11 (2026-05-12) — Minimal mode: short-circuit to the lean assembler.
     // Agents opt in via `agent.toml [prompt] mode = "minimal"`. See
     // commercial/docs/plans/TODO-runtime-health-fixes-202605.md #11.
@@ -183,30 +183,19 @@ pub(super) fn build_system_prompt(
     }
 
     if let Some(a) = agent {
-        if let Some(soul) = &a.soul {
-            audit.push(crate::prompt_audit::PromptSection::new("soul", soul));
-            parts.push(soul.clone());
-        }
-        if let Some(identity) = &a.identity {
-            audit.push(crate::prompt_audit::PromptSection::new(
-                "identity", identity,
-            ));
-            parts.push(identity.clone());
+        let mut profile = crate::runtime_dispatch::chat_profile(&a.dir)?;
+        // The caller already inserted the authoritative name/language directive.
+        profile.set_identity_directive(None);
+        for section in profile.rendered(Default::default()) {
+            audit.push(crate::prompt_audit::PromptSection::new(section.kind.label(), &section.content));
+            parts.push(section.content);
         }
 
-        // RFC-22 P1-9a / P1-8: inject CONTRACT.toml boundaries (must_not /
-        // must_always) into the channel system prompt. runner.rs already
-        // injects this for sub-agent dispatch but channel_reply did not,
-        // which is why 5/5 agnes hallucinated a PM section after pm spawn
-        // failed — there was no rule visible to LLM forbidding proxy authoring.
-        let contract_prompt = duduclaw_agent::contract::contract_to_prompt(&a.contract);
-        if !contract_prompt.is_empty() {
-            audit.push(crate::prompt_audit::PromptSection::new(
-                "contract",
-                &contract_prompt,
-            ));
-            parts.push(contract_prompt);
-        }
+        audit.push(crate::prompt_audit::PromptSection::new(
+            "delegation_guidance",
+            crate::prompt_identity::DELEGATION_GUIDANCE,
+        ));
+        parts.push(crate::prompt_identity::DELEGATION_GUIDANCE.to_string());
 
         // WP1.3 hardening (2026-07-28): the 📎DELIVER protocol used to live
         // only in the office SKILL.md files, so a model that skipped skill
@@ -271,36 +260,47 @@ pub(super) fn build_system_prompt(
                 );
 
                 let mut remaining_budget = skill_token_budget;
+                let unlimited = a.config.evolution.skill_budget_unlimited;
+                let mut omitted = Vec::new();
 
                 // Layer 2: active + highly relevant — full content
                 for &idx in &selection.layer2 {
                     let skill = &skills[idx];
-                    if remaining_budget >= skill.tokens_layer2 {
+                    if unlimited || remaining_budget >= skill.tokens_layer2 {
                         let s = format!("## Skill: {}\n{}", skill.name, skill.full_content);
                         skills_total_bytes += s.len();
                         parts.push(s);
                         remaining_budget = remaining_budget.saturating_sub(skill.tokens_layer2);
+                    } else {
+                        omitted.push(skill.name.as_str());
                     }
                 }
 
                 // Layer 1: relevant — summary only
                 for &idx in &selection.layer1 {
                     let skill = &skills[idx];
-                    if remaining_budget >= skill.tokens_layer1 {
+                    if unlimited || remaining_budget >= skill.tokens_layer1 {
                         let s = format!("## {}: {}", skill.name, skill.summary);
                         skills_total_bytes += s.len();
                         parts.push(s);
                         remaining_budget = remaining_budget.saturating_sub(skill.tokens_layer1);
+                    } else {
+                        omitted.push(skill.name.as_str());
                     }
+                }
+                if !omitted.is_empty() {
+                    let preview = crate::prompt_audit::skill_name_preview(&omitted);
+                    let note = format!(
+                        "## Skills omitted for length ({}): {preview} — an administrator can raise the skill budget or allow unlimited in the employee settings.",
+                        omitted.len(),
+                    );
+                    skills_total_bytes += note.len();
+                    parts.push(note);
                 }
             }
         } else {
-            // Legacy: inject all skills fully (backward compat when
-            // progressive not enabled). #6.2b: cap at
-            // DEFAULT_LEGACY_SKILL_BYTE_CAP so an unbounded SKILLS/ dir
-            // can't push the prompt past the 200K cliff. Truncation
-            // footer (when triggered) explains what was dropped and
-            // points operators at progressive injection.
+            // Legacy: use the employee's budget with the historical 10 KB floor,
+            // or include all skills when the administrator removes the cap.
             let pairs: Vec<(String, String)> = a
                 .skills
                 .iter()
@@ -308,7 +308,7 @@ pub(super) fn build_system_prompt(
                 .collect();
             let (rendered, footer) = crate::prompt_audit::budgeted_legacy_skills(
                 &pairs,
-                crate::prompt_audit::DEFAULT_LEGACY_SKILL_BYTE_CAP,
+                crate::prompt_audit::legacy_skill_byte_cap(&a.config.evolution),
             );
             for s in rendered {
                 skills_total_bytes += s.len();
@@ -443,11 +443,7 @@ pub(super) fn build_system_prompt(
     // "put instructions at the bottom for best attention"). This combats U-shaped
     // attention degradation by placing key task requirements in the high-attention tail.
     if !pinned_instructions.is_empty() {
-        let s = format!(
-            "## Pinned Task Instructions\n\
-             The user's core task requirements (ALWAYS follow these throughout the conversation):\n\
-             {pinned_instructions}"
-        );
+        let s = crate::memory_reference::pinned_task_context(pinned_instructions);
         audit.push(crate::prompt_audit::PromptSection::new("pinned", &s));
         parts.push(s);
     }
@@ -462,11 +458,41 @@ pub(super) fn build_system_prompt(
         crate::prompt_audit::DEFAULT_EMIT_THRESHOLD_BYTES,
     );
 
-    if parts.is_empty() {
+    Ok(if parts.is_empty() {
         "You are DuDuClaw, a helpful AI assistant. Reply concisely in the user's language."
             .to_string()
     } else {
         parts.join("\n\n---\n\n")
+    })
+}
+
+
+/// Per-turn tail; capability differences must not enter the cached system prompt.
+pub(super) fn with_file_delivery_reminder(message: crate::session_notice::PreparedPrompt, channel: &str, home: &std::path::Path) -> crate::session_notice::PreparedPrompt {
+    if crate::channel_capabilities::capabilities(channel).is_some_and(|c|
+        c.delivery_status(home, crate::channel_capabilities::Capability::FileUpload) == "degraded_link") {
+        return duduclaw_core::prepared_prompt!("{message}\n\n[本通道以雲端硬碟連結交付檔案與圖片（degraded_link），不是直接附件。請使用既有送檔標記；上限 25 MB，支援 PDF、PNG、JPEG、WebP、GIF、DOCX、XLSX、PPTX、CSV、TXT、MD。存取權限由管理員設定決定，不得承諾使用者一定能開啟或附件已送達。]", message = message);
+    }
+    if crate::channel_capabilities::capabilities(channel).is_some_and(|c| !c.file_upload) {
+        let images = if crate::channel_capabilities::supports(channel, crate::channel_capabilities::Capability::PhotoUpload) {
+            ""
+        } else {
+            "圖片也無法交付。"
+        };
+        duduclaw_core::prepared_prompt!("{message}\n\n[本通道無法直接傳送檔案附件。{images}請將內容直接放在回覆中，或明確告知檔案無法在此傳送；不得向使用者提供檔案位置或承諾附件已送達。]", message = message, images = images)
+    } else {
+        message
     }
 }
 
+#[cfg(test)]
+mod file_delivery_tests {
+    #[test]
+    fn reminder_follows_capability_table() {
+        let home = tempfile::tempdir().unwrap();
+        for caps in crate::channel_capabilities::all_channels() {
+            let out = super::with_file_delivery_reminder(crate::session_notice::PreparedPrompt::data("question"), caps.channel, home.path());
+            assert_eq!(out.contains("無法直接傳送檔案"), !caps.file_upload);
+        }
+    }
+}

@@ -30,6 +30,9 @@ use serde::Serialize;
 /// registration in `duduclaw-cli` (`mcp.rs`, server name "duduclaw").
 pub const MCP_SERVER_NAME: &str = "duduclaw";
 
+/// Background meeting submission uses the normal MCP transport timeout.
+pub fn builtin_mcp_call_timeout(_tool_name: &str, default: std::time::Duration) -> std::time::Duration { default }
+
 /// One entry in the built-in tool catalog surfaced to the dashboard capability
 /// editor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,11 +69,9 @@ pub struct ToolCatalogEntry {
     pub effect: crate::tool_effect::ToolEffect,
 }
 
-/// MCP tool names that are deprecated aliases of a merged entry point: still
-/// listed and callable, flagged `deprecated: true` in the catalog. Empty since
-/// v1.69.0 removed the last window's aliases (see [`REMOVED_MCP_TOOLS`]); kept
-/// so the next deprecation is a one-line diff.
-pub const DEPRECATED_MCP_TOOLS: &[&str] = &[];
+/// MCP compatibility tools currently within their deprecation window.
+// Deprecated in v1.88.0; keep listed/callable until removal in v1.90.0.
+pub const DEPRECATED_MCP_TOOLS: &[&str] = &["goal_ask"];
 
 /// Is this MCP tool name a deprecated alias? Exact match, never a prefix or
 /// substring test (coding convention 2).
@@ -123,6 +124,20 @@ impl RemovedMcpTool {
 /// `shared_wiki_delete` and `wiki_share` were never aliases and stay; neither
 /// do `goals_create` (goal hierarchy) or `create_task` (multi-step plans).
 pub const REMOVED_MCP_TOOLS: &[RemovedMcpTool] = &[
+    RemovedMcpTool {
+        name: "skill_curator_status",
+        removed_in: "1.86.0",
+        replacement: "skill_list",
+        replacement_args: "{}",
+        note: "Lists loaded skills. Resolve archive conflicts manually.",
+    },
+    RemovedMcpTool {
+        name: "skill_pin",
+        removed_in: "1.86.0",
+        replacement: "skill_list",
+        replacement_args: "{}",
+        note: "Lists loaded skills; pinning is unnecessary. Gateway startup restores recorded archived skills on Linux and macOS without overwriting destinations. Resolve conflicts manually; other platforms retain archives for manual recovery.",
+    },
     RemovedMcpTool {
         name: "shared_wiki_ls",
         removed_in: "1.69.0",
@@ -244,6 +259,7 @@ pub fn removed_name_for_call(tool_name: &str, args: &serde_json::Value) -> Optio
 /// form of the enforced `Scope`; admin-tier tools carry `admin` even when their
 /// `category` groups them elsewhere.
 const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
+    ("group_history_read", "Read retained context for an explicitly bound group", "messaging:read", "channel"),
     // ── Channel / messaging egress (messaging:send) ──────────────────────
     (
         "send_message",
@@ -275,6 +291,15 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "messaging:send",
         "channel",
     ),
+    (
+        "meeting_transcribe",
+        "Create Traditional Chinese meeting transcripts",
+        "messaging:send",
+        "channel",
+    ),
+    ("meeting_upload_link", "Create a single-use meeting upload link", "messaging:send", "channel"),
+    ("meeting_transcribe_status", "Read own meeting job", "messaging:send", "channel"),
+    ("meeting_transcribe_cancel", "Cancel own meeting job", "messaging:send", "channel"),
     // ── Memory: read (memory:read) ───────────────────────────────────────
     (
         "memory_search",
@@ -557,6 +582,12 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "odoo",
     ),
     (
+        "odoo_schema_overview",
+        "Browse the scanned Odoo structure",
+        "odoo:read",
+        "odoo",
+    ),
+    (
         "odoo_search",
         "Generic Odoo search_read",
         "odoo:read",
@@ -587,6 +618,22 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "odoo:write",
         "odoo",
     ),
+    (
+        "odoo_create",
+        "Create a record in an explicitly granted Odoo model",
+        "odoo:write",
+        "odoo",
+    ),
+    (
+        "odoo_write",
+        "Update records in an explicitly granted Odoo model",
+        "odoo:write",
+        "odoo",
+    ),
+    ("odoo_message_send", "Send a message on an Odoo record", "odoo:write", "odoo"),
+    ("odoo_attachment_add", "Attach a file from the employee's attachments folder to an Odoo record", "odoo:write", "odoo"),
+    ("odoo_activity_create", "Schedule an activity on an Odoo record", "odoo:write", "odoo"),
+    ("odoo_note_post", "Post an internal note on an Odoo record", "odoo:write", "odoo"),
     // ── Odoo: execute (odoo:execute) ─────────────────────────────────────
     (
         "odoo_sale_confirm",
@@ -614,6 +661,9 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "google",
     ),
     ("gmail_search", "Search Gmail", "google:read", "google"),
+    ("google_chat_spaces", "List Google Chat spaces", "google:read", "google"),
+    ("google_chat_messages", "Read Google Chat messages", "google:read", "google"),
+    ("google_chat_send", "Send Google Chat as the confirming member", "google:write", "google"), // RM-062 +1
     (
         "gmail_read",
         "Read a Gmail message",
@@ -686,6 +736,15 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "google:read",
         "google",
     ),
+    ("drive_create_file", "Create a Drive file from text or a conversation attachment, or create a folder.", "google:write", "google"),
+    ("drive_copy_file", "Copy a Drive file to a folder.", "google:write", "google"),
+    ("drive_update_file", "Rename a Drive file, change its description, or replace non-Google text file contents.", "google:write", "google"),
+    ("drive_move_file", "Move a Drive file to a destination folder.", "google:write", "google"),
+    ("drive_trash_file", "Move a Drive file to the trash; does not permanently delete it.", "google:write", "google"),
+    ("docs_insert_text", "Insert text at the start, end, or after unique text in a Google Doc.", "google:write", "google"),
+    ("docs_format", "Apply supported styles, a header, or a tab operation to a Google Doc.", "google:write", "google"),
+    ("sheets_add_sheet", "Add a spreadsheet sheet, optionally copying an existing sheet.", "google:write", "google"),
+    ("sheets_add_note", "Set a note on up to 1000 spreadsheet cells; an empty note clears it.", "google:write", "google"),
     // ── Google Workspace: write (google:write) ───────────────────────────
     (
         "gmail_create_draft",
@@ -717,6 +776,13 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "google:write",
         "google",
     ),
+    ("docs_create", "Create a Google Doc", "google:write", "google"),
+    ("docs_replace_text", "Replace text in a Google Doc", "google:write", "google"),
+    ("sheets_create", "Create a spreadsheet", "google:write", "google"),
+    ("sheets_update", "Update spreadsheet cells", "google:write", "google"),
+    ("gmail_send_draft", "Send a confirmed Gmail draft", "google:write", "google"),
+    ("calendar_delete_event", "Delete a confirmed calendar event", "google:write", "google"),
+    ("calendar_update_event", "Update a calendar event", "google:write", "google"),
     (
         "docs_append",
         "Append text to a Google Doc",
@@ -1154,8 +1220,11 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "admin",
         "task",
     ),
+    ("ask_owner", "Ask the owner and pause the current turn", "admin", "task"),
+    ("goal_ask", "[deprecated → ask_owner] Ask a human during your own goal round", "admin", "task"),
     ("tasks_complete", "Mark a board task done", "admin", "task"),
     ("tasks_block", "Mark a board task blocked", "admin", "task"),
+    ("credential_declare", "Declare a held credential service without its value", "admin", "task"),
     ("responsibility_get", "Read your own continuous responsibilities", "admin", "task"),
     ("responsibility_followup", "Schedule one follow-up wake-up of your responsibility", "admin", "task"),
     ("responsibility_ask", "Ask the operator a question for your responsibility", "admin", "task"),
@@ -1287,6 +1356,33 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
     ("cost_agents", "Agents ranked by cost", "admin", "cost"),
     ("cost_recent", "Recent API call records", "admin", "cost"),
     ("cost_users", "End users ranked by cost", "admin", "cost"),
+    // ── Document knowledge base (knowledge) ──────────────────────────────
+    // Read-only; collection permissions are enforced by the gateway route.
+    (
+        "knowledge_search",
+        "Search the document knowledge base",
+        "knowledge:read",
+        "knowledge",
+    ),
+    (
+        "knowledge_get_passage",
+        "Read one knowledge-base passage",
+        "knowledge:read",
+        "knowledge",
+    ),
+    (
+        "knowledge_list_collections",
+        "List readable knowledge collections",
+        "knowledge:read",
+        "knowledge",
+    ),
+    // Always approval-gated: a person decides in the dashboard.
+    (
+        "knowledge_add_source",
+        "Propose a document for a knowledge collection",
+        "knowledge:write",
+        "knowledge",
+    ),
     // ── Computer use actions (computer) ──────────────────────────────────
     // Additionally gated by `[capabilities] computer_use` at dispatch.
     (
@@ -1316,6 +1412,12 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
     (
         "computer_type",
         "Type text at the cursor",
+        "admin",
+        "computer",
+    ),
+    (
+        "computer_login",
+        "Log in using a dashboard-saved credential label",
         "admin",
         "computer",
     ),
@@ -1439,12 +1541,6 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "skill",
     ),
     (
-        "skill_pin",
-        "Pin/unpin a skill for the curator",
-        "admin",
-        "skill",
-    ),
-    (
         "skill_gaps",
         "Report inferred capability gaps",
         "admin",
@@ -1453,12 +1549,6 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
     (
         "skill_bank_feedback",
         "Record skill execution feedback",
-        "admin",
-        "skill",
-    ),
-    (
-        "skill_curator_status",
-        "Skill curator lifecycle state",
         "admin",
         "skill",
     ),
@@ -1475,6 +1565,8 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "skill",
     ),
     // ── Local inference / models (inference) ─────────────────────────────
+    ("admin_settings_read", "Read employee settings in a verified administrator turn", "admin", "agent"),
+    ("admin_settings_propose", "Propose administrator settings changes for confirmation", "admin", "agent"),
     ("model_list", "List local GGUF models", "admin", "inference"),
     (
         "model_search",
@@ -1821,6 +1913,15 @@ pub fn tool_list_verdict(tool_name: &str, denied: &[String], allowed: &[String])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcription_timeout_is_exact_and_does_not_widen_other_tools() {
+        let default = std::time::Duration::from_secs(30);
+        assert_eq!(builtin_mcp_call_timeout("meeting_transcribe", default), default);
+        for other in ["transcribe_audio", "meeting_transcribe_status", "remote_meeting_transcribe", "meeting_transcribe.evil", ""] {
+            assert_eq!(builtin_mcp_call_timeout(other, default), default);
+        }
+    }
     use std::collections::HashSet;
 
     fn strings(v: &[&str]) -> Vec<String> {
@@ -1929,6 +2030,20 @@ mod tests {
     }
 
     #[test]
+    fn owner_ask_catalog_scope_and_deprecation_match_wire_tools() {
+        let catalog = builtin_tool_catalog();
+        for name in ["ask_owner", "goal_ask"] {
+            let entry = catalog.iter().find(|entry| entry.name == name).unwrap();
+            let tool = crate::mcp_tool_defs::tools().find(|tool| tool.name == name).unwrap();
+            assert_eq!(entry.scope, "admin");
+            assert_eq!(crate::mcp_tool_scope::tool_requires_scope(name), Some(crate::mcp_tool_scope::Scope::Admin));
+            assert_eq!(entry.deprecated, name == "goal_ask");
+            assert_eq!(entry.deprecated, tool.description.starts_with("[deprecated → ask_owner]"));
+            assert!(!REMOVED_MCP_TOOLS.iter().any(|removed| removed.name == name));
+        }
+    }
+
+    #[test]
     fn test_catalog_has_no_duplicate_names() {
         let catalog = builtin_tool_catalog();
         let mut seen = HashSet::new();
@@ -1976,7 +2091,7 @@ mod tests {
     #[test]
     fn removed_tools_are_out_of_the_catalog_and_their_replacements_are_in() {
         let catalog = builtin_tool_catalog();
-        assert_eq!(REMOVED_MCP_TOOLS.len(), 8);
+        assert_eq!(REMOVED_MCP_TOOLS.len(), 10);
         for removed in REMOVED_MCP_TOOLS {
             assert!(
                 !catalog.iter().any(|e| e.name == removed.name),

@@ -109,7 +109,9 @@ const ACTIVITY_AGENT_ID: &str = "channel_alert";
 ///
 /// See the module docs: this list, not the mere presence of a `channel`
 /// field, is what makes a record count toward an outage.
-pub const SEND_FAILURE_EVENTS: &[&str] = &["telegram_send_failed"];
+/// `googlechat_send_failed`: the final reply could not be delivered even
+/// after the new-message fallback (`googlechat::SEND_FAILED_EVENT`).
+pub const SEND_FAILURE_EVENTS: &[&str] = &["telegram_send_failed", "googlechat_send_failed"];
 
 /// The `event` written when a channel comes back.
 pub const RECOVERED_EVENT: &str = "channel_recovered";
@@ -412,7 +414,7 @@ impl ChannelAlertMonitor {
         );
 
         let latest = latest_for_channel(failures, channel);
-        let link = crate::deep_link::deep_link(
+        let link = crate::deep_link::public_deep_link(
             &self.home_dir,
             crate::deep_link::DeepLinkKind::Channels,
             "",
@@ -581,6 +583,15 @@ mod tests {
     }
 
     #[test]
+    fn googlechat_final_delivery_failure_counts_as_send_failure() {
+        let line = r#"{"event":"googlechat_send_failed","channel":"googlechat","space":"spaces/A","status":403,"reason":"final_delivery_failed","agent":"sales","timestamp":"2026-08-11T10:00:00Z"}"#;
+        let rec = parse_failure_line(line).unwrap();
+        assert_eq!(rec.channel, "googlechat");
+        assert_eq!(rec.event, crate::googlechat::SEND_FAILED_EVENT);
+        assert_eq!(rec.agent.as_deref(), Some("sales"));
+    }
+
+    #[test]
     fn rejects_records_without_a_channel_field() {
         let line =
             r#"{"event":"telegram_send_failed","agent":"a","timestamp":"2026-08-11T10:00:00Z"}"#;
@@ -679,9 +690,9 @@ mod tests {
         let body = alert_body(
             "Telegram",
             5,
-            Some("http://localhost:18789/manage/channels"),
+            Some("http://localhost:18889/manage/channels"),
         );
-        assert!(body.contains("👉 http://localhost:18789/manage/channels"));
+        assert!(body.contains("👉 http://localhost:18889/manage/channels"));
         assert!(body.starts_with("⚠️ Telegram"));
     }
 

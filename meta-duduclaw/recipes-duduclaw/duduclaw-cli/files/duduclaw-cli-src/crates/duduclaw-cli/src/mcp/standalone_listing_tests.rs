@@ -24,7 +24,10 @@ async fn names(
     agent: &str,
     employee: bool,
 ) -> BTreeSet<&'static str> {
-    visible_tools_with(p, home, agent, employee)
+    // This scope-listing fixture is background work, with no human principal.
+    super::tools_list::visible_tools_for_principal(
+        p, home, agent, employee, &crate::mcp_isolation::process_lane(), None,
+    )
         .await
         .into_iter()
         .map(|t| t.name)
@@ -38,7 +41,7 @@ fn scaffold_home() -> tempfile::TempDir {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("agent.toml"),
-        "[agent]\nid = \"scaffold\"\nname = \"Scaffold\"\n",
+        "[agent]\nid = \"scaffold\"\nname = \"Scaffold\"\nstatus = \"active\"\n",
     )
     .unwrap();
     home
@@ -167,7 +170,78 @@ async fn init_token_listing_matches_the_internal_scoped_listing() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn employee_and_internal_listings_are_unchanged() {
+async fn google_chat_listing_tracks_admin_switch_for_employee_and_external_client() {
+    let home = scaffold_home();
+    duduclaw_gateway::google_workspace::set_integration_enabled(home.path(), true).unwrap();
+    let employee = principal("scaffold", "", false);
+    let standalone = principal("standalone-reader", "google:read", false);
+    let external = principal("external-reader", "google:read", true);
+
+    for enabled in [false, true] {
+        duduclaw_gateway::google_workspace::set_chat_read_enabled(home.path(), enabled).unwrap();
+        let employee_tools = names(&employee, home.path(), "scaffold", false).await;
+        let standalone_tools = names(&standalone, home.path(), "scaffold", false).await;
+        let external_tools = names(&external, home.path(), "scaffold", false).await;
+        for tool in ["google_chat_spaces", "google_chat_messages"] {
+            assert_eq!(employee_tools.contains(tool), enabled, "employee: {tool}");
+            assert_eq!(standalone_tools.contains(tool), enabled, "standalone: {tool}");
+            // External keys need an authenticated employee receipt, not only a scope.
+            assert!(!external_tools.contains(tool), "external without receipt: {tool}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn google_backend_changes_hide_native_tools_reply_fields_and_notify_once() {
+    let home = scaffold_home();
+    let caller = principal("scaffold", "", false);
+    let mut previous = None;
+    for native in [true, false, true] {
+        let config = if native {
+            "[integrations]\ngoogle_workspace = true\ngoogle_credential_path = 'oauth'\n"
+        } else {
+            "[integrations]\ngoogle_workspace = true\ngoogle_credential_path = 'apps_script'\n[integrations.google_apps_script]\nurl = 'https://script.google.com/macros/s/fixture/exec'\n"
+        };
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        let response = handle_tools_list_for_agent(&serde_json::json!(1), &caller, home.path(), "scaffold").await;
+        let schemas = response["result"]["tools"].as_array().unwrap();
+        for name in ["docs_create", "docs_replace_text", "sheets_create", "sheets_update", "calendar_update_event"] {
+            assert_eq!(schemas.iter().any(|tool| tool["name"] == name), native, "{name}");
+        }
+        let draft = schemas.iter().find(|tool| tool["name"] == "gmail_create_draft").expect("plain drafts remain available");
+        for field in ["thread_id", "in_reply_to", "references"] {
+            assert_eq!(draft["inputSchema"]["properties"].get(field).is_some(), native, "{field}");
+        }
+        let snapshot = advertised_tool_snapshot(&response);
+        assert_eq!(visible_tool_snapshot(&caller, home.path(), "scaffold").await, snapshot);
+        if previous.is_some() {
+            let notifications = super::server::tools_list_change_notifications(&mut previous, snapshot.clone(), true, false, &[]);
+            assert_eq!(notifications.len(), 1);
+            assert_eq!(notifications[0]["method"], "notifications/tools/list_changed");
+            assert!(super::server::tools_list_change_notifications(&mut previous, snapshot, true, false, &[]).is_empty());
+        } else { previous = Some(snapshot); }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reply_schema_change_notifies_even_when_native_tools_are_hidden_by_rules() {
+    let home = scaffold_home();
+    std::fs::write(home.path().join("agents/scaffold/agent.toml"),
+        "[agent]\nid = 'scaffold'\nname = 'Scaffold'\nstatus = 'active'\n[capabilities]\ndenied_tools = ['docs_create', 'docs_replace_text', 'sheets_create', 'sheets_update', 'calendar_update_event']\n").unwrap();
+    let caller = principal("scaffold", "", false);
+    std::fs::write(home.path().join("config.toml"), "[integrations]\ngoogle_workspace = true\ngoogle_credential_path = 'oauth'\n").unwrap();
+    let before = handle_tools_list_for_agent(&serde_json::json!(1), &caller, home.path(), "scaffold").await;
+    std::fs::write(home.path().join("config.toml"), "[integrations]\ngoogle_workspace = true\ngoogle_credential_path = 'apps_script'\n[integrations.google_apps_script]\n").unwrap();
+    let after = handle_tools_list_for_agent(&serde_json::json!(2), &caller, home.path(), "scaffold").await;
+    assert_eq!(advertised_tool_names(&before), advertised_tool_names(&after));
+    let mut previous = Some(advertised_tool_snapshot(&before));
+    let notifications = super::server::tools_list_change_notifications(&mut previous, advertised_tool_snapshot(&after), true, false, &[]);
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["method"], "notifications/tools/list_changed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn employee_listing_is_unchanged_and_unverified_internal_background_is_hidden() {
     let home = scaffold_home();
     // Per-agent key whose client id is the employee (the O7 budget fixture):
     // no scopes, but an employee, so the scope listing does not apply.
@@ -178,11 +252,32 @@ async fn employee_and_internal_listings_are_unchanged() {
         false,
     )
     .await;
-    // Pinned at 1.70.1 (CLAUDE.md: "a scaffold employee's tools/list is 167
-    // tools"). Moves only with a deliberate CHANGELOG entry.
-    assert_eq!(per_agent.len(), 167, "{per_agent:?}");
+    // The old 168-tool budget included these 18 Odoo tools; generic writes
+    // needed explicit grants, and dedicated writeback tools were added later.
+    let previously_listed_odoo = [
+        "odoo_connect", "odoo_status", "odoo_crm_leads",
+        "odoo_crm_create_lead", "odoo_crm_update_stage", "odoo_sale_orders",
+        "odoo_sale_create_quotation", "odoo_sale_confirm", "odoo_inventory_products",
+        "odoo_inventory_check", "odoo_invoice_list", "odoo_payment_status",
+        "odoo_search", "odoo_execute", "odoo_report", "odoo_partner_search",
+        "odoo_schema_overview", "odoo_schema_fields",
+    ];
+    // Odoo tools are intentionally hidden without a configured company Odoo server.
+    assert!(!per_agent.iter().any(|name| name.starts_with("odoo_")), "{per_agent:?}");
+    // v1.86 removed these deprecated tools from the old listing budget.
+    let removed_in_v186 = ["skill_curator_status", "skill_pin"];
+    assert_eq!(per_agent.len(), 168 - previously_listed_odoo.len() - removed_in_v186.len(), "{per_agent:?}");
+    for name in removed_in_v186 {
+        assert!(!per_agent.contains(name), "{per_agent:?}");
+    }
+    assert!(!per_agent.contains("team_handoff"), "{per_agent:?}");
+    assert!(per_agent.contains("credential_declare"));
+    assert!(!per_agent.contains("odoo_schema_scan"));
 
-    // The gateway-internal key acting for the same employee.
+    // No verified employee environment accompanies this shared internal key.
+    // Dispatch fails closed for background work, so discovery must hide it.
+    // `code_map` likewise refuses a caller that resolves to no employee
+    // directory (v1.81 S2: listed ⇒ callable).
     let internal = principal(
         duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID,
         "admin",
@@ -191,7 +286,12 @@ async fn employee_and_internal_listings_are_unchanged() {
     assert_eq!(
         names(&internal, home.path(), "scaffold", false).await,
         per_agent
+            .iter()
+            .copied()
+            .filter(|name| !creates_background_work(name) && *name != "code_map")
+            .collect::<BTreeSet<_>>()
     );
+    assert!(per_agent.contains("code_map"));
 
     // An employee process holding some other scoped key keeps the full list
     // its capabilities allow.
@@ -204,7 +304,101 @@ async fn employee_and_internal_listings_are_unchanged() {
         false,
     )
     .await;
+    assert!(operator_view.contains("credential_declare"));
     assert_eq!(employee_view, operator_view);
+
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[odoo]\nurl = 'https://erp.example.com'\ndb = 'test'\n[odoo_access]\ncompany_key_agents = ['scaffold']\n",
+    )
+    .unwrap();
+    let configured = names(
+        &principal("scaffold", "", false),
+        home.path(),
+        "scaffold",
+        false,
+    )
+    .await;
+    for tool in ["odoo_search", "odoo_status", "odoo_schema_overview"] {
+        assert!(configured.contains(tool), "{tool} must be listed: {configured:?}");
+    }
+    assert_eq!(
+        configured
+            .iter()
+            .copied()
+            .filter(|name| !name.starts_with("odoo_"))
+            .collect::<BTreeSet<_>>(),
+        per_agent
+    );
+}
+
+// ── code_map: listed ⇔ the caller resolves to an employee dir (v1.81 S2) ───
+
+const ROLE_MEMBER: &str = "eph-boss-r1-exec-abc123";
+
+/// `boss` (an employee) and its role member's `.ephemeral/<id>` scaffold.
+fn role_member_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let boss = home.path().join("agents").join("boss");
+    std::fs::create_dir_all(&boss).unwrap();
+    std::fs::write(boss.join("agent.toml"), "[agent]\nname = \"boss\"\n").unwrap();
+    let member = home.path().join("agents/.ephemeral").join(ROLE_MEMBER);
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        member.join("agent.toml"),
+        "[agent]\nname = \"member\"\nreports_to = \"boss\"\n",
+    )
+    .unwrap();
+    home
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_role_member_sees_code_map() {
+    let home = role_member_home();
+    // A role member runs in a process the gateway spawned for it.
+    let member = principal(ROLE_MEMBER, "", false);
+    let got = names(&member, home.path(), ROLE_MEMBER, true).await;
+    assert!(got.contains("code_map"), "{got:?}");
+    assert_eq!(
+        crate::mcp_memory_handlers::code_map_caller(home.path(), ROLE_MEMBER, None).as_deref(),
+        Some(ROLE_MEMBER)
+    );
+    // Through the shared internal key with the member in the environment.
+    let internal = duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID;
+    assert_eq!(
+        crate::mcp_memory_handlers::code_map_caller(home.path(), internal, Some(ROLE_MEMBER))
+            .as_deref(),
+        Some(ROLE_MEMBER)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_caller_that_resolves_to_no_employee_dir_does_not_see_code_map() {
+    let home = role_member_home();
+    // A valid id with no `agent.toml`, in an employee process.
+    std::fs::create_dir_all(home.path().join("agents/ghost")).unwrap();
+    for (client, employee_process) in [
+        ("ghost", true),
+        ("ghost", false),
+        // An `eph-` id with no scaffold.
+        ("eph-boss-r1-exec-ffffff", true),
+        ("standalone-x", true),
+    ] {
+        let got = names(&principal(client, "", false), home.path(), client, employee_process).await;
+        assert!(!got.contains("code_map"), "{client} / {employee_process}: {got:?}");
+    }
+    // The predicate itself, independent of the test process's environment.
+    let internal = duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID;
+    for env in [None, Some("ghost"), Some("eph-boss-r1-exec-ffffff"), Some("../boss")] {
+        assert!(
+            crate::mcp_memory_handlers::code_map_caller(home.path(), internal, env).is_none(),
+            "{env:?}"
+        );
+    }
+    assert_eq!(
+        crate::mcp_memory_handlers::code_map_caller(home.path(), internal, Some("boss")).as_deref(),
+        Some("boss")
+    );
 }
 
 // ── Dispatch gate: discoverable ⇔ callable (review 2026-10-07) ─────────────
@@ -295,8 +489,18 @@ mod dispatch_gate {
     /// Every process-agent tool an external key's scopes would otherwise let
     /// through is refused with -32003 and an audit row, and the employee's
     /// state is untouched.
-    #[tokio::test(flavor = "current_thread")]
-    async fn external_key_cannot_call_process_agent_tools() {
+    #[test]
+    fn external_key_cannot_call_process_agent_tools() {
+        crate::test_support::run_on_big_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(external_key_cannot_call_process_agent_tools_body());
+        });
+    }
+
+    async fn external_key_cannot_call_process_agent_tools_body() {
         let (tmp, d) = setup();
         let ext = principal("standalone-claude-code", STANDALONE, true);
         for (tool, args) in [
@@ -315,6 +519,8 @@ mod dispatch_gate {
             ("wiki_namespace_status", json!({})),
             ("canvas_push", json!({"html": "<p>x</p>"})),
             ("shared_wiki_delete", json!({"page_path": "public.md"})),
+            // v1.81 (S1): `code_map` scans an employee's own directory.
+            ("code_map", json!({"query": "x", "root": "/"})),
         ] {
             let resp = call(&d, &ext, tool, args).await;
             assert_eq!(resp["error"]["code"], -32003, "{tool}: {resp}");
@@ -348,8 +554,18 @@ mod dispatch_gate {
 
     /// Employee callers are unaffected: the gateway-internal key acting for
     /// `dudu`, and a per-agent key whose client id is an employee.
-    #[tokio::test(flavor = "current_thread")]
-    async fn employee_callers_still_reach_process_agent_tools() {
+    #[test]
+    fn employee_callers_still_reach_process_agent_tools() {
+        crate::test_support::run_on_big_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(employee_callers_still_reach_process_agent_tools_body());
+        });
+    }
+
+    async fn employee_callers_still_reach_process_agent_tools_body() {
         let (tmp, d) = setup();
         let internal = principal(
             duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID,
@@ -377,6 +593,10 @@ mod dispatch_gate {
     /// passed in (the dispatch gate reads it from the environment).
     #[test]
     fn internal_key_refusal_follows_scope_listing() {
+        crate::test_support::run_on_big_stack(internal_key_refusal_follows_scope_listing_body);
+    }
+
+    fn internal_key_refusal_follows_scope_listing_body() {
         use super::super::process_agent_tool_refused as refused;
         let scoped = principal("standalone-x", STANDALONE, false);
         assert!(refused("working_state_set", &scoped, false, false));
@@ -404,8 +624,18 @@ mod dispatch_gate {
 
     /// An external key cannot write the shared wiki as the process agent,
     /// and reads it with no department.
-    #[tokio::test(flavor = "current_thread")]
-    async fn external_key_shared_wiki_is_read_only_and_department_free() {
+    #[test]
+    fn external_key_shared_wiki_is_read_only_and_department_free() {
+        crate::test_support::run_on_big_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(external_key_shared_wiki_is_read_only_and_department_free_body());
+        });
+    }
+
+    async fn external_key_shared_wiki_is_read_only_and_department_free_body() {
         let (tmp, d) = setup();
         let ext = principal("standalone-claude-code", STANDALONE, true);
         let page = "---\ntitle: X\ncreated: 2026-10-07\nupdated: 2026-10-07\ntags: [a]\n\

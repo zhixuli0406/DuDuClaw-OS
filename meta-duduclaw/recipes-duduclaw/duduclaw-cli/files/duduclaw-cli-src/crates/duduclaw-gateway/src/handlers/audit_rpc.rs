@@ -3,12 +3,77 @@
 #[allow(unused_imports)]
 use super::*;
 
+const PERMISSION_HISTORY_DEFAULT_LIMIT: usize = 50;
+const PERMISSION_HISTORY_MAX_LIMIT: usize = 100;
+
+/// Pure core of `agents.permission_history`: filter + page. `events` may be in
+/// any order. Only `agent_authority_changed` rows of `agent_id` are kept, and
+/// each keeps only its `capabilities.*` / `permissions.*` changes (a row that
+/// moved nothing else of interest — e.g. only `agent.reports_to` — is dropped).
+pub(crate) fn permission_history_page(
+    events: &[duduclaw_security::audit::AuditEvent],
+    agent_id: &str,
+    limit: usize,
+    cursor: Option<&str>,
+) -> (Vec<Value>, Option<String>) {
+    let mut rows: Vec<(&str, Value)> = events
+        .iter()
+        .filter(|e| e.event_type == "agent_authority_changed" && e.agent_id == agent_id)
+        .filter(|e| cursor.is_none_or(|c| e.timestamp.as_str() < c))
+        .filter_map(|e| {
+            let changes: Vec<Value> = e.details["changes"]
+                .as_array()?
+                .iter()
+                .filter(|c| {
+                    c["key"].as_str().is_some_and(|k| {
+                        k.starts_with("capabilities.") || k.starts_with("permissions.")
+                    })
+                })
+                .cloned()
+                .collect();
+            if changes.is_empty() {
+                return None;
+            }
+            // Change content only: any client-claimed origin in older rows is
+            // not authoritative and is never echoed.
+            Some((
+                e.timestamp.as_str(),
+                json!({
+                    "timestamp": e.timestamp,
+                    "agent_id": e.agent_id,
+                    "actor": e.details["user_id"].as_str().unwrap_or("unknown"),
+                    "changes": changes,
+                }),
+            ))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(a.0));
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = if more { rows.last().map(|(ts, _)| ts.to_string()) } else { None };
+    (rows.into_iter().map(|(_, v)| v).collect(), next)
+}
+
+fn tool_name_filter(params: &Value) -> Result<Option<&str>, &'static str> {
+    match params.get("tool_name_filter") {
+        None => Ok(None),
+        Some(Value::String(name)) if name.chars().count() <= 64 => Ok(Some(name)),
+        _ => Err("tool_name_filter must be a string of at most 64 characters"),
+    }
+}
+
+fn matches_tool_name(row: &Value, filter: Option<&str>) -> bool {
+    filter.is_none_or(|name| row.get("tool_name").and_then(Value::as_str) == Some(name))
+}
+
 impl MethodHandler {
     // ── Security ────────────────────────────────────────────
 
     pub(crate) async fn handle_security_audit_log(&self, params: Value) -> WsFrame {
         let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-        let events = duduclaw_security::audit::read_recent_events(&self.home_dir, limit);
+        let home = self.home_dir.clone();
+        let events = tokio::task::spawn_blocking(move || crate::protected_policy_audit::dashboard_events(&home, limit))
+            .await.unwrap_or_default();
         let events_json: Vec<Value> = events
             .iter()
             .map(|e| {
@@ -22,6 +87,54 @@ impl MethodHandler {
             })
             .collect();
         WsFrame::ok_response("", json!({ "events": events_json }))
+    }
+
+    /// `agents.permission_history` (Admin only, gated in dispatch): the
+    /// permission changes of ONE employee, newest first.
+    ///
+    /// Reads the same source as `security.audit_log` (`dashboard_events`) and
+    /// keeps `agent_authority_changed` rows for `agent_id` whose per-key diff
+    /// touches `capabilities.*` / `permissions.*`. Paged by a timestamp cursor
+    /// (the `next_cursor` of the previous page; rows strictly older come next)
+    /// so rows appended between page loads never shift a page.
+    pub(crate) async fn handle_agents_permission_history(&self, params: Value) -> WsFrame {
+        let agent_id = match params.get("agent_id").and_then(Value::as_str) {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => return WsFrame::error_response("", "agent_id is required"),
+        };
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, PERMISSION_HISTORY_MAX_LIMIT as u64) as usize)
+            .unwrap_or(PERMISSION_HISTORY_DEFAULT_LIMIT);
+        let cursor = params
+            .get("cursor")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+
+        let home = self.home_dir.clone();
+        let events = tokio::task::spawn_blocking(move || {
+            crate::protected_policy_audit::dashboard_events(&home, usize::MAX)
+        })
+        .await
+        .unwrap_or_default();
+
+        let (mut rows, next_cursor) =
+            permission_history_page(&events, &agent_id, limit, cursor.as_deref());
+
+        // Show a name, not just an id, for the person who made the change.
+        let db = self.user_db.read().await.clone();
+        for row in &mut rows {
+            let actor = row["actor"].as_str().unwrap_or("").to_string();
+            let name = db
+                .as_deref()
+                .and_then(|db| db.get_user(&actor).ok().flatten())
+                .map(|u| u.display_name)
+                .filter(|n| !n.is_empty());
+            row["actor_name"] = name.map(Value::from).unwrap_or(Value::Null);
+        }
+        WsFrame::ok_response("", json!({ "events": rows, "next_cursor": next_cursor }))
     }
 
     /// Unified audit log that merges events from four JSONL sources:
@@ -44,6 +157,10 @@ impl MethodHandler {
             .map(|n| (n as usize).min(MAX_LIMIT))
             .unwrap_or(DEFAULT_LIMIT);
 
+        let tool_name_filter = match tool_name_filter(&params) {
+            Ok(filter) => filter,
+            Err(error) => return WsFrame::error_response("", error),
+        };
         let all_sources = ["security", "tool_call", "channel_failure", "feedback"];
         let requested_sources: Vec<String> = params
             .get("sources")
@@ -87,9 +204,12 @@ impl MethodHandler {
         }
 
         // ── Source: security_audit.jsonl ────────────────────────────
-        if requested_sources.iter().any(|s| s == "security") {
-            let path = self.home_dir.join("security_audit.jsonl");
-            let rows = read_jsonl_lines(&path).await;
+        if tool_name_filter.is_none() && requested_sources.iter().any(|s| s == "security") {
+            let home = self.home_dir.clone();
+            let rows = tokio::task::spawn_blocking(move || {
+                crate::protected_policy_audit::dashboard_events(&home, usize::MAX).into_iter()
+                    .filter_map(|event| serde_json::to_value(event).ok()).collect::<Vec<_>>()
+            }).await.unwrap_or_default();
             *source_counts.entry("security".into()).or_insert(0) += rows.len();
             for row in &rows {
                 let timestamp = row
@@ -124,10 +244,18 @@ impl MethodHandler {
                     continue;
                 }
 
-                let raw_summary = row
+                let raw_summary = if event_type=="team_history_viewed" {
+                    let details=row.get("details").unwrap_or(&Value::Null);
+                    let db=self.user_db.read().await.clone();
+                    let name=|id:&str| db.as_deref().and_then(|db|db.get_user(id).ok().flatten()).map(|u|u.display_name).unwrap_or_else(||id.to_owned());
+                    let viewer=name(details.get("viewer").and_then(Value::as_str).unwrap_or("主管"));
+                    let report=details.get("report").and_then(Value::as_str).map(name);
+                    let agent=self.registry.read().await.get(&agent_id).map(|a|a.config.agent.display_name.clone()).filter(|n|!n.is_empty()).unwrap_or_else(||agent_id.clone());
+                    super::team_history_rpc::viewed_summary(details,&viewer,&agent,report.as_deref())
+                }else{ row
                     .get("details")
                     .map(|d| d.to_string())
-                    .unwrap_or_default();
+                    .unwrap_or_default() };
                 let summary = truncate_bytes(&raw_summary, SUMMARY_MAX_BYTES).to_string();
 
                 events.push(json!({
@@ -137,7 +265,7 @@ impl MethodHandler {
                     "agent_id": agent_id,
                     "severity": severity,
                     "summary": summary,
-                    "details": { "security_audit": row },
+                    "details": { "security_audit": row, "policy_event_source": row["details"]["policy_event_source"] },
                 }));
             }
         }
@@ -145,7 +273,8 @@ impl MethodHandler {
         // ── Source: tool_calls.jsonl ────────────────────────────────
         if requested_sources.iter().any(|s| s == "tool_call") {
             let path = self.home_dir.join("tool_calls.jsonl");
-            let rows = read_jsonl_lines(&path).await;
+            let rows: Vec<_> = read_jsonl_lines(&path).await.into_iter()
+                .filter(|row| matches_tool_name(row, tool_name_filter)).collect();
             *source_counts.entry("tool_call".into()).or_insert(0) += rows.len();
             for row in &rows {
                 let timestamp = row
@@ -182,6 +311,12 @@ impl MethodHandler {
                     continue;
                 }
 
+                let mut presented_row = row.clone();
+                if tool_name == "google_drive_write" {
+                    // Historical strings may contain Debug-formatted ids and sender names.
+                    // Both record formats are accepted, but UI details receive labels only.
+                    presented_row["requester"] = drive_write_requester_label(row.get("requester"));
+                }
                 events.push(json!({
                     "timestamp": timestamp,
                     "source": "tool_call",
@@ -189,13 +324,13 @@ impl MethodHandler {
                     "agent_id": agent_id,
                     "severity": severity,
                     "summary": summary,
-                    "details": { "tool_call": row },
+                    "details": { "tool_call": presented_row },
                 }));
             }
         }
 
         // ── Source: channel_failures.jsonl ──────────────────────────
-        if requested_sources.iter().any(|s| s == "channel_failure") {
+        if tool_name_filter.is_none() && requested_sources.iter().any(|s| s == "channel_failure") {
             let path = self.home_dir.join("channel_failures.jsonl");
             let rows = read_jsonl_lines(&path).await;
             *source_counts.entry("channel_failure".into()).or_insert(0) += rows.len();
@@ -265,7 +400,7 @@ impl MethodHandler {
         }
 
         // ── Source: feedback.jsonl (heterogeneous shape) ────────────
-        if requested_sources.iter().any(|s| s == "feedback") {
+        if tool_name_filter.is_none() && requested_sources.iter().any(|s| s == "feedback") {
             let path = self.home_dir.join("feedback.jsonl");
             let rows = read_jsonl_lines(&path).await;
             *source_counts.entry("feedback".into()).or_insert(0) += rows.len();
@@ -503,4 +638,20 @@ impl MethodHandler {
             }
         }
     }
+}
+
+/// Closed presentation mapping shared by historical and current Drive audit rows.
+fn drive_write_requester_label(requester: Option<&Value>) -> Value {
+    let (kind, label) = match requester {
+        Some(Value::String(_)) => ("legacy", "先前的紀錄"),
+        Some(Value::Object(fields)) => match fields.get("kind").and_then(Value::as_str) {
+            Some("dashboard_user") => ("dashboard_user", "控制台使用者"),
+            Some("channel_user") => ("channel_user", "通訊軟體使用者"),
+            Some("channel_unbound") => ("channel_unbound", "未連結帳號的使用者"),
+            Some("system") => ("system", "系統作業"),
+            _ => ("unknown", "無法確認使用者"),
+        },
+        _ => ("unknown", "無法確認使用者"),
+    };
+    json!({"kind":kind, "label":label})
 }

@@ -1,16 +1,19 @@
-//! Multi-runtime agent execution — Claude CLI, Codex CLI, Gemini CLI.
+//! Multi-runtime agent execution — Claude CLI, Codex CLI, Grok CLI.
 //!
 //! The `AgentRuntime` trait abstracts over different CLI-based AI agents.
 //! Each runtime translates its JSONL output format into a unified `RuntimeResponse`.
 
-pub mod antigravity;
-mod antigravity_setup;
 pub mod claude;
 pub mod codex;
-pub mod gemini;
+mod cli_accounts;
+pub mod codex_sandbox;
 pub mod generic_cli;
 pub mod grok;
 pub mod openai_compat;
+pub(crate) mod native_history;
+pub mod prompt_budget;
+mod isolation_gate;
+pub(crate) mod third_party_mcp;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,8 +25,12 @@ use tracing::{info, warn};
 // ── Core trait ──────────────────────────────────────────────────
 
 /// Unified response from any agent runtime.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RuntimeResponse {
+    /// Completed output returned when a run reached its deadline. Channel code
+    /// decides whether this operational detail belongs in a public reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_timeout_secs: Option<u64>,
     pub content: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -32,9 +39,23 @@ pub struct RuntimeResponse {
     pub runtime_name: String,
 }
 
+impl RuntimeResponse {
+    /// A partial answer is display-only and must never become a verdict.
+    pub fn ensure_complete(&self) -> Result<(), String> {
+        match self.partial_timeout_secs {
+            Some(seconds) => Err(format!(
+                "{} CLI hard timeout after {seconds}s (partial output discarded)", self.runtime_name
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
 /// A single turn in conversation history.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConversationTurn {
+    #[serde(skip)]
+    pub trusted_notice: bool,
     pub role: String, // "user" | "assistant"
     pub content: String,
 }
@@ -42,6 +63,9 @@ pub struct ConversationTurn {
 /// Context passed to a runtime execution.
 #[derive(Debug, Clone)]
 pub struct RuntimeContext {
+    /// Chat-only native continuation facts. Missing execution evidence denies
+    /// resume; producers must finalize against their actual spawn artifacts.
+    pub native: Option<crate::native_sessions::NativeTurnRef>,
     /// Agent working directory (contains SOUL.md, CLAUDE.md, etc.)
     pub agent_dir: Option<PathBuf>,
     /// System prompt built from agent's loaded files.
@@ -72,24 +96,26 @@ pub struct RuntimeContext {
     /// Agent account pool (`agent.toml [model] account_pool`).
     ///
     /// Narrows the [`AccountRotator`] candidate set for runtimes that rotate
-    /// DuDuClaw-managed accounts (today: the Claude CLI runtime). Empty for
+    /// DuDuClaw-managed accounts (Claude, or Codex/Grok `cli_use`). Empty for
     /// agent-less utility calls and for agents that declare no pool — rotation
     /// is then unchanged. Runtimes whose credentials do not come from the
-    /// rotator (codex / gemini / antigravity host logins) ignore it.
+    /// rotator (Codex/Grok without opted-in accounts in the pool) use host login.
     ///
     /// [`AccountRotator`]: duduclaw_agent::account_rotator::AccountRotator
     pub account_pool: Vec<String>,
     /// Per-call reasoning effort (`agent.toml [model] effort`, or a team role
     /// spec's `effort`). P1/WP-3.
     ///
-    /// Carried UNCLAMPED — each runtime clamps with
-    /// [`duduclaw_core::effort::Effort::clamp_for`] against its own ceiling
-    /// and translates it into its CLI's flag (`--effort`,
-    /// `-c model_reasoning_effort=`, `--reasoning-effort`). Runtimes with no
-    /// effort knob (gemini, the generic print-mode CLIs) log and ignore it.
-    /// `None` ⇒ every spawn argv is byte-identical to before this field
-    /// existed.
+    /// Resolved for this runtime; the runtime translates it into its existing
+    /// flag or request field. Codex additionally clamps to its model catalogue.
+    /// `None` preserves the existing argv with no effort flag.
     pub effort: Option<duduclaw_core::effort::Effort>,
+    /// Immutable turn overrides, reused for every fallback hop.
+    pub effort_by_runtime: std::collections::BTreeMap<RuntimeType, duduclaw_core::effort::Effort>,
+    /// Whether the caller supplied effort explicitly.
+    pub explicit_effort: bool,
+    /// Original caller effort or agent default, before any runtime clamp.
+    pub default_effort: Option<duduclaw_core::effort::Effort>,
     /// May a failed primary runtime fail over to a runtime serving a
     /// **different model family**? (P0/WP-B follow-up.)
     ///
@@ -131,7 +157,7 @@ pub enum RuntimeChunk {
 /// T10 consumer-side fold (design §9's "消費端": "AgentRuntime execute 路徑
 /// 把 chunks 中的工具事件彙整成與 WP-A4 同形態的收集結果上浮"): pair each
 /// `ToolUse` chunk with the [`RuntimeChunk::ToolResult`] that follows it (in
-/// emission order — codex/gemini both emit a tool's use and its result as
+/// emission order — Codex emits a tool's use and its result as
 /// adjacent chunks, never interleaved with a different tool's pair, so
 /// positional pairing is sufficient here — unlike claude_runner.rs's WP-A4
 /// collector, which needs id-based pairing because Claude CAN interleave
@@ -139,15 +165,15 @@ pub enum RuntimeChunk {
 /// `ToolUse` with no following `ToolResult` (stream ended mid-call) is still
 /// recorded, success = true (provisional — an attempted call is still
 /// evidence, same convention as every other producer in this module). This
-/// is what keeps `runtime/codex.rs` and `runtime/gemini.rs` from having to
-/// duplicate `NativeToolEvent`-building logic, and what keeps
+/// is what keeps `runtime/codex.rs` from having to duplicate
+/// `NativeToolEvent`-building logic. The fold also keeps
 /// `prediction::task_observe` from needing any runtime-specific code (design
 /// §8.2's stated purpose for routing through `RuntimeChunk` here).
 ///
 /// R1: also lifts `ToolUse.input`/`ToolResult.output` into
 /// `NativeToolEvent::input_text`/`result_text` (masked + capped via
 /// [`native_event_input_text_from_value`]/[`native_event_result_text`]) when
-/// the producer populated them — `codex.rs`/`gemini.rs` (T10) now do for at
+/// the producer populated them — `codex.rs` now does for at
 /// least some event shapes; a producer that still emits the pre-R1
 /// placeholders (`input: Value::Null`, `output: String::new()`) yields `None`
 /// for both, byte-identical to before.
@@ -166,6 +192,7 @@ pub fn native_tool_events_from_chunks(chunks: &[RuntimeChunk]) -> Vec<NativeTool
                 }
                 _ => (true, None), // unpaired — provisional success (see doc comment)
             };
+            crate::thinking::note_dispatch_tool(name);
             events.push(NativeToolEvent {
                 tool_name: name.clone(),
                 success,
@@ -308,6 +335,7 @@ pub fn extend_native_tool_events(events: Vec<NativeToolEvent>) {
     if events.is_empty() {
         return;
     }
+    let _ = crate::thinking::DISPATCH_STEP_GATE.try_with(|gate| gate.collect(&events));
     let _ = NATIVE_TOOL_COLLECTOR.try_with(|collector| {
         if let Ok(mut guard) = collector.lock() {
             guard.extend(events);
@@ -416,9 +444,8 @@ pub fn spawn_work_dir_override() -> Option<PathBuf> {
 /// Single resolution point for every runtime module, for two reasons found in
 /// the 2026-09-28 review:
 ///
-/// * only `runtime/codex.rs` read the override at all — `gemini.rs`,
-///   `antigravity.rs` and `grok.rs` used `context.agent_dir` unconditionally,
-///   so a team role member on any of those three ran in its own throwaway
+/// * only `runtime/codex.rs` read the override at all — `grok.rs` used `context.agent_dir`
+///   unconditionally, so a team role member on any of them ran in its own throwaway
 ///   scaffold and its files were deleted by the immediate GC at
 ///   `finish_role_member` (design §4.3 E3, the exact defect the override was
 ///   introduced to fix — it was simply never wired past codex);
@@ -488,11 +515,12 @@ pub trait AgentRuntime: Send + Sync {
     fn name(&self) -> &str;
 
     /// Execute a prompt and return the response.
-    async fn execute(
-        &self,
-        prompt: &str,
-        context: &RuntimeContext,
-    ) -> Result<RuntimeResponse, String>;
+    async fn execute(&self, prompt: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        self.execute_prepared(&crate::session_notice::PreparedPrompt::data(prompt), context).await
+    }
+
+    /// Providers consume typed prompts without re-entering a raw encoder.
+    async fn execute_prepared(&self, prompt: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String>;
 
     /// Check if this runtime is available (CLI installed, API key configured, etc.)
     async fn is_available(&self) -> bool;
@@ -512,12 +540,28 @@ pub use duduclaw_core::types::RuntimeType;
 /// stay in step: a new bespoke module that is not listed here would never be
 /// reached (the generic driver would shadow it), and a listed id with no module
 /// would silently drop that runtime from the registry entirely.
-pub(crate) const BESPOKE_RUNTIME_IDS: &[&str] =
-    &["claude", "codex", "gemini", "antigravity", "grok"];
+pub(crate) const BESPOKE_RUNTIME_IDS: &[&str] = &["claude", "codex", "grok"];
 
 /// Registry of available runtimes, auto-detected at startup.
 pub struct RuntimeRegistry {
     runtimes: HashMap<RuntimeType, Box<dyn AgentRuntime>>,
+    /// M1: the host detection this registry was built from
+    /// ([`host_detection`]), so `runtime.detect` can tell whether anything
+    /// changed before it asks for a rebuild.
+    detection: std::collections::BTreeMap<String, String>,
+}
+
+/// Every catalog runtime the product policy allows that is installed on this
+/// host, mapped to its resolved path — the same probe `runtime.detect` runs
+/// (`runtime_readiness::detect_runtime` over `cli_specs_for_profile`).
+pub(crate) fn host_detection(
+    policy: duduclaw_core::product_profile::ProductProfile,
+    user_home: &Path,
+) -> std::collections::BTreeMap<String, String> {
+    duduclaw_core::runtime_catalog::cli_specs_for_profile(policy)
+        .filter_map(|spec| crate::runtime_readiness::detect_runtime(spec.id, user_home)
+            .map(|path| (spec.id.to_string(), path)))
+        .collect()
 }
 
 impl RuntimeRegistry {
@@ -529,9 +573,10 @@ impl RuntimeRegistry {
             Ok(p) => p,
             Err(e) => {
                 warn!(error = %e, "Product policy refused runtime registry startup");
-                return Self { runtimes };
+                return Self { runtimes, detection: Default::default() };
             }
         };
+        let detection = host_detection(policy, std::path::Path::new(&duduclaw_core::platform::home_dir()));
         // Claude is always available (it's the core)
         runtimes.insert(
             RuntimeType::Claude,
@@ -545,19 +590,6 @@ impl RuntimeRegistry {
             runtimes.insert(RuntimeType::Codex, Box::new(codex));
         }
 
-        // Gemini: check if `gemini` CLI is installed
-        let gemini = gemini::GeminiRuntime::new();
-        if gemini.is_available().await {
-            info!("Gemini CLI detected — registering GeminiRuntime");
-            runtimes.insert(RuntimeType::Gemini, Box::new(gemini));
-        }
-
-        // Antigravity (`agy`): the 2026-06-18 successor to the personal Gemini CLI.
-        let antigravity = antigravity::AntigravityRuntime::new();
-        if antigravity.is_available().await {
-            info!("Antigravity CLI (agy) detected — registering AntigravityRuntime");
-            runtimes.insert(RuntimeType::Antigravity, Box::new(antigravity));
-        }
 
         // Grok (`grok` / third-party `grok-cli`): check if the CLI is installed.
         let grok = grok::GrokRuntime::new();
@@ -609,14 +641,26 @@ impl RuntimeRegistry {
             Box::new(openai_compat::OpenAiCompatRuntime::new()),
         );
 
-        Self { runtimes }
+        Self { runtimes, detection }
     }
 
     /// Test-only constructor: build a registry from explicit stub runtimes so
     /// failover behavior can be exercised without real CLIs/APIs.
     #[cfg(test)]
     pub(crate) fn with_runtimes(runtimes: HashMap<RuntimeType, Box<dyn AgentRuntime>>) -> Self {
-        Self { runtimes }
+        Self { runtimes, detection: Default::default() }
+    }
+
+    /// Test-only: the host detection a fake build "saw".
+    #[cfg(test)]
+    pub(crate) fn with_detection(mut self, detection: std::collections::BTreeMap<String, String>) -> Self {
+        self.detection = detection;
+        self
+    }
+
+    /// The host detection this registry was built from (see [`host_detection`]).
+    pub(crate) fn detection(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.detection
     }
 
     /// Get a runtime by type.
@@ -659,24 +703,43 @@ impl RuntimeRegistry {
 ///
 /// Returns `None` only when `agent.toml` itself is missing (synthetic /
 /// test agent ids) — callers then keep their legacy capability-less
-/// behavior. When the file exists but `[capabilities]` is absent OR fails
-/// to deserialize, this returns `Some(CapabilitiesConfig::default())`
-/// (deny-by-default: `computer_use = false`, `browser_via_bash = false`)
-/// with a warn on the malformed case — security gates fail closed.
+/// behavior. When the file exists but `[capabilities]` is absent this returns
+/// `Some(CapabilitiesConfig::default())` (deny-by-default: `computer_use =
+/// false`, `browser_via_bash = false`).
+///
+/// RM-103 S3 (round 3 #4): when `agent.toml` or its `[capabilities]` section
+/// cannot be read, the restrictions the operator wrote are unknown, so this
+/// returns [`fail_closed_capabilities`] (with a warn) — never the plain
+/// default, which carries no restriction at all and would give a coarse
+/// runtime (Codex / Grok / generic) a writable sandbox with an unchecked
+/// native shell.
 pub fn load_agent_capabilities(
     agent_dir: &Path,
 ) -> Option<duduclaw_core::types::CapabilitiesConfig> {
     let path = agent_dir.join("agent.toml");
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            // Unreadable / non-UTF-8 / not a file: the operator's restrictions
+            // are unknown, so fail closed (never log file contents).
+            warn!(
+                path = %path.display(),
+                error_kind = ?e.kind(),
+                "agent.toml unreadable — applying fail-closed capabilities"
+            );
+            return Some(fail_closed_capabilities());
+        }
+    };
     let parsed = match text.parse::<toml::Value>() {
         Ok(v) => v,
         Err(e) => {
             warn!(
                 agent_dir = %agent_dir.display(),
                 error = %e,
-                "agent.toml parse failed — applying default (deny-by-default) capabilities"
+                "agent.toml parse failed — applying fail-closed capabilities"
             );
-            return Some(duduclaw_core::types::CapabilitiesConfig::default());
+            return Some(fail_closed_capabilities());
         }
     };
     let caps = match parsed.get("capabilities") {
@@ -687,13 +750,28 @@ pub fn load_agent_capabilities(
                 warn!(
                     agent_dir = %agent_dir.display(),
                     error = %e,
-                    "[capabilities] section malformed — applying default (deny-by-default) capabilities"
+                    "[capabilities] section malformed — applying fail-closed capabilities"
                 );
-                duduclaw_core::types::CapabilitiesConfig::default()
+                fail_closed_capabilities()
             }
         },
     };
     Some(caps)
+}
+
+/// The capabilities of an agent whose `[capabilities]` could not be read:
+/// the deny-by-default config with its `action_rules` marked unreadable
+/// ([`duduclaw_core::tool_effect::ActionRules::unreadable`]). A malformed rule
+/// list raises every side-effecting call to at least `ask`, so:
+/// - a coarse runtime sees a native shell **and** write constraint
+///   (`native_tool_constraints`) and refuses to spawn ([`coarse_native_caps`]);
+/// - the Claude CLI keeps its side-effecting built-ins (`Write`, `Edit`,
+///   `Bash`, …) in `--disallowedTools` (`ActionRules::builtins_refused`).
+pub fn fail_closed_capabilities() -> duduclaw_core::types::CapabilitiesConfig {
+    duduclaw_core::types::CapabilitiesConfig {
+        action_rules: duduclaw_core::tool_effect::ActionRules::unreadable(),
+        ..Default::default()
+    }
 }
 
 /// Read an agent's `[model] account_pool` from `agent.toml`.
@@ -728,9 +806,47 @@ pub fn load_agent_account_pool(agent_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Utility pools are restrictions: unreadable/invalid employee configuration
+/// must not silently turn a restricted pool into the unrestricted default.
+pub(crate) fn load_utility_account_pool(agent_dir: Option<&Path>) -> Result<Vec<String>, String> {
+    let Some(dir) = agent_dir else { return Ok(Vec::new()); };
+    let text = std::fs::read_to_string(dir.join("agent.toml"))
+        .map_err(|_| "account_config_unavailable: employee configuration unavailable".to_owned())?;
+    let parsed = text.parse::<toml::Value>()
+        .map_err(|_| "account_config_unavailable: invalid employee configuration".to_owned())?;
+    if parsed.get("model").is_some_and(|model| !model.is_table()) {
+        return Err("account_config_unavailable: invalid model configuration".into());
+    }
+    if let Some(pool) = parsed.get("model").and_then(|m| m.get("account_pool")) {
+        if !pool.as_array().is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))) {
+            return Err("account_config_unavailable: invalid account pool".into());
+        }
+    }
+    Ok(parsed.get("model").and_then(|m| m.get("account_pool")).and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod utility_account_pool_tests {
+    use super::load_utility_account_pool;
+
+    #[test]
+    fn utility_pool_load_is_strict_for_employee_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_utility_account_pool(Some(dir.path())).is_err());
+        for text in ["invalid [", "model = 42", "[model]\naccount_pool = 'one'",
+            "[model]\naccount_pool = ['one', 2]", "[model]\naccount_pool = [' ']"] {
+            std::fs::write(dir.path().join("agent.toml"), text).unwrap();
+            assert!(load_utility_account_pool(Some(dir.path())).is_err());
+        }
+        std::fs::write(dir.path().join("agent.toml"), "[model]\naccount_pool = ['one', '工作']").unwrap();
+        assert_eq!(load_utility_account_pool(Some(dir.path())).unwrap(), vec!["one", "工作"]);
+        assert!(load_utility_account_pool(None).unwrap().is_empty());
+    }
+}
+
 /// Build the `duduclaw` MCP server definition for a non-Claude CLI's native
-/// MCP config (Codex `config.toml [mcp_servers]`, Gemini/Antigravity
-/// `settings.json mcpServers`). Mirrors
+/// MCP config (Codex and Grok `config.toml [mcp_servers]`). Mirrors
 /// `duduclaw_agent::mcp_template::ensure_duduclaw_absolute_path` for Claude:
 /// absolute `duduclaw` binary + `mcp-server` arg + `DUDUCLAW_AGENT_ID` env
 /// (the MCP subprocess self-identifies through it — without it every call
@@ -798,6 +914,55 @@ pub fn round_task_env() -> Option<(String, String)> {
         .map(|id| (duduclaw_core::ENV_TASK_ID.to_string(), id))
 }
 
+/// Provider-independent history payload ceiling, matching the bisect summary
+/// input budget. The separately supplied current user message is never trimmed.
+pub(crate) const CONVERSATION_HISTORY_MAX_BYTES: usize =
+    crate::session_summarizer::SUMMARY_INPUT_MAX_BYTES;
+
+/// Thread context keeps whole rows, including the host envelope. An oversized
+/// newest row ends the suffix; it must not become an unframed partial payload.
+pub(crate) fn cap_whole_conversation_history(history: &[ConversationTurn]) -> Vec<ConversationTurn> {
+    let mut bytes = 0;
+    let mut start = history.len();
+    for (index, turn) in history.iter().enumerate().rev() {
+        if turn.content.len() > CONVERSATION_HISTORY_MAX_BYTES - bytes { break; }
+        bytes += turn.content.len();
+        start = index;
+    }
+    history[start..].to_vec()
+}
+
+/// Keep a contiguous suffix of whole turns. Only an oversized newest turn is
+/// shortened, keeping its tail (latest context), on a UTF-8 boundary. This is
+/// an outbound copy; stored session rows and the current message are untouched.
+pub(crate) fn cap_conversation_history(history: &[ConversationTurn]) -> Vec<ConversationTurn> {
+    let mut bytes = 0;
+    let mut start = history.len();
+    for (index, turn) in history.iter().enumerate().rev() {
+        if turn.content.len() > CONVERSATION_HISTORY_MAX_BYTES - bytes {
+            if start == history.len() {
+                // truncate_bytes gives a safe prefix boundary. Advancing past
+                // the character at that boundary leaves a suffix within cap.
+                let excess = turn.content.len() - CONVERSATION_HISTORY_MAX_BYTES;
+                let boundary = duduclaw_core::truncate_bytes(&turn.content, excess).len();
+                let tail_start = if boundary < excess {
+                    boundary + turn.content.get(boundary..).expect("UTF-8 boundary from truncate_bytes")
+                        .chars().next().unwrap().len_utf8()
+                } else { boundary };
+                return vec![ConversationTurn {
+                    trusted_notice: false,
+                    role: turn.role.clone(),
+                    content: turn.content.get(tail_start..).expect("UTF-8 tail boundary").to_owned(),
+                }];
+            }
+            break;
+        }
+        bytes += turn.content.len();
+        start = index;
+    }
+    history[start..].to_vec()
+}
+
 /// Format conversation history as an XML-delimited prompt prefix.
 ///
 /// Used by CLI-based runtimes (Gemini, Codex) that lack native multi-turn
@@ -805,18 +970,25 @@ pub fn round_task_env() -> Option<(String, String)> {
 ///
 /// NOTE: The canonical implementation with turn trimming lives in
 /// `channel_reply.rs`. This version is for the AgentRuntime trait path.
-pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &str) -> String {
+pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> String {
+    format_history_as_prompt_uncapped(&cap_conversation_history(history), current_message)
+}
+
+/// Frame history whose size is managed by the caller (the prompt budget reducer).
+pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], current_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> String {
+    let current_message = current_message.prompt_fragment();
+    format_history_prepared(history, &current_message)
+}
+
+/// The current message has already crossed its encoding boundary.
+pub(crate) fn format_history_prepared(history: &[ConversationTurn], current_message: &crate::session_notice::PreparedPrompt) -> String {
     if history.is_empty() {
         return current_message.to_string();
     }
     let mut buf = String::with_capacity(history.len() * 200 + current_message.len() + 64);
     buf.push_str("<conversation_history>\n");
     for turn in history {
-        // Escape closing tags in content to prevent XML structure corruption
-        let safe_content = turn
-            .content
-            .replace("</user>", "&lt;/user&gt;")
-            .replace("</assistant>", "&lt;/assistant&gt;");
+        let safe_content = crate::session_notice::context_text(&turn.content, turn.trusted_notice);
         buf.push('<');
         buf.push_str(&turn.role);
         buf.push('>');
@@ -826,11 +998,110 @@ pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &
         buf.push_str(">\n");
     }
     buf.push_str("</conversation_history>\n\n");
-    buf.push_str(current_message);
+    if history.iter().any(|turn| turn.trusted_notice) {
+        buf.push_str(crate::session_notice::HISTORY_FRAME);
+        buf.push('\n');
+    }
+    if history.iter().any(crate::session_notice::is_thread_turn) {
+        buf.push_str(crate::session_notice::THREAD_HISTORY_FRAME);
+    }
+    buf.push_str(&current_message);
     buf
 }
 
 // ── Native OS sandbox wiring ────────────────────────────────────
+
+/// RM-103 S3 (v1.81, Daybreak #2): the capabilities a coarse-grained runtime
+/// (Codex, Grok, a generic print-mode CLI — any runtime whose native file and
+/// shell tools bypass the MCP dispatch gate) must choose its sandbox from.
+///
+/// Called before the runtime prepares anything for the spawn, with the
+/// effective config of whoever runs (for a team role member that is the
+/// scaffolded `.ephemeral/<id>/agent.toml`, with the inherited approval lists,
+/// `action_rules`, `policy` and the packet's narrowing):
+///
+/// - no [`duduclaw_core::types::NativeToolConstraints`] ⇒ `Ok(None)`: use the
+///   config as it is (unchanged behaviour);
+/// - a constraint on the native **shell** ⇒ `Err` (spawn-gate class, so the
+///   loop stops instead of retrying another account): none of these runtimes
+///   has a mode without a native shell, so the role cannot run there;
+/// - a constraint on native **writes** only ⇒ `Ok(Some(view))`, a copy whose
+///   sandbox level is read-only — when `read_only_enforceable` (the runtime's
+///   read-only mode really blocks writes to the working root); otherwise
+///   `Err` as above.
+///
+/// Never just a warning: the warn line accompanies the refusal or the
+/// narrowing.
+///
+/// Daybreak round 2 #4: only what can reach a native tool counts — a `policy`
+/// whose rules all name MCP tools (e.g. `allow "*"` + `forbid "mail_send"`)
+/// yields no constraint here, so it no longer refuses every coarse spawn.
+/// `scoped_tools` covering a native family counts (no grant is known at
+/// spawn). See `CapabilitiesConfig::native_tool_constraints`.
+pub(crate) fn coarse_native_caps(
+    caps: Option<&duduclaw_core::types::CapabilitiesConfig>,
+    runtime_name: &str,
+    agent_id: &str,
+    read_only_enforceable: bool,
+) -> Result<Option<duduclaw_core::types::CapabilitiesConfig>, String> {
+    let Some(caps) = caps else { return Ok(None) };
+    let constraints = caps.native_tool_constraints();
+    if constraints.is_empty() {
+        return Ok(None);
+    }
+    let reasons = constraints.reasons();
+    if constraints.needs_no_shell() || !read_only_enforceable {
+        warn!(
+            runtime = runtime_name,
+            agent = %agent_id,
+            reasons = %reasons,
+            "native tool constraints this runtime cannot enforce — refusing to spawn"
+        );
+        let what = if constraints.needs_no_shell() {
+            "原生指令執行"
+        } else {
+            "原生檔案寫入"
+        };
+        return Err(duduclaw_agent::mcp_spawn_gate::spawn_gate_error(&format!(
+            "「{agent_id}」的設定限制了{what}（{reasons}），但 {runtime_name} 的原生工具不經過 DuDuClaw 的工具閘門，\
+             無法執行這些限制，所以這次不在 {runtime_name} 上執行。請改用 claude runtime，或請管理員調整這些限制。\
+             ({runtime_name} cannot enforce these native-tool restrictions; refusing to run.)"
+        )));
+    }
+    warn!(
+        runtime = runtime_name,
+        agent = %agent_id,
+        reasons = %reasons,
+        "native write constraints ⇒ forcing the read-only sandbox for this spawn"
+    );
+    Ok(Some(caps.read_only_native_view()))
+}
+
+/// RM-103 S3 in protected mode: the same refusal as [`coarse_native_caps`],
+/// run by every coarse runtime (Codex, Grok, a registered generic CLI) before
+/// it routes to the isolated launch (`isolation_mcp::runtime`).
+///
+/// The isolated run's native profile is derived from the root publication
+/// (`duduclaw-spawnd` `gateway_plan::other_runtime_plan`); the gateway cannot
+/// select a read-only workspace for one run. So the fail-closed choice is
+/// taken: a native **write** constraint refuses the spawn exactly like a
+/// native **shell** constraint (`read_only_enforceable = false`), and a
+/// malformed `[capabilities]` ([`fail_closed_capabilities`]) carries both.
+/// Never narrowed, never just a warning.
+pub(crate) fn protected_coarse_native_gate(
+    caps: Option<&duduclaw_core::types::CapabilitiesConfig>,
+    runtime_name: &str,
+    agent_id: &str,
+) -> Result<(), String> {
+    match coarse_native_caps(caps, runtime_name, agent_id, false)? {
+        None => Ok(()),
+        // Unreachable with `read_only_enforceable = false`; kept fail-closed.
+        Some(_) => Err(duduclaw_agent::mcp_spawn_gate::spawn_gate_error(&format!(
+            "「{agent_id}」的設定限制了原生檔案寫入，但受保護模式下的 {runtime_name} 無法切換為唯讀，所以這次不執行。\
+             ({runtime_name} cannot enforce these native-tool restrictions in protected mode; refusing to run.)"
+        ))),
+    }
+}
 
 /// Apply the opt-in native OS sandbox (`duduclaw-sandbox`) to a to-be-spawned
 /// agent CLI command, in place, just before spawn.
@@ -1068,6 +1339,7 @@ mod tests {
             tool_use("shell"),
             tool_result(false),
             RuntimeChunk::Done(RuntimeResponse {
+                partial_timeout_secs: None,
                 content: "done".to_string(),
                 input_tokens: 0,
                 output_tokens: 0,
@@ -1207,7 +1479,7 @@ mod tests {
     /// registry (the generic loop skips it, and no bespoke module registers it).
     #[test]
     fn bespoke_ids_match_the_modules_that_exist() {
-        let mut expected: Vec<&str> = vec!["claude", "codex", "gemini", "antigravity", "grok"];
+        let mut expected: Vec<&str> = vec!["claude", "codex", "grok"];
         expected.sort_unstable();
         let mut got: Vec<&str> = BESPOKE_RUNTIME_IDS.to_vec();
         got.sort_unstable();
@@ -1225,8 +1497,9 @@ mod tests {
         let json = serde_json::to_string(&RuntimeType::Codex).unwrap();
         assert_eq!(json, r#""codex""#);
 
-        let parsed: RuntimeType = serde_json::from_str::<RuntimeType>(r#""gemini""#).unwrap();
-        assert_eq!(parsed, RuntimeType::Gemini);
+        for removed in ["gemini", "antigravity", "agy"] {
+            assert!(serde_json::from_str::<RuntimeType>(&format!("\"{removed}\"")).is_err());
+        }
     }
 
     #[test]
@@ -1270,6 +1543,80 @@ mod tests {
         .unwrap();
         let caps = load_agent_capabilities(dir.path()).unwrap();
         assert!(!caps.computer_use, "malformed section must fail closed");
+    }
+
+    /// RM-103 S3 (round 3 #4): a malformed `[capabilities]` (or an
+    /// unparsable `agent.toml`) must not come back as the unrestricted
+    /// default — a coarse runtime refuses it, Claude loses its side-effecting
+    /// built-ins.
+    #[test]
+    fn malformed_capabilities_refuse_coarse_runtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in [
+            "[capabilities]\ncomputer_use = \"yes please\"\n",
+            "[capabilities]\nnative_sandbox = \"maybe\"\ndenied_tools = [\"Bash\"]\n",
+            "[capabilities\nthis is not toml",
+        ] {
+            std::fs::write(dir.path().join("agent.toml"), text).unwrap();
+            let caps = load_agent_capabilities(dir.path()).unwrap();
+            let n = caps.native_tool_constraints();
+            assert!(n.needs_no_shell() && !n.no_write.is_empty(), "{text:?}: {n:?}");
+            for runtime in ["codex", "grok", "generic"] {
+                assert!(
+                    coarse_native_caps(Some(&caps), runtime, "agnes", true).is_err(),
+                    "{text:?}: {runtime} must refuse"
+                );
+            }
+            let denied = caps.disallowed_tools();
+            for builtin in ["Bash", "Write", "Edit"] {
+                assert!(denied.iter().any(|d| d == builtin), "{text:?}: {builtin} not in {denied:?}");
+            }
+        }
+        // A well-formed section, and an absent one, are untouched.
+        for text in ["[agent]\nname = \"x\"\n", "[capabilities]\nallowed_tools = [\"Read\"]\n"] {
+            std::fs::write(dir.path().join("agent.toml"), text).unwrap();
+            let caps = load_agent_capabilities(dir.path()).unwrap();
+            assert!(caps.native_tool_constraints().is_empty(), "{text:?}");
+            assert!(coarse_native_caps(Some(&caps), "codex", "agnes", true).unwrap().is_none());
+        }
+    }
+
+    /// A read error other than NotFound (non-UTF-8 Big5 bytes, EACCES, a
+    /// directory) must fail closed; only a missing file means "no constraints".
+    #[test]
+    fn unreadable_agent_toml_fails_closed() {
+        let assert_closed = |dir: &std::path::Path, what: &str| {
+            let caps = load_agent_capabilities(dir)
+                .unwrap_or_else(|| panic!("{what}: must not be None"));
+            let n = caps.native_tool_constraints();
+            assert!(n.needs_no_shell() && !n.no_write.is_empty(), "{what}: {n:?}");
+            assert!(coarse_native_caps(Some(&caps), "codex", "agnes", true).is_err(), "{what}");
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_agent_capabilities(dir.path()).is_none(), "missing file stays None");
+
+        std::fs::write(dir.path().join("agent.toml"), [0xffu8, 0xfe, 0xa4, 0xa4]).unwrap();
+        assert_closed(dir.path(), "non-UTF-8");
+
+        // EISDIR: agent.toml is a directory.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir2.path().join("agent.toml")).unwrap();
+        assert_closed(dir2.path(), "directory");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir3 = tempfile::tempdir().unwrap();
+            let p = dir3.path().join("agent.toml");
+            std::fs::write(&p, "[capabilities]\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root bypasses mode bits; only assert when the file is truly unreadable.
+            if std::fs::read_to_string(&p).is_err() {
+                assert_closed(dir3.path(), "0o000");
+            }
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
     }
 
     #[test]
@@ -1364,11 +1711,11 @@ mod tests {
     }
 
     /// Regression (2026-09-28 review): only `codex.rs` ever read
-    /// `SPAWN_OVERRIDE.work_dir`. `gemini.rs`, `antigravity.rs` and `grok.rs`
+    /// `SPAWN_OVERRIDE.work_dir`. `grok.rs`
     /// spawned in `context.agent_dir` unconditionally, so a team role member on
-    /// any of those three wrote into its own throwaway scaffold and the
+    /// the runtime wrote into its own throwaway scaffold and the
     /// immediate GC at `finish_role_member` deleted the work — design §4.3 E3,
-    /// re-opened on three of the four CLI runtimes.
+    /// reproduced on the affected CLI runtime.
     ///
     /// The behavioral half of this lock is the `resolve_spawn_work_dir` tests
     /// above; this half checks the *wiring*, because the wiring lives inside
@@ -1380,8 +1727,6 @@ mod tests {
             "super::resolve_spawn_work_dir(context.agent_dir.as_deref(), &context.agent_id)";
         for (name, src) in [
             ("codex.rs", include_str!("codex.rs")),
-            ("gemini.rs", include_str!("gemini.rs")),
-            ("antigravity.rs", include_str!("antigravity.rs")),
             ("grok.rs", include_str!("grok.rs")),
         ] {
             assert!(

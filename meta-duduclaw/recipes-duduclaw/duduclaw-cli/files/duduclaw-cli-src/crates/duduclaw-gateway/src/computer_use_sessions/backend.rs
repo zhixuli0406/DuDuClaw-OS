@@ -31,6 +31,10 @@ pub(crate) trait SessionBackend: Send + Sync {
     async fn window_title(&self) -> Result<String, String>;
     /// Execute one already-validated action.
     async fn execute(&self, action: &ComputerAction) -> Result<(), ComputerUseError>;
+    /// One stdin-only helper operation; the default fails closed.
+    async fn fill_login(&self, _input: &[u8]) -> super::login::LoginStatus {
+        super::login::LoginStatus::FailedUncleared
+    }
     /// Open an already-validated `https://` URL in the container's browser.
     async fn navigate(&self, _url: &str) -> Result<NavigateOutcome, ComputerUseError> {
         Err(ComputerUseError::ApiError("navigation not supported".into()))
@@ -54,6 +58,19 @@ pub(crate) trait SessionBackend: Send + Sync {
     }
     /// The control flags shared with the registry.
     fn control(&self) -> Arc<OrchestratorControl>;
+    /// Login-state lifecycle result; mocks and unsupported backends default off.
+    fn login_state(&self) -> &str {
+        "disabled"
+    }
+    fn login_owner_valid(&self) -> bool {
+        true
+    }
+    /// An immutable, shareable proof for reads that cannot take the session
+    /// lock. Unsupported backends provide none and cached viewing is refused.
+    fn login_owner_check(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        None
+    }
+    fn discard_login(&mut self) {}
 }
 
 /// Builds a backend for `(agent_id, home, config)`.
@@ -102,6 +119,10 @@ impl SessionBackend for OrchestratorBackend {
         self.inner.execute_action(action).await
     }
 
+    async fn fill_login(&self, input: &[u8]) -> super::login::LoginStatus {
+        self.inner.fill_login(input).await
+    }
+
     async fn navigate(&self, url: &str) -> Result<NavigateOutcome, ComputerUseError> {
         self.inner.navigate(url).await
     }
@@ -128,6 +149,19 @@ impl SessionBackend for OrchestratorBackend {
 
     fn control(&self) -> Arc<OrchestratorControl> {
         self.inner.control_handle()
+    }
+
+    fn login_state(&self) -> &str {
+        self.inner.login_state()
+    }
+    fn login_owner_valid(&self) -> bool {
+        self.inner.login_owner_valid()
+    }
+    fn login_owner_check(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        Some(self.inner.login_owner_check())
+    }
+    fn discard_login(&mut self) {
+        self.inner.discard_login();
     }
 }
 

@@ -10,10 +10,10 @@
 //! - [H2] URL validation inside `apply_update` (both download + checksum URLs) [R2:NC1]
 //! - [H3] CSPRNG random temp file name + directory permission check [R2:NH1]
 //! - [H4] Cleanup `.bak` after successful update
-//! - [H5] 200 MB download + decompression size limit [R2:NC2]
+//! - [H5] Separate archive, binary and total decompression limits [R2:NC2]
 //! - [M1] release_notes truncated to 8 KB
 //! - [M3] Pre-release tag tolerance in semver comparison
-//! - [M4] All filesystem ops use `tokio::fs` (async)
+//! - [M4] Binary replacement runs on the blocking pool (including fsync)
 //! - [R2:NH3] Reject absolute paths, symlinks, hard links in tar/zip
 //! - [R2:NH4] Cleanup tmp on set_permissions failure
 //! - [R2:NM2] Redirect policy with URL re-validation
@@ -33,11 +33,26 @@ const GITHUB_REPO: &str = "zhixuli0406/DuDuClaw";
 /// Every release asset must ship a `<asset>.minisig` signed by the matching
 /// secret key (CI `MINISIGN_SECRET_KEY` secret / `~/.minisign/duduclaw-release.key`).
 /// Rotating the key requires shipping a release signed by the OLD key that
-/// contains the NEW key here.
-pub(crate) const UPDATE_PUBKEY: &str = "RWTh5pOpk0YmdBgm3VyB2bzxFtajNLXr7zFDhbcc75TgM8YfeV+NSzXh";
+/// contains the NEW shared `OFFICIAL_PUBLISHER_KEY` constant.
+pub(crate) const UPDATE_PUBKEY: &str = duduclaw_core::publishers::OFFICIAL_PUBLISHER_KEY;
+#[path = "updater/protected_release.rs"]
+mod protected_release;
+mod failure;
+pub use failure::{failure_kind, failure_payload, failure_response, sanitize_failure_detail};
+#[path = "updater/release_identity.rs"]
+mod release_identity;
+// RM-155: `DuDuClaw Gateway.app` install/update/migration (macOS); the
+// strict extractor and swap state machine are tested on every host.
+#[path = "updater/macos_bundle.rs"]
+mod macos_bundle;
+pub use macos_bundle::{FOLDER_ACCESS_NOTICE, take_folder_access_notice};
+pub use protected_release::download_protected_release;
+pub use release_identity::{VerifiedReleaseIdentity, verify_release_archive_with_pubkey};
+
 /// Current version: prefers build-time `DUDUCLAW_VERSION` env (set by Pro build script),
 /// then runtime `DUDUCLAW_VERSION` env, finally falls back to this crate's `CARGO_PKG_VERSION`.
 pub fn current_version() -> &'static str {
+    release_identity::retain_release_version();
     // 1. Build-time override (Pro binary sets this via build.rs / cargo env)
     if let Some(v) = option_env!("DUDUCLAW_VERSION") {
         return v;
@@ -62,6 +77,7 @@ pub fn set_version_override(version: &str) {
 /// Defaults to `false`. Overridable via `[gateway].auto_update` in config.toml
 /// or `DUDUCLAW_AUTO_UPDATE` env var (`1`/`true` to enable, `0`/`false` to disable).
 pub fn auto_update_enabled(home_dir: &std::path::Path) -> bool {
+    if is_native_protected_install() { return false; }
     // 1. Env override takes priority
     if let Ok(val) = std::env::var("DUDUCLAW_AUTO_UPDATE") {
         return matches!(val.as_str(), "1" | "true" | "yes");
@@ -104,6 +120,12 @@ pub async fn on_disk_version() -> Option<String> {
     if exe.as_os_str().is_empty() {
         return None;
     }
+    probe_version(&exe).await
+}
+
+/// `<exe> version`, parsed — `None` when it cannot run or prints no version.
+async fn probe_version(exe: &std::path::Path) -> Option<String> {
+    let exe = exe.to_path_buf();
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(VERIFY_TIMEOUT_SECS),
         tokio::task::spawn_blocking(move || {
@@ -124,8 +146,12 @@ pub async fn on_disk_version() -> Option<String> {
     parse_cli_version_output(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Maximum download + decompressed binary size: 200 MB. [H5][R2:NC2]
-pub const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+/// Maximum compressed release download (256 MiB).
+pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum extracted executable (768 MiB).
+pub const MAX_BINARY_BYTES: u64 = 768 * 1024 * 1024;
+/// Maximum decompressed archive stream, including skipped entries and metadata.
+pub const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Back-off between download retries, in seconds. Length + 1 = max attempts
 /// (2026-08-04 field report: a v1.50.0 → v1.51.0 install failed with a red
 /// error seconds after the release was published, and the very next manual
@@ -185,6 +211,8 @@ pub enum InstallMethod {
     /// deployment honestly reports "no update channel" rather than offering an
     /// install button that is guaranteed to be refused.
     Pro,
+    /// Root-owned native service; upgrades go through the isolated update service.
+    Manual,
     Standalone,
     Source,
     Unknown,
@@ -198,7 +226,9 @@ pub enum InstallMethod {
 ///   (the Pro build follows the OSS release train, so "a newer version exists"
 ///   is true information), but nothing in this process can install one.
 /// - `"github"` — the public CE release channel.
+/// - `"protected"` — the root update service verifies and installs a generation.
 pub fn update_channel_label(provider_present: bool) -> &'static str {
+    if is_native_protected_install() { return "protected"; }
     if provider_present {
         return "control_plane";
     }
@@ -215,13 +245,27 @@ pub fn update_channel_label(provider_present: bool) -> &'static str {
 /// that is worse than not updating at all. Container deployments update by
 /// pulling a new image, so [`install_verified_binary`] refuses here.
 pub fn is_containerized() -> bool {
-    if let Ok(val) = std::env::var("DUDUCLAW_IN_CONTAINER") {
-        if matches!(val.as_str(), "1" | "true" | "yes") {
-            return true;
-        }
-    }
-    std::path::Path::new("/.dockerenv").exists()
+    duduclaw_core::ns_guard::is_containerized()
 }
+
+/// This only narrows update permissions; it does not attest credential protection.
+pub fn is_native_protected_install() -> bool {
+    // SR5 round 3 follow-up: the one protected-mode latch (env flag OR the
+    // root marker / confirmed index), never the bare environment variable.
+    cfg!(target_os = "linux") && native_protected_install(
+        is_containerized(),
+        duduclaw_core::protected_mode::active(),
+        &duduclaw_core::platform::executable_path(),
+    )
+}
+
+fn native_protected_install(containerized: bool, protected: bool, exe: &std::path::Path) -> bool {
+    !containerized && (protected
+        || exe == std::path::Path::new("/opt/duduclaw/bin/duduclaw"))
+}
+
+pub const NATIVE_PROTECTED_UPDATE_HINT: &str =
+    "此服務由獨立更新服務管理，請從儀表板的系統更新頁操作；無法更新時請管理員檢查更新服務。";
 
 /// Result of applying an update.
 #[derive(Debug, Clone, Serialize)]
@@ -229,6 +273,16 @@ pub struct ApplyResult {
     pub success: bool,
     pub message: String,
     pub needs_restart: bool,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_macos_restart_hint")]
+    pub restart_hint: Option<&'static str>,
+}
+
+fn serialize_macos_restart_hint<S>(hint: &Option<&'static str>, serializer: S) -> Result<S::Ok, S::Error>
+where S: serde::Serializer {
+    #[cfg(target_os = "macos")]
+    { serde::Serialize::serialize(hint, serializer) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = hint; serde::Serialize::serialize(&Option::<&str>::None, serializer) }
 }
 
 /// Progress signal emitted while an update is being applied, so the dashboard
@@ -259,7 +313,7 @@ pub type ProgressSink<'a> = &'a (dyn Fn(UpdateProgress) + Send + Sync);
 ///
 /// Implementors are expected to reuse the machinery this module already
 /// exposes rather than re-implement it: [`with_retries`] +
-/// [`fetch_asset_bytes`] for downloads, [`verify_archive_with_pubkey`] for
+/// [`fetch_asset_bytes`] for downloads, [`verify_release_archive_with_pubkey`] for
 /// integrity (with their OWN pinned public key — never the CE
 /// `UPDATE_PUBKEY`), and [`install_verified_binary`] for the
 /// extract → verify-run → swap → cleanup sequence.
@@ -399,31 +453,53 @@ fn is_pro_wrapper_exe(exe: &std::path::Path) -> bool {
 }
 
 pub fn detect_install_method() -> InstallMethod {
+    if is_native_protected_install() { return InstallMethod::Manual; }
     let exe = duduclaw_core::platform::executable_path();
     if exe.as_os_str().is_empty() {
         return InstallMethod::Unknown;
     }
+    // Cached per process; `None` off macOS and for every non-gateway bundle
+    // (a `.app` with id ai.duduclaw.desktop — or an unreadable id — stays
+    // Desktop through the `.app/Contents/` branch below).
+    let gateway_bundle = duduclaw_core::macos_bundle::running_gateway_bundle();
+    install_method_for(&exe, gateway_bundle.as_deref(), |path| path.exists())
+}
 
+/// Pure half of [`detect_install_method`]: `gateway_bundle` is the root of
+/// the `ai.duduclaw.gateway` bundle `exe` runs from, if any.
+fn install_method_for(
+    exe: &std::path::Path,
+    gateway_bundle: Option<&std::path::Path>,
+    exists: impl FnMut(&std::path::Path) -> bool,
+) -> InstallMethod {
     // Enterprise wrapper: checked BEFORE Desktop, because a `duduclaw-pro`
     // deployed next to a desktop bundle is still a Pro install — the update
     // channel follows the BINARY, not the directory it happens to sit in.
-    if is_pro_wrapper_exe(&exe) {
+    if is_pro_wrapper_exe(exe) {
         return InstallMethod::Pro;
+    }
+
+    // RM-155: `DuDuClaw Gateway.app` (identified by CFBundleIdentifier, not
+    // by path) is a self-updating install. Checked BEFORE the `.app/Contents/`
+    // Desktop branch; the bundle swap path (`updater/macos_bundle.rs`) keeps
+    // its signature seal intact.
+    if let Some(root) = gateway_bundle {
+        let root = root.to_string_lossy();
+        return if root.contains("/node_modules/") { InstallMethod::Npm } else { InstallMethod::Standalone };
     }
 
     let exe_str = exe.to_string_lossy();
 
     // Desktop-app sidecar: macOS bundle path, or (Windows/Linux) the Tauri
-    // main executable sitting next to us. Checked FIRST — a sidecar under
-    // /Applications would otherwise fall through to Standalone and try to
-    // rewrite the signed bundle.
+    // main executable sitting next to us. Windows installs duduclaw-desktop-app.exe
+    // as the main executable and duduclaw.exe as the sidecar. Checked FIRST —
+    // a sidecar under /Applications would otherwise fall through to Standalone
+    // and try to rewrite the signed bundle.
     if exe_str.contains(".app/Contents/") {
         return InstallMethod::Desktop;
     }
-    if let Some(dir) = exe.parent() {
-        if dir.join("DuDuClaw.exe").exists() || dir.join("duduclaw-desktop-app").exists() {
-            return InstallMethod::Desktop;
-        }
+    if has_desktop_neighbor(exe, exists) {
+        return InstallMethod::Desktop;
     }
     if exe_str.contains("/Cellar/duduclaw/")
         || exe_str.contains("/homebrew/")
@@ -446,6 +522,34 @@ pub fn detect_install_method() -> InstallMethod {
     InstallMethod::Standalone
 }
 
+/// Check desktop main-executable candidates with an injectable existence query.
+fn has_desktop_neighbor(
+    current_exe: &std::path::Path,
+    mut exists: impl FnMut(&std::path::Path) -> bool,
+) -> bool {
+    const CANDIDATES: &[&str] = &[
+        "duduclaw-desktop-app.exe",
+        "duduclaw-desktop-app",
+        "DuDuClaw.exe",
+    ];
+    current_exe.parent().is_some_and(|dir| {
+        CANDIDATES.iter().any(|name| {
+            is_distinct_desktop_neighbor(current_exe, name) && exists(&dir.join(name))
+        })
+    })
+}
+
+/// Whether a desktop main-executable candidate is a different file name from
+/// the running updater. Windows file systems normally compare names without
+/// case, so a standalone `duduclaw.exe` must not discover itself through the
+/// `DuDuClaw.exe` spelling and be misclassified as a Desktop sidecar.
+fn is_distinct_desktop_neighbor(current_exe: &std::path::Path, neighbor_name: &str) -> bool {
+    current_exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_none_or(|name| !name.eq_ignore_ascii_case(neighbor_name))
+}
+
 // ---------------------------------------------------------------------------
 // Semver comparison [M3] — strips pre-release suffixes
 // ---------------------------------------------------------------------------
@@ -466,6 +570,45 @@ fn is_newer(current: &str, latest: &str) -> bool {
         (major, minor, patch)
     };
     parse(latest) > parse(current)
+}
+
+/// Why an archive is being installed — decides whether the version that is
+/// already running may be installed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallIntent {
+    /// Regular update: strictly newer than the running AND the on-disk version.
+    Update,
+    /// Explicit bare → `DuDuClaw Gateway.app` migration: the same version as
+    /// the running bare binary is allowed (it is what migration installs).
+    MigrateToBundle,
+}
+
+/// Replay/downgrade gate: a validly signed OLD release must never be
+/// installable. `target` must be newer than the running version and the
+/// version on disk (when known); equal only when `allow_equal` (migration).
+/// A running pre-release (`1.81.0-rc.1`) is older than its final release.
+fn check_version_floor(target: &str, running: &str, on_disk: Option<&str>, allow_equal: bool) -> Result<(), String> {
+    let key = |v: &str, what: &str| -> Result<(u32, u32, u32, bool), String> {
+        let (a, b, c) = parse_version_tag(v)
+            .ok_or_else(|| format!("Update verification failed: cannot parse the {what} version {v:?}"))?;
+        Ok((a, b, c, !v.contains('-')))
+    };
+    let wanted = key(target, "release")?;
+    for (what, version) in [("running", Some(running)), ("installed", on_disk)] {
+        let Some(version) = version else { continue };
+        let have = key(version, what)?;
+        if wanted < have {
+            return Err(format!(
+                "Update verification failed: refusing downgrade — release v{target} is older than the {what} v{version}"
+            ));
+        }
+        if wanted == have && !allow_equal {
+            return Err(format!(
+                "Update verification failed: refusing to reinstall v{target} — it is already the {what} version"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Strict parse of a CLI version tag (`v1.46.2`, `1.46.2`, `v2.0.0-rc.1`).
@@ -546,6 +689,46 @@ fn platform_asset_suffix() -> &'static str {
     }
 }
 
+/// RM-155: suffix of the Developer ID-signed `DuDuClaw Gateway.app` asset
+/// (`duduclaw[-pro]-darwin-<arch>.app.zip`). macOS only — no other platform
+/// ever selects or accepts a bundle asset.
+fn bundle_asset_suffix() -> Option<&'static str> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some("darwin-arm64.app.zip")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some("darwin-x64.app.zip")
+    }
+    #[cfg(not(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    {
+        None
+    }
+}
+
+/// Which release asset this install updates from.
+///
+/// - Running from `DuDuClaw Gateway.app`: the `.app.zip` only. A bare tarball
+///   would rewrite `Contents/MacOS/*` and break the bundle's seal, so a
+///   release without the bundle asset offers no URL (fail closed).
+/// - Migrating a bare install (`want_bundle`): the `.app.zip`, falling back to
+///   nothing — migration never installs a bare binary.
+/// - Bare macOS / every other platform: the platform tarball/zip, as before
+///   (old updaters and npm keep consuming it).
+fn select_update_asset<'a>(
+    assets: &'a [GitHubAsset],
+    archive_suffix: &str,
+    bundle_suffix: Option<&str>,
+    want_bundle: bool,
+) -> Option<&'a GitHubAsset> {
+    if want_bundle {
+        let suffix = bundle_suffix?;
+        return assets.iter().find(|a| a.name.ends_with(suffix));
+    }
+    assets.iter().find(|a| a.name.ends_with(archive_suffix))
+}
+
 fn binary_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -554,6 +737,25 @@ fn binary_name() -> &'static str {
     #[cfg(not(target_os = "windows"))]
     {
         "duduclaw"
+    }
+}
+
+/// The archive entry to install over `current_exe`. The Pro control-plane
+/// asset (`duduclaw-pro-<plat>.tar.gz`, packaged by `scripts/release.sh`)
+/// holds `duduclaw-pro`, not the CE `duduclaw`; looking for the CE name made
+/// every Pro self-update fail with "Binary 'duduclaw' not found in archive"
+/// (2026-10-27 field report, v1.70.1 → v1.76.0).
+fn archive_binary_name(current_exe: &std::path::Path) -> &'static str {
+    if !is_pro_wrapper_exe(current_exe) {
+        return binary_name();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "duduclaw-pro.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "duduclaw-pro"
     }
 }
 
@@ -620,6 +822,52 @@ fn extract_sha256_token(text: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 pub async fn check_update() -> Result<UpdateInfo, String> {
+    let release = fetch_latest_cli_release().await?;
+    let latest = release
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&release.tag_name);
+    let available = is_newer(current_version(), latest);
+    let install_method = detect_install_method();
+
+    let download_url = select_update_asset(
+        &release.assets,
+        platform_asset_suffix(),
+        bundle_asset_suffix(),
+        duduclaw_core::macos_bundle::running_gateway_bundle().is_some(),
+    )
+    .map(|a| a.browser_download_url.clone())
+    .unwrap_or_default();
+
+    let checksum_url = if download_url.is_empty() {
+        String::new()
+    } else {
+        format!("{download_url}.sha256")
+    };
+
+    let release_notes: String = release
+        .body
+        .clone()
+        .unwrap_or_default()
+        .chars()
+        .take(MAX_RELEASE_NOTES_CHARS)
+        .collect();
+
+    Ok(UpdateInfo {
+        available,
+        current_version: current_version().to_string(),
+        latest_version: latest.to_string(),
+        release_notes,
+        published_at: release.published_at.clone().unwrap_or_default(),
+        download_url,
+        checksum_url,
+        install_method,
+    })
+}
+
+/// The latest CLI release (API, rate-limit-immune redirect fallback, and the
+/// desktop-tag pairing) — shared by [`check_update`] and [`migrate_to_bundle`].
+async fn fetch_latest_cli_release() -> Result<GitHubRelease, String> {
     // [R3:M2] Redirect policy for check_update — only allow GitHub API/CDN
     let ver = current_version();
     let ua = format!("{}/{ver}", "duduclaw");
@@ -676,46 +924,7 @@ pub async fn check_update() -> Result<UpdateInfo, String> {
 
     // "Latest" may be claimed by a desktop installer release (desktop-v*) —
     // resolve the paired CLI release before comparing versions.
-    let release = resolve_cli_release(&client, repo, release).await?;
-
-    let latest = release
-        .tag_name
-        .strip_prefix('v')
-        .unwrap_or(&release.tag_name);
-    let available = is_newer(current_version(), latest);
-    let install_method = detect_install_method();
-
-    let suffix = platform_asset_suffix();
-    let download_url = release
-        .assets
-        .iter()
-        .find(|a| a.name.ends_with(suffix))
-        .map(|a| a.browser_download_url.clone())
-        .unwrap_or_default();
-
-    let checksum_url = if download_url.is_empty() {
-        String::new()
-    } else {
-        format!("{download_url}.sha256")
-    };
-
-    let release_notes: String = release
-        .body
-        .unwrap_or_default()
-        .chars()
-        .take(MAX_RELEASE_NOTES_CHARS)
-        .collect();
-
-    Ok(UpdateInfo {
-        available,
-        current_version: current_version().to_string(),
-        latest_version: latest.to_string(),
-        release_notes,
-        published_at: release.published_at.unwrap_or_default(),
-        download_url,
-        checksum_url,
-        install_method,
-    })
+    resolve_cli_release(&client, repo, release).await
 }
 
 // ---------------------------------------------------------------------------
@@ -734,6 +943,7 @@ pub async fn apply_update_with_progress(
     checksum_url: &str,
     on_progress: ProgressSink<'_>,
 ) -> Result<ApplyResult, String> {
+    if is_native_protected_install() { return Err(NATIVE_PROTECTED_UPDATE_HINT.into()); }
     // [C2] Concurrency guard
     if UPDATE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -773,6 +983,7 @@ pub async fn apply_update_with_progress(
                       keep receiving updates."
                 .to_string(),
             needs_restart: false,
+            restart_hint: None,
         });
     }
 
@@ -818,11 +1029,225 @@ pub async fn apply_update_with_progress(
     }
 
     info!(url = download_url, "Downloading update...");
+    let client = download_client()?;
+    download_verify_install(&client, download_url, checksum_url, &current_exe, exe_dir,
+        InstallIntent::Update, on_progress).await
+}
 
+/// [S1][C1] download (retrying only download-class failures) → minisign +
+/// SHA-256 + release identity → install. URLs were validated by the caller.
+async fn download_verify_install(
+    client: &reqwest::Client,
+    download_url: &str,
+    checksum_url: &str,
+    current_exe: &std::path::Path,
+    exe_dir: &std::path::Path,
+    intent: InstallIntent,
+    on_progress: ProgressSink<'_>,
+) -> Result<ApplyResult, String> {
+    // [S1] minisign signature URL is derived, not client-supplied — validate
+    // it before any network work so a bad shape fails fast, not mid-retry.
+    let signature_url = format!("{download_url}.minisig");
+    if !is_valid_download_url(&signature_url) {
+        return Err(format!("Rejected unsafe signature URL: {signature_url}"));
+    }
+
+    // Download + verify, retrying ONLY download-class failures. A checksum or
+    // signature failure aborts on the first attempt (fail-closed [S1][C1]).
+    let (bytes, identity) = with_retries(
+        &DOWNLOAD_RETRY_DELAYS_SECS,
+        &|attempt, max_attempts| {
+            on_progress(UpdateProgress {
+                phase: "downloading",
+                attempt,
+                max_attempts,
+            })
+        },
+        |_attempt| download_and_verify_once(client, download_url, checksum_url, &signature_url),
+    )
+    .await
+    .map_err(|e| e.message)?;
+
+    install_archive_bytes(&bytes, current_exe, exe_dir, &identity, intent).await
+}
+
+/// RM-155: migrate a bare macOS install (standalone / npm) to
+/// `DuDuClaw Gateway.app` — the dashboard "migrate" action
+/// (`system.migrate_bundle`), `duduclaw service migrate-bundle`, and the
+/// one-time automatic migration on the first v1.81 boot under launchd with
+/// auto-update enabled. Installs the latest release's signed `.app.zip`
+/// through exactly the same verification as an update (minisign + SHA-256 +
+/// release identity + pinned code signature), then points the old binary
+/// path and the LaunchAgent at the bundle. The caller restarts.
+pub async fn migrate_to_bundle() -> Result<ApplyResult, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("DuDuClaw Gateway.app migration is macOS-only".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if is_native_protected_install() || is_containerized() {
+            return Err("This install cannot migrate to DuDuClaw Gateway.app".into());
+        }
+        if duduclaw_core::macos_bundle::running_gateway_bundle().is_some() {
+            return Err("Already running from DuDuClaw Gateway.app".into());
+        }
+        let current_exe = duduclaw_core::platform::executable_path();
+        if current_exe.as_os_str().is_empty() {
+            return Err("Cannot determine current binary path".into());
+        }
+        // The public channel only ships CE; Enterprise migrates through its
+        // own update provider (`kind: "app-bundle"`).
+        if is_pro_wrapper_exe(&current_exe) {
+            return Err("企業版 (duduclaw-pro) 透過企業更新通道遷移到 DuDuClaw Gateway.app".into());
+        }
+        match detect_install_method() {
+            InstallMethod::Standalone | InstallMethod::Npm => {}
+            other => {
+                return Err(format!(
+                    "This install ({other:?}) cannot migrate to DuDuClaw Gateway.app — reinstall with install.sh"
+                ));
+            }
+        }
+        if UPDATE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(UPDATE_BUSY.into());
+        }
+        let _guard = UpdateGuard;
+        let exe_dir = current_exe.parent().ok_or("Cannot determine binary directory")?.to_path_buf();
+        let release = fetch_latest_cli_release().await?;
+        let latest = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
+        if is_newer(latest, current_version()) {
+            return Err(format!(
+                "Running v{} is newer than the latest release v{latest}; migrate after the next release",
+                current_version()
+            ));
+        }
+        let download_url = select_update_asset(&release.assets, platform_asset_suffix(), bundle_asset_suffix(), true)
+            .map(|a| a.browser_download_url.clone())
+            .ok_or_else(|| format!("Release v{latest} has no DuDuClaw Gateway.app asset"))?;
+        if !is_valid_download_url(&download_url) {
+            return Err(format!("Rejected unsafe download URL: {download_url}"));
+        }
+        let checksum_url = format!("{download_url}.sha256");
+        if !is_valid_download_url(&checksum_url) {
+            return Err(format!("Rejected unsafe checksum URL: {checksum_url}"));
+        }
+        info!(url = %download_url, "Migrating to DuDuClaw Gateway.app...");
+        let client = download_client()?;
+        download_verify_install(&client, &download_url, &checksum_url, &current_exe, &exe_dir,
+            InstallIntent::MigrateToBundle, &|_| {}).await
+    }
+}
+
+/// Whether the dashboard should offer `system.migrate_bundle`: a bare
+/// standalone/npm CE install on macOS. Always false elsewhere.
+pub fn bundle_migration_offered() -> bool {
+    cfg!(target_os = "macos")
+        && !is_containerized()
+        && duduclaw_core::macos_bundle::running_gateway_bundle().is_none()
+        && !is_pro_wrapper_exe(&duduclaw_core::platform::executable_path())
+        && matches!(detect_install_method(), InstallMethod::Standalone | InstallMethod::Npm)
+}
+
+/// Error text when another install holds the update slot.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const UPDATE_BUSY: &str = "Another update is already in progress";
+
+/// RM-155 boot maintenance (macOS; no-op elsewhere): rewrite LaunchAgent
+/// plists that reach this executable through another spelling, remove stale
+/// `.duduclaw-update-*` staging directories, and — once, on the first boot
+/// under launchd with auto-update enabled (owner decision D5=A) — migrate a
+/// bare install to `DuDuClaw Gateway.app` and relaunch from it.
+pub async fn macos_boot_maintenance(home_dir: PathBuf, auto_update: bool) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (home_dir, auto_update);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let maintenance = tokio::task::spawn_blocking(|| {
+            let _ = duduclaw_core::autostart::migrate_launchd_plists();
+            let exe = duduclaw_core::platform::executable_path();
+            let parent = match duduclaw_core::macos_bundle::running_gateway_bundle() {
+                Some(bundle) => bundle.parent().map(std::path::Path::to_path_buf),
+                None => dirs::home_dir().and_then(|home| {
+                    duduclaw_core::macos_bundle::migration_target_root(&exe, &home)
+                        .parent().map(std::path::Path::to_path_buf)
+                }),
+            };
+            let has_staging = |dir: &std::path::Path| std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|e| e.file_name().to_str()
+                    .is_some_and(|n| n.starts_with(duduclaw_core::macos_bundle::STAGING_PREFIX)))
+            });
+            if let Some(parent) = parent.filter(|p| has_staging(p.as_path())) {
+                // Under the cross-process bundle lock: restores a bundle an
+                // interrupted swap left only in staging, then removes stale
+                // staging. Another process mid-update → try next boot.
+                match macos_bundle::lock_bundle_parent(&parent) {
+                    Ok(_lock) => {
+                        let removed = macos_bundle::cleanup_stale_staging(&parent, &exe,
+                            std::time::Duration::from_secs(3600));
+                        if removed > 0 {
+                            info!(removed, dir = %parent.display(), "Removed stale DuDuClaw Gateway.app staging directories");
+                        }
+                    }
+                    Err(e) => info!(error = %e, dir = %parent.display(), "Skipping DuDuClaw Gateway.app staging recovery"),
+                }
+            }
+        });
+        let _ = maintenance.await;
+
+        let launchd_job = std::env::var("XPC_SERVICE_NAME").is_ok_and(|name| {
+            name == duduclaw_core::autostart::LAUNCHD_LABEL || name == duduclaw_core::autostart::LEGACY_LAUNCHD_LABEL
+        });
+        let eligible = auto_update
+            && launchd_job
+            && duduclaw_core::macos_bundle::running_gateway_bundle().is_none()
+            && !is_pro_wrapper_exe(&duduclaw_core::platform::executable_path())
+            && matches!(detect_install_method(), InstallMethod::Standalone | InstallMethod::Npm);
+        let marker = home_dir.join("state").join("macos_bundle_migration.json");
+        if !eligible || marker.exists() {
+            return;
+        }
+        // Before the auto-update loop's first check (30 s) so the two do not
+        // race for the update slot.
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let outcome = migrate_to_bundle().await;
+        if matches!(&outcome, Err(e) if e == UPDATE_BUSY) {
+            return; // try again next boot
+        }
+        // One automatic attempt per install, success or not; afterwards the
+        // dashboard action / `duduclaw service migrate-bundle` remain.
+        let record = serde_json::json!({
+            "version": current_version(),
+            "ok": outcome.as_ref().is_ok_and(|r| r.success),
+            "error": outcome.as_ref().err().map(|e| sanitize_failure_detail(e)),
+        });
+        if let Some(dir) = marker.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&marker, record.to_string());
+        match outcome {
+            Ok(result) if result.success && result.needs_restart => {
+                info!("Migrated to DuDuClaw Gateway.app — relaunching from the bundle");
+                restart_after_update().await;
+            }
+            Ok(result) => warn!(msg = %sanitize_failure_detail(&result.message), "DuDuClaw Gateway.app migration skipped"),
+            Err(e) => warn!(error = %sanitize_failure_detail(&e), "DuDuClaw Gateway.app migration failed; use the dashboard or `duduclaw service migrate-bundle`"),
+        }
+    }
+}
+
+/// [R2:NM2] Release-download client: redirects re-validated against GitHub's
+/// release CDNs and this repository only.
+fn download_client() -> Result<reqwest::Client, String> {
     // [R2:NM2] Custom redirect policy — re-validate redirect targets
     let ver = current_version();
     let ua = format!("{}/{ver}", "duduclaw");
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .user_agent(&ua)
         .timeout(std::time::Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -843,32 +1268,7 @@ pub async fn apply_update_with_progress(
             }
         }))
         .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
-    // [S1] minisign signature URL is derived, not client-supplied — validate
-    // it before any network work so a bad shape fails fast, not mid-retry.
-    let signature_url = format!("{download_url}.minisig");
-    if !is_valid_download_url(&signature_url) {
-        return Err(format!("Rejected unsafe signature URL: {signature_url}"));
-    }
-
-    // Download + verify, retrying ONLY download-class failures. A checksum or
-    // signature failure aborts on the first attempt (fail-closed [S1][C1]).
-    let bytes = with_retries(
-        &DOWNLOAD_RETRY_DELAYS_SECS,
-        &|attempt, max_attempts| {
-            on_progress(UpdateProgress {
-                phase: "downloading",
-                attempt,
-                max_attempts,
-            })
-        },
-        |_attempt| download_and_verify_once(&client, download_url, checksum_url, &signature_url),
-    )
-    .await
-    .map_err(|e| e.message)?;
-
-    install_archive_bytes(&bytes, &current_exe, exe_dir).await
+        .map_err(|e| format!("HTTP client error: {e}"))
 }
 
 /// Install an already-verified archive over the running binary: extract →
@@ -878,34 +1278,79 @@ pub async fn apply_update_with_progress(
 /// directory permissions); this is only the swap machine. Shared by the CE
 /// GitHub path and by [`install_verified_binary`] so a provider cannot end up
 /// with a subtly different install sequence.
+///
+/// This is the single choke point every install goes through, so the
+/// replay/downgrade gate lives here: the signed release version must be newer
+/// than both the running version and the version of the binary on disk
+/// ([`check_version_floor`]); the same version only for an explicit
+/// [`InstallIntent::MigrateToBundle`] of a bare install to the `.app.zip`.
 async fn install_archive_bytes(
     archive_bytes: &[u8],
     current_exe: &std::path::Path,
     exe_dir: &std::path::Path,
+    identity: &VerifiedReleaseIdentity,
+    intent: InstallIntent,
 ) -> Result<ApplyResult, String> {
-    // Extract binary
-    info!("Extracting binary...");
-    let new_binary_bytes = extract_binary_from_archive(archive_bytes)?;
-
-    // [R2:NC2] Verify decompressed size
-    if new_binary_bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-        return Err(format!(
-            "Extracted binary too large: {} bytes (limit: {MAX_DOWNLOAD_BYTES})",
-            new_binary_bytes.len()
-        ));
+    identity.check_archive(archive_bytes)
+        .map_err(|e| format!("Update verification failed: {e}"))?;
+    let migrating = intent == InstallIntent::MigrateToBundle;
+    if migrating && !(release_identity::is_bundle_file(identity.file())
+        && duduclaw_core::macos_bundle::running_gateway_bundle().is_none())
+    {
+        return Err("Update verification failed: bundle migration requires the .app.zip asset and a bare install".into());
     }
+    let on_disk = probe_version(current_exe).await;
+    check_version_floor(identity.version(), current_version(), on_disk.as_deref(), migrating)?;
+    install_floor_checked(archive_bytes, current_exe, exe_dir, identity, migrating).await
+}
 
-    // [H3][R2:NH1] CSPRNG random temp file name
-    let random_suffix = uuid::Uuid::new_v4();
-    let tmp_path = exe_dir.join(format!(".duduclaw-update-{random_suffix}.tmp"));
-
-    // Write temp file — all cleanup below uses helper to ensure tmp is removed on error
-    tokio::fs::write(&tmp_path, &new_binary_bytes)
-        .await
-        .map_err(|e| format!("Failed to write temp binary: {e}"))?;
+/// [`install_archive_bytes`] after the version floor passed (tests call this
+/// directly to exercise later stages with older signed fixtures).
+async fn install_floor_checked(
+    archive_bytes: &[u8],
+    current_exe: &std::path::Path,
+    exe_dir: &std::path::Path,
+    identity: &VerifiedReleaseIdentity,
+    allow_equal: bool,
+) -> Result<ApplyResult, String> {
+    identity.check_archive(archive_bytes)
+        .map_err(|e| format!("Update verification failed: {e}"))?;
+    // RM-155: a verified `.app.zip` goes through the bundle pipeline
+    // (strict unzip → codesign gate → atomic directory swap).
+    if release_identity::is_bundle_file(identity.file()) {
+        #[cfg(target_os = "macos")]
+        {
+            let (result, installed) =
+                macos_bundle::install_bundle_archive(archive_bytes, current_exe, identity, allow_equal).await?;
+            set_installed_exe(installed);
+            return Ok(result);
+        }
+        #[cfg(not(target_os = "macos"))]
+        return Err("App bundle updates are macOS-only".into());
+    }
+    let _ = allow_equal; // the bundle pipeline re-checks an adopted bundle's version
+    // Writing a bare binary into `Contents/MacOS/` would break the bundle's
+    // signature seal (and TCC's identity for it).
+    if duduclaw_core::macos_bundle::running_gateway_bundle().is_some() {
+        return Err("DuDuClaw Gateway.app only updates from the signed .app.zip release asset".into());
+    }
+    // Stream into a same-directory, exclusively created staging file; never buffer the binary.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".duduclaw-update-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o755));
+    }
+    let mut staged = builder.tempfile_in(exe_dir)
+        .map_err(|e| format!("Failed to stage binary: {e}"))?;
+    extract_binary_to(archive_bytes, archive_binary_name(current_exe), staged.as_file_mut())
+        .map_err(|e| format!("Update extraction failed: {e}"))?;
+    staged.as_file().sync_all().map_err(|e| format!("Failed to sync binary: {e}"))?;
+    let tmp_path = staged.into_temp_path();
 
     // [R2:NH4] From here on, any error must clean up tmp_path
-    let result = apply_update_inner(&tmp_path, current_exe, exe_dir).await;
+    let result = apply_update_inner(&tmp_path, current_exe, exe_dir, identity.version()).await;
     if result.is_err() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
     }
@@ -916,9 +1361,10 @@ async fn install_archive_bytes(
 /// of an [`UpdateProvider`], shared with the CE path so both go through exactly
 /// one swap implementation.
 ///
-/// `archive_bytes` MUST already have passed integrity verification (see
-/// [`verify_archive_with_pubkey`]); this function does not and cannot know which
-/// key the caller's channel is pinned to.
+/// `identity` must come from [`verify_release_archive_with_pubkey`] using the
+/// provider's pinned key and expected release version/file. It is bound to the
+/// archive digest; another archive cannot reuse it. Binary version verification
+/// is mandatory before backup or replacement.
 ///
 /// Two environment gates fire first, both fail-closed:
 /// 1. **Container** — an image is immutable, so an in-process swap is silently
@@ -927,13 +1373,43 @@ async fn install_archive_bytes(
 /// 2. **Directory permissions** — the same [`duduclaw_core::platform::is_unsafe_update_dir`]
 ///    gate the CE path applies, so a world-writable install directory cannot be
 ///    used to land a binary.
-pub async fn install_verified_binary(archive_bytes: &[u8]) -> Result<ApplyResult, String> {
+///
+/// The signed version must be newer than the running and the on-disk version
+/// (downgrade / replay gate in [`install_archive_bytes`]).
+pub async fn install_verified_binary(archive_bytes: &[u8], identity: &VerifiedReleaseIdentity) -> Result<ApplyResult, String> {
+    install_verified_with_intent(archive_bytes, identity, InstallIntent::Update).await
+}
+
+/// [`install_verified_binary`] for the explicit bare → `DuDuClaw Gateway.app`
+/// migration (a provider's `.app.zip` offer to a bare install). The only
+/// provider path that may install the version that is already running;
+/// anything older is still refused, and the archive must be the bundle asset.
+pub async fn install_verified_bundle_migration(archive_bytes: &[u8], identity: &VerifiedReleaseIdentity) -> Result<ApplyResult, String> {
+    install_verified_with_intent(archive_bytes, identity, InstallIntent::MigrateToBundle).await
+}
+
+async fn install_verified_with_intent(
+    archive_bytes: &[u8],
+    identity: &VerifiedReleaseIdentity,
+    intent: InstallIntent,
+) -> Result<ApplyResult, String> {
+    if is_native_protected_install() { return Err(NATIVE_PROTECTED_UPDATE_HINT.into()); }
     if is_containerized() {
         return Err(
             "容器內不執行 binary 換裝（image 不可變，換裝會在重建容器時還原）——請改用 image 更新流程"
                 .into(),
         );
     }
+
+    // [C2] Same concurrency guard as the CE path: a provider install must not
+    // overlap another install or a `system.restart_pending_update` restart.
+    if UPDATE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Another update is already in progress".into());
+    }
+    let _guard = UpdateGuard;
 
     let current_exe = duduclaw_core::platform::executable_path();
     if current_exe.as_os_str().is_empty() {
@@ -951,7 +1427,7 @@ pub async fn install_verified_binary(archive_bytes: &[u8]) -> Result<ApplyResult
         ));
     }
 
-    install_archive_bytes(archive_bytes, &current_exe, exe_dir).await
+    install_archive_bytes(archive_bytes, &current_exe, exe_dir, identity, intent).await
 }
 
 /// Fetch a release asset body once, classifying every failure. Network errors
@@ -982,25 +1458,19 @@ pub async fn fetch_asset_bytes(
 
     // [H5] Size limit — a declared over-limit body is not worth retrying.
     if let Some(len) = resp.content_length() {
-        if len > MAX_DOWNLOAD_BYTES {
-            return Err(StageError::fatal(format!(
-                "{what} too large: {len} bytes (limit: {MAX_DOWNLOAD_BYTES})"
-            )));
+        check_size(len, MAX_DOWNLOAD_BYTES, what).map_err(StageError::fatal)?;
+    }
+
+    let mut resp = resp;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await
+        .map_err(|e| StageError::transient(format!("Failed to read {what}: {e}")))? {
+        if chunk.len() as u64 > MAX_DOWNLOAD_BYTES.saturating_sub(bytes.len() as u64) {
+            return Err(StageError::fatal(format!("{what} exceeded size limit")));
         }
+        bytes.extend_from_slice(&chunk);
     }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| StageError::transient(format!("Failed to read {what}: {e}")))?;
-
-    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-        return Err(StageError::fatal(format!(
-            "{what} exceeded size limit: {} bytes",
-            bytes.len()
-        )));
-    }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// Verify a downloaded archive against its checksum sidecar and its minisign
@@ -1043,6 +1513,7 @@ pub fn verify_archive_with_pubkey(
 /// CE-channel integrity check: [`verify_archive_with_pubkey`] against the
 /// pinned [`UPDATE_PUBKEY`], with every failure classified
 /// [`FailureClass::Fatal`] for the retry loop.
+#[cfg(test)]
 fn verify_archive_integrity(
     bytes: &[u8],
     checksum_text: &str,
@@ -1059,7 +1530,12 @@ async fn download_and_verify_once(
     download_url: &str,
     checksum_url: &str,
     signature_url: &str,
-) -> Result<Vec<u8>, StageError> {
+) -> Result<(Vec<u8>, VerifiedReleaseIdentity), StageError> {
+    let (version, file) = release_identity::release_identity(download_url)
+        .map_err(|e| StageError::fatal(format!("Update verification failed: {e}")))?;
+    if checksum_url != format!("{download_url}.sha256") || signature_url != format!("{download_url}.minisig") {
+        return Err(StageError::fatal("Update verification failed: Release sidecars must match the archive URL"));
+    }
     let bytes = fetch_asset_bytes(client, download_url, "Update archive").await?;
     info!(size = bytes.len(), "Download complete");
 
@@ -1072,8 +1548,10 @@ async fn download_and_verify_once(
     let sig_bytes = fetch_asset_bytes(client, signature_url, "Signature file").await?;
     let sig_text = String::from_utf8_lossy(&sig_bytes).into_owned();
 
-    verify_archive_integrity(&bytes, &checksum_text, &sig_text)?;
-    Ok(bytes)
+    let identity = verify_release_archive_with_pubkey(&bytes, &checksum_text, &sig_text,
+        UPDATE_PUBKEY, &version, &file)
+        .map_err(|e| StageError::fatal(format!("Update verification failed: {e}")))?;
+    Ok((bytes, identity))
 }
 
 /// Inner apply logic after tmp file is written. Caller cleans up tmp on error.
@@ -1081,6 +1559,7 @@ async fn apply_update_inner(
     tmp_path: &std::path::Path,
     current_exe: &std::path::Path,
     _exe_dir: &std::path::Path,
+    expected_version: &str,
 ) -> Result<ApplyResult, String> {
     // Set executable permissions [M4]
     duduclaw_core::platform::set_executable(tmp_path)
@@ -1105,6 +1584,8 @@ async fn apply_update_inner(
     match verify {
         Ok(output) if output.status.success() => {
             let version_out = String::from_utf8_lossy(&output.stdout);
+            release_identity::verify_binary_version_output(&version_out, expected_version)
+                .map_err(|e| format!("Update verification failed: {e}"))?;
             info!(version = %version_out.trim(), "New binary verified");
         }
         Ok(output) => {
@@ -1116,43 +1597,15 @@ async fn apply_update_inner(
         }
     }
 
-    // [H4] Remove old backup if it exists
-    // [R3:M3] Use OsString to avoid lossy conversion on non-UTF-8 paths
-    let mut backup_os = current_exe.as_os_str().to_owned();
-    backup_os.push(".bak");
-    let backup_path = PathBuf::from(backup_os);
-    if backup_path.exists() {
-        let _ = tokio::fs::remove_file(&backup_path).await;
-    }
-
-    // Backup current binary
-    if let Err(e) = tokio::fs::rename(current_exe, &backup_path).await {
-        return Err(format!("Failed to backup current binary: {e}"));
-    }
-
-    // Move new binary into place
-    if let Err(e) = tokio::fs::rename(tmp_path, current_exe).await {
-        warn!("Failed to install new binary, rolling back: {e}");
-        // [R3:H2] Rollback — report failure explicitly if rollback also fails
-        if let Err(rb_err) = tokio::fs::rename(&backup_path, current_exe).await {
-            tracing::error!(
-                backup = %backup_path.display(),
-                target = %current_exe.display(),
-                rollback_error = %rb_err,
-                "CRITICAL: rollback failed — binary is at backup path, manual recovery needed"
-            );
-            return Err(format!(
-                "Failed to install AND rollback failed: {e}. Binary is at: {}. Manual recovery required: {rb_err}",
-                backup_path.display()
-            ));
-        }
-        return Err(format!(
-            "Failed to install new binary (rolled back successfully): {e}"
-        ));
-    }
-
-    // [H4] Clean up backup
-    let _ = tokio::fs::remove_file(&backup_path).await;
+    // Flush permissions as well as contents, preserve the old binary, then
+    // replace the install path without first removing it on Unix.
+    let staged = tmp_path.to_path_buf();
+    let target = current_exe.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        duduclaw_core::binary_replace::replace_verified_binary(&staged, &target)
+    })
+    .await
+    .map_err(|e| format!("Binary replacement task panicked: {e}"))??;
 
     info!("Update installed successfully, restart required");
 
@@ -1160,7 +1613,141 @@ async fn apply_update_inner(
         success: true,
         message: "Update installed. The service will restart automatically.".into(),
         needs_restart: true,
+        restart_hint: macos_launchd_restart_hint(),
     })
+}
+
+/// Executable the last successful install put in place, when it differs from
+/// this process's own path (bare → `DuDuClaw Gateway.app` migration).
+static INSTALLED_EXE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn set_installed_exe(path: PathBuf) {
+    if let Ok(mut slot) = INSTALLED_EXE.lock() {
+        *slot = Some(path);
+    }
+}
+
+/// The executable the relaunch must start: the freshly installed one, or
+/// (no install recorded) this process's own canonical path.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn installed_exe() -> PathBuf {
+    INSTALLED_EXE.lock().ok().and_then(|slot| slot.clone())
+        .unwrap_or_else(duduclaw_core::platform::executable_path)
+}
+
+/// Called only after a successful verified install (or the explicit on-disk
+/// update restart gate). A launchd helper owns shutdown; never exec on failure.
+pub async fn restart_after_update() {
+    #[cfg(target_os = "macos")]
+    match duduclaw_core::autostart::update_restart::schedule_if_managed_for(
+        detect_install_method() == InstallMethod::Desktop,
+        &installed_exe(),
+    ).await {
+        Ok(true) => {
+            info!("Update installed — independent launchd helper scheduled to re-register and restart gateway");
+            // If launchd accepts the plist but cannot execute the new binary,
+            // no helper can write its own failure log. This old process remains
+            // alive and supplies the manual recovery hint after the deadline.
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(100)).await;
+                warn!("Update installed successfully, restart required; launchd relaunch did not stop this gateway; run `duduclaw service restart`");
+            });
+            return;
+        }
+        Err(error) => {
+            warn!(%error, "Update installed successfully, restart required; run `duduclaw service restart`");
+            return;
+        }
+        Ok(false) => {}
+    }
+    duduclaw_core::platform::request_restart_after_shutdown();
+    duduclaw_core::platform::self_interrupt();
+}
+
+pub fn macos_launchd_restart_hint() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().unwrap_or_default();
+        let registered = std::env::var_os("XPC_SERVICE_NAME").is_some()
+            || [duduclaw_core::autostart::LAUNCHD_LABEL, duduclaw_core::autostart::LEGACY_LAUNCHD_LABEL]
+                .iter().any(|label| duduclaw_core::autostart::launchd_plist_path_in(&home, label).exists());
+        return registered.then_some("duduclaw service restart");
+    }
+    #[cfg(not(target_os = "macos"))]
+    { None }
+}
+
+#[cfg(all(test, unix))]
+mod atomic_install_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn atomic_install_replaces_verified_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("duduclaw");
+        let staged = dir.path().join("new");
+        std::fs::write(&target, b"old binary").unwrap();
+        let script = b"#!/bin/sh\necho duduclaw 1.80.0\n";
+        std::fs::write(&staged, script).unwrap();
+        let result = apply_update_inner(&staged, &target, dir.path(), "1.80.0").await.unwrap();
+        assert!(result.success && result.needs_restart);
+        assert_eq!(std::fs::read(target).unwrap(), script);
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn atomic_install_version_mismatch_reaches_dashboard_without_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("duduclaw");
+        let staged = dir.path().join("new");
+        std::fs::write(&target, b"old binary").unwrap();
+        std::fs::write(&staged, b"#!/bin/sh\necho duduclaw 1.79.3\n").unwrap();
+        let error = apply_update_inner(&staged, &target, dir.path(), "1.80.0").await.unwrap_err();
+        assert!(error.contains("version mismatch"));
+        let payload = failure_payload(&error);
+        assert_eq!(payload["kind"], "verify");
+        let wire = serde_json::to_value(failure_response(&error)).unwrap();
+        assert_eq!(wire["error"], payload);
+        let event = crate::protocol::WsFrame::event("system.update_failed", payload.clone());
+        assert_eq!(serde_json::to_value(event).unwrap()["payload"], payload);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old binary");
+        assert!(!target.with_extension("bak").exists());
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn atomic_install_failed_verification_keeps_old_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("duduclaw");
+        let staged = dir.path().join("new");
+        std::fs::write(&target, b"old binary").unwrap();
+        std::fs::write(&staged, b"#!/bin/sh\nexit 1\n").unwrap();
+        let error = apply_update_inner(&staged, &target, dir.path(), "1.80.0").await.unwrap_err();
+        assert!(error.contains("verification failed"));
+        assert_eq!(failure_payload(&error)["kind"], "verify");
+        assert_eq!(std::fs::read(target).unwrap(), b"old binary");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod restart_hint_tests {
+    #[test]
+    fn restart_hint_is_absent_off_macos() {
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(super::macos_launchd_restart_hint(), None);
+    }
+}
+
+/// Claim the update slot for a restart onto the on-disk binary. Never
+/// released: the process is about to exit, and no install may start (or be
+/// mid-write) underneath it. False when an install or restart already holds it.
+pub fn claim_update_slot_for_restart() -> bool {
+    UPDATE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
 }
 
 /// RAII guard to reset UPDATE_IN_PROGRESS on drop. [C2]
@@ -1175,115 +1762,113 @@ impl Drop for UpdateGuard {
 // Archive extraction [C3][R2:NH3] — rejects absolute paths, symlinks, hard links
 // ---------------------------------------------------------------------------
 
-fn extract_binary_from_archive(archive_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let target = binary_name();
+#[cfg(test)]
+fn extract_binary_from_archive(archive_bytes: &[u8], target: &str) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    extract_binary_to(archive_bytes, target, &mut output)?;
+    Ok(output)
+}
 
-    if let Ok(result) = extract_from_tar_gz(archive_bytes, target) {
-        return Ok(result);
-    }
-
+fn extract_binary_to(archive_bytes: &[u8], target: &str, output: &mut impl std::io::Write) -> Result<u64, String> {
+    check_size(archive_bytes.len() as u64, MAX_DOWNLOAD_BYTES, "Compressed archive")?;
     #[cfg(target_os = "windows")]
-    if let Ok(result) = extract_from_zip(archive_bytes, target) {
-        return Ok(result);
+    if archive_bytes.starts_with(b"PK") {
+        return extract_from_zip_to(archive_bytes, target, output);
     }
-
-    Err(format!("Binary '{target}' not found in archive"))
+    extract_tar_to(archive_bytes, target, output, MAX_BINARY_BYTES, MAX_ARCHIVE_BYTES)
 }
 
+#[cfg(test)]
 fn extract_from_tar_gz(archive_bytes: &[u8], target: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-
-    let gz = flate2::read::GzDecoder::new(archive_bytes);
-    let mut archive = tar::Archive::new(gz);
-
-    for entry in archive
-        .entries()
-        .map_err(|e| format!("Invalid tar.gz: {e}"))?
-    {
-        let mut entry = entry.map_err(|e| format!("Archive entry error: {e}"))?;
-
-        // [R2:NH3] Reject symlinks and hard links
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
-            warn!("Skipping symlink/hardlink entry in archive");
-            continue;
-        }
-
-        let path = entry
-            .path()
-            .map_err(|e| format!("Invalid path in archive: {e}"))?;
-
-        // [R2:NH3] Reject absolute paths and path traversal
-        if path.is_absolute()
-            || path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::RootDir
-                )
-            })
-        {
-            warn!(?path, "Skipping unsafe archive entry");
-            continue;
-        }
-
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-        if file_name == target {
-            // [R2:NC2] Size-limited read
-            let mut buf = Vec::new();
-            entry
-                .take(MAX_DOWNLOAD_BYTES)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to read binary from archive: {e}"))?;
-            if buf.len() as u64 >= MAX_DOWNLOAD_BYTES {
-                return Err("Extracted binary exceeds size limit (possible zip bomb)".into());
-            }
-            return Ok(buf);
-        }
-    }
-
-    Err(format!("'{target}' not found in tar.gz"))
+    let mut output = Vec::new();
+    extract_tar_to(archive_bytes, target, &mut output, MAX_BINARY_BYTES, MAX_ARCHIVE_BYTES)?;
+    Ok(output)
 }
 
-#[cfg(target_os = "windows")]
-fn extract_from_zip(archive_bytes: &[u8], target: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
+fn check_size(size: u64, limit: u64, what: &str) -> Result<(), String> {
+    if size > limit { Err(format!("{what} too large: {size} bytes (limit: {limit})")) }
+    else { Ok(()) }
+}
 
-    let cursor = std::io::Cursor::new(archive_bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("Invalid zip: {e}"))?;
-
-    for i in 0..archive.len() {
-        let mut file = archive
-            .by_index(i)
-            .map_err(|e| format!("Zip entry error: {e}"))?;
-
-        let name = file.name().to_string();
-
-        // [R2:NH3] Reject path traversal and absolute paths
-        if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
-            warn!(name, "Skipping unsafe zip entry");
-            continue;
+// Count actual decompression, including tar metadata and skipped entries.
+// One extra byte distinguishes an exact boundary from overflow.
+struct ArchiveBudget<R> { reader: R, remaining: u64 }
+impl<R: std::io::Read> std::io::Read for ArchiveBudget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
+        let len = buf.len().min(self.remaining.saturating_add(1).min(usize::MAX as u64) as usize);
+        let n = self.reader.read(&mut buf[..len])?;
+        if n as u64 > self.remaining {
+            return Err(std::io::Error::other("Total decompressed archive exceeds size limit"));
         }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
 
-        let file_name = std::path::Path::new(&name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+fn copy_binary(reader: &mut impl std::io::Read, output: &mut impl std::io::Write, limit: u64) -> Result<u64, String> {
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buffer).map_err(|e| format!("Archive read failed: {e}"))?;
+        if n == 0 { break; }
+        total = total.checked_add(n as u64).ok_or("Binary size overflow")?;
+        if total > limit { return Err("Extracted binary exceeds size limit".into()); }
+        hash.update(&buffer[..n]);
+        output.write_all(&buffer[..n]).map_err(|e| format!("Staging write failed: {e}"))?;
+    }
+    info!(bytes = total, sha256 = %hex::encode(hash.finalize()), "Extracted release binary");
+    Ok(total)
+}
 
-        if file_name == target {
-            // [R2:NC2] Size-limited read
-            let mut buf = Vec::new();
-            file.take(MAX_DOWNLOAD_BYTES)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to read binary from zip: {e}"))?;
-            if buf.len() as u64 >= MAX_DOWNLOAD_BYTES {
-                return Err("Extracted binary exceeds size limit (possible zip bomb)".into());
-            }
-            return Ok(buf);
+fn extract_tar_to(archive_bytes: &[u8], target: &str, output: &mut impl std::io::Write,
+    binary_limit: u64, archive_limit: u64) -> Result<u64, String> {
+    let gz = flate2::read::GzDecoder::new(archive_bytes);
+    let mut archive = tar::Archive::new(ArchiveBudget { reader: gz, remaining: archive_limit });
+    let mut found = None;
+    for entry in archive.entries().map_err(|e| format!("Invalid tar.gz: {e}"))? {
+        let mut entry = entry.map_err(|e| format!("Archive entry error: {e}"))?;
+        let path = entry.path().map_err(|e| format!("Invalid archive path: {e}"))?;
+        let safe = !path.is_absolute() && !path.components().any(|c| matches!(c,
+            std::path::Component::ParentDir | std::path::Component::RootDir));
+        if safe && path.file_name().and_then(|n| n.to_str()) == Some(target)
+            && entry.header().entry_type().is_file() {
+            if found.is_some() { return Err("Duplicate release binary".into()); }
+            if entry.size() > binary_limit { return Err("Extracted binary exceeds size limit".into()); }
+            found = Some(copy_binary(&mut entry, output, binary_limit)?);
         }
     }
+    // tar stops at its end marker. Drain the decoder as well so trailing data
+    // cannot escape the global budget or gzip integrity checks.
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())
+        .map_err(|e| format!("Archive read failed: {e}"))?;
+    found.ok_or_else(|| format!("'{target}' not found in tar.gz"))
+}
 
-    Err(format!("'{target}' not found in zip"))
+#[cfg(any(target_os = "windows", test))]
+fn extract_from_zip_to(archive_bytes: &[u8], target: &str, output: &mut impl std::io::Write) -> Result<u64, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive_bytes))
+        .map_err(|e| format!("Invalid zip: {e}"))?;
+    let mut remaining = MAX_ARCHIVE_BYTES;
+    let mut found = None;
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
+        let name = file.name().map_err(|e| format!("Zip name error: {e}"))?.into_owned();
+        let selected = !name.contains("..") && !name.starts_with('/') && !name.starts_with('\\')
+            && std::path::Path::new(&name).file_name().and_then(|n| n.to_str()) == Some(target);
+        if selected && !file.is_file() { return Err("Release binary is not a regular file".into()); }
+        if file.size() > remaining { return Err("Total decompressed archive exceeds size limit".into()); }
+        let mut reader = ArchiveBudget { reader: &mut file, remaining };
+        if selected {
+            if found.is_some() { return Err("Duplicate release binary".into()); }
+            found = Some(copy_binary(&mut reader, output, MAX_BINARY_BYTES)?);
+        } else {
+            std::io::copy(&mut reader, &mut std::io::sink()).map_err(|e| format!("Zip read failed: {e}"))?;
+        }
+        remaining = reader.remaining;
+    }
+    found.ok_or_else(|| format!("'{target}' not found in zip"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1318,16 +1903,19 @@ fn tag_from_latest_location(location: &str) -> Option<String> {
 /// release object is unavailable (rate-limited API). Release notes / publish
 /// date are unavailable here — empty, never fabricated.
 fn synthesize_release(repo: &str, tag: &str) -> GitHubRelease {
-    let asset_name = format!("duduclaw-{}", platform_asset_suffix());
-    let download_url = format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}");
+    let assets = std::iter::once(platform_asset_suffix())
+        .chain(bundle_asset_suffix())
+        .map(|suffix| {
+            let name = format!("duduclaw-{suffix}");
+            let browser_download_url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+            GitHubAsset { name, browser_download_url }
+        })
+        .collect();
     GitHubRelease {
         tag_name: tag.to_string(),
         body: None,
         published_at: None,
-        assets: vec![GitHubAsset {
-            name: asset_name,
-            browser_download_url: download_url,
-        }],
+        assets,
     }
 }
 
@@ -1495,6 +2083,19 @@ mod tests {
     }
 
     #[test]
+    fn native_protected_update_is_manual() {
+        let native = std::path::Path::new("/opt/duduclaw/bin/duduclaw");
+        let other = std::path::Path::new("/usr/bin/duduclaw");
+        // SR5 round 3 follow-up: `protected` is `protected_mode::active()`
+        // (env flag OR durable fact); the executable path stays a fallback.
+        assert!(native_protected_install(false, false, native));
+        assert!(native_protected_install(false, true, other));
+        assert!(!native_protected_install(true, true, native));
+        assert!(!native_protected_install(false, false, other));
+        assert_eq!(serde_json::to_string(&InstallMethod::Manual).unwrap(), "\"manual\"");
+    }
+
+    #[test]
     fn test_detect_install_method() {
         let method = detect_install_method();
         let _serialized = serde_json::to_string(&method).unwrap();
@@ -1562,6 +2163,97 @@ mRGk2RUiXNVr9zzLXu6BI9+0URr0xlBwS3rMMXD3smkK7rcMrajd/tMz7jhWxQkiPzmWe4pdxFiIG1Vx
     #[test]
     fn test_platform_asset_suffix() {
         assert!(!platform_asset_suffix().is_empty());
+        assert_eq!(bundle_asset_suffix().is_some(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn gateway_bundle_is_detected_by_id_before_the_desktop_branch() {
+        use std::path::Path;
+        let none = |_: &Path| false;
+        let app = Path::new("/Users/k/Applications/DuDuClaw Gateway.app");
+        let exe = Path::new("/Users/k/Applications/DuDuClaw Gateway.app/Contents/MacOS/duduclaw");
+        assert_eq!(install_method_for(exe, Some(app), none), InstallMethod::Standalone);
+        let npm = Path::new("/opt/homebrew/lib/node_modules/@duduclaw/darwin-arm64/DuDuClaw Gateway.app");
+        assert_eq!(install_method_for(&npm.join("Contents/MacOS/duduclaw"), Some(npm), none), InstallMethod::Npm);
+        // Same layout without the gateway id (desktop app, unreadable id) stays Desktop.
+        assert_eq!(install_method_for(exe, None, none), InstallMethod::Desktop);
+        assert_eq!(install_method_for(Path::new("/Applications/DuDuClaw.app/Contents/MacOS/duduclaw"), None, none),
+            InstallMethod::Desktop);
+        // Pro is still Pro inside the bundle (updates via its provider).
+        assert_eq!(install_method_for(&app.join("Contents/MacOS/duduclaw-pro"), Some(app), none), InstallMethod::Pro);
+        assert_eq!(install_method_for(Path::new("/Users/k/.duduclaw/bin/duduclaw"), None, none), InstallMethod::Standalone);
+    }
+
+    #[test]
+    fn bundle_installs_only_take_the_app_zip_asset() {
+        let asset = |name: &str| GitHubAsset { name: name.into(), browser_download_url: format!("https://x/{name}") };
+        let both = [asset("duduclaw-darwin-arm64.tar.gz"), asset("duduclaw-darwin-arm64.app.zip")];
+        let tar_only = [asset("duduclaw-darwin-arm64.tar.gz")];
+        let pick = |assets: &[GitHubAsset], bundle: bool| {
+            select_update_asset(assets, "darwin-arm64.tar.gz", Some("darwin-arm64.app.zip"), bundle).map(|a| a.name.clone())
+        };
+        assert_eq!(pick(&both, true).as_deref(), Some("duduclaw-darwin-arm64.app.zip"));
+        assert_eq!(pick(&both, false).as_deref(), Some("duduclaw-darwin-arm64.tar.gz"));
+        assert_eq!(pick(&tar_only, false).as_deref(), Some("duduclaw-darwin-arm64.tar.gz"));
+        // A bundle never falls back to the bare tarball (it would break the seal).
+        assert_eq!(pick(&tar_only, true), None);
+        // No bundle suffix (non-macOS) never yields a bundle.
+        assert!(select_update_asset(&both, "linux-x64.tar.gz", None, true).is_none());
+    }
+
+    #[test]
+    fn windows_standalone_name_is_not_its_own_desktop_neighbor() {
+        assert!(!is_distinct_desktop_neighbor(
+            std::path::Path::new("C:/tools/duduclaw.exe"),
+            "DuDuClaw.exe"
+        ));
+        assert!(is_distinct_desktop_neighbor(
+            std::path::Path::new("C:/Program Files/DuDuClaw/duduclaw-sidecar.exe"),
+            "DuDuClaw.exe"
+        ));
+    }
+
+    #[test]
+    fn windows_desktop_sidecar_has_desktop_neighbor() {
+        use std::path::Path;
+        let existing = [
+            Path::new("C:/Program Files/DuDuClaw/duduclaw-desktop-app.exe"),
+            Path::new("C:/Program Files/DuDuClaw/duduclaw.exe"),
+        ];
+        assert!(has_desktop_neighbor(
+            Path::new("C:/Program Files/DuDuClaw/duduclaw.exe"),
+            |path| existing.contains(&path)
+        ));
+    }
+
+    #[test]
+    fn windows_standalone_has_no_desktop_neighbor_on_case_insensitive_filesystem() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+        let exe = Path::new("C:/Users/x/.duduclaw/bin/duduclaw.exe");
+        // Simulate NTFS reporting DuDuClaw.exe as existing through the sidecar itself.
+        let exists = |path: &Path| {
+            path.parent() == exe.parent()
+                && matches!(
+                    (
+                        path.file_name().and_then(OsStr::to_str),
+                        exe.file_name().and_then(OsStr::to_str)
+                    ),
+                    (Some(candidate), Some(exe_name))
+                        if candidate.eq_ignore_ascii_case(exe_name)
+                )
+        };
+        assert!(exists(&exe.parent().unwrap().join("DuDuClaw.exe")));
+        assert!(!has_desktop_neighbor(exe, exists));
+    }
+
+    #[test]
+    fn linux_desktop_sidecar_has_desktop_neighbor() {
+        use std::path::Path;
+        assert!(has_desktop_neighbor(
+            Path::new("/opt/duduclaw/duduclaw"),
+            |path| path == Path::new("/opt/duduclaw/duduclaw-desktop-app")
+        ));
     }
 
     #[test]
@@ -1570,6 +2262,256 @@ mRGk2RUiXNVr9zzLXu6BI9+0URr0xlBwS3rMMXD3smkK7rcMrajd/tMz7jhWxQkiPzmWe4pdxFiIG1Vx
         assert_eq!(binary_name(), "duduclaw.exe");
         #[cfg(not(target_os = "windows"))]
         assert_eq!(binary_name(), "duduclaw");
+    }
+
+    #[test]
+    fn test_archive_binary_name_follows_running_exe() {
+        use std::path::Path;
+        assert_eq!(
+            archive_binary_name(Path::new("/usr/local/bin/duduclaw")),
+            binary_name()
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            archive_binary_name(Path::new("/usr/local/bin/duduclaw-pro")),
+            "duduclaw-pro"
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            archive_binary_name(Path::new(r"C:\DuDuClaw\duduclaw-pro.exe")),
+            "duduclaw-pro.exe"
+        );
+    }
+
+    /// The Pro asset layout from `scripts/release.sh`
+    /// (`tar czf … duduclaw-pro`) must extract when running as the wrapper.
+    #[test]
+    fn test_extract_pro_archive_layout() {
+        use std::io::Write;
+
+        let mut tar_builder = tar::Builder::new(Vec::new());
+        let content = b"FAKE_PRO_BINARY";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        tar_builder
+            .append_data(&mut header, "duduclaw-pro", &content[..])
+            .unwrap();
+        let tar_bytes = tar_builder.into_inner().unwrap();
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&tar_bytes).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+
+        let pro_exe = std::path::Path::new("/usr/local/bin/duduclaw-pro");
+        let target = archive_binary_name(pro_exe);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            extract_binary_from_archive(&gz_bytes, target).unwrap(),
+            b"FAKE_PRO_BINARY"
+        );
+        // The CE name is not in a Pro archive — the pre-fix failure.
+        assert!(extract_binary_from_archive(&gz_bytes, binary_name()).is_err());
+    }
+
+    #[test]
+    fn updater_size_boundaries() {
+        use std::io::Read;
+        assert_eq!(MAX_DOWNLOAD_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_BINARY_BYTES, 768 * 1024 * 1024);
+        assert_eq!(MAX_ARCHIVE_BYTES, 1024 * 1024 * 1024);
+        for limit in [MAX_DOWNLOAD_BYTES, MAX_BINARY_BYTES, MAX_ARCHIVE_BYTES] {
+            for size in [limit - 1, limit, limit + 1] {
+                assert_eq!(check_size(size, limit, "test").is_ok(), size <= limit);
+            }
+        }
+        for len in [7, 8, 9] {
+            let bytes = vec![42; len];
+            let mut output = Vec::new();
+            assert_eq!(copy_binary(&mut bytes.as_slice(), &mut output, 8).is_ok(), len <= 8);
+            let mut budget = ArchiveBudget { reader: bytes.as_slice(), remaining: 8 };
+            assert_eq!(budget.read_to_end(&mut Vec::new()).is_ok(), len <= 8);
+        }
+    }
+
+    #[tokio::test]
+    async fn updater_install_failure_reaches_dashboard_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("duduclaw");
+        let (archive, identity) = release_identity::tests::verified_fixture();
+        // A mismatched proof must fail before even trying to create a staging file.
+        let missing_dir = dir.path().join("missing");
+        let error = install_archive_bytes(b"not a gzip archive", &target, &missing_dir, &identity,
+            InstallIntent::Update).await.unwrap_err();
+        assert_eq!(failure_payload(&error)["kind"], "verify");
+        assert!(error.contains("different archive"));
+        let payload = failure_payload(&error);
+        assert_eq!(serde_json::to_value(failure_response(&error)).unwrap()["error"], payload);
+        let event = crate::protocol::WsFrame::event("system.update_failed", payload.clone());
+        assert_eq!(serde_json::to_value(event).unwrap()["payload"], payload);
+        assert!(!missing_dir.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let corrupt = extract_binary_to(b"not a gzip archive", binary_name(), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(failure_payload(&format!("Update extraction failed: {corrupt}"))["kind"], "extract");
+        // The verified CE archive has no Pro entry: retain the install-path
+        // extraction failure and staging cleanup coverage behind the identity gate.
+        let pro_target = dir.path().join("duduclaw-pro");
+        // The fixture is an OLD signed release: past the version floor only
+        // through the inner stage (the floor itself is tested separately).
+        let error = install_floor_checked(archive, &pro_target, dir.path(), &identity, false)
+            .await.unwrap_err();
+        let payload = failure_payload(&error);
+        assert_eq!(payload["kind"], "extract");
+        assert_eq!(payload["detail"], error);
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let missing_dir = dir.path().join("missing");
+        let error = install_floor_checked(archive, &target, &missing_dir, &identity, false).await.unwrap_err();
+        assert_eq!(failure_payload(&error)["kind"], "write");
+        assert!(error.starts_with("Failed to stage binary:"));
+    }
+
+    #[test]
+    fn version_floor_refuses_downgrades_and_same_version_reinstalls() {
+        // Newer than both: allowed.
+        assert!(check_version_floor("1.82.0", "1.81.0", Some("1.81.0"), false).is_ok());
+        assert!(check_version_floor("1.82.0", "1.81.0", None, false).is_ok());
+        // Older than the running version (signed-archive replay): refused,
+        // even for migration.
+        for allow_equal in [false, true] {
+            let e = check_version_floor("1.80.0", "1.81.0", None, allow_equal).unwrap_err();
+            assert!(e.contains("refusing downgrade") && e.contains("running"), "{e}");
+        }
+        // Older than what is already on disk (restart pending): refused.
+        let e = check_version_floor("1.81.5", "1.81.0", Some("1.82.0"), false).unwrap_err();
+        assert!(e.contains("refusing downgrade") && e.contains("installed"), "{e}");
+        assert!(check_version_floor("1.81.5", "1.81.0", Some("1.82.0"), true).is_err());
+        // Same version: only the explicit migration may reinstall it.
+        assert!(check_version_floor("1.81.0", "1.81.0", Some("1.81.0"), false).unwrap_err().contains("reinstall"));
+        assert!(check_version_floor("1.81.0", "1.81.0", Some("1.81.0"), true).is_ok());
+        assert!(check_version_floor("1.81.0", "1.80.0", Some("1.81.0"), false).is_err());
+        // A running pre-release is older than its final release.
+        assert!(check_version_floor("1.81.0", "1.81.0-rc.1", None, false).is_ok());
+        assert!(check_version_floor("1.80.9", "1.81.0-rc.1", None, false).is_err());
+        // Numeric, not lexical.
+        assert!(check_version_floor("1.10.0", "1.9.9", None, false).is_ok());
+        // Unparseable versions fail closed.
+        assert!(check_version_floor("1.81.0", "dev", None, false).is_err());
+        assert!(check_version_floor("1.81.0", "1.80.0", Some("garbage"), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn install_refuses_a_validly_signed_old_release_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("duduclaw");
+        std::fs::write(&target, b"installed binary").unwrap();
+        // Signed (test key) for v1.80.0 — older than this crate's running version.
+        let (archive, identity) = release_identity::tests::verified_fixture();
+        assert!(is_newer(identity.version(), current_version()), "fixture must predate the running version");
+        for intent in [InstallIntent::Update, InstallIntent::MigrateToBundle] {
+            let error = install_archive_bytes(archive, &target, dir.path(), &identity, intent)
+                .await.unwrap_err();
+            assert!(error.starts_with("Update verification failed:"), "{error}");
+            assert_eq!(failure_payload(&error)["kind"], "verify");
+            assert_eq!(std::fs::read(&target).unwrap(), b"installed binary");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing staged");
+        }
+        // Migration intent is only valid for the bundle asset.
+        let error = install_archive_bytes(archive, &target, dir.path(), &identity,
+            InstallIntent::MigrateToBundle).await.unwrap_err();
+        assert!(error.contains("bundle migration requires"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_version_reads_the_on_disk_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("duduclaw");
+        std::fs::write(&exe, b"#!/bin/sh\necho 'starting'\necho 'duduclaw 9.9.9'\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe_version(&exe).await.as_deref(), Some("9.9.9"));
+        assert_eq!(probe_version(&dir.path().join("missing")).await, None);
+    }
+
+    #[test]
+    fn updater_write_failure_reaches_dashboard_payload() {
+        struct DiskFull;
+        impl std::io::Write for DiskFull {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let error = copy_binary(&mut b"binary".as_slice(), &mut DiskFull, 100).unwrap_err();
+        assert_eq!(failure_payload(&error)["kind"], "write");
+        assert!(failure_payload(&error)["detail"].as_str().unwrap().contains("disk full"));
+        let size_error = copy_binary(&mut b"binary".as_slice(), &mut Vec::new(), 1).unwrap_err();
+        assert_eq!(failure_payload(&size_error)["kind"], "size");
+    }
+
+    #[test]
+    fn updater_tar_budget_walks_entries_after_binary() {
+        use std::io::Write;
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, bytes) in [("duduclaw", b"binary!".as_slice()), ("python/large.py", &[42u8; 2048][..])] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, bytes).unwrap();
+        }
+        let raw = tar.into_inner().unwrap();
+        let size = raw.len() as u64;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&raw).unwrap();
+        let compressed = encoder.finish().unwrap();
+        for binary_limit in [6, 7, 8] {
+            assert_eq!(extract_tar_to(&compressed, "duduclaw", &mut Vec::new(), binary_limit, size).is_ok(), binary_limit >= 7);
+        }
+        for budget in [size - 1, size, size + 1] {
+            assert_eq!(extract_tar_to(&compressed, "duduclaw", &mut Vec::new(), 8, budget).is_ok(), budget >= size);
+        }
+        assert!(extract_tar_to(&compressed, "duduclaw", &mut Vec::new(), 8, 1024)
+            .unwrap_err().contains("size limit"));
+        let mut trailing = raw;
+        trailing.extend_from_slice(&[42; 1024]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&trailing).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(extract_tar_to(&compressed, "duduclaw", &mut Vec::new(), 8, size)
+            .unwrap_err().contains("size limit"));
+    }
+
+    #[test]
+    fn test_zip_binary_requires_regular_file() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        for kind in ["file", "directory", "symlink"] {
+            let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = SimpleFileOptions::default();
+            match kind {
+                "directory" => archive.add_directory("duduclaw.exe/", options).unwrap(),
+                "symlink" => archive.add_symlink("duduclaw.exe", "elsewhere", options).unwrap(),
+                _ => {
+                    archive.start_file("duduclaw.exe", options).unwrap();
+                    archive.write_all(b"binary").unwrap();
+                }
+            }
+            let bytes = archive.finish().unwrap().into_inner();
+            let mut output = Vec::new();
+            let result = extract_from_zip_to(&bytes, "duduclaw.exe", &mut output);
+            if kind == "file" {
+                assert_eq!(result.unwrap(), 6);
+                assert_eq!(output, b"binary");
+            } else {
+                assert!(result.is_err(), "{kind} must be refused");
+                assert!(output.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -1742,7 +2684,8 @@ mRGk2RUiXNVr9zzLXu6BI9+0URr0xlBwS3rMMXD3smkK7rcMrajd/tMz7jhWxQkiPzmWe4pdxFiIG1Vx
     fn synthesize_release_builds_deterministic_urls() {
         let r = synthesize_release("zhixuli0406/DuDuClaw", "v1.46.2");
         assert_eq!(r.tag_name, "v1.46.2");
-        assert_eq!(r.assets.len(), 1);
+        // macOS also synthesizes the `.app.zip` bundle asset (RM-155).
+        assert_eq!(r.assets.len(), 1 + usize::from(bundle_asset_suffix().is_some()));
         assert!(r.assets[0].browser_download_url.starts_with(
             "https://github.com/zhixuli0406/DuDuClaw/releases/download/v1.46.2/duduclaw-"
         ));
@@ -1929,9 +2872,10 @@ mRGk2RUiXNVr9zzLXu6BI9+0URr0xlBwS3rMMXD3smkK7rcMrajd/tMz7jhWxQkiPzmWe4pdxFiIG1Vx
     async fn install_verified_binary_refuses_inside_container() {
         let prev = std::env::var("DUDUCLAW_IN_CONTAINER").ok();
         unsafe { std::env::set_var("DUDUCLAW_IN_CONTAINER", "1") };
-        // Garbage bytes: the container gate must fire BEFORE any extraction, so
-        // the error is the container refusal, never "binary not found in archive".
-        let err = install_verified_binary(b"not an archive")
+        // The container gate must fire before extraction, even with an authentic
+        // release identity.
+        let (bytes, identity) = release_identity::tests::verified_fixture();
+        let err = install_verified_binary(bytes, &identity)
             .await
             .unwrap_err();
         match prev {

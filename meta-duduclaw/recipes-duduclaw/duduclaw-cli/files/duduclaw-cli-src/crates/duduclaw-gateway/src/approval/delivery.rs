@@ -7,6 +7,7 @@ use async_trait::async_trait;
 #[derive(Clone)]
 pub(crate) struct TrustedReplyTarget {
     pub context: DecisionContext,
+    pub conversation_audience: super::ConversationAudience,
     token: String,
     chat_id: String,
     thread_id: Option<String>,
@@ -14,7 +15,107 @@ pub(crate) struct TrustedReplyTarget {
     decision_access_scope: Option<(Option<String>, Option<String>, Option<String>)>,
     user_access_policy: Option<crate::channel_reply::UserAccessPolicy>,
 }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredNoticeTarget {
+    context: DecisionContext,
+    chat_id: String,
+    thread_id: Option<String>,
+    token_sha256: String,
+}
+
+impl StoredNoticeTarget {
+    fn parse(value: &serde_json::Value) -> Result<Self, String> {
+        let saved: Self = serde_json::from_value(value.clone()).map_err(|_| "通知目的地無法辨識。")?;
+        // Reuse only the local transport checks. Never resolve credentials here.
+        TrustedReplyTarget::new(saved.context.clone(), "validation-only".into(),
+            saved.chat_id.clone(), saved.thread_id.clone())?;
+        if saved.token_sha256.len() != 64 || !saved.token_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("通知帳號無法辨識。".into());
+        }
+        Ok(saved)
+    }
+}
+
 impl TrustedReplyTarget {
+    /// Validate persisted address syntax without credentials or external I/O.
+    pub(crate) fn validate_notice(value: &serde_json::Value) -> Result<DecisionContext, String> {
+        Ok(StoredNoticeTarget::parse(value)?.context)
+    }
+
+    /// Persist only the exact transport address and a token digest. The
+    /// credential itself remains in its configured secret store.
+    pub(crate) fn notice_descriptor(&self) -> serde_json::Value {
+        use sha2::{Digest, Sha256};
+        serde_json::json!({
+            "context": self.context, "chat_id": self.chat_id,
+            "thread_id": self.thread_id,
+            "token_sha256": hex::encode(Sha256::digest(self.token.as_bytes())),
+        })
+    }
+
+    /// Background notifications never switch bot accounts after restart.
+    pub(crate) async fn restore_notice(home: &std::path::Path, value: &serde_json::Value) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        let saved = StoredNoticeTarget::parse(value)?;
+        for token in crate::config_crypto::channel_dm_token_candidates(home, &saved.context.channel).await {
+            if hex::encode(Sha256::digest(token.as_bytes())) == saved.token_sha256 {
+                return Self::new(saved.context, token, saved.chat_id, saved.thread_id);
+            }
+        }
+        Err("原對話的通知帳號已變更，請至控制台查看逐字稿。".into())
+    }
+
+    /// Attach to the same bot/chat/thread as the captured inbound turn.
+    pub(crate) async fn send_notice_document(&self, http: &reqwest::Client, data: &[u8], filename: &str) -> Result<(), String> {
+        let part = || reqwest::multipart::Part::bytes(data.to_vec())
+            .file_name(filename.to_owned()).mime_str("text/markdown")
+            .map_err(|_| "無法準備逐字稿附件。".to_string());
+        let response = match self.context.channel.as_str() {
+            "telegram" => {
+                let mut form = reqwest::multipart::Form::new().text("chat_id", self.chat_id.clone()).part("document", part()?);
+                if let Some(thread) = &self.thread_id { form = form.text("message_thread_id", thread.clone()); }
+                http.post(format!("{}/sendDocument", crate::telegram::telegram_poll_api_base(&self.token)))
+                    .multipart(form).send().await
+            }
+            "discord" => {
+                let form = reqwest::multipart::Form::new().part("files[0]", part()?)
+                    .text("payload_json", serde_json::json!({"allowed_mentions":{"parse":[]}}).to_string());
+                http.post(format!("https://discord.com/api/v10/channels/{}/messages", self.chat_id))
+                    .header("Authorization", format!("Bot {}", self.token)).multipart(form).send().await
+            }
+            "slack" => {
+                let response = http.post("https://slack.com/api/files.getUploadURLExternal")
+                    .bearer_auth(&self.token).form(&[("filename", filename.to_owned()), ("length", data.len().to_string())])
+                    .send().await.map_err(|_| "無法傳送逐字稿附件。")?;
+                if !response.status().is_success() { return Err("無法傳送逐字稿附件。".into()); }
+                let value: serde_json::Value = response.json().await.map_err(|_| "無法讀取附件傳送結果。")?;
+                if value["ok"] != true { return Err("無法傳送逐字稿附件。".into()); }
+                let url = value["upload_url"].as_str().ok_or("無法取得附件上傳位置。")?;
+                let parsed = url::Url::parse(url).map_err(|_| "附件上傳位置無效。")?;
+                if parsed.scheme() != "https" || parsed.host_str() != Some("files.slack.com")
+                    || !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some_and(|p| p != 443) {
+                    return Err("附件上傳位置無效。".into());
+                }
+                let id = value["file_id"].as_str().ok_or("無法取得附件編號。")?;
+                let uploaded = http.post(url).body(data.to_vec()).send().await.map_err(|_| "無法上傳逐字稿附件。")?;
+                if !uploaded.status().is_success() { return Err("無法上傳逐字稿附件。".into()); }
+                let mut body = serde_json::json!({"files":[{"id":id,"title":filename}],"channel_id":self.chat_id});
+                if let Some(thread) = &self.thread_id { body["thread_ts"] = thread.clone().into(); }
+                http.post("https://slack.com/api/files.completeUploadExternal")
+                    .bearer_auth(&self.token).json(&body).send().await
+            }
+            _ => return Err("此通道無法直接傳送逐字稿附件。".into()),
+        }.map_err(|_| "無法傳送逐字稿附件。")?;
+        if !response.status().is_success() { return Err("無法傳送逐字稿附件。".into()); }
+        if matches!(self.context.channel.as_str(), "telegram" | "slack") {
+            let value: serde_json::Value = response.json().await.map_err(|_| "無法讀取附件傳送結果。")?;
+            if value["ok"] != true { return Err("無法傳送逐字稿附件。".into()); }
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         context: DecisionContext,
         token: String,
@@ -24,10 +125,7 @@ impl TrustedReplyTarget {
         context.validate()?;
         if token.is_empty()
             || chat_id.is_empty()
-            || !matches!(
-                context.channel.as_str(),
-                "telegram" | "line" | "slack" | "discord"
-            )
+            || !super::supports_text_decisions(&context.channel)
         {
             return Err("unsupported exact confirmation target".into());
         }
@@ -44,6 +142,7 @@ impl TrustedReplyTarget {
             return Err("confirmation conversation does not match transport target".into());
         }
         Ok(Self {
+            conversation_audience: Default::default(),
             context,
             token,
             chat_id,
@@ -52,6 +151,14 @@ impl TrustedReplyTarget {
             decision_access_scope: None,
             user_access_policy: None,
         })
+    }
+    /// The caller must supply the chat type from its authenticated adapter,
+    /// never from message text, tool arguments or a missing-group heuristic.
+    pub(crate) fn with_chat_type(mut self, chat_type: Option<&str>) -> Self {
+        self.conversation_audience = super::mail_requester::adapter_audience(
+            &self.context.channel, chat_type,
+        );
+        self
     }
     pub(crate) fn with_user_access_policy(
         mut self,
@@ -107,12 +214,35 @@ impl TrustedReplyTarget {
         Box::new(BoundDecisionSender {
             target: self.clone(),
             http,
+            watch_notice: false,
+            authorization_url: None,
         })
+    }
+    pub(crate) async fn send_watch_notice(&self, text: &str) -> Result<(), ChannelSendError> {
+        BoundDecisionSender { target: self.clone(), http: reqwest::Client::new(), watch_notice: true, authorization_url: None }
+            .send_text(text).await
+    }
+    pub(crate) async fn send_authorization_notice(&self, http: reqwest::Client, text: &str, url: &str) -> Result<(), ChannelSendError> {
+        BoundDecisionSender { target: self.clone(), http, watch_notice: true,
+            authorization_url: Some(url.into()) }.send_text(text).await
+    }
+    fn watch_body(&self, text: &str) -> serde_json::Value {
+        let mut body = self.body(text);
+        match self.context.channel.as_str() {
+            "telegram" => body["link_preview_options"] = serde_json::json!({"is_disabled":true}),
+            "slack" => {
+                body["unfurl_links"] = serde_json::json!(false);
+                body["unfurl_media"] = serde_json::json!(false);
+            }
+            _ => {}
+        }
+        body
     }
     fn body(&self, text: &str) -> serde_json::Value {
         let mut body = match self.context.channel.as_str() {
             "telegram" => serde_json::json!({"chat_id":self.chat_id,"text":text}),
             "slack" => serde_json::json!({"channel":self.chat_id,"text":text}),
+            "googlechat" => serde_json::json!({"text":text}),
             "discord" => serde_json::json!({"content":text,"allowed_mentions":{"parse":[]}}),
             "line" => {
                 serde_json::json!({"to":self.chat_id,"messages":[{"type":"text","text":text}]})
@@ -126,6 +256,8 @@ impl TrustedReplyTarget {
                 }
             } else if self.context.channel == "slack" {
                 body["thread_ts"] = serde_json::json!(thread);
+            } else if self.context.channel == "googlechat" {
+                body["thread"] = serde_json::json!({"name": thread});
             }
         }
         body
@@ -156,6 +288,8 @@ pub(crate) async fn scope_trusted_reply<F: std::future::Future>(
 struct BoundDecisionSender {
     target: TrustedReplyTarget,
     http: reqwest::Client,
+    watch_notice: bool,
+    authorization_url: Option<String>,
 }
 #[async_trait]
 impl ChannelSender for BoundDecisionSender {
@@ -165,6 +299,7 @@ impl ChannelSender for BoundDecisionSender {
             "line" => "line",
             "slack" => "slack",
             "discord" => "discord",
+            "googlechat" => "googlechat",
             _ => "unsupported",
         }
     }
@@ -199,9 +334,22 @@ impl ChannelSender for BoundDecisionSender {
                     ),
                 ))
                 .header("Authorization", format!("Bot {}", t.token)),
+            "googlechat" if crate::google_workspace::chat_read::valid_space(&t.chat_id) => self.http
+                .post(format!("https://chat.googleapis.com/v1/{}/messages", t.chat_id))
+                .bearer_auth(&t.token),
             _ => return Err(ChannelSendError("unsupported exact account route".into())),
         };
-        req = req.json(&t.body(text));
+        let mut body = if self.watch_notice { t.watch_body(text) } else { t.body(text) };
+        if let Some(url) = &self.authorization_url {
+            if let Some(markup) = crate::google_authorization_requests::render::markup(&t.context.channel,url) {
+                let rendered = crate::channel_sender::card_message_payload(&t.context.channel,&t.chat_id,text,markup,true)
+                    .map_err(ChannelSendError)?;
+                if let (Some(dest),Some(source))=(body.as_object_mut(),rendered.as_object()) {
+                    dest.extend(source.clone());
+                }
+            }
+        }
+        req = req.json(&body);
         let response = req
             .send()
             .await
@@ -240,6 +388,40 @@ impl ChannelSender for BoundDecisionSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn meeting_notice_descriptor_has_no_credential_and_refuses_missing_original_account() {
+        let target = TrustedReplyTarget::new(DecisionContext {
+            channel:"telegram".into(), account_id:"bot-A".into(),
+            conversation_id:"chat:7".into(), principal_id:"person".into(),
+        }, "synthetic-private-token".into(), "chat".into(), Some("7".into())).unwrap();
+        let descriptor = target.notice_descriptor();
+        assert!(!descriptor.to_string().contains("synthetic-private-token"));
+        assert_eq!(descriptor["thread_id"], "7");
+        assert_eq!(descriptor["context"]["account_id"], "bot-A");
+        let home = tempfile::tempdir().unwrap();
+        // Local validation succeeds with no configured credentials. Restoration
+        // remains a separate, fallible operation reserved for claimed work.
+        let local = TrustedReplyTarget::validate_notice(&descriptor).unwrap();
+        assert_eq!(local.conversation_id, "chat:7");
+        assert!(TrustedReplyTarget::restore_notice(home.path(), &descriptor).await.is_err());
+    }
+    #[test]
+    fn browser_notice_keeps_exact_thread_and_disables_supported_previews() {
+        for (channel, thread, key) in [("telegram","17","message_thread_id"),("slack","123.456","thread_ts")] {
+            let target = TrustedReplyTarget::new(DecisionContext { channel:channel.into(),
+                account_id:"bot-A".into(),conversation_id:format!("chat:{thread}"),principal_id:"human".into() },
+                "private-bot-A".into(),"chat".into(),Some(thread.into())).unwrap();
+            let watch = target.watch_body("https://dashboard.example/computer/alice?l=context.tag");
+            assert_eq!(watch[key], target.body("normal")[key]);
+            assert_eq!(target.context.account_id,"bot-A");
+            assert!(!watch.to_string().contains("private-bot-A"));
+            if channel == "telegram" { assert_eq!(watch["link_preview_options"]["is_disabled"],true); }
+            else { assert_eq!(watch["unfurl_links"],false); assert_eq!(watch["unfurl_media"],false); }
+            assert!(target.body("normal").get("link_preview_options").is_none());
+            assert!(target.body("normal").get("unfurl_links").is_none());
+        }
+    }
     #[test]
     fn telegram_and_slack_exact_target_never_drop_thread_or_change_account() {
         for (channel, thread, key) in [

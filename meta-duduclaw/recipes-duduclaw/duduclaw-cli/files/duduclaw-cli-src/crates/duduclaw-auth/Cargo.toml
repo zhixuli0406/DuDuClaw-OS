@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 duduclaw-core = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["hooks"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
@@ -13,6 +13,12 @@ chrono = { workspace = true }
 tracing = { workspace = true }
 base64 = { workspace = true }
 ring = { workspace = true }
+zeroize = { workspace = true }
+
+hmac = "0.12"
+sha1 = "0.10"
+subtle = "2"
+webauthn-rs = { version = "=0.5.5", features = ["danger-allow-state-serialisation", "danger-credential-internals"] }
 
 # Password hashing
 argon2 = { version = "0.5", features = ["std"] }
@@ -20,6 +26,10 @@ password-hash = "0.5"
 
 # JWT
 jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
+
+# webauthn-rs pulls in OpenSSL; Windows runners lack system OpenSSL, and vendoring needs Perl provided by GitHub Windows runners.
+[target.'cfg(windows)'.dependencies]
+openssl = { version = "=0.10.81", features = ["vendored"] }
 
 [dev-dependencies]
 tempfile = "3"

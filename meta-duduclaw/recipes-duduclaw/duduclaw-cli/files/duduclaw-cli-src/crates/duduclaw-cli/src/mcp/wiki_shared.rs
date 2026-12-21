@@ -1,4 +1,5 @@
 use super::*;
+use duduclaw_mcp_boundary::io_authority::verify_before_io;
 
 /// Resolve the shared wiki directory.
 pub(crate) fn resolve_shared_wiki_dir(home_dir: &Path) -> std::path::PathBuf {
@@ -9,8 +10,8 @@ pub(crate) fn resolve_shared_wiki_dir(home_dir: &Path) -> std::path::PathBuf {
 pub(crate) fn ensure_shared_wiki_dir(wiki_dir: &Path) -> std::result::Result<(), String> {
     let subdirs = ["entities", "concepts", "sources", "synthesis"];
     for sub in &subdirs {
-        let p = wiki_dir.join(sub);
-        std::fs::create_dir_all(&p).map_err(|e| format!("create dir {}: {e}", p.display()))?;
+        verify_before_io().map_err(|e| e.to_string())?;
+        duduclaw_memory::wiki_path::create_wiki_directory(wiki_dir, sub).map_err(|e| format!("create dir {sub}: {e}"))?;
     }
     // Scaffold reserved files
     let scaffold: &[(&str, &str)] = &[
@@ -28,14 +29,12 @@ pub(crate) fn ensure_shared_wiki_dir(wiki_dir: &Path) -> std::result::Result<(),
         ),
     ];
     for (name, content) in scaffold {
-        let path = wiki_dir.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        verify_before_io().map_err(|e| e.to_string())?;
+        match duduclaw_memory::wiki_path::create_wiki_control_file(wiki_dir, name)
         {
             Ok(mut f) => {
                 use std::io::Write;
+                verify_before_io().map_err(|e| e.to_string())?;
                 f.write_all(content.as_bytes())
                     .map_err(|e| format!("write {name}: {e}"))?;
             }
@@ -105,7 +104,6 @@ pub(crate) fn collect_visible_shared_pages(
     let visibility = DeptVisibility::for_agent(home_dir, caller_agent);
     collect_md_files(wiki_dir, wiki_dir)
         .into_iter()
-        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
         .filter(|rel| visibility.allows(rel))
         .collect()
 }
@@ -145,9 +143,15 @@ pub(crate) async fn handle_shared_wiki_read(args: &Value, home_dir: &Path, calle
         Some(p) => p,
         None => return tool_error("Missing required parameter: page_path"),
     };
+    let canonical = match duduclaw_memory::wiki_path::canonical_page_argument(page_path) {
+        Ok(id) => id,
+        Err(_) => return tool_error("Invalid page_path"),
+    };
+    let page_path = canonical.as_str();
 
-    if page_path.contains("..") || page_path.starts_with('/') || page_path.starts_with('\\') {
-        return tool_error("Path traversal is not allowed");
+    // Shared validator (same as wiki_read), before any disk access.
+    if let Err(e) = validate_wiki_read_path(page_path) {
+        return tool_error(&e);
     }
 
     // WP7 / F4: an agent may only read its own department's pages (company
@@ -161,23 +165,18 @@ pub(crate) async fn handle_shared_wiki_read(args: &Value, home_dir: &Path, calle
     }
 
     let wiki_dir = resolve_shared_wiki_dir(home_dir);
-    let full_path = wiki_dir.join(page_path);
 
-    // Symlink protection
-    if full_path.exists()
-        && let (Ok(canon_wiki), Ok(canon_page)) =
-            (wiki_dir.canonicalize(), full_path.canonicalize())
-        && !canon_page.starts_with(&canon_wiki)
-    {
-        return tool_error("Path escapes shared wiki directory");
-    }
+    let target = match duduclaw_memory::wiki_path::resolve_wiki_page(&wiki_dir, page_path, false) {
+        Ok(target) if DeptVisibility::for_agent(home_dir, caller_agent).allows(&target.id) => target,
+        _ => return tool_error("Shared wiki page not found"),
+    };
+    let page_path = target.id.as_str();
 
-    match std::fs::read_to_string(&full_path) {
+    // Fail-closed, no-follow read (a canonicalize failure used to skip the
+    // escape check, and the read followed a link swapped in after it).
+    match duduclaw_memory::wiki_path::read_resolved_wiki_file_nofollow(&target) {
         Ok(content) => tool_text(&content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tool_error(&format!("Page not found: {}", page_path))
-        }
-        Err(e) => tool_error(&format!("Failed to read page: {e}")),
+        Err(e) => tool_error(&wiki_read_error(page_path, &e)),
     }
 }
 
@@ -186,6 +185,11 @@ pub(crate) async fn handle_shared_wiki_write(args: &Value, home_dir: &Path, call
         Some(p) => p,
         None => return tool_error("Missing required parameter: page_path"),
     };
+    let canonical = match duduclaw_memory::wiki_path::canonical_page_argument(page_path) {
+        Ok(id) => id,
+        Err(_) => return tool_error("Invalid page_path"),
+    };
+    let page_path = canonical.as_str();
     let content = match args.get("content").and_then(|v| v.as_str()) {
         Some(c) => c,
         None => return tool_error("Missing required parameter: content"),
@@ -205,7 +209,7 @@ pub(crate) async fn handle_shared_wiki_write(args: &Value, home_dir: &Path, call
     // department's `departments/<dept>/…` sub-tree; the company layer stays
     // governed by `.scope.toml` below. Deferred when the operator explicitly
     // declared the `departments` namespace (explicit policy wins).
-    if !scope_policy.has_explicit_namespace(duduclaw_core::DEPARTMENTS_NAMESPACE) {
+    if !scope_policy.overrides_department_isolation() {
         let dept = resolve_agent_department(home_dir, caller_agent);
         if let Err(deny) = crate::wiki_scope::check_department_access(page_path, dept.as_deref()) {
             return tool_error(&format!("Shared wiki write denied: {deny}"));
@@ -263,17 +267,33 @@ pub(crate) async fn handle_shared_wiki_write(args: &Value, home_dir: &Path, call
         return tool_error(&e);
     }
 
-    // P2-B H-4: record where this write came from (host env only).
-    let stamped = match crate::mcp_memory_handlers::host_wiki_stamp(
-        content,
-        std::fs::read_to_string(wiki_dir.join(page_path)).ok().as_deref(),
-    ) {
+    let target = match duduclaw_memory::wiki_path::prepare_wiki_write_with_policy(&wiki_dir, page_path, |id| {
+        verify_before_io().map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        if !scope_policy.overrides_department_isolation() {
+            crate::wiki_scope::check_department_access(id, resolve_agent_department(home_dir, caller_agent).as_deref())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        }
+        scope_policy.check_write(id, &caller_capability)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+    }) {
+        Ok(target) => target,
+        Err(_) => return tool_error("Shared wiki write denied"),
+    };
+    let page_path = target.id.as_str();
+
+    // P2-B H-4: record where this write came from (host env only). The
+    // previous version is read without following a symlink, so a link planted
+    // at the page path cannot feed an outside file into the stamp.
+    let existing = duduclaw_memory::wiki_path::read_wiki_file_nofollow(&wiki_dir, page_path).ok();
+    let stamped = match crate::mcp_memory_handlers::host_wiki_stamp(content, existing.as_deref()) {
         Ok(s) => s,
         Err(e) => return tool_error(&e),
     };
     let content = stamped.as_str();
     let store = duduclaw_memory::WikiStore::new_shared(home_dir);
-    let write_result = store.write_page_with_author(page_path, content, caller_agent);
+    let write_result = store.write_page_with_author_checked(page_path, content, caller_agent, || {
+        verify_before_io().map_err(|e| duduclaw_core::error::DuDuClawError::Memory(e.to_string()))
+    });
 
     // RFC-22 Decision 4-D (Phase 3 W2): record an authorship audit alongside
     // the standard tool_call entry so post-hoc analysis can detect cases
@@ -350,14 +370,58 @@ pub(crate) async fn handle_canvas_push(args: &Value, home_dir: &Path, caller_age
         Err(e) => return tool_error(&format!("Canvas store unavailable: {e}")),
     };
     match store.push(caller_agent, title, html).await {
-        Ok(row) => tool_text(&format!(
-            "Canvas updated (version {}, {} bytes after sanitization). The user can view it on the dashboard Canvas page.",
-            row.seq,
-            row.html.len()
-        )),
+        Ok((row, report)) => {
+            let mut text = format!(
+                "Canvas updated (version {}, {} bytes after sanitization). The user can view it on the dashboard Canvas page.",
+                row.seq,
+                row.html.len()
+            );
+            if report.css_rules_kept > 0 {
+                text.push_str(&format!(" Kept {} CSS rules.", report.css_rules_kept));
+            }
+            let mut removed = Vec::new();
+            for (reason, count) in &report.css_rules_dropped {
+                removed.push(format!("{count} CSS rules ({})", css_drop_reason_name(*reason)));
+            }
+            let mut declaration_counts = std::collections::BTreeMap::new();
+            for (reason, count) in report.css_declarations_dropped.iter().chain(&report.inline_declarations_dropped) {
+                *declaration_counts.entry(*reason).or_insert(0usize) += count;
+            }
+            for (reason, count) in declaration_counts {
+                removed.push(format!("{count} declarations ({})", css_drop_reason_name(reason)));
+            }
+            for (element, count) in &report.removed_elements {
+                removed.push(format!("{count} <{element}>"));
+            }
+            if !removed.is_empty() {
+                text.push_str(&format!(" Removed: {}.", removed.join(", ")));
+            }
+            if !report.unstyled_classes.is_empty() {
+                text.push_str(&format!(" Classes with no style: {}.", report.unstyled_classes.join(", ")));
+            }
+            if report.has_warnings() {
+                text.push_str(" Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles");
+            }
+            tool_text(&text)
+        }
         // Fail-closed: oversize / empty-after-sanitization pushes are
         // rejected with the sanitizer's reason so the agent can fix and retry.
         Err(e) => tool_error(&format!("Canvas push rejected: {e}")),
+    }
+}
+
+fn css_drop_reason_name(reason: duduclaw_gateway::canvas_css::CssDropReason) -> &'static str {
+    use duduclaw_gateway::canvas_css::CssDropReason;
+    match reason {
+        CssDropReason::Url => "url()",
+        CssDropReason::Import => "@import",
+        CssDropReason::FontFace => "@font-face",
+        CssDropReason::OtherAtRule => "unsupported at-rule",
+        CssDropReason::Property => "unsupported property/value",
+        CssDropReason::Selector => "unsupported selector",
+        CssDropReason::OverLimit => "size/rule limit",
+        CssDropReason::Syntax => "invalid CSS syntax",
+        CssDropReason::Value => "unsupported CSS value",
     }
 }
 
@@ -485,4 +549,57 @@ pub(crate) fn is_agent_id_shape(s: &str) -> bool {
     s.chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod canvas_report_tests {
+    use super::*;
+
+    fn result_snapshot(html: &str, rest: &str) -> String {
+        let (sanitized, _) = duduclaw_gateway::canvas::sanitize_canvas_html(html).unwrap();
+        format!(
+            "Canvas updated (version 1, {} bytes after sanitization). The user can view it on the dashboard Canvas page.{rest}",
+            sanitized.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn canvas_push_result_snapshot_reports_removals_and_undefined_classes() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<style>.known{color:red;background:url(https://evil/x)}</style><p class=\"known missing\" style=\"background:url(https://evil/y)\">ok</p><script>x</script>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, result_snapshot(
+            "<style>.known{color:red;background:url(https://evil/x)}</style><p class=\"known missing\" style=\"background:url(https://evil/y)\">ok</p><script>x</script>",
+            " Kept 1 CSS rules. Removed: 2 declarations (url()), 1 <script>. Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
+        ));
+        assert!(!text.contains("https://evil"));
+    }
+
+    #[tokio::test]
+    async fn canvas_push_result_snapshot_reports_all_styles_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<style>.known{color:red}</style><p class=\"known\">ok</p>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, result_snapshot(
+            "<style>.known{color:red}</style><p class=\"known\">ok</p>",
+            " Kept 1 CSS rules."
+        ));
+    }
+
+    #[tokio::test]
+    async fn canvas_push_result_snapshot_reports_undefined_classes() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<p class=\"missing\">ok</p>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, result_snapshot(
+            "<p class=\"missing\">ok</p>",
+            " Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
+        ));
+    }
 }

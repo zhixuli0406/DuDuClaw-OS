@@ -2,11 +2,38 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::dept_grants::{DeptGrantView, GrantAction, GrantGroup, department_grant_allows};
 
 impl MethodHandler {
     pub(crate) async fn handle_approvals_decide(
         &self,
         params: Value,
+        ctx: &UserContext,
+    ) -> WsFrame {
+        let expected = match params.get("expected_digest") {
+            None => None,
+            Some(Value::String(digest)) if digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => {
+                let Some(id) = params.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+                    return WsFrame::error_response("", "id is required");
+                };
+                Some((id.to_owned(), digest.clone()))
+            }
+            Some(_) => return WsFrame::error_response("", "expected_digest must be a lowercase SHA-256 hex digest"),
+        };
+        crate::approval::EXPECTED_DECISION_DIGEST.scope(
+            expected,
+            crate::approval::EXPECTED_DECISION_HOME.scope(
+                self.home_dir.clone(),
+                // Keep the large decision future out of both task-local wrappers.
+                Box::pin(self.handle_approvals_decide_inner(params, ctx)),
+            ),
+        ).await
+    }
+
+    async fn handle_approvals_decide_inner(
+        &self,
+        mut params: Value,
         ctx: &UserContext,
     ) -> WsFrame {
         let id = match params.get("id").and_then(|v| v.as_str()) {
@@ -33,7 +60,113 @@ impl MethodHandler {
             Ok(rec) => Some(rec),
             Err(response) => return response,
         };
+        // SR2: a Personal → Shared delegation card is decided only by the
+        // Personal employee's owner (`me.isolation.decide_personal_delegation`),
+        // never here — not even by an Admin.
+        if record.as_ref().is_some_and(|r| r.action_kind == crate::isolation_background::PERSONAL_DELEGATION_KIND) {
+            return WsFrame::error_response("", crate::isolation_background::PERSONAL_DELEGATION_DECIDE_ELSEWHERE);
+        }
+        // v1.81 P1c: a Personal employee's card — its owner, or an audited Admin step-up (personal_decide_gate.rs).
+        if let Some(r) = &record && let Err(frame) = Box::pin(self.personal_decide_gate(ctx, r, super::personal_data_gate::take_step_up(&mut params), "approvals.decide")).await { return frame; }
         if let Some(r) = &record {
+            // Both approval and denial can wake work. Gate every kind before
+            // specialized paths, expiry polling, or any broker decision.
+            let live = match live_reader_context(&self.home_dir, ctx) {
+                Ok(live) => live,
+                Err(_) => return WsFrame::error_response("", PERMISSION_DENIED),
+            };
+            // Preserve the existing per-kind refusal before the general main
+            // gate. Identity revocation above still takes precedence.
+            let kind = crate::governance::ApprovalKind::parse(&r.action_kind);
+            // List, get and live push use the same per-kind split:
+            // `approval_visibility::dashboard_only_reader`.
+            // U5: a request filed from an operator terminal (LINE inbox,
+            // continuous responsibilities, forget by source, computer
+            // workspaces) is decided only by a current Admin (role re-read
+            // from users.db, not the cached context). The kinds and their
+            // refusal texts come from one registry.
+            if let Some(spec) = crate::approval::operator_cli_gate::spec_for(&r.action_kind) {
+                if crate::approval::operator_cli_gate::require_admin_decider(&self.home_dir, ctx)
+                    .is_err()
+                {
+                    return WsFrame::error_response("", spec.admin_refusal);
+                }
+            }
+            // Decision Lab is admin-only. A manager who cannot inspect the
+            // exact synthetic run must not mint its human-inspection receipt.
+            // Role is re-read from users.db, same as list/get/push, not the
+            // handshake snapshot.
+            if r.action_kind == "support_pilot_review"
+                && crate::approval::operator_cli_gate::require_admin_decider(&self.home_dir, ctx)
+                    .is_err()
+            {
+                return WsFrame::error_response(
+                    "",
+                    "synthetic pilot review requires an admin who can inspect Decision Lab",
+                );
+            }
+            // v1.82: an autopilot rule action is decided only by a current
+            // Admin (role re-read from users.db). Approving it executes the
+            // frozen action once; denying records the denial.
+            if r.action_kind == crate::autopilot_approval::ACTION_KIND
+                && crate::approval::operator_cli_gate::require_admin_decider(&self.home_dir, ctx)
+                    .is_err()
+            {
+                return WsFrame::error_response("", crate::autopilot_approval::ADMIN_REFUSAL);
+            }
+            // v1.82 (H1): approving an autopilot action REQUIRES the digest
+            // of the card the decider was shown (any RPC client). A wrong
+            // digest is refused by `check_expected_digest` below and again
+            // inside the broker's decision transaction. Denying needs none.
+            if r.action_kind == crate::autopilot_approval::ACTION_KIND
+                && approve
+                && params.get("expected_digest").is_none()
+            {
+                return WsFrame::error_response("", crate::autopilot_approval::DIGEST_REQUIRED);
+            }
+            if kind.requires_board()
+                && crate::approval::operator_cli_gate::require_admin_decider(&self.home_dir, ctx)
+                    .is_err()
+            {
+                return WsFrame::error_response(
+                    "",
+                    "this approval kind requires board (admin) rights to decide",
+                );
+            }
+            if !live.is_admin() {
+                // agent_id is NOT NULL, but legacy/unbound requests may store
+                // an empty string. Only a durable task owner can recover that
+                // attribution; arbitrary payload agent labels are not authority.
+                let agent_id = if r.agent_id.trim().is_empty() {
+                    r.binding.as_ref().and_then(|b| b.task_id.clone())
+                        .or_else(|| approval_task_ref(&r.payload))
+                        .and_then(|task| task_owner_readonly(&self.home_dir, &task))
+                } else {
+                    Some(r.agent_id.clone())
+                };
+                let Some(agent_id) = agent_id else {
+                    return WsFrame::error_response("", PERMISSION_DENIED);
+                };
+                if let Err(frame) = self.deny_main_for_non_admin(&live, &agent_id).await {
+                    return frame;
+                }
+            }
+            if let Err(error) = self.authorize_egress_decider(r, ctx).await {
+                return WsFrame::error_response("", &error);
+            }
+            // Reject hidden-payload guesses before any digest-dependent outcome,
+            // including expired cards and specialized decision paths.
+            if params.get("expected_digest").is_some() {
+                // Outbound reviewers can obtain the full card/digest through get.
+                let full_outbound = crate::approval::is_outbound_data_card(r)
+                    && self.authorize_egress_decider(r, ctx).await.is_ok();
+                let fresh = crate::review_evidence::audience::fresh_dashboard_context(&self.home_dir, ctx);
+                if !full_outbound && fresh.as_ref().map_or(true, |fresh| {
+                    super::approvals_topology_rpc::digest_hidden_by_redaction(r, fresh.is_admin())
+                }) {
+                    return WsFrame::error_response("", "expected_digest is not accepted for this approval");
+                }
+            }
             if self
                 .authorize_workflow_activation_record(&r.payload, ctx)
                 .await
@@ -44,7 +177,7 @@ impl MethodHandler {
             // A card built from a task is decided only by someone who may
             // read that task (live identity + audience), as in the list.
             // Bound cards are judged by `authorize_bound_decider` below.
-            if let Some(task_id) = approval_task_ref(&r.payload).filter(|_| r.binding.is_none()) {
+            if let Some(task_id) = approval_task_ref(&r.payload).filter(|_| r.binding.is_none() && !crate::approval::is_outbound_data_card(r)) {
                 let visible = live_reader_context(&self.home_dir, ctx).is_ok_and(|live| {
                     task_owner_readonly(&self.home_dir, &task_id).is_some_and(|owner| {
                         task_content_visible(&self.home_dir, &live, &task_id, &owner)
@@ -55,28 +188,75 @@ impl MethodHandler {
                 }
             }
         }
-        if let Some(rec) = record.as_ref().filter(|r| r.binding.is_some()) {
-            if crate::approval_notify::is_dashboard_only_kind(&rec.action_kind)
-                && rec.is_stale(chrono::Utc::now())
-            {
-                let _ = broker.poll(&approval_id).await;
-                return WsFrame::error_response(
-                    "",
-                    crate::approval_notify::dashboard_only_expired_text(&rec.action_kind),
-                );
+        // `[approval] forbid_self_approval`: a request raised while an
+        // employee worked for this account is not approved by the same
+        // account (bound requests are decided by their bound person only).
+        if let Some(rec) = record.as_ref().filter(|r| r.binding.is_none()) {
+            let me = duduclaw_core::HumanPrincipal::user(&ctx.user_id).map(|p| p.to_string());
+            if crate::on_behalf_of::self_approval::refuses(
+                &self.home_dir,
+                rec.on_behalf_of.as_deref(),
+                me.as_deref(),
+                approve,
+            ) {
+                return WsFrame::error_response("", crate::on_behalf_of::self_approval::REFUSAL);
             }
+        }
+        if let Some(rec) = record.as_ref().filter(|r| r.binding.is_some()) {
             // A-M-3 / U3: who may decide is re-derived from a fresh identity
             // read (employee access, run audience, Admin for activations).
             let decider = match Box::pin(self.authorize_bound_decider(rec, ctx)).await {
                 Ok(c) => c,
                 Err(e) => return WsFrame::error_response("", &e),
             };
+            if rec.action_kind == crate::admin_ai::card::ACTION_KIND {
+                let env = crate::approval::decision_service::DecisionEnv {
+                    home: self.home_dir.clone(), registry: Some(self.registry.clone()),
+                    broker: broker.clone(), users: self.user_db.read().await.clone(),
+                };
+                return match Box::pin(crate::approval::decision_service::decide(
+                    &env, &approval_id, approve, &reason,
+                    &crate::approval::decision_service::Decider::Dashboard(decider),
+                )).await {
+                    Ok(outcome) => WsFrame::ok_response("", crate::approval::masked_approval_value(&outcome.value)),
+                    Err(error) => error.dashboard_frame(),
+                };
+            }
+            let lock = decision_lock(approval_id.as_str());
+            let _guard = lock.lock().await;
+            // Chat-admin decisions share this lock; discard the pre-lock snapshot.
+            let fresh = match Self::required_approval_for_decision(broker.get(&approval_id).await) {
+                Ok(rec) => rec,
+                Err(response) => return response,
+            };
+            let rec = &fresh;
+            if rec.is_stale(chrono::Utc::now()) {
+                let _ = broker.poll(&approval_id).await;
+                let error = if crate::approval_notify::is_dashboard_only_kind(&rec.action_kind) {
+                    crate::approval_notify::dashboard_only_expired_text(&rec.action_kind)
+                } else { "approval expired" };
+                return WsFrame::error_response("", error);
+            }
+            if rec.status != crate::approval::ApprovalStatus::Pending {
+                return WsFrame::error_response("", &format!("approval {} already {}", rec.id, rec.status.as_str()));
+            }
+            if let Err(error) = crate::approval::check_expected_digest(rec) {
+                return WsFrame::error_response("", &error);
+            }
+            let session = "dashboard:approval";
+            if let Err(text) = crate::entry_gate::check_approval_start(&self.home_dir, rec, approve, session).await {
+                return WsFrame::error_response("", &text);
+            }
             if let Err(e) = Box::pin(broker.decide_bound_dashboard(&approval_id, &decider, approve))
                 .await
             {
                 return WsFrame::error_response("", &e);
             }
             self.audit_activation_decision(rec, &decider, approve);
+            let decider_name = self.user_display_name(&ctx.user_id).await;
+            crate::approval_notify::spawn_dashboard_collapse(
+                self.home_dir.clone(), rec.clone(), approve, decider_name,
+            );
             return WsFrame::ok_response(
                 "",
                 json!({
@@ -87,59 +267,42 @@ impl MethodHandler {
                 }),
             );
         }
+        if record.as_ref().is_some_and(crate::approval::decision_service::handles) {
+            let env = crate::approval::decision_service::DecisionEnv {
+                home: self.home_dir.clone(), registry: Some(self.registry.clone()),
+                broker: broker.clone(), users: self.user_db.read().await.clone(),
+            };
+            return match Box::pin(crate::approval::decision_service::decide_with_reach(
+                &env, &approval_id, approve, &reason,
+                &crate::approval::decision_service::Decider::Dashboard(ctx.clone()),
+                params["reach_digest"].as_str(),
+            )).await {
+                Ok(outcome) => WsFrame::ok_response("", crate::approval::masked_approval_value(&outcome.value)),
+                Err(error) => error.dashboard_frame(),
+            };
+        }
         // L1: a knowledge review past its deadline is a denial (TTL = DENY),
         // even before the expiry sweep has flipped its status — approving it
         // would write knowledge on a card the reviewer could no longer rely on.
-        if let Some(rec) = &record {
-            if crate::approval_notify::is_dashboard_only_kind(&rec.action_kind)
-                && rec.is_stale(chrono::Utc::now())
-            {
+        if let Some(rec) = record.as_ref().filter(|r| r.action_kind != "discovery") {
+            if rec.is_stale(chrono::Utc::now()) {
                 let _ = broker.poll(&approval_id).await;
-                return WsFrame::error_response(
-                    "",
-                    crate::approval_notify::dashboard_only_expired_text(&rec.action_kind),
-                );
+                let error = if crate::approval_notify::is_dashboard_only_kind(&rec.action_kind) {
+                    crate::approval_notify::dashboard_only_expired_text(&rec.action_kind)
+                } else { "approval expired" };
+                return WsFrame::error_response("", error);
             }
         }
-        // R-M5: a knowledge review applies its side effect FIRST and records
-        // the decision only after it succeeded — a failed side effect leaves
-        // the approval pending (retryable) instead of terminal with the claim
-        // stranded.
-        if let Some(rec) = &record {
-            if rec.action_kind == crate::wiki_ingest::ACTION_KIND_KNOWLEDGE_QUARANTINE {
-                return self
-                    .decide_knowledge_quarantine(&broker, &approval_id, rec, approve, ctx)
-                    .await;
+        if let Some(rec) = record.as_ref().filter(|r| r.action_kind != "discovery") {
+            if rec.status != crate::approval::ApprovalStatus::Pending {
+                return WsFrame::error_response("", &format!("approval {} already {}", rec.id, rec.status.as_str()));
             }
         }
-        // Board-kind gate (WP17 invariant).
-        if let Some(rec) = &record {
-            let kind = crate::governance::ApprovalKind::parse(&rec.action_kind);
-            // U5: a request filed from an operator terminal (LINE inbox,
-            // continuous responsibilities, forget by source, computer
-            // workspaces) is decided only by a current Admin (role re-read
-            // from users.db, not the cached context). The kinds and their
-            // refusal texts come from one registry.
-            if let Some(spec) = crate::approval::operator_cli_gate::spec_for(&rec.action_kind) {
-                if crate::approval::operator_cli_gate::require_admin_decider(&self.home_dir, ctx)
-                    .is_err()
-                {
-                    return WsFrame::error_response("", spec.admin_refusal);
-                }
-            }
-            // Decision Lab is admin-only. A manager who cannot inspect the
-            // exact synthetic run must not mint its human-inspection receipt.
-            if rec.action_kind == "support_pilot_review" && !ctx.is_admin() {
-                return WsFrame::error_response(
-                    "",
-                    "synthetic pilot review requires an admin who can inspect Decision Lab",
-                );
-            }
-            if kind.requires_board() && !ctx.is_admin() {
-                return WsFrame::error_response(
-                    "",
-                    "this approval kind requires board (admin) rights to decide",
-                );
+        // Specialized paths check after their own authorization, before writes.
+        // The broker also rechecks inside its decision transaction.
+        if let Some(rec) = record.as_ref().filter(|r| r.action_kind != "discovery") {
+            if let Err(error) = crate::approval::check_expected_digest(rec) {
+                return WsFrame::error_response("", &error);
             }
         }
         if record
@@ -166,8 +329,18 @@ impl MethodHandler {
                 return WsFrame::error_response("", &error);
             }
         }
+        if let Some(rec) = &record {
+            if let Err(text) = crate::entry_gate::check_approval_start(&self.home_dir, rec, approve, "dashboard:approval").await {
+                return WsFrame::error_response("", &text);
+            }
+        }
         let decided_by = format!("dashboard:{}", ctx.user_id);
-        if let Err(e) = broker.decide(&approval_id, approve, &decided_by).await {
+        let decision = if record.as_ref().is_some_and(crate::approval::is_outbound_data_card) {
+            broker.decide_egress_dashboard(&approval_id, ctx, approve).await
+        } else {
+            broker.decide(&approval_id, approve, &decided_by).await
+        };
+        if let Err(e) = decision {
             return WsFrame::error_response("", &format!("decide: {e}"));
         }
 
@@ -209,6 +382,20 @@ impl MethodHandler {
                 approve,
                 decider_name,
             );
+        }
+
+        if approve && let Some(rec) = record.as_ref().filter(|r|
+            r.action_kind == crate::memory_forget_approval::ACTION_KIND_MEMORY_FORGET_SOURCE
+                && r.payload.get("origin").and_then(Value::as_str) == Some(crate::memory_forget_approval::ORIGIN_DISCONNECT))
+        {
+            let Some(batch_id) = rec.payload.get("batch_id").and_then(Value::as_str) else {
+                return WsFrame::error_response("", "disconnect batch missing");
+            };
+            if let Err(error) = crate::disconnect_forget::enqueue_approved(&self.home_dir, batch_id).await {
+                return WsFrame::ok_response("", json!({"id":id,"decided":"approved",
+                    "execution_status":"retry_pending","message":error}));
+            }
+            return WsFrame::ok_response("", json!({"id":id,"decided":"approved","execution_status":"awaiting_execution"}));
         }
 
         // ── S1 (PORTICO): mint an epoch-bound capability on approve ──
@@ -323,188 +510,6 @@ impl MethodHandler {
         )
     }
 
-    /// `approvals.decide` for `knowledge_quarantine` (dashboard-only kind).
-    ///
-    /// Order: the card must be pending and not past its deadline; the side
-    /// effect runs; only then is the decision recorded. If the side effect
-    /// fails, the approval stays pending and the caller gets the error — a
-    /// retry is idempotent (applied rows are skipped; rows a failed release
-    /// already converted to held claims are re-reported and get their card).
-    /// Concurrent decisions on one card are serialized by a per-id lock and
-    /// the card is re-read inside it, so the second one finds the card no
-    /// longer pending and gets an error frame without applying anything. If
-    /// the side effect applied but `decide` then fails (expiry, store error),
-    /// the response is an error frame naming what was applied, plus the audit
-    /// row `knowledge_review_decision_unrecorded` — never an OK frame.
-    async fn decide_knowledge_quarantine(
-        &self,
-        broker: &crate::approval::ApprovalBroker,
-        approval_id: &crate::approval::ApprovalId,
-        rec: &crate::approval::ApprovalRecord,
-        approve: bool,
-        ctx: &UserContext,
-    ) -> WsFrame {
-        // Serialize side effect + decision per approval id (the gateway is
-        // the only writer of decisions for this dashboard-only kind), then
-        // re-read the card inside the lock: a concurrent approve/deny or an
-        // expiry that happened while waiting is seen here, before anything
-        // is applied.
-        let lock = knowledge_review_lock(approval_id.as_str());
-        let _guard = lock.lock().await;
-        let fresh = match broker.get(approval_id).await {
-            Ok(Some(r)) => r,
-            Ok(None) => return WsFrame::error_response("", "找不到這筆審核"),
-            Err(e) => return WsFrame::error_response("", &format!("讀取審核失敗：{e}")),
-        };
-        let rec = &fresh;
-        if rec.status != crate::approval::ApprovalStatus::Pending {
-            return WsFrame::error_response(
-                "",
-                &format!("approval {} already {}", rec.id, rec.status.as_str()),
-            );
-        }
-        if rec.is_stale(chrono::Utc::now()) {
-            let _ = broker.poll(approval_id).await;
-            return WsFrame::error_response("", "這則知識審核已逾期，已自動捨棄，無法再核准。");
-        }
-        let memory_db = rec
-            .payload
-            .get("memory_db")
-            .and_then(|v| v.as_str())
-            .map(std::path::PathBuf::from);
-        let q_agent = rec
-            .payload
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or(rec.agent_id.as_str())
-            .to_string();
-        let ids: Vec<String> = rec
-            .payload
-            .get("quarantined_ids")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Trust-held claims are promoted with the approver's authority,
-        // bound to the digest of the row the card showed (R-H1).
-        let promote = rec
-            .payload
-            .get("promote_on_approve")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let claim_digest = rec
-            .payload
-            .get("claim_digest")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let origin = match (
-            rec.payload.get("origin_channel").and_then(|v| v.as_str()),
-            rec.payload.get("origin_chat_id").and_then(|v| v.as_str()),
-        ) {
-            (Some(ch), Some(chat)) => Some((ch.to_string(), chat.to_string())),
-            _ => None,
-        };
-
-        let mut side_effect = Value::Null;
-        match memory_db {
-            Some(db) if !ids.is_empty() => {
-                match crate::wiki_ingest::apply_quarantine_decision(
-                    self.home_dir.clone(),
-                    db.clone(),
-                    q_agent.clone(),
-                    ids,
-                    approve,
-                    promote,
-                    claim_digest,
-                )
-                .await
-                {
-                    Ok(report) => {
-                        side_effect = report.side_effect(approve, promote);
-                        if !report.held.is_empty() {
-                            crate::wiki_ingest::dispatch_quarantine_side_effects(
-                                &q_agent,
-                                &self.home_dir,
-                                &db,
-                                &report.held,
-                                origin.as_ref(),
-                            )
-                            .await;
-                        }
-                    }
-                    Err(e) => {
-                        return WsFrame::error_response(
-                            "",
-                            &format!("沒有套用，這筆審核仍待決定，可以再試一次：{e}"),
-                        );
-                    }
-                }
-            }
-            _ => warn!("knowledge_quarantine approval missing memory_db/ids in payload"),
-        }
-
-        let decided_by = format!("dashboard:{}", ctx.user_id);
-        let decided = {
-            #[cfg(test)]
-            let forced = take_forced_decide_failure(approval_id.as_str());
-            #[cfg(not(test))]
-            let forced: Option<String> = None;
-            match forced {
-                Some(e) => Err(e),
-                None => broker.decide(approval_id, approve, &decided_by).await,
-            }
-        };
-        if let Err(e) = decided {
-            // The side effect is applied but the decision is not recorded
-            // (the card expired in between, or a real store error): never
-            // report success. Say exactly what was applied, and leave an
-            // audit row so the mismatch can be traced.
-            let action = if approve { "approve" } else { "deny" };
-            warn!(approval_id = %approval_id, "knowledge review decision unrecorded: {e}");
-            duduclaw_security::audit::append_audit_event(
-                &self.home_dir,
-                &duduclaw_security::audit::AuditEvent::new(
-                    AUDIT_KNOWLEDGE_REVIEW_DECISION_UNRECORDED,
-                    &q_agent,
-                    duduclaw_security::audit::Severity::Warning,
-                    json!({
-                        "approval_id": rec.id.as_str(),
-                        "action": action,
-                        "side_effect": side_effect,
-                        "error": duduclaw_core::truncate_chars(&e, 300),
-                    }),
-                ),
-            );
-            return WsFrame::error_response(
-                "",
-                &format!(
-                    "已套用（{action}：{side_effect}），但這筆審核的決定沒有記錄成功（{err}）。\
-                     資料以已套用的結果為準，已寫入稽核紀錄 {AUDIT_KNOWLEDGE_REVIEW_DECISION_UNRECORDED}。",
-                    err = duduclaw_core::truncate_chars(&e, 300),
-                ),
-            );
-        }
-        let decider_name = self.user_display_name(&ctx.user_id).await;
-        crate::approval_notify::spawn_dashboard_collapse(
-            self.home_dir.clone(),
-            rec.clone(),
-            approve,
-            decider_name,
-        );
-        WsFrame::ok_response(
-            "",
-            json!({
-                "id": rec.id.as_str(),
-                "decided": if approve { "approved" } else { "denied" },
-                "side_effect": side_effect,
-                "capability_handle": Value::Null,
-            }),
-        )
-    }
-
     pub(crate) async fn handle_approval_operations(
         &self,
         params: Value,
@@ -527,7 +532,7 @@ impl MethodHandler {
             }
             if let Some(id) = params["operation_id"].as_str() {
                 return match broker.inspect_operation(id).await {
-                    Ok(Some(row)) => WsFrame::ok_response("", json!({"operation":row})),
+                    Ok(Some(row)) => WsFrame::ok_response("", crate::approval::masked_approval_value(&json!({"operation":row}))),
                     Ok(None) => WsFrame::error_response("", "operation not found"),
                     Err(e) => WsFrame::error_response("", &e),
                 };
@@ -540,7 +545,7 @@ impl MethodHandler {
                 .await
             {
                 Ok((rows, next)) => {
-                    WsFrame::ok_response("", json!({"operations":rows,"next_cursor":next}))
+                    WsFrame::ok_response("", crate::approval::masked_approval_value(&json!({"operations":rows,"next_cursor":next})))
                 }
                 Err(e) => WsFrame::error_response("", &e),
             };
@@ -575,14 +580,40 @@ impl MethodHandler {
 
     /// WP14-T14.6: recent budget-breaker incidents from `budget_events.jsonl`,
     /// newest first, plus a per-agent open-count. `limit` default 50.
-    pub(crate) async fn handle_budget_incidents(&self, params: Value) -> WsFrame {
+    pub(crate) async fn handle_budget_incidents(&self, params: Value, ctx: &UserContext) -> WsFrame {
         let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
         let path = self.home_dir.join("budget_events.jsonl");
-        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return WsFrame::error_response("", "Budget incidents unavailable"),
+        };
+        // Direct bindings or Cost grants admit rows; Personal hiding still applies.
+        // Filter before both pagination and aggregation; hidden rows contribute
+        // neither entries nor counts, including unattributed rows.
+        let hidden = if ctx.is_admin() {
+            Default::default()
+        } else {
+            match self.personal_hidden_agents(ctx).await {
+                Ok(hidden) => hidden,
+                Err(reason) => return WsFrame::error_response("", reason),
+            }
+        };
+        let visible = ctx.visible_agents();
+        let view = if ctx.is_admin() { DeptGrantView::empty() } else { DeptGrantView::load(self, ctx).await };
+        let mut grant_allowed = std::collections::HashMap::<String, bool>::new();
         let mut events: Vec<Value> = raw
             .lines()
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|event| match &visible {
+                None => true,
+                Some(ids) => event.get("agent_id").and_then(Value::as_str)
+                    .is_some_and(|id| !hidden.contains(id)
+                        && (ids.iter().any(|visible_id| visible_id == id)
+                            || *grant_allowed.entry(id.to_owned()).or_insert_with(||
+                                department_grant_allows(&view, id, GrantGroup::Cost, GrantAction::Read)))),
+            })
             .collect();
         events.reverse(); // newest first
         let mut per_agent: std::collections::HashMap<String, u64> =
@@ -604,7 +635,13 @@ impl MethodHandler {
     /// global + per-agent skills, reads `estimated_minutes_saved` from metadata.
     /// Only skills carrying an estimate (i.e. approved via WP8's flow) appear —
     /// drafts have no estimate and are naturally excluded (no fabricated data).
-    pub(crate) async fn handle_skills_leaderboard(&self, params: Value) -> WsFrame {
+    pub(crate) async fn handle_skills_leaderboard(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        // B8: an employee's own skills are ranked only for callers who may
+        // view that employee (read live); company-wide skills stay visible.
+        let fresh = match crate::review_evidence::audience::fresh_dashboard_context(&self.home_dir, ctx) {
+            Ok(f) => f,
+            Err(_) => return WsFrame::error_response("", "permission denied"),
+        };
         let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
         let loc = duduclaw_agent::skill_loader::DEFAULT_SKILL_LOCALE;
 
@@ -612,11 +649,16 @@ impl MethodHandler {
         let mut targets: Vec<(std::path::PathBuf, &'static str, String)> =
             vec![(self.home_dir.join("skills"), "global", String::new())];
         if let Ok(rd) = std::fs::read_dir(self.home_dir.join("agents")) {
-            for entry in rd.flatten() {
-                if entry.path().is_dir() {
-                    let agent = entry.file_name().to_string_lossy().to_string();
-                    targets.push((entry.path().join("SKILLS"), "agent", agent));
-                }
+            let mut agent_dirs: Vec<(String, std::path::PathBuf)> = rd
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+                .filter(|(agent, _)| fresh.has_agent_access(agent, AccessLevel::Viewer))
+                .collect();
+            // B8: stable order regardless of `read_dir`.
+            agent_dirs.sort();
+            for (agent, path) in agent_dirs {
+                targets.push((path.join("SKILLS"), "agent", agent));
             }
         }
 
@@ -639,11 +681,18 @@ impl MethodHandler {
             }
         }
 
+        // B8: ties broken by (scope, owner, skill) so equal estimates keep
+        // one order across calls and restarts.
         rows.sort_by(|a, b| {
-            b["estimated_minutes_saved"]
-                .as_u64()
-                .unwrap_or(0)
-                .cmp(&a["estimated_minutes_saved"].as_u64().unwrap_or(0))
+            let mins = |v: &Value| v["estimated_minutes_saved"].as_u64().unwrap_or(0);
+            let key = |v: &Value| {
+                (
+                    v["scope"].as_str().unwrap_or("").to_string(),
+                    v["owner"].as_str().unwrap_or("").to_string(),
+                    v["skill"].as_str().unwrap_or("").to_string(),
+                )
+            };
+            mins(b).cmp(&mins(a)).then_with(|| key(a).cmp(&key(b)))
         });
         rows.truncate(limit);
         WsFrame::ok_response(
@@ -659,44 +708,271 @@ impl MethodHandler {
 
 /// Audit event: a knowledge-review side effect was applied but its decision
 /// could not be recorded.
-pub(crate) const AUDIT_KNOWLEDGE_REVIEW_DECISION_UNRECORDED: &str =
-    "knowledge_review_decision_unrecorded";
+pub(crate) use crate::approval::decision_service::AUDIT_KNOWLEDGE_REVIEW_DECISION_UNRECORDED;
 
-/// Per-approval-id lock serializing side effect + decision for knowledge
-/// reviews. Entries are tiny and keyed by approval id; they are dropped when
-/// no request holds them.
-fn knowledge_review_lock(id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
-        >,
-    > = std::sync::OnceLock::new();
-    let map = LOCKS.get_or_init(Default::default);
-    let mut m = map.lock().unwrap_or_else(|p| p.into_inner());
-    m.retain(|_, w| w.strong_count() > 0);
-    if let Some(l) = m.get(id).and_then(std::sync::Weak::upgrade) {
-        return l;
+pub(super) use crate::approval::decision_service::decision_lock;
+#[cfg(test)]
+pub(crate) use crate::approval::decision_service::force_decide_failure;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approvals_decide_keeps_scoped_inner_future_on_heap() {
+        // Check Send and size without constructing a handler or polling a future.
+        fn future_size<F: std::future::Future + Send>(
+            _: impl FnOnce(&'static MethodHandler, &'static UserContext) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        let inner = future_size(|handler, ctx| {
+            handler.handle_approvals_decide_inner(Value::Null, ctx)
+        });
+        let inline_scopes = future_size(|handler, ctx| {
+            crate::approval::EXPECTED_DECISION_DIGEST.scope(
+                None,
+                crate::approval::EXPECTED_DECISION_HOME.scope(
+                    handler.home_dir.clone(),
+                    handler.handle_approvals_decide_inner(Value::Null, ctx),
+                ),
+            )
+        });
+        let wrapper = future_size(|handler, ctx| {
+            handler.handle_approvals_decide(Value::Null, ctx)
+        });
+        eprintln!("approvals.decide future bytes: inner={inner}, inline_scopes={inline_scopes}, wrapper={wrapper}");
+        assert!(
+            wrapper < inner,
+            "the task-local wrapper must not embed the decision future: wrapper={wrapper}, inner={inner}"
+        );
     }
-    let l = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-    m.insert(id.to_string(), std::sync::Arc::downgrade(&l));
-    l
-}
 
-#[cfg(test)]
-static FORCED_DECIDE_FAILURE: std::sync::Mutex<Option<(String, String)>> =
-    std::sync::Mutex::new(None);
+    fn refusal(frame: &WsFrame) -> String {
+        match frame {
+            WsFrame::Response { ok: false, error: Some(Value::String(text)), .. } => text.clone(),
+            other => panic!("expected an error response, got {other:?}"),
+        }
+    }
 
-/// Test seam: make the next `decide` for `id` fail with `err`.
-#[cfg(test)]
-pub(crate) fn force_decide_failure(id: &str, err: &str) {
-    *FORCED_DECIDE_FAILURE.lock().unwrap() = Some((id.to_string(), err.to_string()));
-}
+    /// Handshake still says Admin. The users.db row is what decide must read.
+    fn claiming_admin(user: &duduclaw_auth::User) -> UserContext {
+        let mut ctx = UserContext::admin_fallback();
+        ctx.user_id = user.id.clone();
+        ctx.email = user.email.clone();
+        ctx.role = UserRole::Admin;
+        ctx
+    }
 
-#[cfg(test)]
-fn take_forced_decide_failure(id: &str) -> Option<String> {
-    let mut g = FORCED_DECIDE_FAILURE.lock().unwrap();
-    match g.as_ref() {
-        Some((i, _)) if i == id => g.take().map(|(_, e)| e),
-        _ => None,
+    /// v1.82: an autopilot rule action card is decided by a current Admin
+    /// only (role re-read from users.db), and only on the dashboard.
+    #[tokio::test]
+    async fn only_a_current_admin_decides_an_autopilot_action_card() {
+        let home = tempfile::tempdir().unwrap();
+        let db = UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = db
+            .create_user("ada@example.com", "Ada", "fixture-password-only", UserRole::Admin)
+            .unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let ctx = claiming_admin(&user);
+        let broker = crate::approval::ApprovalBroker::open(home.path()).unwrap();
+        let card = broker
+            .request(
+                crate::autopilot_approval::REQUESTER,
+                crate::autopilot_approval::ACTION_KIND,
+                "rule fired",
+                json!({}),
+                300,
+            )
+            .await
+            .unwrap();
+        assert!(crate::approval_notify::is_dashboard_only_kind(crate::autopilot_approval::ACTION_KIND));
+
+        db.update_user(&user.id, None, Some(UserRole::Manager), None).unwrap();
+        let frame = handler
+            .handle_approvals_decide(json!({"id": card.as_str(), "approve": true}), &ctx)
+            .await;
+        assert_eq!(refusal(&frame), crate::autopilot_approval::ADMIN_REFUSAL);
+        assert_eq!(
+            broker.get(&card).await.unwrap().unwrap().status,
+            crate::approval::ApprovalStatus::Pending
+        );
+
+        db.update_user(&user.id, None, Some(UserRole::Admin), None).unwrap();
+        let rec = broker.get(&card).await.unwrap().unwrap();
+        let digest = crate::approval::decision_digest_at(home.path(), &rec);
+        let frame = handler
+            .handle_approvals_decide(
+                json!({"id": card.as_str(), "approve": true, "expected_digest": digest}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+        assert_eq!(
+            broker.get(&card).await.unwrap().unwrap().status,
+            crate::approval::ApprovalStatus::Approved
+        );
+    }
+
+    /// v1.82 (H1): approving an autopilot action requires the digest of the
+    /// card that was shown — absent or wrong is refused for any RPC client;
+    /// denying does not need it.
+    #[tokio::test]
+    async fn approving_an_autopilot_action_requires_the_shown_card_digest() {
+        let home = tempfile::tempdir().unwrap();
+        let db = UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = db
+            .create_user("ada@example.com", "Ada", "fixture-password-only", UserRole::Admin)
+            .unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let ctx = claiming_admin(&user);
+        let broker = crate::approval::ApprovalBroker::open(home.path()).unwrap();
+        let file = |payload: Value| {
+            let broker = &broker;
+            async move {
+                broker
+                    .request(
+                        crate::autopilot_approval::REQUESTER,
+                        crate::autopilot_approval::ACTION_KIND,
+                        "rule fired",
+                        payload,
+                        300,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let card = file(json!({"autopilot_dispatch": {"action": {"type": "delegate", "prompt": "p"}}})).await;
+        let status = |id: crate::approval::ApprovalId| {
+            let broker = &broker;
+            async move { broker.get(&id).await.unwrap().unwrap().status }
+        };
+
+        // No digest → refused, still pending.
+        let frame = handler
+            .handle_approvals_decide(json!({"id": card.as_str(), "approve": true}), &ctx)
+            .await;
+        assert_eq!(refusal(&frame), crate::autopilot_approval::DIGEST_REQUIRED);
+        assert_eq!(status(card.clone()).await, crate::approval::ApprovalStatus::Pending);
+
+        // A wrong (well-formed) digest → refused, still pending.
+        let frame = handler
+            .handle_approvals_decide(
+                json!({"id": card.as_str(), "approve": true, "expected_digest": "0".repeat(64)}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+        assert_eq!(status(card.clone()).await, crate::approval::ApprovalStatus::Pending);
+
+        // The digest of a card that changed after it was shown → refused.
+        let shown = broker.get(&card).await.unwrap().unwrap();
+        let shown_digest = crate::approval::decision_digest_at(home.path(), &shown);
+        broker
+            .replace_text(&card, &shown.summary, &json!({"autopilot_dispatch": {"action": {"type": "delegate", "prompt": "other"}}}))
+            .await
+            .unwrap();
+        let frame = handler
+            .handle_approvals_decide(
+                json!({"id": card.as_str(), "approve": true, "expected_digest": shown_digest}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+        assert_eq!(status(card.clone()).await, crate::approval::ApprovalStatus::Pending);
+
+        // Denying needs no digest.
+        let frame = handler
+            .handle_approvals_decide(json!({"id": card.as_str(), "approve": false}), &ctx)
+            .await;
+        assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+        assert_eq!(status(card).await, crate::approval::ApprovalStatus::Denied);
+    }
+
+    #[tokio::test]
+    async fn demoted_or_suspended_admin_cannot_decide_board_or_pilot_cards() {
+        let home = tempfile::tempdir().unwrap();
+        let db = UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = db
+            .create_user("ada@example.com", "Ada", "fixture-password-only", UserRole::Admin)
+            .unwrap();
+        // Both restrictions apply: board/pilot wording precedes main refusal.
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"), "sales", "Sales", "@sales", "main", "",
+        );
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let mut ctx = claiming_admin(&user);
+        let broker = crate::approval::ApprovalBroker::open(home.path()).unwrap();
+        let board = broker
+            .request("sales", "strategic_plan", "review", json!({}), 300)
+            .await
+            .unwrap();
+        let pilot = broker
+            .request("sales", "support_pilot_review", "review", json!({}), 300)
+            .await
+            .unwrap();
+
+        db.update_user(&user.id, None, Some(UserRole::Manager), None).unwrap();
+        let board_frame = handler
+            .handle_approvals_decide(json!({"id": board.as_str(), "approve": true, "expected_digest": "0".repeat(64)}), &ctx)
+            .await;
+        let pilot_frame = handler
+            .handle_approvals_decide(json!({"id": pilot.as_str(), "approve": true}), &ctx)
+            .await;
+        assert_eq!(refusal(&board_frame), "this approval kind requires board (admin) rights to decide");
+        assert_eq!(
+            refusal(&pilot_frame),
+            "synthetic pilot review requires an admin who can inspect Decision Lab"
+        );
+        assert_eq!(
+            broker.get(&board).await.unwrap().unwrap().status,
+            crate::approval::ApprovalStatus::Pending
+        );
+        assert_eq!(
+            broker.get(&pilot).await.unwrap().unwrap().status,
+            crate::approval::ApprovalStatus::Pending
+        );
+
+        db.update_user(&user.id, None, Some(UserRole::Admin), None).unwrap();
+        db.set_user_status(&user.id, duduclaw_auth::UserStatus::Suspended).unwrap();
+        let board_frame = handler
+            .handle_approvals_decide(json!({"id": board.as_str(), "approve": true, "expected_digest": "0".repeat(64)}), &ctx)
+            .await;
+        let pilot_frame = handler
+            .handle_approvals_decide(json!({"id": pilot.as_str(), "approve": true}), &ctx)
+            .await;
+        // Central admission rejects the revoked identity before consulting
+        // specialized kinds or the candidate digest.
+        assert_eq!(refusal(&board_frame), PERMISSION_DENIED);
+        assert_eq!(refusal(&pilot_frame), PERMISSION_DENIED);
+        assert_eq!(
+            broker.get(&board).await.unwrap().unwrap().status,
+            crate::approval::ApprovalStatus::Pending
+        );
+        assert_eq!(
+            broker.get(&pilot).await.unwrap().unwrap().status,
+            crate::approval::ApprovalStatus::Pending
+        );
+
+        db.set_user_status(&user.id, duduclaw_auth::UserStatus::Active).unwrap();
+        // Reactivation does not restore the credential revoked by suspension.
+        ctx = db.live_user_context(&user.id).unwrap().unwrap();
+        let board_frame = handler
+            .handle_approvals_decide(json!({"id": board.as_str(), "approve": true}), &ctx)
+            .await;
+        let pilot_frame = handler
+            .handle_approvals_decide(json!({"id": pilot.as_str(), "approve": true}), &ctx)
+            .await;
+        assert!(matches!(board_frame, WsFrame::Response { ok: true, .. }), "{board_frame:?}");
+        assert!(matches!(pilot_frame, WsFrame::Response { ok: true, .. }), "{pilot_frame:?}");
+        assert_eq!(
+            broker.get(&board).await.unwrap().unwrap().status,
+            crate::approval::ApprovalStatus::Approved
+        );
+        assert_eq!(
+            broker.get(&pilot).await.unwrap().unwrap().status,
+            crate::approval::ApprovalStatus::Approved
+        );
     }
 }

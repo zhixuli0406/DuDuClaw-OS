@@ -379,6 +379,14 @@ pub(super) fn mentions_own_contract_toml(normalized_command: &str, caller_id: &s
     mentions_own_agent_file(normalized_command, caller_id, "contract.toml")
 }
 
+/// Instructions-lock companion of [`mentions_own_soul_md`]: whether
+/// `normalized_command` (already lowercased) targets `caller_id`'s OWN
+/// `INSTRUCTIONS.md` via Bash. Same per-token rules, same caveats.
+pub(super) fn mentions_own_instructions_md(normalized_command: &str, caller_id: &str) -> bool {
+    ["instructions.md", "user.md", "identity.md"].iter()
+        .any(|file| mentions_own_agent_file(normalized_command, caller_id, file))
+}
+
 /// Shared body of the "own file" Bash matchers. `basename_lower` must be
 /// lowercase, matching the already-lowercased command.
 fn mentions_own_agent_file(normalized_command: &str, caller_id: &str, basename_lower: &str) -> bool {
@@ -477,5 +485,17 @@ pub(super) fn classify_home_rest(rest: Vec<String>, caller: &str) -> Option<Home
             Some(owner) => Some(HomeTarget::ForeignAgentDir(owner.to_string())),
         },
         _ => Some(HomeTarget::State(rest)),
+    }
+}
+
+#[cfg(test)]
+mod profile_match_tests {
+    use super::*;
+    #[test]
+    fn user_and_identity_share_own_instructions_bash_guard() {
+        for file in ["user.md", "identity.md", "instructions.md"] {
+            assert!(mentions_own_instructions_md(&format!("echo changed > {file}"), "worker"));
+            assert!(mentions_own_instructions_md(&format!("cat > /home/.duduclaw/agents/worker/{file}"), "worker"));
+        }
     }
 }

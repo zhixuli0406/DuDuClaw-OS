@@ -16,7 +16,7 @@
 //!   the call proceeds. A second use, a changed row or a lost claim refuses.
 //!
 //! Which calls are bound ([`binding_applies`]): tools whose effect class is
-//! `send` or `purchase`, and every call that reached human approval because
+//! `send`, `publish`, `purchase` or `delete`, and every call that reached human approval because
 //! an `[capabilities] action_rules` rule said `ask`. Everything else keeps
 //! the previous behaviour (a fresh request per call, not consumed).
 
@@ -48,11 +48,21 @@ pub struct ActionGrant {
 /// Whether a call that needs a person's approval must carry a binding.
 pub fn binding_applies(tool: &str, routed_by_action_rule_ask: bool) -> bool {
     use duduclaw_core::ToolEffect;
-    routed_by_action_rule_ask
+    duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool)
+        || routed_by_action_rule_ask
         || matches!(
             duduclaw_core::effect_of(tool),
-            ToolEffect::Send | ToolEffect::Purchase
+            ToolEffect::Send | ToolEffect::Publish | ToolEffect::Purchase | ToolEffect::Delete
         )
+}
+
+/// Egress requests bind even tools ordinarily classified as read or draft.
+pub fn binding_applies_for_request(
+    tool: &str,
+    routed_by_action_rule_ask: bool,
+    routed_by_egress_guard: bool,
+) -> bool {
+    routed_by_egress_guard || binding_applies(tool, routed_by_action_rule_ask)
 }
 
 /// Canonical JSON: object keys sorted at every depth, no whitespace.
@@ -93,7 +103,8 @@ fn key_shaped(k: &str) -> bool {
 
 fn render_value(key: &str, v: &Value) -> String {
     // Key-based masking first (api_key, token, password, …).
-    let probe = serde_json::json!({ key: v });
+    let mut probe = serde_json::json!({ key: v });
+    duduclaw_redaction::token::mask_json_tokens_for_display(&mut probe);
     let masked = duduclaw_security::audit::mask_sensitive_json(&probe);
     let v = masked.get(key).unwrap_or(&Value::Null);
     match v {
@@ -154,9 +165,13 @@ impl ActionGrant {
         Self {
             agent_id: agent_id.to_string(),
             tool: tool.to_string(),
-            effect: duduclaw_core::effect_of(tool),
+            effect: duduclaw_core::tool_effect::effect_of_call(tool, args),
             args_digest: args_digest(agent_id, tool, args),
-            args_summary: summarize_args(args),
+            args_summary: if duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool) {
+                vec![duduclaw_redaction::egress::argument_structure(args).to_string()]
+            } else {
+                summarize_args(args)
+            },
         }
     }
 
@@ -188,8 +203,8 @@ impl ActionGrant {
                 s.push('\n');
             }
         }
-        s.push_str(&format!("\n參數指紋：{}", &self.args_digest[..16]));
-        s
+        s.push_str(&format!("\n參數指紋：{}", duduclaw_core::truncate_chars(&self.args_digest, 16)));
+        duduclaw_redaction::token::mask_tokens_for_display(&s)
     }
 
     /// Whether a stored binding is exactly this one.
@@ -236,11 +251,137 @@ pub async fn verify_and_consume(
     if !grant.matches_stored(stored) {
         return Err(GrantRefusal::Mismatch);
     }
+    let owner = rec.decided_by.as_deref().is_some_and(|by| by.split(':').next() == Some("owner"));
+    let standing = super::standing_send::matcher::is_standing(&rec);
+    let bound_mail = rec.payload["name"] == "mail_send" && rec.payload.get("egress_guard").is_some();
+    // Bound mail and owner decisions retain the execution snapshot through the
+    // single-use claim. The owner marker only selects these additional gates;
+    // owner authority must still be accepted inside the transaction below.
+    let consume_binding = (bound_mail || owner || standing)
+        .then_some(rec.binding.as_ref()).flatten().filter(|binding|
+            matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled") && binding.resume_handler == "live_only_v1");
+    if let Some(binding) = consume_binding {
+        broker.validate_task_snapshot(binding).await.map_err(GrantRefusal::Store)?;
+    }
     let reason = format!("{CONSUMED_PREFIX}{}", uuid::Uuid::new_v4());
-    match broker.consume_approved(id, &reason).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(GrantRefusal::AlreadyUsed),
-        Err(e) => Err(GrantRefusal::Store(e)),
+    let mut conn = broker.store.conn.lock().await;
+    if let Some(binding) = consume_binding {
+        broker.attach_tasks(&conn, binding).map_err(GrantRefusal::Store)?;
+    }
+    // Live-I/O authority is re-verified around the IMMEDIATE transaction.
+    let tx = super::begin_live_write(&mut conn).map_err(GrantRefusal::Store)?;
+    // Re-read after acquiring the write lock. No decision or binding field
+    // from the preflight snapshot may authorize a row edited while waiting.
+    let current = super::store::record_in_connection(&tx, id).map_err(GrantRefusal::Store)?
+        .ok_or(GrantRefusal::NotApproved)?;
+    if current.status != ApprovalStatus::Approved { return Err(GrantRefusal::AlreadyUsed); }
+    if super::decision_digest(&current) != super::decision_digest(&rec)
+        || current.payload != rec.payload || current.action_kind != rec.action_kind
+        || current.on_behalf_of != rec.on_behalf_of || current.decided_by != rec.decided_by
+        || current.decided_at != rec.decided_at {
+        return Err(GrantRefusal::Mismatch);
+    }
+    // An owner marker never falls through to legacy requester authority,
+    // including for non-mail tools and malformed owner markers.
+    let owner_accepted = owner && super::owner_confirm::accepts(&tx, &rec);
+    if owner && !owner_accepted { return Err(GrantRefusal::Mismatch); }
+    let standing_accepted = standing && super::standing_send::accepts(&tx, &current);
+    if standing && !standing_accepted { return Err(GrantRefusal::Mismatch); }
+    if crate::google_identity::member_card::is_member_card(&rec) {
+        let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;
+        if !crate::google_identity::member_card::decided_by_member(&home, &tx, &rec) {
+            return Err(GrantRefusal::Mismatch);
+        }
+    }
+    if rec.action_kind == crate::admin_ai::card::ACTION_KIND {
+        let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;
+        if !crate::admin_ai::decided_by_admin(&home, &rec, &tx) { return Err(GrantRefusal::Mismatch); }
+    }
+    if rec.payload["drive_write_admin_confirmation"] == true {
+        let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;
+        let by = rec.decided_by.as_deref().ok_or(GrantRefusal::Mismatch)?;
+        let chat = by.parse::<super::chat_admin::ledger::DecidedBy>().ok();
+        let uid = if let Some(uid) = by.strip_prefix("dashboard:") { uid }
+            else if let Some(chat) = &chat {
+                if !super::chat_admin::ledger::accepts(&tx, &rec) { return Err(GrantRefusal::Mismatch); }
+                chat.user_id()
+            } else { return Err(GrantRefusal::Mismatch); };
+        let db = crate::decision_notify::open_user_db_read_only(&home)
+            .map_err(GrantRefusal::Store)?.ok_or(GrantRefusal::Mismatch)?;
+        let user = db.get_user(uid).map_err(GrantRefusal::Store)?.ok_or(GrantRefusal::Mismatch)?;
+        let principal = duduclaw_core::HumanPrincipal::user(uid).ok_or(GrantRefusal::Mismatch)?.to_string();
+        if rec.action_kind != "mcp_call" || rec.payload.get("egress_guard").is_none()
+            || user.status != duduclaw_auth::UserStatus::Active || user.role != duduclaw_auth::UserRole::Admin
+            || crate::on_behalf_of::self_approval::refuses(&home, rec.on_behalf_of.as_deref(), Some(&principal), true)
+            || !ActionGrant::build(&rec.agent_id, &grant.tool, &rec.payload).matches_stored(stored) {
+            return Err(GrantRefusal::Mismatch);
+        }
+    }
+    if let Some(binding) = consume_binding {
+        ApprovalBroker::check_task(&tx, binding).map_err(GrantRefusal::Store)?;
+    }
+    // The environment hash belongs to the tool's snapshot format. Google
+    // member cards revalidate their own versions above; only mail uses this
+    // policy/environment/host-file gate.
+    if let Some(binding) = consume_binding.filter(|_| bound_mail) {
+        let home = broker.home_dir().ok_or_else(|| GrantRefusal::Store("missing policy home".into()))?;
+        binding.validate(&rec.payload).map_err(GrantRefusal::Store)?;
+        binding.validate_host_files().map_err(GrantRefusal::Store)?;
+        if super::policy_revision(&home, &rec.agent_id).map_err(GrantRefusal::Store)? != binding.policy_revision
+            || super::mail_requester::environment_hash(&home, &rec.agent_id, &binding.run_id)
+                .map_err(GrantRefusal::Store)? != binding.environment_hash {
+            return Err(GrantRefusal::Store("policy changed; request a new approval".into()));
+        }
+        if bound_mail
+            && !rec.decided_by.as_deref().is_some_and(|who| who.strip_prefix("dashboard:").is_some())
+            && !super::chat_admin::ledger::accepts(&tx, &rec)
+            && !owner_accepted
+            && !standing_accepted
+            && !(rec.decided_by.as_deref() == Some(format!("requester:{}:{}",
+                binding.decision_context.channel, binding.decision_context.principal_id).as_str())
+                && super::mail_requester::eligible(&home, &rec))
+        {
+            return Err(GrantRefusal::Store("mail requester authority changed".into()));
+        }
+    }
+    if !rec.expires_at().is_some_and(|expiry| chrono::Utc::now() < expiry) {
+        return Err(GrantRefusal::NotApproved);
+    }
+    // SR5 round 3 N1/N2: the card's employee incarnation, inside this
+    // IMMEDIATE transaction (same rule as `consume_approved`). A card of
+    // another incarnation, or a NULL card of a protected employee, is
+    // invalidated and refused.
+    let stored: Option<Option<i64>> = rusqlite::OptionalExtension::optional(tx.query_row(
+        "SELECT employee_incarnation FROM approvals WHERE id=?1 AND status='approved'",
+        rusqlite::params![id.as_str()], |row| row.get(0),
+    )).map_err(|e| GrantRefusal::Store(e.to_string()))?;
+    let Some(stored) = stored else { return Err(GrantRefusal::AlreadyUsed) };
+    let home = broker.store.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home);
+    if let Err((reason, refusal)) = super::store::card_consumable(home, &rec.agent_id, stored) {
+        tx.execute(
+            "UPDATE approvals SET status='invalidated', invalidated_reason=?1 WHERE id=?2 AND status='approved'",
+            rusqlite::params![reason, id.as_str()],
+        ).map_err(|e| GrantRefusal::Store(e.to_string()))?;
+        super::commit_live_write(tx).map_err(GrantRefusal::Store)?;
+        return Err(GrantRefusal::Store(refusal));
+    }
+    // Bind consumption to the row just verified, including its deadline.
+    // Check the deadline in the UPDATE too, after any SQLite lock wait.
+    let consumed = tx.execute(
+        &format!("UPDATE approvals SET status='invalidated', invalidated_reason=?1
+         WHERE id=?2 AND status='approved' AND agent_id=?3
+           AND payload=?4 AND created_at=?5 AND ttl_seconds=?6
+           AND binding_json IS ?7 AND decided_by IS ?8 AND {live_origin}
+           AND (binding_json IS NULL OR julianday(json_extract(binding_json,'$.expires_at')) > julianday('now'))
+           AND julianday(created_at) + ttl_seconds / 86400.0 > julianday('now')",
+            live_origin = super::turn_origin::LIVE_ORIGIN_SQL),
+        rusqlite::params![reason, id.as_str(), rec.agent_id, rec.payload.to_string(), rec.created_at, rec.ttl_seconds,
+            rec.binding.as_ref().map(|binding| serde_json::to_string(binding).expect("serializable binding")),
+            rec.decided_by],
+    ).map_err(|e| GrantRefusal::Store(e.to_string()))?;
+    match consumed {
+        1 => super::commit_live_write(tx).map_err(GrantRefusal::Store),
+        _ => Err(GrantRefusal::AlreadyUsed),
     }
 }
 
@@ -248,6 +389,46 @@ pub async fn verify_and_consume(
 mod action_grant_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn vault_token_approval_stores_shape_and_binds_exact_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = ApprovalBroker::open(dir.path()).unwrap();
+        let token = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
+        let args = json!({"query": token, "nested": [{"private_key_name": "private-value"}]});
+        let payload = json!({"name": "db_query", "arguments": args});
+        let grant = ActionGrant::build("alice", "db_query", &payload);
+        assert!(binding_applies("db_query", false));
+        assert_eq!(grant.args_summary, vec![duduclaw_redaction::egress::argument_structure(&args).to_string()]);
+        assert!(!grant.card_text().contains("private-value"));
+        assert!(!grant.card_text().contains(token));
+        // Exercise both broker persistence paths, without trusting a supplied digest.
+        for simulated in [false, true] {
+            let id = if simulated {
+                broker.request_with_simulation("alice", "mcp_call", token, payload.clone(), 300,
+                    json!({"world_state_change":token})).await.unwrap()
+            } else {
+                broker.request("alice", "mcp_call", token, payload.clone(), 300).await.unwrap()
+            };
+            let stored = broker.get(&id).await.unwrap().unwrap();
+            assert_eq!(stored.payload["arguments"], duduclaw_redaction::egress::argument_structure(&args));
+            assert!(grant.matches_stored(&stored.payload[ACTION_GRANT_KEY]));
+            let raw: String = broker.connection_for_tests().lock().await.query_row(
+                "SELECT summary || payload || coalesce(simulation, '') FROM approvals WHERE id=?1",
+                [id.as_str()], |r| r.get(0)).unwrap();
+            assert!(!raw.contains(token));
+            assert!(!raw.contains("private-value"));
+            broker.decide(&id, true, "dashboard:test").await.unwrap();
+            for changed in [json!({"query": "<REDACT:EMAIL:b3f9b2c10123abcd0123abcda3f9b2c1>",
+                    "nested": [{"private_key_name": "private-value"}]}),
+                json!({"query": token, "nested": [{"private_key_name": "changed"}]})] {
+                let other = ActionGrant::build("alice", "db_query", &json!({"arguments": changed}));
+                assert_eq!(verify_and_consume(&broker, &id, &other).await, Err(GrantRefusal::Mismatch));
+            }
+            assert_eq!(verify_and_consume(&broker, &id, &grant).await, Ok(()));
+            assert_eq!(verify_and_consume(&broker, &id, &grant).await, Err(GrantRefusal::NotApproved));
+        }
+    }
 
     #[test]
     fn digest_is_canonical_and_payload_bound() {
@@ -298,11 +479,34 @@ mod action_grant_tests {
     }
 
     #[test]
-    fn only_send_purchase_or_ask_rule_calls_are_bound() {
+    fn sends_publications_purchases_rules_and_egress_requests_are_bound() {
         assert!(binding_applies("mail_send", false));
+        assert!(binding_applies("calendar_delete_event", false));
+        assert!(binding_applies("gmail_send_draft", false));
+        assert!(binding_applies("wiki_share", false));
+        assert!(binding_applies_for_request("web_extract", false, true));
+        assert!(!binding_applies_for_request("web_extract", false, false));
         assert!(binding_applies("odoo_sale_confirm", false));
         assert!(!binding_applies("memory_search", false));
         assert!(binding_applies("memory_search", true));
+    }
+
+    #[tokio::test]
+    async fn approved_but_expired_or_malformed_deadline_cannot_be_consumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = ApprovalBroker::open(dir.path()).unwrap();
+        for created_at in ["2000-01-01T00:00:00Z", "not-a-date"] {
+            let mut payload = json!({"arguments":{"url":"https://example.invalid/private"}});
+            let grant = ActionGrant::build("alice", "web_extract", &payload);
+            payload[ACTION_GRANT_KEY] = grant.to_json();
+            let id = broker.request("alice", "mcp_call", "egress", payload, 60).await.unwrap();
+            broker.decide(&id, true, "dashboard:test").await.unwrap();
+            broker.store.conn.lock().await.execute(
+                "UPDATE approvals SET created_at=?1 WHERE id=?2",
+                rusqlite::params![created_at, id.as_str()],
+            ).unwrap();
+            assert_eq!(verify_and_consume(&broker, &id, &grant).await, Err(GrantRefusal::NotApproved));
+        }
     }
 
     #[tokio::test]
@@ -342,4 +546,34 @@ mod action_grant_tests {
         let rec = broker.get(&id).await.unwrap().unwrap();
         assert_eq!(rec.status, ApprovalStatus::Invalidated);
     }
+}
+
+#[cfg(test)]
+#[path = "action_grant_chat_admin_tests.rs"]
+mod chat_admin_tests;
+
+#[cfg(test)]
+#[path = "action_grant_owner_tests.rs"]
+mod owner_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn google_delete_grant_refuses_changed_version_account_and_replay() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let broker = ApprovalBroker::open(home.path()).unwrap();
+    let mut payload = json!({"name":"calendar_delete_event","arguments":{
+        "account":"sender@example.com","calendar":"primary","event_id":"e1","etag":"v1","operation":"calendar_delete_event"}});
+    let grant = ActionGrant::build("alice", "calendar_delete_event", &payload);
+    payload[ACTION_GRANT_KEY] = grant.to_json();
+    let id = broker.request("alice", "mcp_call", "Delete snapshot", payload.clone(), 60).await.unwrap();
+    broker.decide(&id, true, "dashboard:admin").await.unwrap();
+    for (key, value) in [("etag", "v2"), ("account", "other@example.com")] {
+        let mut changed = payload.clone();
+        changed["arguments"][key] = json!(value);
+        let changed = ActionGrant::build("alice", "calendar_delete_event", &changed);
+        assert_eq!(verify_and_consume(&broker, &id, &changed).await, Err(GrantRefusal::Mismatch));
+    }
+    verify_and_consume(&broker, &id, &grant).await.unwrap();
+    assert_eq!(verify_and_consume(&broker, &id, &grant).await, Err(GrantRefusal::NotApproved));
 }

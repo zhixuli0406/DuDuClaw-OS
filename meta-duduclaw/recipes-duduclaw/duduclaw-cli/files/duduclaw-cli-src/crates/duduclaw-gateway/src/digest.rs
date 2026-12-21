@@ -323,10 +323,10 @@ pub async fn assemble(
     } else {
         None
     };
-    let broker = if home.join("approvals.db").exists() {
-        crate::approval::ApprovalBroker::open(home).ok()
-    } else {
-        None
+    let broker = match duduclaw_core::private_sqlite::approval_store_status(home).exists() {
+        Ok(true) => crate::approval::ApprovalBroker::open(home).ok(),
+        Ok(false) => None,
+        Err(error) => { tracing::warn!(%error, "digest approval store unavailable"); None }
     };
     let telemetry = crate::cost_telemetry::get_telemetry();
     let since_day = since.format("%Y-%m-%d").to_string();
@@ -421,14 +421,8 @@ pub async fn assemble(
         }
         if let Some(t) = telemetry {
             let days = (now - since).num_days().clamp(1, MAX_WINDOW_DAYS) as u64 + 1;
-            d.spend_usd = t.daily_cost_series(&agent, days).await.ok().map(|series| {
-                series
-                    .iter()
-                    .filter(|(day, _)| day.as_str() >= since_day.as_str())
-                    .map(|(_, mc)| *mc as f64)
-                    .sum::<f64>()
-                    / 100_000.0
-            });
+            d.spend_usd = t.daily_cost_series(&agent, days).await.ok()
+                .map(|series| spend_usd_since(&series, &since_day));
         }
         if !d.is_empty() {
             agents.push(d);
@@ -542,7 +536,7 @@ pub fn render_text_for(
     title_visible: &dyn Fn(&str) -> bool,
     buttons: bool,
 ) -> String {
-    let mut s = format!("🐾 你不在的時候（{}）\n", d.date);
+    let mut s = format!("📬 你不在的時候（{}）\n", d.date);
     if d.agents.is_empty() {
         s.push_str("這段時間沒有新的完成項目、待決定事項或花費。\n");
     }
@@ -698,7 +692,7 @@ async fn deliver(home: &Path, digest: &Digest) {
     for u in users.iter().filter(|u| {
         u.role == duduclaw_auth::UserRole::Admin && u.status == duduclaw_auth::UserStatus::Active
     }) {
-        let Ok(channels) = db.verified_channels_for_user(&u.id) else {
+        let Ok(channels) = db.verified_dm_destinations_for_user(&u.id) else {
             continue;
         };
         for ident in channels {
@@ -753,6 +747,7 @@ pub async fn deliver_governed(
                 no_button_hint: None,
                 decision_source: None,
                 decision_id: Some(digest.date.clone()),
+                origin_proof: None,
             },
         );
         return if queued {
@@ -801,7 +796,7 @@ async fn send_digest(
     digest: &Digest,
 ) -> bool {
     use crate::review_evidence::audience::{channel_may_read_task, task_audience};
-    let link = crate::deep_link::dashboard_base_url(home).map(|b| format!("{b}/"));
+    let link = crate::deep_link::public_dashboard_base_url(home).map(|b| format!("{b}/"));
     let refs = button_refs(digest);
     let markup = crate::channel_format::digest_feedback_markup(channel, &refs);
     let visible = |task_id: &str| channel_may_read_task(channel, &task_audience(home, task_id));
@@ -1018,7 +1013,7 @@ pub async fn apply_channel_feedback(
             ));
         }
     };
-    let uid = match db.find_verified_user_id_by_channel(channel, channel_user_id) {
+    let uid = match crate::googlechat_identity::verified_user_id(home, &db, channel, channel_user_id) {
         Ok(Some(uid)) if uid != "system" => uid,
         _ => {
             return Err(crate::decision_notify::refusal_text(
@@ -1038,7 +1033,8 @@ pub async fn apply_channel_feedback(
     // account and for this channel.
     let task_allowed = |task: &crate::task_store::TaskRow| {
         let audience = task_audience(home, &task.id);
-        live.has_agent_access(&task.assigned_to, AccessLevel::Operator)
+        crate::task_store::TaskStore::a2a_principal_allows(home, &task.id, &format!("user:{}", live.user_id))
+            && live.has_agent_access(&task.assigned_to, AccessLevel::Operator)
             && dashboard_may_read_task(&live, &audience)
             && channel_may_read_task(channel, &audience)
     };
@@ -1141,6 +1137,14 @@ pub fn feedback_by_item(home: &Path) -> std::collections::HashMap<String, String
     out
 }
 
+// The daily telemetry series is stored in cents despite its historical API name.
+fn spend_usd_since(series: &[(String, u64)], since_day: &str) -> f64 {
+    series.iter()
+        .filter(|(day, _)| day.as_str() >= since_day)
+        .map(|(_, cents)| *cents as f64)
+        .sum::<f64>() / 100.0
+}
+
 #[cfg(test)]
 mod digest_tests {
     use super::*;
@@ -1150,6 +1154,14 @@ mod digest_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), cfg).unwrap();
         dir
+    }
+
+    #[test]
+    fn spend_window_sums_stored_cents_as_dollars() {
+        let series = vec![("2026-10-28".into(), 100_000),
+            ("2026-10-29".into(), 499), ("2026-10-30".into(), 1)];
+        assert_eq!(spend_usd_since(&series, "2026-10-29"), 5.0);
+        assert_eq!(spend_usd_since(&series, "2026-10-31"), 0.0);
     }
 
     #[test]
@@ -1312,6 +1324,7 @@ mod digest_tests {
         assert!(matches!(target_by_no(&dg, 3), Some(DigestTarget::Artifact(_))));
         assert_eq!(target_by_no(&dg, 9), None);
         let text = render_text_for(&dg, Some("http://x/"), &|_| true, true);
+        assert!(text.starts_with("📬 你不在的時候（2026-10-08）"), "{text}");
         assert!(text.contains("[1] 報告 t1") && text.contains("📎") && text.contains("交付 2 個檔案"), "{text}");
         assert!(text.contains("第 1–3 項"), "{text}");
         // A channel the task's audience does not admit gets no title.

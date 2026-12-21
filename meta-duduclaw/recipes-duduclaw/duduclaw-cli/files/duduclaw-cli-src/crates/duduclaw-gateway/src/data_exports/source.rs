@@ -34,7 +34,21 @@ fn normalize_time(cell: &mut Cell) -> ExportResult<()> {
     }
     Ok(())
 }
-pub(super) fn push(table: &mut Table, row: LogicalRow, bytes: &mut usize) -> ExportResult<()> {
+pub(super) fn push(table: &mut Table, mut row: LogicalRow, bytes: &mut usize) -> ExportResult<()> {
+    // Bound the unmasked input before using the complete-document scanner.
+    let raw_bytes = row.cells.iter().fold(row.id.len(), |total, cell| {
+        total.saturating_add(match cell { Cell::Text(text) => text.len(), Cell::Number(_) => 8 })
+    });
+    if bytes.saturating_add(raw_bytes) as u64 > MAX_BYTES {
+        return Err("EXPORT_TOO_LARGE".into());
+    }
+    for cell in &mut row.cells {
+        if let Cell::Text(text) = cell {
+            *text = duduclaw_redaction::token::mask_tokens_for_display(text);
+            *text = duduclaw_security::credential_detect::mask_document(text)
+                .map_err(|_| "EXPORT_ENCODE".to_string())?;
+        }
+    }
     *bytes += row.id.len()
         + row
             .cells
@@ -139,7 +153,15 @@ pub fn collect(
         rows: Vec::new(),
     };
     let mut bytes = 0;
-    super::authorize(home, original, request)?;
+    let initial_live=super::authorize(home, original, request)?;
+    let initial_history_mode=if request.dataset==Dataset::Conversations {
+        if let Some(agent)=request.agent_id.as_deref() {
+            Some(crate::history_privacy::mode(home,&initial_live,agent)?)
+        } else { None }
+    } else { None };
+    if initial_history_mode==Some(crate::history_privacy::Mode::Filtered) {
+        return super::conversation_privacy::collect(home,original,request,checkpoint);
+    }
     match request.dataset {
         Dataset::Tasks => {
             table.headers = vec![
@@ -159,12 +181,16 @@ pub fn collect(
                         return Ok(());
                     }
                     let live = fresh(home, original)?;
-                    if !crate::handlers::task_privacy::task_content_visible(
-                        home,
-                        &live,
-                        text(&cells[0]),
-                        text(&cells[3]),
-                    ) {
+                    // v1.81 P1g (F1): another person's Personal employee's
+                    // rows never enter an export (owner only, no break-glass).
+                    if live.hides_agent(text(&cells[3]))
+                        || !crate::handlers::task_privacy::task_content_visible(
+                            home,
+                            &live,
+                            text(&cells[0]),
+                            text(&cells[3]),
+                        )
+                    {
                         return Ok(());
                     }
                     normalize_time(&mut cells[4])?;
@@ -212,6 +238,7 @@ pub fn collect(
                         return Ok(());
                     }
                     normalize_time(&mut cells[4])?;
+                    cells[3] = Cell::from(crate::session_notice::display_envelope(text(&cells[3])));
                     let agent = text(&cells[1]);
                     if selected(request, agent)
                         && in_range(request, text(&cells[4]))?
@@ -265,8 +292,14 @@ pub fn collect(
                     }
                     normalize_time(&mut cells[1])?;
                     // Fresh Admin role per batch/row; a downgraded creator cannot finish a cost export.
-                    if !fresh(home, original)?.is_admin() {
+                    let live = fresh(home, original)?;
+                    if !live.is_admin() {
                         return Err("EXPORT_PERMISSION_DENIED".into());
+                    }
+                    // v1.81 P1g (F1): unscoped usage exports drop another
+                    // person's Personal employees (hidden, not redacted).
+                    if live.hides_agent(text(&cells[0])) {
+                        return Ok(());
                     }
                     if selected(request, text(&cells[0])) && in_range(request, text(&cells[1]))? {
                         let has_tokens = cells[4..8]
@@ -293,14 +326,14 @@ pub fn collect(
                             }
                         }));
                         values.push(cells[8].clone());
-                        // Raw millicents remain truthful; zero/default costs cannot prove a measured free request.
+                        // The raw column stores cents despite its name; zero/default costs cannot prove a measured free request.
                         values.push(if cost == 0 {
                             Cell::from("")
                         } else {
                             Cell::from(format!(
-                                "{}.{:05}",
-                                cost / 100_000,
-                                cost.unsigned_abs() % 100_000
+                                "{}.{:02}",
+                                cost / 100,
+                                cost.unsigned_abs() % 100
                             ))
                         });
                         values.extend([Cell::from("USD"), Cell::from("unknown")]);
@@ -412,6 +445,12 @@ pub fn collect(
             &mut bytes,
             &mut checkpoint,
         )?,
+    }
+    if request.dataset==Dataset::Conversations {
+        let live=fresh(home,original)?;
+        if let Some(agent)=request.agent_id.as_deref() {
+            if crate::history_privacy::mode(home,&live,agent)?!=crate::history_privacy::Mode::Full {return Err("EXPORT_PERMISSION_DENIED".into());}
+        } else if !live.is_admin() { return Err("EXPORT_PERMISSION_DENIED".into()); }
     }
     Ok(table)
 }

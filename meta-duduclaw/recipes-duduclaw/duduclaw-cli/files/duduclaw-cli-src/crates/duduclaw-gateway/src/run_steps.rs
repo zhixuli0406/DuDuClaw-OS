@@ -31,6 +31,10 @@ use tracing::debug;
 /// kind-appropriately; anything else would be dishonest to claim.
 pub const KIND_TOOL_STEP: &str = "tool_step";
 pub const KIND_TODO_UPDATE: &str = "todo_update";
+/// One row per reply turn that thought: seconds and token count only
+/// (`思考 8 秒 · 1,240 token`). Thinking text is never stored.
+pub const KIND_THINKING: &str = "thinking";
+pub(crate) const KIND_COMPUTER_WATCH: &str = "computer_watch";
 
 /// Days of history kept (time-based retention).
 pub const RETENTION_DAYS: i64 = 7;
@@ -92,7 +96,7 @@ pub struct RunStepRow {
     pub session_key: String,
     /// RFC3339 UTC.
     pub ts: String,
-    /// [`KIND_TOOL_STEP`] | [`KIND_TODO_UPDATE`].
+    /// [`KIND_TOOL_STEP`] | [`KIND_TODO_UPDATE`] | [`KIND_THINKING`].
     pub kind: String,
     /// Tool name for tool steps; "done/total" for todo boards.
     pub label: String,
@@ -107,12 +111,46 @@ pub struct RunStepRow {
 /// `std::sync::Mutex` (never held across an await) because appends happen
 /// inline in the CLI streaming loop and must stay cheap.
 pub struct RunStepStore {
+    home: Option<PathBuf>,
     conn: Mutex<Connection>,
     /// Total inserts through this handle — drives piggybacked pruning.
     insert_count: AtomicU64,
 }
 
 impl RunStepStore {
+    /// Host context only: preserve the complete bounded signature, without the
+    /// generic prose masking/truncation which would corrupt navigation context.
+    pub(crate) fn append_computer_watch(&self, home: &Path, agent: &str, run: &str, href: &str) -> Result<(), String> {
+        if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("invalid host run".into());
+        }
+        let token = href.strip_prefix(&format!("/computer/{agent}?l=")).ok_or("invalid watch path")?;
+        let claims = crate::computer_watch_links::verify_at(home, token, chrono::Utc::now().timestamp())?;
+        if claims.agent_id != agent { return Err("invalid watch agent".into()); }
+        self.lock().execute(
+            "INSERT INTO run_steps(agent_id,session_key,ts,kind,label,payload_preview,seq) VALUES(?1,?2,?3,?4,?5,?6,0)",
+            params![agent,format!("computer-run:{run}"),chrono::Utc::now().to_rfc3339(),KIND_COMPUTER_WATCH,"已開啟瀏覽器",href],
+        ).map_err(|_| "watch event unavailable")?;
+        if (self.insert_count.fetch_add(1, Ordering::Relaxed) + 1) % PRUNE_EVERY_INSERTS == 0 {
+            let _ = self.prune(agent);
+        }
+        Ok(())
+    }
+
+    /// Join only the host run key that actually produced this numeric run row.
+    pub(crate) fn attach_computer_watches(&self, agent: &str, host_run: &str, run_id: i64) -> Result<(), String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|_| "watch event unavailable")?;
+        let changed = tx.execute(
+            "UPDATE run_steps SET session_key=?1 WHERE agent_id=?2 AND session_key=?3 AND kind=?4
+             AND EXISTS(SELECT 1 FROM dispatch_runs WHERE id=?5 AND agent_id=?2)",
+            params![format!("dispatch:{run_id}"),agent,format!("computer-run:{host_run}"),KIND_COMPUTER_WATCH,run_id],
+        ).map_err(|_| "watch event unavailable")?;
+        tx.execute("UPDATE dispatch_runs SET step_count=step_count+?1 WHERE id=?2 AND agent_id=?3",
+            params![changed as i64,run_id,agent]).map_err(|_| "watch event unavailable")?;
+        tx.commit().map_err(|_| "watch event unavailable".into())
+    }
+
     /// Open (or create) `<home>/run_steps.db`.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
         let db_path = home_dir.join("run_steps.db");
@@ -126,6 +164,7 @@ impl RunStepStore {
             let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
         }
         Ok(Self {
+            home: Some(home_dir.to_path_buf()),
             conn: Mutex::new(conn),
             insert_count: AtomicU64::new(0),
         })
@@ -136,6 +175,7 @@ impl RunStepStore {
         let conn = Connection::open_in_memory().map_err(|e| format!("open in-memory: {e}"))?;
         Self::init_schema(&conn)?;
         Ok(Self {
+            home: None,
             conn: Mutex::new(conn),
             insert_count: AtomicU64::new(0),
         })
@@ -160,6 +200,13 @@ impl RunStepStore {
              CREATE INDEX IF NOT EXISTS idx_run_steps_session ON run_steps(session_key, id);
              CREATE INDEX IF NOT EXISTS idx_run_steps_agent   ON run_steps(agent_id, id);
              CREATE INDEX IF NOT EXISTS idx_run_steps_ts      ON run_steps(ts);
+
+             CREATE TABLE IF NOT EXISTS channel_run_failures (
+                 session_key TEXT NOT NULL,
+                 user_message_id INTEGER NOT NULL,
+                 ended_at TEXT NOT NULL,
+                 PRIMARY KEY(session_key, user_message_id)
+             );
 
              CREATE TABLE IF NOT EXISTS dispatch_runs (
                  id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -205,9 +252,10 @@ impl RunStepStore {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Append one step event. Label/preview are secret-masked and char-capped
-    /// here (single enforcement point). Every [`PRUNE_EVERY_INSERTS`]th insert
-    /// also runs retention pruning for the writing agent.
+    /// Append outbound-gated metadata only. Model-authored tool/todo values
+    /// must first pass `thinking::step` (dispatch uses `DispatchStepGate`).
+    /// Label/preview are masked and capped again here as defense in depth.
+    /// Every [`PRUNE_EVERY_INSERTS`]th insert also prunes the writing agent.
     pub fn append(
         &self,
         agent_id: &str,
@@ -217,7 +265,32 @@ impl RunStepStore {
         payload_preview: &str,
         seq: i64,
     ) -> Result<(), String> {
-        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.append_at(
+            agent_id,
+            session_key,
+            kind,
+            label,
+            payload_preview,
+            seq,
+            chrono::Utc::now(),
+        )
+    }
+
+    /// [`Self::append`] with an explicit event time — for a row written
+    /// after the fact that must still sort (and fall) inside its run's
+    /// window, e.g. the per-turn thinking summary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_at(
+        &self,
+        agent_id: &str,
+        session_key: &str,
+        kind: &str,
+        label: &str,
+        payload_preview: &str,
+        seq: i64,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        let ts = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let label = duduclaw_core::truncate_chars(&mask_secretish(label), LABEL_CHAR_CAP);
         let preview = duduclaw_core::truncate_chars(
             &mask_secretish(payload_preview),
@@ -231,6 +304,42 @@ impl RunStepStore {
                 params![agent_id, session_key, ts, kind, label, preview, seq],
             )
             .map_err(|e| format!("insert run step: {e}"))?;
+        }
+        if kind == KIND_TOOL_STEP && !session_key.starts_with("dispatch:") {
+            if let Some(home) = &self.home {
+                let user_row = crate::memory_provenance::TURN_USER_MESSAGE
+                    .try_with(|turn| turn.as_ref().map(|(seq, _)| *seq)).ok().flatten();
+                // Pin the host's invocation row. Never fall back to the latest
+                // user message: another turn can be stored while this CLI runs,
+                // and a hidden/undone turn must not attach to an older run.
+                // Open sessions.db only when a live selector already names this
+                // candidate. A subscriber still has to pass the visibility query
+                // before the step is published.
+                if let Some(row) = user_row {
+                    let candidate = format!("{session_key}#{row}");
+                    if crate::live_events::has_run_subscriber(home, &candidate) {
+                        let run_id = Connection::open_with_flags(
+                            home.join("sessions.db"),
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )
+                        .ok()
+                        .and_then(|conn| {
+                            conn.query_row(
+                                "SELECT m.id FROM session_messages m JOIN sessions s ON s.id=m.session_id
+                                 WHERE m.session_id=?1 AND s.agent_id=?2 AND m.id=?3 AND m.role='user'
+                                   AND COALESCE(m.hidden,0)=0 AND m.undone_at IS NULL",
+                                params![session_key, agent_id, row],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .ok()
+                        })
+                        .map(|id| format!("{session_key}#{id}"));
+                        if let Some(run_id) = run_id {
+                            crate::live_events::publish_step(home, agent_id, &run_id, &label, "started");
+                        }
+                    }
+                }
+            }
         }
         let n = self.insert_count.fetch_add(1, Ordering::Relaxed) + 1;
         if n % PRUNE_EVERY_INSERTS == 0 {
@@ -258,11 +367,48 @@ impl RunStepStore {
         }
     }
 
+    /// Best-effort [`Self::append_at`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_at_best_effort(
+        &self,
+        agent_id: &str,
+        session_key: &str,
+        kind: &str,
+        label: &str,
+        payload_preview: &str,
+        seq: i64,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Err(e) =
+            self.append_at(agent_id, session_key, kind, label, payload_preview, seq, at)
+        {
+            debug!(error = %e, kind, "run_steps append failed (dropped, best-effort)");
+        }
+    }
+
+    /// Record the terminal failure of one exact conversation turn. A failed
+    /// spawn has no assistant row, so session folding alone cannot close it.
+    pub(crate) fn record_channel_failure(&self, session: &str, message_id: i64) -> Result<(), String> {
+        self.lock().execute(
+            "INSERT OR IGNORE INTO channel_run_failures(session_key,user_message_id,ended_at) VALUES(?1,?2,?3)",
+            params![session, message_id, chrono::Utc::now().to_rfc3339()],
+        ).map(|_| ()).map_err(|e| format!("record channel run failure: {e}"))
+    }
+
+    pub(crate) fn channel_failure_end(&self, session: &str, message_id: i64) -> Option<String> {
+        self.lock().query_row(
+            "SELECT ended_at FROM channel_run_failures WHERE session_key=?1 AND user_message_id=?2",
+            params![session, message_id], |r| r.get(0),
+        ).ok()
+    }
+
     /// Record one finished cron/dispatch invocation (LWM D4 observability
     /// gap: 202 intraday cron runs, zero rows anywhere the dashboard could
     /// read). Inserts the run row, then one `tool_step` per collected native
     /// tool event under session_key `dispatch:<run_id>` so `runs.get` can
-    /// replay them with the existing step query. Previews are secret-masked
+    /// replay them with the existing step query. `steps` must come from the
+    /// invocation's `DispatchStepGate`, never raw native evidence.
+    /// Dispatch retains no argument summaries. Previews are secret-masked
     /// + char-capped like every other write here. Returns the run id.
     #[allow(clippy::too_many_arguments)]
     pub fn record_dispatch_run(
@@ -421,6 +567,7 @@ impl RunStepStore {
             "DELETE FROM dispatch_runs WHERE started_at < ?1",
             params![cutoff],
         );
+        let _ = conn.execute("DELETE FROM channel_run_failures WHERE ended_at < ?1", params![cutoff]);
         Ok(by_age + by_cap)
     }
 
@@ -547,6 +694,35 @@ const SECRETISH_KEYS: &[&str] = &[
 /// `curl -H "Authorization: Bearer sk-…"`). Values end at whitespace or a
 /// closing quote. Pure, allocation-light, no regex dependency.
 pub(crate) fn mask_secretish(s: &str) -> String {
+    if s.len() > duduclaw_security::credential_detect::MAX_SCAN_BYTES {
+        return duduclaw_security::credential_detect::UNAVAILABLE_MASK.into();
+    }
+    let Ok(findings) = duduclaw_security::credential_detect::detect(s) else {
+        return duduclaw_security::credential_detect::UNAVAILABLE_MASK.into();
+    };
+    // Mask complete structures before the key scanner can split their values.
+    // Existing display markers are excluded by detect and stay byte-identical.
+    let mut masked = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for finding in findings {
+        masked.push_str(&s[cursor..finding.span.start]);
+        masked.push_str("[REDACTED]");
+        cursor = finding.span.end;
+    }
+    masked.push_str(&s[cursor..]);
+    let s = masked.as_str();
+    let mut out = String::with_capacity(s.len());
+    let mut end = 0;
+    for span in duduclaw_core::secret_redact::redaction_placeholder_ranges(s) {
+        out.push_str(&mask_secretish_values(&s[end..span.start]));
+        out.push_str(&s[span.clone()]);
+        end = span.end;
+    }
+    out.push_str(&mask_secretish_values(&s[end..]));
+    duduclaw_security::credential_detect::mask(&out)
+}
+
+fn mask_secretish_values(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while !rest.is_empty() {
@@ -610,6 +786,47 @@ pub(crate) fn mask_secretish(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_channel_turn_has_one_stable_end_and_does_not_close_another_turn() {
+        let store = RunStepStore::open_in_memory().unwrap();
+        store.record_channel_failure("webchat:visitor", 42).unwrap();
+        let end = store.channel_failure_end("webchat:visitor", 42).unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(&end).is_ok());
+        store.record_channel_failure("webchat:visitor", 42).unwrap();
+        assert_eq!(store.channel_failure_end("webchat:visitor", 42), Some(end));
+        assert!(store.channel_failure_end("webchat:visitor", 43).is_none());
+        assert!(store.channel_failure_end("webchat:other", 42).is_none());
+    }
+
+    #[test]
+    fn host_browser_step_preserves_signed_context_and_joins_only_its_run() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".keyfile"), [42;32]).unwrap();
+        duduclaw_core::platform::set_owner_only(&home.path().join(".keyfile")).unwrap();
+        let store = RunStepStore::open_in_memory().unwrap();
+        let agent = "a".repeat(64);
+        let host_run = "0123456789abcdef0123456789abcdef";
+        let token = crate::computer_watch_links::issue_at(home.path(), &agent,
+            "cu-0123456789abcdef0123456789abcdef",chrono::Utc::now().timestamp(),600).unwrap();
+        let href = format!("/computer/{agent}?l={token}");
+        store.append_computer_watch(home.path(), &agent, host_run, &href).unwrap();
+        let row = store.recent_for_session(&format!("computer-run:{host_run}"),10).unwrap().pop().unwrap();
+        assert_eq!(row.payload_preview,href);
+        assert!(store.append_computer_watch(home.path(),"bob",host_run,&href).is_err());
+        assert!(store.append_computer_watch(home.path(),&agent,"../forged",&href).is_err());
+        assert!(store.append_computer_watch(home.path(),&agent,host_run,"https://evil.example").is_err());
+        let id = store.record_dispatch_run(&agent,"dispatch","2026-10-24T00:00:00Z","2026-10-24T00:01:00Z",
+            "completed","","",&[]).unwrap();
+        store.attach_computer_watches("bob",host_run,id).unwrap();
+        assert!(store.recent_for_session(&format!("dispatch:{id}"),10).unwrap().is_empty());
+        store.attach_computer_watches(&agent,"different-run",id).unwrap();
+        assert!(store.recent_for_session(&format!("dispatch:{id}"),10).unwrap().is_empty());
+        store.attach_computer_watches(&agent,host_run,id).unwrap();
+        let rows = store.recent_for_session(&format!("dispatch:{id}"),10).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].payload_preview,href);
+    }
 
     /// 2026-08-14: a goal-loop dispatch prompt's marker is parsed into
     /// durable `task_id`/`round` columns at record time; non-goal runs stay
@@ -866,6 +1083,24 @@ mod tests {
     }
 
     #[test]
+    fn mask_secretish_preserves_layered_placeholders() {
+        for marker in ["[REDACTED]", "[已遮罩的 API key cred_test]", "[已遮罩的密碼]", "〔已遮蔽·secret〕"] {
+            let text = format!("api_key={marker} --verbose");
+            assert_eq!(mask_secretish(&text), text);
+            assert_eq!(mask_secretish(&duduclaw_security::credential_detect::mask(&text)), text);
+        }
+        let connection = "postgres://alice:prefixsecretTAIL@localhost/db";
+        assert_eq!(mask_secretish(connection), "[REDACTED]");
+        let forged = format!("〔已遮蔽·AKIA{}〕", "A".repeat(16));
+        assert!(!mask_secretish(&forged).contains(&"A".repeat(16)));
+        let text = "api_key=sk-live-99 --verbose";
+        let once = mask_secretish(text);
+        assert_eq!(once, "api_key=[REDACTED] --verbose");
+        assert_eq!(mask_secretish(&once), once);
+        assert_eq!(duduclaw_security::credential_detect::mask(&once), once);
+    }
+
+    #[test]
     fn mask_secretish_redacts_values_after_secret_keys() {
         assert_eq!(
             mask_secretish("curl -H \"Authorization: Bearer sk-abc123\" https://x"),
@@ -882,5 +1117,42 @@ mod tests {
         // Plain paths / CJK labels pass through untouched.
         assert_eq!(mask_secretish("src/lib.rs"), "src/lib.rs");
         assert_eq!(mask_secretish("正在讀取 檔案.md"), "正在讀取 檔案.md");
+    }
+}
+
+#[cfg(test)]
+mod live_step_identity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn channel_steps_stay_on_the_host_turn_and_never_fall_back_after_undo() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
+        let (first, second) = {
+            let conn = sessions.acquire().await;
+            conn.execute("INSERT INTO sessions(id,agent_id,last_active,created_at) VALUES ('s','a','2026-10-29T00:00:00Z','2026-10-29T00:00:00Z')", []).unwrap();
+            conn.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES ('s','user','first','2026-10-29T00:00:00Z')", []).unwrap();
+            let first = conn.last_insert_rowid();
+            conn.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES ('s','user','second','2026-10-29T00:00:01Z')", []).unwrap();
+            (first, conn.last_insert_rowid())
+        };
+        let store = RunStepStore::open(home.path()).unwrap();
+        let (subscriptions, mut rx) = crate::live_events::RunSubscriptions::new(home.path());
+        subscriptions.update(crate::live_events::RunSelector::Run(format!("s#{first}")), true).unwrap();
+        crate::memory_provenance::TURN_USER_MESSAGE.scope(Some((first, String::new())), async {
+            store.append("a", "s", KIND_TOOL_STEP, "Read", "secret arguments", 1).unwrap();
+        }).await;
+        assert_eq!(rx.try_recv().unwrap().run_id, format!("s#{first}"));
+        assert_ne!(first, second);
+        {
+            let conn = sessions.acquire().await;
+            conn.execute("UPDATE session_messages SET hidden=1 WHERE id=?1", [first]).unwrap();
+        }
+        crate::memory_provenance::TURN_USER_MESSAGE.scope(Some((first, String::new())), async {
+            store.append("a", "s", KIND_TOOL_STEP, "Read", "secret arguments", 2).unwrap();
+        }).await;
+        assert!(rx.try_recv().is_err());
+        store.append("a", "s", KIND_TOOL_STEP, "Read", "secret arguments", 3).unwrap();
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -1,0 +1,1 @@
+var e=[`gemini`,`antigravity`,`agy`];function t(t){return typeof t==`string`&&e.includes(t)}export{t};

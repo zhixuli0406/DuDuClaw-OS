@@ -4,7 +4,7 @@
 //!
 //! - Parses license files (schema v2, JSON)
 //! - Verifies Ed25519 signatures against embedded issuer public keys
-//! - Computes machine fingerprints (`SHA-256(hostname::MAC)[..16]`)
+//! - Computes machine fingerprints (versioned macOS UUID; legacy hostname + MAC elsewhere)
 //! - Loads `features.toml` and gates commercial feature flags by tier
 //! - Persists license files atomically to `~/.duduclaw/license.json`
 //!
@@ -24,12 +24,15 @@
 //!
 //! See `commercial/docs/specs/spec-license-module.md` for the full design rationale.
 
+pub mod control_url;
 pub mod crl;
 pub mod error;
 pub mod fingerprint;
 pub mod gate;
 pub mod key;
 pub mod license;
+pub mod notice;
+pub mod refresh;
 pub mod storage;
 pub mod tier;
 
@@ -37,12 +40,14 @@ pub mod tier;
 pub use crl::SignedCrl;
 pub use error::{LicenseError, Result};
 pub use fingerprint::{
-    FingerprintMatch, fingerprint_candidates, fingerprint_is_hostname_only, generate_fingerprint,
-    select_primary_mac,
+    FingerprintCandidate, FingerprintStrength, FingerprintMatch, fingerprint_hardware_unavailable, fingerprint_candidates, fingerprint_is_hostname_only, generate_fingerprint,
+    select_primary_mac, CandidateSource, MigrationProof, migration_proof,
+    derive_legacy_uuid_fingerprint, derive_stable_uuid_fingerprint,
 };
 pub use gate::{FeatureGate, SERVICE_COMMITMENTS, is_service_commitment};
 pub use key::{verify_license, PublicKeyRegistry};
-pub use license::{License, CURRENT_SCHEMA_VERSION};
+pub use license::{is_valid_installation_pubkey, License, CURRENT_SCHEMA_VERSION};
+pub use notice::{notice_sha256, SignedDistributorNotice, NOTICE_KIND};
 pub use storage::{
     default_license_path, delete_default, license_dir, load_default, load_from, save_default,
     save_to,
@@ -72,7 +77,10 @@ mod integration_tests {
         // Sanity checks against the v2 manifest
         assert!(!gate.check(LicenseTier::OpenSource, "premium_templates"));
         assert!(gate.check(LicenseTier::Studio, "premium_templates"));
+        // Signed distributor name/logo is a gateway decision, not the old
+        // customer-editable white_label gate or a new manifest capability.
         assert!(!gate.check(LicenseTier::Oem, "white_label"));
+        assert!(!gate.check(LicenseTier::Oem, "distributor_brand"));
         // Service commitments are display-only — `check()` never gates on
         // them, even where the manifest says `true`.
         assert!(!gate.check(LicenseTier::SelfHostPro, "dashboard_enterprise"));

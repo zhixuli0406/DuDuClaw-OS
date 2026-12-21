@@ -309,17 +309,22 @@ pub enum WikiAction {
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Reserved wiki filenames that cannot be overwritten as regular pages.
-const RESERVED_FILES: &[&str] = &["_schema.md", "_index.md", "_log.md"];
-
 /// Maximum page content size (512 KB).
 const MAX_PAGE_SIZE: usize = 512 * 1024;
 
 /// Standard subdirectories for a wiki.
 const WIKI_SUBDIRS: &[&str] = &["entities", "concepts", "sources", "synthesis"];
 
-/// Maximum directory recursion depth for file scanning.
-const MAX_RECURSION_DEPTH: usize = 20;
+/// Upper bound on `export_mermaid`'s BFS hops from `center`. Ten hops already
+/// covers any wiki whose graph a person can read; the MCP `wiki_graph` tool
+/// clamps its `depth` argument to the same value.
+pub const MAX_GRAPH_DEPTH: usize = 10;
+
+/// Hard cap on the matching pages a visibility-filtered search
+/// (`WikiStore::search_filtered_visible`) judges before it stops; reaching
+/// it is logged. Bounds the work of one scoped `wiki_search` on a very large
+/// wiki, far above any wiki a conversation's results could be crowded in.
+pub const MAX_VISIBLE_SEARCH_SCAN: usize = 50_000;
 
 // ---------------------------------------------------------------------------
 // WikiStore
@@ -382,11 +387,19 @@ impl WikiStore {
     /// Create the wiki directory scaffold (subdirs + reserved files) if missing.
     pub fn ensure_scaffold(&self) -> Result<()> {
         let _fence = self.delivery_fence().exclusive_for_write()?;
+        self.ensure_scaffold_checked(|| crate::isolation_io::verify().map_err(|e| e.to_string()))
+            .map_err(DuDuClawError::Memory)
+    }
+
+    /// The caller holds the wiki delivery fence. Recheck authority before I/O.
+    pub fn ensure_scaffold_checked(&self, verify: impl Fn() -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+        verify()?;
+        crate::wiki_path::check_wiki_control_files(&self.wiki_dir).map_err(|e| e.to_string())?;
         // create_dir_all is idempotent — safe for concurrent callers
         for sub in WIKI_SUBDIRS {
-            let p = self.wiki_dir.join(sub);
-            std::fs::create_dir_all(&p)
-                .map_err(|e| DuDuClawError::Memory(format!("create dir {}: {e}", p.display())))?;
+            verify()?;
+            crate::wiki_path::create_wiki_directory(&self.wiki_dir, sub)
+                .map_err(|e| format!("create dir {sub}: {e}"))?;
         }
 
         // Use create_new to avoid TOCTOU — only the first caller writes, others get AlreadyExists (ignored)
@@ -396,18 +409,19 @@ impl WikiStore {
             ("_log.md", "# Wiki Log\n\n<!-- Append-only operation log. -->\n"),
         ];
         for (name, content) in scaffold_files {
-            let path = self.wiki_dir.join(name);
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            verify()?;
+            crate::wiki_path::check_wiki_control_files(&self.wiki_dir).map_err(|e| e.to_string())?;
+            match crate::wiki_path::create_wiki_control_file(&self.wiki_dir, name) {
                 Ok(mut f) => {
                     use std::io::Write;
                     f.write_all(content.as_bytes())
-                        .map_err(|e| DuDuClawError::Memory(format!("write {name}: {e}")))?;
+                        .map_err(|e| format!("write {name}: {e}"))?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Another caller already created it — expected in concurrent scenarios
+                    crate::wiki_path::check_wiki_control_files(&self.wiki_dir).map_err(|e| e.to_string())?;
                 }
                 Err(e) => {
-                    return Err(DuDuClawError::Memory(format!("create {name}: {e}")));
+                    return Err(format!("create {name}: {e}"));
                 }
             }
         }
@@ -426,9 +440,16 @@ impl WikiStore {
     /// Read one exact file version for consumers that must bind parsed page
     /// content to its raw on-disk digest.
     pub fn read_page_with_raw(&self, path: &str) -> Result<(WikiPage, String)> {
-        self.validate_page_path(path)?;
-        let full = self.wiki_dir.join(path);
-        let content = std::fs::read_to_string(&full)
+        let canonical = crate::wiki_path::canonical_page_argument(path)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let path = canonical.as_str();
+        self.validate_read_page_path(path)?;
+        let target = crate::wiki_path::resolve_wiki_page(&self.wiki_dir, path, false)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let path = target.id.as_str();
+        // No-follow read: a page swapped for a symlink after the check is
+        // refused instead of followed (check/read TOCTOU).
+        let content = crate::wiki_path::read_resolved_wiki_file_nofollow(&target)
             .map_err(|e| DuDuClawError::Memory(format!("read {path}: {e}")))?;
         let page = parse_wiki_page(path, &content)?;
         Ok((page, content))
@@ -437,28 +458,34 @@ impl WikiStore {
     /// Read one bounded version for customer exports. Missing frontmatter
     /// timestamps use the same file handle's mtime, never a moving `now()`.
     pub fn read_export_page(&self, path: &str, max_bytes: u64) -> Result<(WikiPage, String)> {
-        use std::io::Read;
-        self.validate_page_path(path)?;
+        let canonical = crate::wiki_path::canonical_page_argument(path)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let path = canonical.as_str();
+        self.validate_read_page_path(path)?;
         let _lease = self.delivery_fence().try_shared()?;
-        let full = self.wiki_dir.join(path);
-        let metadata = std::fs::symlink_metadata(&full)
-            .map_err(|e| DuDuClawError::Memory(format!("export page metadata: {e}")))?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(DuDuClawError::Memory("export page path refused".into()));
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)] {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = options.open(&full)
+        let target = crate::wiki_path::resolve_wiki_page(&self.wiki_dir, path, false)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        Self::read_export_target(&target, max_bytes)
+    }
+
+    /// Bounded export read using the scanner's classified page and held parent.
+    pub fn read_resolved_export_page(
+        &self, target: &crate::wiki_path::ResolvedWikiPage, max_bytes: u64,
+    ) -> Result<(WikiPage, String)> {
+        self.validate_read_page_path(&target.id)?;
+        let _lease = self.delivery_fence().try_shared()?;
+        Self::read_export_target(target, max_bytes)
+    }
+
+    fn read_export_target(
+        target: &crate::wiki_path::ResolvedWikiPage, max_bytes: u64,
+    ) -> Result<(WikiPage, String)> {
+        use std::io::Read;
+        let path = target.id.as_str();
+        let file = crate::wiki_path::open_resolved_wiki_file_nofollow(target)
             .map_err(|e| DuDuClawError::Memory(format!("export page open: {e}")))?;
         let metadata = file.metadata()
             .map_err(|e| DuDuClawError::Memory(format!("export page metadata: {e}")))?;
-        if !metadata.is_file() {
-            return Err(DuDuClawError::Memory("export page path refused".into()));
-        }
         if metadata.len() > max_bytes {
             return Err(DuDuClawError::Memory("EXPORT_TOO_LARGE".into()));
         }
@@ -476,33 +503,32 @@ impl WikiStore {
         Ok((page, raw))
     }
 
-    /// Read raw content of any wiki file (including reserved files).
+    /// Read raw content of a wiki page, reserved files (`_index.md`,
+    /// `_schema.md`, `_log.md`) included. Only `.md` files: other files in a
+    /// wiki directory (FTS database, `.scope.toml`) are not pages. Callers
+    /// that publish a page (`wiki_share`) refuse reserved names themselves.
+    ///
+    /// Fail closed: the path must pass the shared validator, resolve inside
+    /// the wiki directory, and be a regular file opened without following a
+    /// symlink.
     pub fn read_raw(&self, path: &str) -> Result<String> {
-        if path.is_empty() || path.contains("..") || path.starts_with('/') || path.starts_with('\\') || path.contains('\0')
-            || path.contains("%2e") || path.contains("%2E") || path.contains("%2f") || path.contains("%2F")
-        {
-            return Err(DuDuClawError::Memory("path traversal not allowed".into()));
+        crate::wiki_path::validate_relative_wiki_read_path(path)
+            .map_err(|e| DuDuClawError::Memory(format!("invalid page path: {e}")))?;
+        if !path.ends_with(".md") {
+            return Err(DuDuClawError::Memory("page path must end with .md".into()));
         }
-        let full = self.wiki_dir.join(path);
-        // Canonicalize check — prevent symlink escape
-        if full.exists()
-            && let (Ok(canon_full), Ok(canon_wiki)) = (full.canonicalize(), self.wiki_dir.canonicalize())
-                && !canon_full.starts_with(&canon_wiki) {
-                    return Err(DuDuClawError::Memory("resolved path escapes wiki directory".into()));
-                }
-        std::fs::read_to_string(&full)
+        crate::wiki_path::read_wiki_file_nofollow(&self.wiki_dir, path)
             .map_err(|e| DuDuClawError::Memory(format!("read {path}: {e}")))
     }
 
     /// List metadata for all pages (excluding reserved files).
     pub fn list_pages(&self) -> Result<Vec<PageMeta>> {
-        let md_files = collect_md_files_recursive(&self.wiki_dir, &self.wiki_dir);
+        let md_files = crate::wiki_scan::collect_resolved(&self.wiki_dir, &self.wiki_dir);
         let mut pages = Vec::with_capacity(md_files.len());
 
-        for rel in md_files {
-            let rel_str = rel.to_string_lossy().to_string();
-            let full = self.wiki_dir.join(&rel);
-            let content = match std::fs::read_to_string(&full) {
+        for page in md_files {
+            let rel_str = page.id.clone();
+            let content = match crate::wiki_path::read_resolved_wiki_file_nofollow(&page) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -546,6 +572,9 @@ impl WikiStore {
     /// Write a page to disk with atomic write (temp + rename).
     /// Automatically updates `_index.md` and appends to `_log.md`.
     pub fn write_page(&self, path: &str, content: &str) -> Result<()> {
+        if duduclaw_security::credential_detect::mask(path) != path {
+            return Err(DuDuClawError::Memory("credentials are not accepted in wiki paths".into()));
+        }
         self.validate_page_path(path)?;
         if content.len() > MAX_PAGE_SIZE {
             return Err(DuDuClawError::Memory(format!(
@@ -555,10 +584,73 @@ impl WikiStore {
             )));
         }
         let _fence = self.delivery_fence().exclusive_for_write()?;
+        crate::isolation_io::verify()?;
+        self.write_page_under_fence(path, content).map(|_| ())
+    }
+
+    /// [`Self::write_page`], returning the exact content written to disk
+    /// (after credential masking). v1.84.0: the auto-page registry
+    /// (`crate::wiki_auto_registry`) records the digest of these bytes, never
+    /// of a re-read, so a file swapped in after the write is not recorded.
+    pub fn write_page_returning(&self, path: &str, content: &str) -> Result<String> {
+        if content.len() > MAX_PAGE_SIZE {
+            return Err(DuDuClawError::Memory(format!(
+                "page too large: {} bytes (max {})",
+                content.len(),
+                MAX_PAGE_SIZE
+            )));
+        }
+        let _fence = self.delivery_fence().exclusive_for_write()?;
+        crate::isolation_io::verify()?;
         self.write_page_under_fence(path, content)
     }
 
-    fn write_page_under_fence(&self, path: &str, content: &str) -> Result<()> {
+    /// v1.84.0: the auto-page write lock (`<home>/locks/wiki-auto/<id>.lock`)
+    /// for a rewrite of `path`, when this is an employee wiki and `path` an
+    /// auto page; `None` otherwise. Taken before the delivery fence, the
+    /// same order as the gateway's auto writer. Fail closed: a lock that
+    /// cannot be taken stops the rewrite.
+    pub fn auto_page_lock(&self, path: &str) -> Result<Option<duduclaw_core::fs_lock::FileLockGuard>> {
+        if self.shared || !crate::wiki_auto_registry::is_auto_rel(path) {
+            return Ok(None);
+        }
+        let Some((home, agent)) = crate::wiki_auto_registry::owner_of_wiki(&self.wiki_dir) else {
+            return Ok(None);
+        };
+        crate::wiki_auto_registry::lock_auto_pages(&home, &agent)
+            .map(Some)
+            .map_err(|e| DuDuClawError::Memory(format!("auto page lock unavailable: {e}")))
+    }
+
+    /// v1.84.0: after a maintenance rewrite of `path` from `old_raw` to
+    /// `written`, move its auto-page registry entry when the entry matched
+    /// `old_raw` (`wiki_auto_registry::rerecord_if_current`). Best effort: a
+    /// failure leaves the page hidden from conversations (fail closed).
+    pub(crate) fn rerecord_auto_page(&self, path: &str, old_raw: &str, written: &str) {
+        if self.shared {
+            return;
+        }
+        if let Err(e) = crate::wiki_auto_registry::rerecord_in_wiki(&self.wiki_dir, path, old_raw, written) {
+            warn!(page = path, "auto page registry not updated after rewrite: {e}");
+        }
+    }
+
+    /// v1.84.0: drop the auto-page registry entry of a page that left the
+    /// live tree (deleted or archived). Best effort; a stale entry only
+    /// matches the exact bytes the gateway wrote at that path.
+    fn forget_auto_page(&self, path: &str) {
+        if self.shared {
+            return;
+        }
+        if let Err(e) = crate::wiki_auto_registry::forget_in_wiki(&self.wiki_dir, path) {
+            warn!(page = path, "auto page registry entry not dropped: {e}");
+        }
+    }
+
+    fn write_page_under_fence(&self, path: &str, content: &str) -> Result<String> {
+        if duduclaw_security::credential_detect::mask(path) != path {
+            return Err(DuDuClawError::Memory("credentials are not accepted in wiki paths".into()));
+        }
         self.validate_page_path(path)?;
 
         if content.len() > MAX_PAGE_SIZE {
@@ -569,53 +661,52 @@ impl WikiStore {
             )));
         }
 
-        let full = self.wiki_dir.join(path);
+        // Mask the complete bounded page before deriving the title or FTS index.
+        let masked_content = duduclaw_security::credential_detect::mask_document(content)
+            .map_err(|_| DuDuClawError::Memory("wiki credential scan failed".into()))?;
+        let content = masked_content.as_str();
 
-        // Ensure parent directory
-        if let Some(parent) = full.parent()
-            && !parent.exists() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| DuDuClawError::Memory(format!("create dir: {e}")))?;
-            }
+        // Validate and confine before creating any directory, then write
+        // through an O_EXCL temp file (never through a planted link).
+        let target = crate::wiki_path::prepare_wiki_write_page(&self.wiki_dir, path)
+            .map_err(|e| DuDuClawError::Memory(format!("page path refused: {e}")))?;
+        let full = &target.full_path;
+        let path = target.id.as_str();
+        self.validate_page_path(path)?;
 
-        let is_new = !full.exists();
+        let is_new = std::fs::symlink_metadata(&full).is_err();
 
-        // Atomic write
-        let tmp = full.with_extension("md.tmp");
-        std::fs::write(&tmp, content)
-            .map_err(|e| DuDuClawError::Memory(format!("write temp: {e}")))?;
-        std::fs::rename(&tmp, &full).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            DuDuClawError::Memory(format!("rename temp: {e}"))
-        })?;
+        crate::wiki_path::atomic_write_resolved_checked(&target, content, || {
+            crate::wiki_path::check_wiki_control_files(&self.wiki_dir)?;
+            crate::isolation_io::verify().map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+        })
+            .map_err(|e| DuDuClawError::Memory(format!("write page: {e}")))?;
 
         // Update index
         let title = extract_title(content).unwrap_or_else(|| path.to_string());
         if let Err(e) = self.update_index(path, &title) {
-            warn!("Failed to update index for {path}: {e}");
+            return Err(DuDuClawError::Memory(format!("page saved but index update refused: {e}")));
         }
 
         // Append log
         let action = if is_new { "create" } else { "update" };
         if let Err(e) = self.append_log(action, path) {
-            warn!("Failed to log {action} {path}: {e}");
+            return Err(DuDuClawError::Memory(format!("page saved but log update refused: {e}")));
         }
 
         // Check for missing reciprocal backlinks in related pages
         let related = extract_string_list(content, "related");
+        let mut resolver = crate::wiki_path::WikiPageResolver::new(&self.wiki_dir);
         for rel_path in &related {
-            let rel_full = self.wiki_dir.join(rel_path);
-            if rel_full.exists() {
-                if let Ok(rel_content) = std::fs::read_to_string(&rel_full) {
-                    let rel_related = extract_string_list(&rel_content, "related");
-                    if !rel_related.iter().any(|r| r == path) {
-                        info!(
-                            page = path,
-                            related = rel_path.as_str(),
-                            "Backlink suggestion: '{}' references '{}' but not vice versa",
-                            path, rel_path
-                        );
-                    }
+            if let Some(rel_content) = Self::read_linked_page(&mut resolver, rel_path) {
+                let rel_related = extract_string_list(&rel_content, "related");
+                if !rel_related.iter().any(|r| r == path) {
+                    info!(
+                        page = path,
+                        related = rel_path.as_str(),
+                        "Backlink suggestion: '{}' references '{}' but not vice versa",
+                        path, rel_path
+                    );
                 }
             }
         }
@@ -624,7 +715,7 @@ impl WikiStore {
         self.fts_sync_upsert(path, content);
 
         info!(page = path, action, "Wiki page written");
-        Ok(())
+        Ok(masked_content)
     }
 
     /// Move a quarantined page into `_archive/<original_path>`.
@@ -639,40 +730,16 @@ impl WikiStore {
     /// pages outside the wiki tree (review H4).
     pub fn archive_page(&self, path: &str) -> Result<bool> {
         self.validate_page_path(path)?;
+        let target = crate::wiki_path::resolve_wiki_page(&self.wiki_dir, path, true)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let path = target.id.as_str();
         let _fence = self.delivery_fence().exclusive_for_write()?;
-        let src = self.wiki_dir.join(path);
-        if !src.exists() {
-            return Ok(false);
-        }
-        let archive_root = self.wiki_dir.join("_archive");
-        if let Ok(meta) = std::fs::symlink_metadata(&archive_root) {
-            if meta.file_type().is_symlink() {
-                return Err(DuDuClawError::Memory(
-                    "_archive/ is a symlink — refusing to archive (would escape wiki dir)".into(),
-                ));
-            }
-        }
-        let dest = archive_root.join(path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| DuDuClawError::Memory(format!("create archive dir: {e}")))?;
-        }
-        // Confirm the resolved destination still lives under wiki_dir/_archive
-        // (defence in depth — `path` is validate_page_path'd, but a future
-        // attacker who plants symlinks deeper in the tree shouldn't escape).
-        if let (Ok(canon_root), Ok(canon_dest)) = (
-            archive_root.canonicalize(),
-            dest.parent()
-                .map(|p| p.canonicalize())
-                .unwrap_or_else(|| Err(std::io::Error::other("no parent"))),
-        ) {
-            if !canon_dest.starts_with(&canon_root) {
-                return Err(DuDuClawError::Memory(
-                    "archive destination escapes _archive/ (symlink detected)".into(),
-                ));
-            }
-        }
-        std::fs::rename(&src, &dest)
+        crate::isolation_io::verify()?;
+        if !target.exists { return Ok(false); }
+        let destination = crate::wiki_path::prepare_wiki_write_page(&self.wiki_dir, &format!("_archive/{path}"))
+            .map_err(|e| DuDuClawError::Memory(format!("archive destination: {e}")))?;
+        crate::isolation_io::verify()?;
+        crate::wiki_path::rename_resolved_wiki_file(&target, &destination)
             .map_err(|e| DuDuClawError::Memory(format!("archive {path}: {e}")))?;
 
         if let Err(e) = self.remove_from_index(path) {
@@ -682,6 +749,9 @@ impl WikiStore {
             warn!("Failed to log archive {path}: {e}");
         }
         self.fts_sync_remove(path);
+        // v1.84.0: an archived auto page is no longer recorded; restored, it
+        // needs re-confirmation before a conversation sees it again.
+        self.forget_auto_page(path);
 
         info!(page = path, "Wiki page archived");
         Ok(true)
@@ -691,19 +761,19 @@ impl WikiStore {
     pub fn restore_archived(&self, path: &str) -> Result<bool> {
         self.validate_page_path(path)?;
         let _fence = self.delivery_fence().exclusive_for_write()?;
-        let archived = self.wiki_dir.join("_archive").join(path);
-        if !archived.exists() {
-            return Ok(false);
-        }
-        let dest = self.wiki_dir.join(path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| DuDuClawError::Memory(format!("create restore dir: {e}")))?;
-        }
-        std::fs::rename(&archived, &dest)
+        crate::isolation_io::verify()?;
+        let archived = match crate::wiki_path::resolve_wiki_page(&self.wiki_dir, &format!("_archive/{path}"), false) {
+            Ok(page) => page,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(DuDuClawError::Memory(format!("archived page: {e}"))),
+        };
+        let destination = crate::wiki_path::prepare_wiki_write_page(&self.wiki_dir, path)
+            .map_err(|e| DuDuClawError::Memory(format!("restore destination: {e}")))?;
+        crate::isolation_io::verify()?;
+        crate::wiki_path::rename_resolved_wiki_file(&archived, &destination)
             .map_err(|e| DuDuClawError::Memory(format!("restore {path}: {e}")))?;
 
-        if let Ok(content) = std::fs::read_to_string(&dest) {
+        if let Ok(content) = crate::wiki_path::read_resolved_wiki_file_nofollow(&destination) {
             let title = extract_title(&content).unwrap_or_else(|| path.to_string());
             if let Err(e) = self.update_index(path, &title) {
                 warn!("Failed to update index for restored {path}: {e}");
@@ -727,22 +797,36 @@ impl WikiStore {
         new_do_not_inject: bool,
     ) -> Result<()> {
         self.validate_page_path(path)?;
+        let target = crate::wiki_path::resolve_wiki_page(&self.wiki_dir, path, false)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let path = target.id.as_str();
+        // v1.84.0: an auto page is rewritten under the auto-page lock and its
+        // registry entry follows the rewrite (only when it matched `raw`).
+        let _auto_lock = self.auto_page_lock(path)?;
         let _fence = self.delivery_fence().exclusive_for_write()?;
-        let mut page = self.read_page(path)?;
+        crate::isolation_io::verify()?;
+        let (mut page, raw) = self.read_page_with_raw(path)?;
         page.trust = new_trust;
         page.do_not_inject = new_do_not_inject;
         page.updated = Utc::now();
-        let content = serialize_page(&page);
-        self.write_page_under_fence(path, &content)
+        let content = carry_host_owned_lines(&raw, &serialize_page(&page));
+        let written = self.write_page_under_fence(path, &content)?;
+        self.rerecord_auto_page(path, &raw, &written);
+        Ok(())
     }
 
     /// Delete a page from disk.
     pub fn delete_page(&self, path: &str) -> Result<()> {
         self.validate_page_path(path)?;
+        let target = crate::wiki_path::resolve_wiki_page(&self.wiki_dir, path, true)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let path = target.id.as_str();
         let _fence = self.delivery_fence().exclusive_for_write()?;
-        let full = self.wiki_dir.join(path);
+        crate::isolation_io::verify()?;
+        let full = target.full_path.clone();
         if full.exists() {
-            std::fs::remove_file(&full)
+            crate::isolation_io::verify()?;
+            crate::wiki_path::remove_resolved_wiki_file(&target)
                 .map_err(|e| DuDuClawError::Memory(format!("delete {path}: {e}")))?;
             if let Err(e) = self.remove_from_index(path) {
                 warn!("Failed to remove {path} from index: {e}");
@@ -752,6 +836,7 @@ impl WikiStore {
             }
             // Best-effort FTS sync
             self.fts_sync_remove(path);
+            self.forget_auto_page(path);
             info!(page = path, "Wiki page deleted");
         }
         Ok(())
@@ -763,15 +848,20 @@ impl WikiStore {
     /// source, P2-B L-2).
     pub fn delete_page_checked(&self, path: &str) -> Result<()> {
         self.validate_page_path(path)?;
+        let target = crate::wiki_path::resolve_wiki_page(&self.wiki_dir, path, true)
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+        let path = target.id.as_str();
         let _fence = self.delivery_fence().exclusive_for_write()?;
-        let full = self.wiki_dir.join(path);
+        crate::isolation_io::verify()?;
+        let full = target.full_path.clone();
         let existed = full.exists();
         if existed {
-            std::fs::remove_file(&full)
+            crate::isolation_io::verify()?;
+            crate::wiki_path::remove_resolved_wiki_file(&target)
                 .map_err(|e| DuDuClawError::Memory(format!("delete {path}: {e}")))?;
         }
-        let indexed = match std::fs::read_to_string(self.wiki_dir.join("_index.md")) {
-            Ok(t) => t.contains(&format!("]({path})")),
+        let indexed = match crate::wiki_path::read_wiki_file_nofollow(&self.wiki_dir, "_index.md") {
+            Ok(t) => t.lines().any(|line| crate::wiki_path::index_line_links_to(line, path)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {
                 return Err(DuDuClawError::Memory(format!("read index for {path}: {e}")));
@@ -783,6 +873,7 @@ impl WikiStore {
             })?;
         }
         self.fts_sync_remove(path);
+        self.forget_auto_page(path);
         if existed {
             if let Err(e) = self.append_log("delete", path) {
                 warn!("Failed to log delete {path}: {e}");
@@ -801,12 +892,35 @@ impl WikiStore {
     /// otherwise falls back to the frontmatter snapshot.
     /// Pages whose live state has `do_not_inject = true` are silently dropped.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_matching(query, limit, None, None)
+    }
+
+    /// Search a human-facing projection, before scoring and the result limit.
+    pub fn search_display(
+        &self, query: &str, limit: usize, project: fn(&str) -> String,
+    ) -> Result<Vec<SearchHit>> {
+        if query.to_lowercase().contains("<redact:") { return Ok(Vec::new()); }
+        self.search_matching(query, limit, None, Some(project))
+    }
+
+    /// [`search`](Self::search); with `visible`, a matching page is a hit only
+    /// when `visible(rel_path, raw_content)` holds — judged BEFORE the ranking
+    /// cut-off, so pages the caller may not return never take a slot of
+    /// `limit`. At most [`MAX_VISIBLE_SEARCH_SCAN`] matching pages are judged;
+    /// reaching the cap is logged and ends the scan.
+    fn search_matching(
+        &self,
+        query: &str,
+        limit: usize,
+        visible: Option<&dyn Fn(&str, &str) -> bool>,
+        project: Option<fn(&str) -> String>,
+    ) -> Result<Vec<SearchHit>> {
         let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
         if terms.is_empty() {
             return Ok(Vec::new());
         }
 
-        let md_files = collect_md_files_recursive(&self.wiki_dir, &self.wiki_dir);
+        let md_files = crate::wiki_scan::collect_resolved(&self.wiki_dir, &self.wiki_dir);
         let mut hits: Vec<SearchHit> = Vec::new();
 
         // Live trust state from WikiTrustStore (when initialised). Bulk-loaded
@@ -818,7 +932,7 @@ impl WikiStore {
                 (Some(aid), Some(s)) => {
                     let all_paths: Vec<String> = md_files
                         .iter()
-                        .map(|p| p.to_string_lossy().to_string())
+                        .map(|p| p.id.clone())
                         .collect();
                     s.get_many(aid, &all_paths).ok()
                 }
@@ -826,21 +940,37 @@ impl WikiStore {
             }
         };
 
-        for rel in &md_files {
-            let full = self.wiki_dir.join(rel);
-            let content = match std::fs::read_to_string(&full) {
+        let mut judged = 0usize;
+        for page in &md_files {
+            let rel = &page.id;
+            let content = match crate::wiki_path::read_resolved_wiki_file_nofollow(page) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let content_lower = content.to_lowercase();
+            let searchable = project.map(|project| project(&content)).unwrap_or_else(|| content.clone());
+            let content_lower = searchable.to_lowercase();
             let score: usize = terms.iter().filter(|t| content_lower.contains(t.as_str())).count();
             if score == 0 {
                 continue;
             }
 
-            let title = extract_title(&content)
-                .unwrap_or_else(|| rel.to_string_lossy().to_string());
-            let rel_str = rel.to_string_lossy().to_string();
+            let rel_str = rel.to_string();
+            if let Some(visible) = visible {
+                if judged >= MAX_VISIBLE_SEARCH_SCAN {
+                    warn!(
+                        wiki = %self.wiki_dir.display(),
+                        cap = MAX_VISIBLE_SEARCH_SCAN,
+                        "visibility-filtered wiki search hit its scan cap; later pages not searched"
+                    );
+                    break;
+                }
+                judged += 1;
+                if !visible(&rel_str, &content) {
+                    continue;
+                }
+            }
+            let title = extract_title(&searchable)
+                .unwrap_or_else(|| project.map(|project| project(rel)).unwrap_or_else(|| rel.to_string()));
             let frontmatter_trust = extract_field(&content, "trust")
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(default_trust());
@@ -870,7 +1000,7 @@ impl WikiStore {
             let weighted_score =
                 score as f64 * (0.5 + trust as f64) * source_type.ranking_factor();
 
-            let context_lines: Vec<String> = content
+            let context_lines: Vec<String> = searchable
                 .lines()
                 .filter(|line| {
                     let ll = line.to_lowercase();
@@ -924,6 +1054,23 @@ impl WikiStore {
         tracker: &crate::feedback::CitationTracker,
     ) -> Result<Vec<SearchHit>> {
         let hits = self.search(query, limit)?;
+        Self::record_search_citations(&hits, agent_id, conversation_id, session_id, tracker);
+        Ok(hits)
+    }
+
+    pub fn search_display_with_citation(
+        &self, query: &str, limit: usize, agent_id: &str, conversation_id: &str,
+        tracker: &crate::feedback::CitationTracker, project: fn(&str) -> String,
+    ) -> Result<Vec<SearchHit>> {
+        let hits = self.search_display(query, limit, project)?;
+        Self::record_search_citations(&hits, agent_id, conversation_id, None, tracker);
+        Ok(hits)
+    }
+
+    fn record_search_citations(
+        hits: &[SearchHit], agent_id: &str, conversation_id: &str, session_id: Option<&str>,
+        tracker: &crate::feedback::CitationTracker,
+    ) {
         let now = Utc::now();
         let citations: Vec<crate::feedback::WikiCitation> = hits
             .iter()
@@ -940,7 +1087,6 @@ impl WikiStore {
         if !citations.is_empty() {
             tracker.record_many(citations);
         }
-        Ok(hits)
     }
 
     /// Search with optional filters: minimum trust, layer filter, and 1-hop expand.
@@ -952,7 +1098,36 @@ impl WikiStore {
         layer_filter: Option<WikiLayer>,
         expand: bool,
     ) -> Result<Vec<SearchHit>> {
-        let mut hits = self.search(query, limit * 2)?; // over-fetch for filtering
+        self.search_filtered_inner(query, limit, min_trust, layer_filter, expand, None)
+    }
+
+    /// [`search_filtered`](Self::search_filtered) returning only pages for
+    /// which `visible(rel_path, raw_content)` holds (v1.84.0). The predicate
+    /// runs inside the scan, before the ranking cut-off, for direct hits and
+    /// expanded neighbours alike, so `limit` counts visible pages only and
+    /// any number of better-ranked invisible pages cannot crowd them out.
+    pub fn search_filtered_visible(
+        &self,
+        query: &str,
+        limit: usize,
+        min_trust: Option<f32>,
+        layer_filter: Option<WikiLayer>,
+        expand: bool,
+        visible: &dyn Fn(&str, &str) -> bool,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_filtered_inner(query, limit, min_trust, layer_filter, expand, Some(visible))
+    }
+
+    fn search_filtered_inner(
+        &self,
+        query: &str,
+        limit: usize,
+        min_trust: Option<f32>,
+        layer_filter: Option<WikiLayer>,
+        expand: bool,
+        visible: Option<&dyn Fn(&str, &str) -> bool>,
+    ) -> Result<Vec<SearchHit>> {
+        let mut hits = self.search_matching(query, limit * 2, visible, None)?; // over-fetch for filtering
 
         // Apply filters
         if let Some(mt) = min_trust {
@@ -967,12 +1142,13 @@ impl WikiStore {
             let backlinks = self.build_backlink_index()?;
             let direct_paths: HashSet<String> = hits.iter().map(|h| h.path.clone()).collect();
             let mut expanded_paths: HashSet<String> = HashSet::new();
+            let mut resolver = crate::wiki_path::WikiPageResolver::new(&self.wiki_dir);
 
             for hit in &hits {
                 // Outbound: read the page's `related` field
-                let full = self.wiki_dir.join(&hit.path);
-                if let Ok(content) = std::fs::read_to_string(&full) {
+                if let Some(content) = Self::read_linked_page(&mut resolver, &hit.path) {
                     for rel in extract_string_list(&content, "related") {
+                        let Some(rel) = crate::wiki_path::canonical_page_id(&rel) else { continue; };
                         if !direct_paths.contains(&rel) {
                             expanded_paths.insert(rel);
                         }
@@ -990,11 +1166,24 @@ impl WikiStore {
 
             // Read expanded pages and create SearchHits with score=0
             for exp_path in expanded_paths {
-                let full = self.wiki_dir.join(&exp_path);
-                let content = match std::fs::read_to_string(&full) {
-                    Ok(c) => c,
+                // `related` entries are page content, i.e. caller-supplied:
+                // `related: [../../secret.md]` must not pull an outside file
+                // into the search results.
+                let Ok(target) = resolver.resolve(&exp_path) else { continue; };
+                // A textual auto alias pointing outwards still requires the
+                // auto gate. No registry identity under auto/ exists for that
+                // target, so filtered expansion conservatively omits it.
+                if visible.is_some() && target.is_auto && !crate::wiki_auto_registry::is_auto_rel(&target.id) {
+                    continue;
+                }
+                let content = match crate::wiki_path::read_resolved_wiki_file_nofollow(&target) {
+                    Ok(content) => content,
                     Err(_) => continue,
                 };
+                if visible.is_some_and(|v| !v(&target.id, &content)) {
+                    continue;
+                }
+                let exp_path = target.id;
                 let title = extract_title(&content).unwrap_or_else(|| exp_path.clone());
                 let trust = extract_field(&content, "trust")
                     .and_then(|v| v.parse::<f32>().ok())
@@ -1042,6 +1231,7 @@ impl WikiStore {
     /// Rebuild `_index.md` from scratch by scanning all pages.
     pub fn rebuild_index(&self) -> Result<usize> {
         let _fence = self.delivery_fence().exclusive_for_write()?;
+        crate::isolation_io::verify()?;
         let pages = self.list_pages()?;
         let mut lines = vec!["# Wiki Index".to_string(), String::new()];
         lines.push("<!-- Auto-maintained by WikiStore. One entry per page. -->".to_string());
@@ -1053,8 +1243,7 @@ impl WikiStore {
         }
 
         let content = lines.join("\n") + "\n";
-        let index_path = self.wiki_dir.join("_index.md");
-        std::fs::write(&index_path, content)
+        crate::wiki_path::atomic_write_wiki_control_checked(&self.wiki_dir, "_index.md", &content, || Ok(()))
             .map_err(|e| DuDuClawError::Memory(format!("rebuild index: {e}")))?;
 
         info!(pages = pages.len(), "Wiki index rebuilt");
@@ -1070,19 +1259,23 @@ impl WikiStore {
     pub fn export_obsidian(&self, output_dir: &Path) -> Result<usize> {
         let pages = self.list_pages()?;
         let mut exported = 0;
+        let mut resolver = crate::wiki_path::WikiPageResolver::new(&self.wiki_dir);
 
         // Copy reserved files
-        for reserved in &["_schema.md", "_index.md", "_log.md"] {
-            let src = self.wiki_dir.join(reserved);
-            if src.exists() {
-                let dst = output_dir.join(reserved);
-                std::fs::copy(&src, &dst)
-                    .map_err(|e| DuDuClawError::Memory(format!("copy {reserved}: {e}")))?;
+        // Read through the no-follow helper: a reserved file replaced by a
+        // symlink must not copy an outside file into the export.
+        for reserved in crate::wiki_scan::RESERVED_FILES {
+            match resolver.resolve(reserved)
+                .and_then(|page| crate::wiki_path::read_resolved_wiki_file_nofollow(&page)) {
+                Ok(content) => crate::wiki_path::atomic_write_nofollow_checked(&output_dir.join(reserved), &content, || {
+                    crate::isolation_io::verify().map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+                }).map_err(|e| DuDuClawError::Memory(format!("copy {reserved}: {e}")))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(DuDuClawError::Memory(format!("copy {reserved}: {e}"))),
             }
         }
 
         for page in &pages {
-            let src = self.wiki_dir.join(&page.path);
             let dst = output_dir.join(&page.path);
 
             // Ensure parent dir
@@ -1092,14 +1285,17 @@ impl WikiStore {
                         .map_err(|e| DuDuClawError::Memory(format!("mkdir: {e}")))?;
                 }
 
-            let content = std::fs::read_to_string(&src)
+            let content = resolver.resolve(&page.path)
+                .and_then(|page| crate::wiki_path::read_resolved_wiki_file_nofollow(&page))
                 .map_err(|e| DuDuClawError::Memory(format!("read {}: {e}", page.path)))?;
 
             // Append Obsidian wikilinks for related pages
             let related = extract_string_list(&content, "related");
             let _body = extract_body(&content);
             if related.is_empty() {
-                std::fs::write(&dst, &content)
+                crate::wiki_path::atomic_write_nofollow_checked(&dst, &content, || {
+                    crate::isolation_io::verify().map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+                })
                     .map_err(|e| DuDuClawError::Memory(format!("write export: {e}")))?;
             } else {
                 let wikilinks: Vec<String> = related.iter().map(|r| {
@@ -1114,7 +1310,9 @@ impl WikiStore {
                     content.trim_end(),
                     wikilinks.join(", ")
                 );
-                std::fs::write(&dst, augmented)
+                crate::wiki_path::atomic_write_nofollow_checked(&dst, &augmented, || {
+                    crate::isolation_io::verify().map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+                })
                     .map_err(|e| DuDuClawError::Memory(format!("write export: {e}")))?;
             }
 
@@ -1135,14 +1333,14 @@ impl WikiStore {
              <meta charset=\"utf-8\">\n\
              <title>Wiki Export</title>\n\
              <style>\n\
-             body { font-family: -apple-system, system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 2rem; color: #1c1917; }\n\
-             h1 { border-bottom: 2px solid #f59e0b; padding-bottom: 0.5rem; }\n\
-             h2 { color: #78716c; margin-top: 2rem; }\n\
-             .page { border: 1px solid #e7e5e4; border-radius: 12px; padding: 1.5rem; margin: 1rem 0; }\n\
-             .page h3 { margin-top: 0; color: #1c1917; }\n\
-             .meta { font-size: 0.8rem; color: #a8a29e; margin-bottom: 0.5rem; }\n\
-             .tags span { background: #fef3c7; color: #92400e; padding: 2px 8px; border-radius: 9999px; font-size: 0.75rem; margin-right: 4px; }\n\
-             pre { background: #fafaf9; padding: 1rem; border-radius: 8px; overflow-x: auto; }\n\
+             body { font-family: -apple-system, system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 2rem; color: #102B48; background: #F5F4F0; }\n\
+             h1 { border-bottom: 2px solid #CC8B2D; padding-bottom: 0.5rem; }\n\
+             h2 { color: #5B6470; margin-top: 2rem; }\n\
+             .page { background: #FFFFFF; border: 1px solid #D4D7D8; border-radius: 10px; padding: 1.5rem; margin: 1rem 0; }\n\
+             .page h3 { margin-top: 0; color: #102B48; }\n\
+             .meta { font-size: 0.8rem; color: #5B6470; margin-bottom: 0.5rem; }\n\
+             .tags span { background: #F3E7D3; color: #8A5A10; padding: 2px 8px; border-radius: 9999px; font-size: 0.75rem; margin-right: 4px; }\n\
+             pre { background: #102B48; color: #F5F4F0; padding: 1rem; border-radius: 8px; overflow-x: auto; }\n\
              </style>\n</head>\n<body>\n\
              <h1>Wiki Knowledge Base</h1>\n"
         );
@@ -1161,10 +1359,11 @@ impl WikiStore {
         let mut dirs: Vec<_> = by_dir.into_iter().collect();
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let mut resolver = crate::wiki_path::WikiPageResolver::new(&self.wiki_dir);
         for (dir, dir_pages) in &dirs {
             html.push_str(&format!("<h2>{}/</h2>\n", html_escape(dir)));
             for page in dir_pages {
-                let raw = self.read_raw(&page.path).unwrap_or_default();
+                let raw = Self::read_linked_page(&mut resolver, &page.path).unwrap_or_default();
                 let body = extract_body(&raw);
                 let tags_html: String = page.tags.iter()
                     .map(|t| format!("<span>{}</span>", html_escape(t)))
@@ -1205,7 +1404,7 @@ impl WikiStore {
                 let start = line.find("](")?;
                 let rest = &line[start + 2..];
                 let end = rest.find(')')?;
-                Some(rest[..end].to_string())
+                crate::wiki_path::persisted_page_id(&rest[..end])
             })
             .collect();
 
@@ -1228,6 +1427,7 @@ impl WikiStore {
             if let Ok(content) = std::fs::read_to_string(&full) {
                 let related = extract_string_list(&content, "related");
                 for r in related {
+                    let r = crate::wiki_path::persisted_page_id(&r).unwrap_or(r);
                     if !page_paths.contains(&r) {
                         all_references.push((page.path.clone(), r));
                     }
@@ -1278,12 +1478,14 @@ impl WikiStore {
             if let Ok(content) = std::fs::read_to_string(&full) {
                 let related = extract_string_list(&content, "related");
                 for r in related {
+                    let r = crate::wiki_path::persisted_page_id(&r).unwrap_or(r);
                     if let Some(count) = inbound.get_mut(&r) {
                         *count += 1;
                     }
                 }
                 // Also scan body for markdown links to wiki pages
                 for link in extract_body_links(&content) {
+                    let link = crate::wiki_path::persisted_page_id(&link).unwrap_or(link);
                     if let Some(count) = inbound.get_mut(&link) {
                         *count += 1;
                     }
@@ -1309,10 +1511,11 @@ impl WikiStore {
         let pages = self.list_pages()?;
         let page_paths: HashSet<String> = pages.iter().map(|p| p.path.clone()).collect();
         let mut backlinks: HashMap<String, Vec<String>> = HashMap::new();
+        let mut resolver = crate::wiki_path::WikiPageResolver::new(&self.wiki_dir);
 
         for page in &pages {
-            let full = self.wiki_dir.join(&page.path);
-            let content = match std::fs::read_to_string(&full) {
+            let content = match resolver.resolve(&page.path)
+                .and_then(|page| crate::wiki_path::read_resolved_wiki_file_nofollow(&page)) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -1322,6 +1525,9 @@ impl WikiStore {
             let body_links = extract_body_links(&content);
 
             for target in related.into_iter().chain(body_links) {
+                let Some(target) = crate::wiki_path::canonical_page_id(&target) else { continue; };
+                let Ok(resolved) = resolver.resolve(&target) else { continue; };
+                let target = resolved.id;
                 if page_paths.contains(&target) && target != page.path {
                     backlinks
                         .entry(target)
@@ -1457,7 +1663,7 @@ impl WikiStore {
         &self,
         layer: WikiLayer,
     ) -> Result<Vec<(String, String, f32)>> {
-        let md_files = collect_md_files_recursive(&self.wiki_dir, &self.wiki_dir);
+        let md_files = crate::wiki_scan::collect_resolved(&self.wiki_dir, &self.wiki_dir);
         let mut results = Vec::new();
 
         let live_state: Option<std::collections::HashMap<String, crate::trust_store::WikiTrustSnapshot>> = {
@@ -1467,7 +1673,7 @@ impl WikiStore {
                 (Some(aid), Some(s)) => {
                     let all_paths: Vec<String> = md_files
                         .iter()
-                        .map(|p| p.to_string_lossy().to_string())
+                        .map(|p| p.id.clone())
                         .collect();
                     s.get_many(aid, &all_paths).ok()
                 }
@@ -1475,9 +1681,9 @@ impl WikiStore {
             }
         };
 
-        for rel in &md_files {
-            let full = self.wiki_dir.join(rel);
-            let content = match std::fs::read_to_string(&full) {
+        for page in &md_files {
+            let rel = &page.id;
+            let content = match crate::wiki_path::read_resolved_wiki_file_nofollow(page) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -1487,7 +1693,7 @@ impl WikiStore {
             let frontmatter_no_inject = extract_field(&content, "do_not_inject")
                 .map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes"))
                 .unwrap_or(false);
-            let rel_str = rel.to_string_lossy().to_string();
+            let rel_str = rel.to_string();
             let live_no_inject = live_state
                 .as_ref()
                 .and_then(|m| m.get(&rel_str))
@@ -1586,18 +1792,38 @@ impl WikiStore {
     /// names, `.md` suffix). `pub(crate)` so callers that touch the filesystem
     /// before `read_page_with_raw` — e.g. `causal_wiki`'s size probe — can
     /// validate FIRST instead of stat-ing an unvalidated path.
+    /// Read a page named by page content (a `related` entry, a backlink, a
+    /// search hit). Same rules as a caller-supplied path: shared validator,
+    /// `.md` only, inside the wiki, no symlink. `None` on any refusal.
+    fn read_linked_page(resolver: &mut crate::wiki_path::WikiPageResolver, rel: &str) -> Option<String> {
+        let canonical = crate::wiki_path::canonical_page_argument(rel).ok()?;
+        let rel = canonical.as_str();
+        if crate::wiki_path::validate_relative_wiki_read_path(rel).is_err() || !rel.ends_with(".md") {
+            return None;
+        }
+        let page = resolver.resolve(rel).ok()?;
+        crate::wiki_path::read_resolved_wiki_file_nofollow(&page).ok()
+    }
+
+    pub(crate) fn validate_read_page_path(&self, path: &str) -> Result<()> {
+        self.validate_page_path_mode(path, true)
+    }
+
     pub(crate) fn validate_page_path(&self, path: &str) -> Result<()> {
-        if path.is_empty() {
-            return Err(DuDuClawError::Memory("empty page path".into()));
-        }
-        // String-level checks (first line of defense)
-        if path.contains("..") || path.starts_with('/') || path.starts_with('\\') {
-            return Err(DuDuClawError::Memory("path traversal not allowed".into()));
-        }
-        // Block null bytes and percent-encoded traversal
-        if path.contains('\0') || path.contains("%2e") || path.contains("%2E") || path.contains("%2f") || path.contains("%2F") {
-            return Err(DuDuClawError::Memory("encoded path traversal not allowed".into()));
-        }
+        self.validate_page_path_mode(path, false)
+    }
+
+    fn validate_page_path_mode(&self, path: &str, read: bool) -> Result<()> {
+        // String-level checks shared with every MCP wiki tool: relative only,
+        // no NUL / `..` / encoded separators / drive prefix / Prefix, RootDir
+        // or ParentDir component.
+        let validate = if read {
+            crate::wiki_path::validate_relative_wiki_read_path
+        } else {
+            crate::wiki_path::validate_relative_wiki_path
+        };
+        validate(path)
+            .map_err(|e| DuDuClawError::Memory(format!("invalid page path: {e}")))?;
         if !path.ends_with(".md") {
             return Err(DuDuClawError::Memory("page path must end with .md".into()));
         }
@@ -1605,53 +1831,50 @@ impl WikiStore {
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or("");
-        if RESERVED_FILES.contains(&filename) {
+        if crate::wiki_scan::is_reserved(filename) {
             return Err(DuDuClawError::Memory(format!(
                 "'{}' is a reserved file",
                 filename
             )));
         }
-        // Component-level check — reject any ParentDir or RootDir components
-        for component in Path::new(path).components() {
-            if matches!(component, std::path::Component::ParentDir | std::path::Component::RootDir) {
-                return Err(DuDuClawError::Memory("path component traversal not allowed".into()));
-            }
-        }
-        // Canonicalize check — verify resolved path stays within wiki_dir
-        let full = self.wiki_dir.join(path);
-        if full.exists()
-            && let (Ok(canon_full), Ok(canon_wiki)) = (full.canonicalize(), self.wiki_dir.canonicalize())
-                && !canon_full.starts_with(&canon_wiki) {
-                    return Err(DuDuClawError::Memory("resolved path escapes wiki directory".into()));
-                }
+        // Containment — the nearest existing ancestor (or the page) must
+        // resolve inside the wiki directory. Fail closed: an unresolvable
+        // wiki dir, a dangling link or any metadata error denies.
+        crate::wiki_path::ensure_within_wiki_dir(&self.wiki_dir, &self.wiki_dir.join(path))
+            .map_err(|e| DuDuClawError::Memory(format!("page path refused: {e}")))?;
         Ok(())
     }
 
     fn update_index(&self, page_path: &str, title: &str) -> std::result::Result<(), String> {
-        let index_path = self.wiki_dir.join("_index.md");
+        self.update_index_checked(page_path, title, || crate::isolation_io::verify().map_err(|e| e.to_string()))
+    }
+
+    pub fn update_index_checked(
+        &self, page_path: &str, title: &str, verify: impl Fn() -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        let canonical = crate::wiki_path::canonical_page_id(page_path)
+            .ok_or_else(|| "Invalid wiki page id".to_string())?;
+        let page_path = canonical.as_str();
 
         // Use flock for atomicity across concurrent callers
-        let lock_path = self.wiki_dir.join("_index.lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
+        verify()?;
+        crate::wiki_path::check_wiki_control_files(&self.wiki_dir).map_err(|e| e.to_string())?;
+        let lock_file = crate::wiki_path::open_control_file_nofollow(&self.wiki_dir, "_index.lock", false)
             .map_err(|e| format!("open lock: {e}"))?;
         // Advisory lock — blocks until acquired
         fs_lock(&lock_file).map_err(|e| format!("acquire lock: {e}"))?;
+        verify()?;
 
-        let existing = std::fs::read_to_string(&index_path).unwrap_or_default();
+        let existing = self.read_index_nofollow()?;
         let now = Utc::now().format("%Y-%m-%d").to_string();
         // Escape title chars that break markdown link syntax
         let safe_title = title.replace('[', "\\[").replace(']', "\\]");
         let entry = format!("- [{}]({}) — updated {}", safe_title, page_path, now);
-        let link_pattern = format!("]({})", page_path);
 
         let mut lines: Vec<String> = existing.lines().map(String::from).collect();
         let mut found = false;
         for line in &mut lines {
-            if line.contains(&link_pattern) {
+            if crate::wiki_path::index_line_links_to(line, page_path) {
                 *line = entry.clone();
                 found = true;
                 break;
@@ -1662,49 +1885,53 @@ impl WikiStore {
         }
 
         // Atomic write: temp + rename under lock
-        let tmp_path = index_path.with_extension("md.idx_tmp");
         let content = lines.join("\n") + "\n";
-        std::fs::write(&tmp_path, &content)
-            .map_err(|e| format!("write index tmp: {e}"))?;
-        std::fs::rename(&tmp_path, &index_path)
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!("rename index: {e}")
-            })?;
+        crate::wiki_path::atomic_write_wiki_control_checked(&self.wiki_dir, "_index.md", &content, || {
+            crate::wiki_path::check_wiki_control_files(&self.wiki_dir)?;
+            verify().map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+        })
+            .map_err(|e| format!("write index: {e}"))?;
 
         // Lock released when lock_file is dropped
         Ok(())
     }
 
     fn remove_from_index(&self, page_path: &str) -> std::result::Result<(), String> {
-        let index_path = self.wiki_dir.join("_index.md");
+        let canonical = crate::wiki_path::canonical_page_id(page_path)
+            .ok_or_else(|| "Invalid wiki page id".to_string())?;
+        let page_path = canonical.as_str();
 
-        let lock_path = self.wiki_dir.join("_index.lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
+        crate::isolation_io::verify().map_err(|e| e.to_string())?;
+        crate::wiki_path::check_wiki_control_files(&self.wiki_dir).map_err(|e| e.to_string())?;
+        let lock_file = crate::wiki_path::open_control_file_nofollow(&self.wiki_dir, "_index.lock", false)
             .map_err(|e| format!("open lock: {e}"))?;
         fs_lock(&lock_file).map_err(|e| format!("acquire lock: {e}"))?;
 
-        let existing = std::fs::read_to_string(&index_path).unwrap_or_default();
-        let link_pattern = format!("]({})", page_path);
+        crate::isolation_io::verify().map_err(|e| e.to_string())?;
+        let existing = self.read_index_nofollow()?;
 
         let lines: Vec<&str> = existing
             .lines()
-            .filter(|line| !line.contains(&link_pattern))
+            .filter(|line| !crate::wiki_path::index_line_links_to(line, page_path))
             .collect();
 
-        let tmp_path = index_path.with_extension("md.idx_tmp");
         let content = lines.join("\n") + "\n";
-        std::fs::write(&tmp_path, &content)
-            .map_err(|e| format!("write index tmp: {e}"))?;
-        std::fs::rename(&tmp_path, &index_path)
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!("rename index: {e}")
-            })
+        crate::wiki_path::atomic_write_wiki_control_checked(&self.wiki_dir, "_index.md", &content, || {
+            crate::wiki_path::check_wiki_control_files(&self.wiki_dir)?;
+            crate::isolation_io::verify().map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+        })
+            .map_err(|e| format!("write index: {e}"))
+    }
+
+    /// `_index.md` without following a symlink. Missing means empty; a link
+    /// or other non-regular file is an error, so the index is never rebuilt
+    /// from (or written over) a file outside the wiki.
+    fn read_index_nofollow(&self) -> std::result::Result<String, String> {
+        match crate::wiki_path::read_wiki_file_nofollow(&self.wiki_dir, "_index.md") {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("read index: {e}")),
+        }
     }
 
     fn append_log(&self, action: &str, page_path: &str) -> std::result::Result<(), String> {
@@ -1712,7 +1939,16 @@ impl WikiStore {
     }
 
     fn append_log_with_author(&self, action: &str, page_path: &str, author: Option<&str>) -> std::result::Result<(), String> {
-        let log_path = self.wiki_dir.join("_log.md");
+        self.append_log_with_author_checked(action, page_path, author, || crate::isolation_io::verify().map_err(|e| e.to_string()))
+    }
+
+    pub fn append_log_with_author_checked(
+        &self, action: &str, page_path: &str, author: Option<&str>,
+        verify: impl Fn() -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        let canonical = crate::wiki_path::canonical_page_id(page_path)
+            .ok_or_else(|| "Invalid wiki page id".to_string())?;
+        let page_path = canonical.as_str();
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
         let entry = match author {
             Some(a) => format!("## [{}] {} | {} | by:{}\n", now, action, page_path, a),
@@ -1720,17 +1956,29 @@ impl WikiStore {
         };
 
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
+        verify()?;
+        crate::wiki_path::check_wiki_control_files(&self.wiki_dir).map_err(|e| e.to_string())?;
+        let mut f = crate::wiki_path::open_control_file_nofollow(&self.wiki_dir, "_log.md", true)
             .map_err(|e| format!("open log: {e}"))?;
-        f.write_all(entry.as_bytes())
+        fs_lock(&f).map_err(|e| format!("lock log: {e}"))?;
+        let masked = duduclaw_security::credential_detect::mask(&entry);
+        verify()?;
+        f.write_all(masked.as_bytes())
             .map_err(|e| format!("write log: {e}"))
     }
 
     /// Write a page with author attribution (used by shared wiki).
     pub fn write_page_with_author(&self, path: &str, content: &str, author: &str) -> Result<()> {
+        self.write_page_with_author_checked(path, content, author, crate::isolation_io::verify)
+    }
+
+    /// Recheck authority after the delivery fence wait and before publication.
+    pub fn write_page_with_author_checked(
+        &self, path: &str, content: &str, author: &str, verify: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if duduclaw_security::credential_detect::mask(path) != path {
+            return Err(DuDuClawError::Memory("credentials are not accepted in wiki paths".into()));
+        }
         self.validate_page_path(path)?;
 
         if content.len() > MAX_PAGE_SIZE {
@@ -1741,41 +1989,49 @@ impl WikiStore {
             )));
         }
 
+        verify()?;
         let _fence = self.delivery_fence().exclusive_for_write()?;
+        crate::isolation_io::verify()?;
+        verify()?;
 
-        let full = self.wiki_dir.join(path);
+        // Mask the complete bounded page before deriving the title or FTS index.
+        let masked_content = duduclaw_security::credential_detect::mask_document(content)
+            .map_err(|_| DuDuClawError::Memory("wiki credential scan failed".into()))?;
+        let content = masked_content.as_str();
 
-        // Ensure parent directory
-        if let Some(parent) = full.parent()
-            && !parent.exists() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| DuDuClawError::Memory(format!("create dir: {e}")))?;
-            }
+        // Validate and confine before creating any directory, then write
+        // through an O_EXCL temp file (never through a planted link).
+        verify()?;
+        let target = crate::wiki_path::prepare_wiki_write_page(&self.wiki_dir, path)
+            .map_err(|e| DuDuClawError::Memory(format!("page path refused: {e}")))?;
+        let full = &target.full_path;
+        let path = target.id.as_str();
+        self.validate_page_path(path)?;
 
-        let is_new = !full.exists();
+        let is_new = std::fs::symlink_metadata(&full).is_err();
 
-        // Atomic write
-        let tmp = full.with_extension("md.tmp");
-        std::fs::write(&tmp, content)
-            .map_err(|e| DuDuClawError::Memory(format!("write temp: {e}")))?;
-        std::fs::rename(&tmp, &full).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            DuDuClawError::Memory(format!("rename temp: {e}"))
-        })?;
+        crate::wiki_path::atomic_write_resolved_checked(&target, content, || {
+            crate::wiki_path::check_wiki_control_files(&self.wiki_dir)?;
+            verify().map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+        })
+            .map_err(|e| DuDuClawError::Memory(format!("write page: {e}")))?;
 
         // Update index
         let title = extract_title(content).unwrap_or_else(|| path.to_string());
-        if let Err(e) = self.update_index(path, &title) {
-            warn!("Failed to update index for {path}: {e}");
+        verify()?;
+        if let Err(e) = self.update_index_checked(path, &title, || verify().map_err(|e| e.to_string())) {
+            return Err(DuDuClawError::Memory(format!("page saved but index update refused: {e}")));
         }
 
         // Append log with author
         let action = if is_new { "create" } else { "update" };
-        if let Err(e) = self.append_log_with_author(action, path, Some(author)) {
-            warn!("Failed to log {action} {path}: {e}");
+        verify()?;
+        if let Err(e) = self.append_log_with_author_checked(action, path, Some(author), || verify().map_err(|e| e.to_string())) {
+            return Err(DuDuClawError::Memory(format!("page saved but log update refused: {e}")));
         }
 
         // Best-effort FTS sync
+        verify()?;
         self.fts_sync_upsert(path, content);
 
         info!(page = path, author, action, "Wiki page written (shared)");
@@ -1794,7 +2050,10 @@ impl WikiStore {
 // ---------------------------------------------------------------------------
 
 /// Parse a wiki page from raw content.
-fn parse_wiki_page(path: &str, content: &str) -> Result<WikiPage> {
+pub fn parse_wiki_page(path: &str, content: &str) -> Result<WikiPage> {
+    let canonical = crate::wiki_path::canonical_page_id(path)
+        .ok_or_else(|| DuDuClawError::Memory("Invalid wiki page id".into()))?;
+    let path = canonical.as_str();
     let title = extract_title(content).unwrap_or_else(|| path.to_string());
     let created = extract_datetime_field(content, "created").unwrap_or_else(Utc::now);
     let updated = extract_datetime_field(content, "updated").unwrap_or_else(Utc::now);
@@ -1845,6 +2104,49 @@ fn parse_wiki_page(path: &str, content: &str) -> Result<WikiPage> {
         do_not_inject,
         body,
     })
+}
+
+/// Frontmatter keys the host owns (`duduclaw_gateway::wiki_host_sources`:
+/// `host_sources`, `host_promoted`). `WikiPage` has no field for them, so a
+/// `serialize_page` round-trip drops them.
+const HOST_OWNED_KEYS: [&str; 2] = ["host_sources", "host_promoted"];
+
+/// v1.84.0: `new_content` (a [`serialize_page`] rewrite of the page whose raw
+/// file was `old_raw`) with the host-owned frontmatter lines of `old_raw`
+/// carried over. For host maintenance rewrites (trust sync, the janitor's
+/// correction note), which must not strip the provenance that decides which
+/// conversation may see an auto page. Unchanged when `old_raw` has none.
+pub(crate) fn carry_host_owned_lines(old_raw: &str, new_content: &str) -> String {
+    let is_host = |l: &str| {
+        HOST_OWNED_KEYS
+            .iter()
+            .any(|k| l.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with(':')))
+    };
+    // (start, end) of the frontmatter block: after the opening `---` line,
+    // up to the `\n---` that closes it.
+    let block = |c: &str| -> Option<(usize, usize)> {
+        let start = if c.starts_with("---\n") {
+            4
+        } else if c.starts_with("---\r\n") {
+            5
+        } else {
+            return None;
+        };
+        c[start..].find("\n---").map(|end| (start, start + end))
+    };
+    let Some((old_start, old_end)) = block(old_raw) else {
+        return new_content.to_string();
+    };
+    let carried: Vec<&str> = old_raw[old_start..old_end].lines().filter(|l| is_host(l)).collect();
+    if carried.is_empty() {
+        return new_content.to_string();
+    }
+    let Some((start, end)) = block(new_content) else {
+        return new_content.to_string();
+    };
+    let mut lines: Vec<&str> = new_content[start..end].lines().filter(|l| !is_host(l)).collect();
+    lines.extend(carried);
+    format!("---\n{}{}", lines.join("\n"), &new_content[end..])
 }
 
 /// Re-serialise a `WikiPage` back to markdown — preserves all frontmatter
@@ -1995,11 +2297,14 @@ fn yaml_quoted_list(items: &[String]) -> String {
 /// - `concepts/*` or `entities/*` with trust ≥ 0.7 → `VerifiedFact`
 /// - everything else → `Unknown`
 pub fn derive_source_type(path: &str, trust: f32) -> SourceType {
-    let normalised = path.trim_start_matches('/');
-    if normalised.starts_with("sources/") {
+    let Some(parts) = duduclaw_core::wiki_auto_namespace::page_id_components(path) else {
+        return SourceType::Unknown;
+    };
+    if parts.len() < 2 { return SourceType::Unknown; }
+    let namespace = duduclaw_core::wiki_auto_namespace::fold_segment(parts[0]);
+    if namespace == "sources" {
         SourceType::RawDialogue
-    } else if (normalised.starts_with("concepts/") || normalised.starts_with("entities/"))
-        && trust >= 0.7
+    } else if matches!(namespace.as_str(), "concepts" | "entities") && trust >= 0.7
     {
         SourceType::VerifiedFact
     } else {
@@ -2238,61 +2543,8 @@ fn fs_lock(file: &std::fs::File) -> std::io::Result<()> {
 
 /// Collect all `.md` files recursively under `dir`, relative to `base`.
 /// Skips reserved files. Respects depth limit and does not follow symlinks.
-fn collect_md_files_recursive(base: &Path, dir: &Path) -> Vec<PathBuf> {
-    collect_md_files_inner(base, dir, 0)
-}
-
-fn collect_md_files_inner(base: &Path, dir: &Path, depth: usize) -> Vec<PathBuf> {
-    if depth > MAX_RECURSION_DEPTH {
-        warn!(dir = %dir.display(), depth, "Wiki directory scan exceeded max depth, skipping");
-        return Vec::new();
-    }
-    let mut result = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return result,
-    };
-    for entry in entries.flatten() {
-        // Use DirEntry::file_type() which does NOT follow symlinks
-        let ftype = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        if ftype.is_dir() {
-            // Phase 3 archive directory: skip — pages here are quarantined,
-            // RAG and listings should not surface them (review M6).
-            // We compare by name only (depth-1 from wiki root) so that any
-            // legitimate user content in `concepts/_archive_notes/` etc.
-            // stays visible.
-            if depth == 0 && path.file_name().and_then(|n| n.to_str()) == Some("_archive") {
-                continue;
-            }
-            result.extend(collect_md_files_inner(base, &path, depth + 1));
-        } else if ftype.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
-            let fname = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
-            if !RESERVED_FILES.contains(&fname)
-                && let Ok(rel) = path.strip_prefix(base) {
-                    // Normalize to a forward-slash relative id. Windows `read_dir`
-                    // yields `\` components, but wiki page identifiers are
-                    // `/`-delimited and must be stable across platforms (page ids
-                    // flow into search, citations, backlinks, and mermaid export).
-                    // `/`-form paths still join correctly on Windows for fs reads.
-                    let id: PathBuf = rel
-                        .components()
-                        .filter_map(|c| match c {
-                            std::path::Component::Normal(s) => s.to_str(),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("/")
-                        .into();
-                    result.push(id);
-                }
-        }
-        // Symlinks are silently skipped (neither is_dir nor is_file on DirEntry::file_type)
-    }
-    result
+fn collect_md_files_recursive(base: &Path, dir: &Path) -> Vec<String> {
+    crate::wiki_scan::collect(base, dir)
 }
 
 /// Escape text for safe HTML embedding.
@@ -2342,11 +2594,16 @@ pub struct WikiFts {
 impl WikiFts {
     /// Open or create the FTS5 index database at `wiki_dir/_wiki.db`.
     pub fn open(wiki_dir: &Path) -> Result<Self> {
+        crate::isolation_io::verify()?;
         let db_path = wiki_dir.join("_wiki.db");
         let conn = rusqlite::Connection::open(&db_path)
             .map_err(|e| DuDuClawError::Memory(format!("open FTS DB: {e}")))?;
 
-        conn.execute_batch(
+        crate::isolation_io::verify()?;
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| DuDuClawError::Memory(format!("FTS schema transaction: {e}")))?;
+        crate::isolation_io::verify()?;
+        tx.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS wiki_fts USING fts5(
                 path,
                 title,
@@ -2365,28 +2622,52 @@ impl WikiFts {
             );"
         ).map_err(|e| DuDuClawError::Memory(format!("init FTS schema: {e}")))?;
 
+        crate::isolation_io::verify()?;
+        tx.commit().map_err(|e| DuDuClawError::Memory(format!("FTS schema commit: {e}")))?;
         Ok(Self { conn })
+    }
+
+    fn checked_transaction<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+        crate::isolation_io::verify()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| DuDuClawError::Memory(format!("FTS transaction: {e}")))?;
+        crate::isolation_io::verify()?;
+        let result = work(&tx)?;
+        crate::isolation_io::verify()?;
+        tx.commit().map_err(|e| DuDuClawError::Memory(format!("FTS commit: {e}")))?;
+        Ok(result)
     }
 
     /// Insert or update a page in the FTS index.
     pub fn upsert(&self, path: &str, title: &str, body: &str, tags: &[String], layer: WikiLayer, trust: f32) -> Result<()> {
+        self.checked_transaction(|conn| {
+            Self::remove_alias_rows(conn, path)?;
+            Self::upsert_rows(conn, path, title, body, tags, layer, trust)
+        })
+    }
+
+    fn upsert_rows(conn: &rusqlite::Connection, path: &str, title: &str, body: &str, tags: &[String], layer: WikiLayer, trust: f32) -> Result<()> {
+        let path = crate::wiki_path::persisted_page_id(path)
+            .ok_or_else(|| DuDuClawError::Memory("ambiguous FTS page id".into()))?;
+        let path = path.as_str();
+        crate::isolation_io::verify()?;
         let tags_str = tags.join(", ");
         let layer_str = layer.to_string();
         let now = Utc::now().to_rfc3339();
 
         // Delete old entry if exists (FTS5 content table requires delete+insert for updates)
-        self.conn.execute(
+        conn.execute(
             "DELETE FROM wiki_fts WHERE path = ?1",
             rusqlite::params![path],
         ).map_err(|e| DuDuClawError::Memory(format!("fts delete: {e}")))?;
 
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO wiki_fts (path, title, body, tags, layer, trust) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![path, title, body, &tags_str, &layer_str, trust],
         ).map_err(|e| DuDuClawError::Memory(format!("fts insert: {e}")))?;
 
         // Upsert metadata
-        self.conn.execute(
+        conn.execute(
             "INSERT OR REPLACE INTO wiki_meta (path, title, layer, trust, updated) VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![path, title, &layer_str, trust, &now],
         ).map_err(|e| DuDuClawError::Memory(format!("meta upsert: {e}")))?;
@@ -2394,17 +2675,36 @@ impl WikiFts {
         Ok(())
     }
 
-    /// Remove a page from the FTS index.
-    pub fn remove(&self, path: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM wiki_fts WHERE path = ?1",
-            rusqlite::params![path],
-        ).map_err(|e| DuDuClawError::Memory(format!("fts delete: {e}")))?;
-        self.conn.execute(
-            "DELETE FROM wiki_meta WHERE path = ?1",
-            rusqlite::params![path],
-        ).map_err(|e| DuDuClawError::Memory(format!("meta delete: {e}")))?;
+    /// Delete every persisted spelling of an id, including pre-upgrade Windows
+    /// rows. Do this inside the caller's transaction before inserting a new row.
+    fn remove_alias_rows(conn: &rusqlite::Connection, path: &str) -> Result<()> {
+        let key = crate::wiki_path::persisted_page_id(path)
+            .ok_or_else(|| DuDuClawError::Memory("ambiguous FTS page id".into()))?;
+        for table in ["wiki_fts", "wiki_meta"] {
+            let mut stmt = conn.prepare(&format!("SELECT rowid, path FROM {table}"))
+                .map_err(|e| DuDuClawError::Memory(format!("fts aliases: {e}")))?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| DuDuClawError::Memory(format!("fts aliases: {e}")))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, stored) = row.map_err(|e| DuDuClawError::Memory(format!("fts alias: {e}")))?;
+                if crate::wiki_path::persisted_page_id(&stored).as_ref() == Some(&key) {
+                    ids.push(id);
+                }
+            }
+            drop(stmt);
+            for id in ids {
+                crate::isolation_io::verify()?;
+                conn.execute(&format!("DELETE FROM {table} WHERE rowid = ?1"), [id])
+                    .map_err(|e| DuDuClawError::Memory(format!("fts delete: {e}")))?;
+            }
+        }
         Ok(())
+    }
+
+    /// Remove a page from the FTS index, whatever spelling an old writer used.
+    pub fn remove(&self, path: &str) -> Result<()> {
+        self.checked_transaction(|conn| Self::remove_alias_rows(conn, path))
     }
 
     /// Full-text search using FTS5. Returns (path, title, rank, trust, layer) tuples.
@@ -2427,7 +2727,9 @@ impl WikiFts {
         let hits: Vec<SearchHit> = stmt.query_map(
             rusqlite::params![&safe_query, limit as i64],
             |row| {
-                let path: String = row.get(0)?;
+                let stored: String = row.get(0)?;
+                let path = crate::wiki_path::persisted_page_id(&stored)
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
                 let title: String = row.get(1)?;
                 let fts_rank: f64 = row.get(2)?;
                 let trust: f32 = row.get(3)?;
@@ -2462,8 +2764,9 @@ impl WikiFts {
 
     /// Rebuild the FTS index from all pages in the wiki directory.
     pub fn rebuild(&self, wiki_dir: &Path) -> Result<usize> {
+        self.checked_transaction(|conn| {
         // Clear existing data
-        self.conn.execute_batch(
+        conn.execute_batch(
             "DELETE FROM wiki_fts; DELETE FROM wiki_meta;"
         ).map_err(|e| DuDuClawError::Memory(format!("fts clear: {e}")))?;
 
@@ -2471,12 +2774,13 @@ impl WikiFts {
         let mut count = 0;
 
         for rel in &md_files {
+            crate::isolation_io::verify()?;
             let full = wiki_dir.join(rel);
             let content = match std::fs::read_to_string(&full) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let rel_str = rel.to_string_lossy().to_string();
+            let rel_str = rel.to_string();
             let title = extract_title(&content).unwrap_or_else(|| rel_str.clone());
             let body = extract_body(&content);
             let tags = extract_string_list(&content, "tags");
@@ -2487,12 +2791,13 @@ impl WikiFts {
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(default_trust());
 
-            self.upsert(&rel_str, &title, &body, &tags, layer, trust)?;
+            Self::upsert_rows(conn, &rel_str, &title, &body, &tags, layer, trust)?;
             count += 1;
         }
 
         info!(count, "FTS index rebuilt");
         Ok(count)
+        })
     }
 
     /// Number of indexed pages.
@@ -2650,15 +2955,19 @@ impl WikiStore {
 
         // Build adjacency list
         let mut edges: Vec<(String, String)> = Vec::new();
+        let mut resolver = crate::wiki_path::WikiPageResolver::new(&self.wiki_dir);
         for page in &pages {
-            let full = self.wiki_dir.join(&page.path);
-            let content = match std::fs::read_to_string(&full) {
+            let content = match resolver.resolve(&page.path)
+                .and_then(|page| crate::wiki_path::read_resolved_wiki_file_nofollow(&page)) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
             let related = extract_string_list(&content, "related");
             let body_links = extract_body_links(&content);
             for target in related.into_iter().chain(body_links) {
+                let Some(target) = crate::wiki_path::persisted_page_id(&target) else { continue; };
+                let Ok(resolved) = resolver.resolve(&target) else { continue; };
+                let target = resolved.id;
                 if page_set.contains(&target) && target != page.path {
                     edges.push((page.path.clone(), target));
                 }
@@ -2671,7 +2980,13 @@ impl WikiStore {
             let mut frontier = vec![center_path.to_string()];
             visited.insert(center_path.to_string());
 
-            for _ in 0..depth {
+            // Bounded twice: the depth is capped, and the walk stops as soon
+            // as a hop finds nothing new (a caller-supplied depth near
+            // u64::MAX used to spin here with an empty frontier).
+            for _ in 0..depth.min(MAX_GRAPH_DEPTH) {
+                if frontier.is_empty() {
+                    break;
+                }
                 let mut next_frontier = Vec::new();
                 for node in &frontier {
                     for (a, b) in &edges {
@@ -2755,6 +3070,330 @@ impl WikiStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listing_fixture(per_directory: usize) -> (tempfile::TempDir, WikiStore, Vec<WikiPage>) {
+        let root = tempfile::tempdir().unwrap();
+        let store = WikiStore { wiki_dir: root.path().to_path_buf(), shared: true };
+        // Avoid process-global trust state: persistent get_many is covered in
+        // trust_store's fixture. This keeps listing counts deterministic.
+        assert!(store.derived_agent_id().is_none());
+        let mut expected = Vec::new();
+        for directory in ["MiXeD", "Other", "Other/NeStEd"] {
+            std::fs::create_dir_all(root.path().join(directory)).unwrap();
+            for index in 0..per_directory {
+                let id = format!("{directory}/PaGe{index}.md");
+                let layer = if index % 2 == 0 { "identity" } else { "core" };
+                let content = format!(
+                    "---\ntitle: Page {directory} {index}\nupdated: 2026-11-24T00:00:00Z\ncreated: 2026-11-24T00:00:00Z\ntags: [fixture]\nauthor: tester\nlayer: {layer}\ntrust: 0.8\nsource_type: user_statement\ndo_not_inject: {}\n---\nlistingneedle body {index}\n",
+                    index % 7 == 0,
+                );
+                std::fs::write(root.path().join(&id), content).unwrap();
+                // Reference uses the original single-page resolver with an
+                // alternate spelling, not the scanner or batch resolver.
+                expected.push(store.read_page(&id.to_lowercase()).unwrap());
+            }
+        }
+        expected.sort_by(|a, b| a.path.cmp(&b.path));
+        (root, store, expected)
+    }
+
+    fn listing_count() -> usize {
+        crate::wiki_path::directory::LISTING_COUNT.with(|count| count.get())
+    }
+
+    #[test]
+    fn export_scan_reuses_resolved_pages_and_preserves_byte_limit() {
+        let (_root, store, expected) = listing_fixture(32);
+        let mut actual = Vec::new();
+        let before = listing_count();
+        crate::wiki_scan::visit_resolved(store.wiki_dir(), store.wiki_dir(), &mut |target| {
+            let (page, raw) = store.read_resolved_export_page(&target, 4096).unwrap();
+            assert!(raw.contains("listingneedle"));
+            assert!(store.read_resolved_export_page(&target, 1).is_err());
+            actual.push(page);
+            Ok(())
+        }, &mut || Ok(())).unwrap();
+        assert_eq!(listing_count() - before, 4);
+        actual.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
+    }
+
+    #[test]
+    fn list_pages_lists_directories_not_pages() {
+        for per_directory in [8, 64] {
+            let (_root, store, expected) = listing_fixture(per_directory);
+            let before = listing_count();
+            let mut actual = store.list_pages().unwrap();
+            assert_eq!(listing_count() - before, 4);
+            actual.sort_by(|a, b| a.path.cmp(&b.path));
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual.path, expected.path);
+                assert_eq!(actual.title, expected.title);
+                assert_eq!(actual.updated, expected.updated);
+                assert_eq!(actual.tags, expected.tags);
+                assert_eq!(actual.author, expected.author);
+                assert_eq!(actual.layer, expected.layer);
+                assert_eq!(actual.trust, expected.trust);
+                assert_eq!(actual.source_type, expected.source_type);
+                assert_eq!(actual.do_not_inject, expected.do_not_inject);
+            }
+        }
+    }
+
+    #[test]
+    fn search_lists_directories_not_pages() {
+        for per_directory in [8, 64] {
+            let (_root, store, expected) = listing_fixture(per_directory);
+            let before = listing_count();
+            let mut actual = store.search("listingneedle", usize::MAX).unwrap();
+            assert_eq!(listing_count() - before, 4);
+            actual.sort_by(|a, b| a.path.cmp(&b.path));
+            let expected: Vec<_> = expected.iter().filter(|page| !page.do_not_inject).collect();
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert_eq!(actual.path, expected.path);
+                assert_eq!(actual.title, expected.title);
+                assert_eq!(actual.layer, expected.layer);
+                assert_eq!(actual.trust, expected.trust);
+                assert_eq!(actual.source_type, expected.source_type);
+                assert_eq!(actual.score, 1);
+                assert_eq!(actual.weighted_score, (0.5 + expected.trust as f64) * expected.source_type.ranking_factor());
+                assert_eq!(actual.context_lines, vec![expected.body.trim().to_string()]);
+            }
+        }
+    }
+
+    #[test]
+    fn injection_selection_lists_directories_not_pages() {
+        for per_directory in [8, 64] {
+            let (_root, store, expected) = listing_fixture(per_directory);
+            let mut expected_context = String::new();
+            for layer in [WikiLayer::Identity, WikiLayer::Core] {
+                let selected: Vec<_> = expected.iter()
+                    .filter(|page| page.layer == layer && !page.do_not_inject)
+                    .map(|page| (page.path.clone(), format!("## {}\n\n{}", page.title, page.body), page.trust))
+                    .collect();
+                let before = listing_count();
+                assert_eq!(store.collect_by_layer_with_meta(layer).unwrap(), selected);
+                assert_eq!(listing_count() - before, 4);
+                expected_context.push_str(&format!("### Wiki — {layer}\n\n"));
+                for (_, body, _) in selected {
+                    expected_context.push_str(&body);
+                    expected_context.push_str("\n\n");
+                }
+            }
+            let before = listing_count();
+            assert_eq!(store.build_injection_context(1_000_000).unwrap(), expected_context);
+            assert_eq!(listing_count() - before, 8, "one scan per injected layer");
+        }
+    }
+
+    #[test]
+    fn fts_reads_and_removes_legacy_windows_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fts = WikiFts::open(tmp.path()).unwrap();
+        // Bypass upsert: reproduce bytes persisted by an older Windows writer.
+        for path in [r"auto\sop\x.md", r"auto/sop\x.md"] {
+            fts.conn.execute("INSERT INTO wiki_fts(path,title,body,tags,layer,trust) VALUES (?1,'legacy','separatorneedle','','context',0.3)", [path]).unwrap();
+            fts.conn.execute("INSERT INTO wiki_meta(path,title,layer,trust,updated) VALUES (?1,'legacy','context',0.3,'old')", [path]).unwrap();
+        }
+        let hits = fts.search("separatorneedle", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.path == "auto/sop/x.md"));
+        std::fs::create_dir_all(tmp.path().join("auto/sop")).unwrap();
+        std::fs::write(tmp.path().join("auto/sop/x.md"), "legacy file content").unwrap();
+        for hit in &hits {
+            assert_eq!(crate::wiki_path::read_wiki_file_nofollow(tmp.path(), &hit.path).unwrap(), "legacy file content");
+        }
+        fts.upsert("auto/sop/x.md", "current", "separatorneedle", &[], WikiLayer::Context, 0.3).unwrap();
+        assert_eq!(fts.search("separatorneedle", 10).unwrap().len(), 1);
+        fts.remove(r".\auto\sop\x.md").unwrap();
+        assert!(fts.search("separatorneedle", 10).unwrap().is_empty());
+        assert_eq!(fts.conn.query_row("SELECT count(*) FROM wiki_meta", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn filesystem_ids_and_backlinks_use_one_portable_form() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WikiStore::new(tmp.path().to_path_buf());
+        store.ensure_scaffold().unwrap();
+        store.write_page("auto/sop/x.md", "---\ntitle: X\n---\n\nseparatorneedle").unwrap();
+        store.write_page("concepts/link.md", "---\ntitle: Link\n---\n\n[x](auto\\sop\\x.md)").unwrap();
+        assert!(store.list_pages().unwrap().iter().any(|p| p.path == "auto/sop/x.md"));
+        assert_eq!(store.read_page(r"auto\sop\x.md").unwrap().path, "auto/sop/x.md");
+        assert_eq!(store.build_backlink_index().unwrap()["auto/sop/x.md"], vec!["concepts/link.md"]);
+        assert!(store.search("separatorneedle", 10).unwrap().iter().all(|p| !p.path.contains('\\')));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_unix_colon_and_tilde_pages_are_readable_but_new_writes_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WikiStore::new(tmp.path().to_path_buf());
+        store.ensure_scaffold().unwrap();
+        let content = "---\ntitle: Legacy\ntrust: 0.8\n---\n\nspecialnameneedle\n";
+        let paths = ["notes/會議 10:30.md", "entities/~draft.md"];
+        for path in paths {
+            let full = tmp.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+            assert!(!duduclaw_core::wiki_auto_namespace::is_auto_page_path(path));
+            assert_eq!(store.read_raw(path).unwrap(), content);
+            assert_eq!(store.read_page(path).unwrap().path, path);
+            assert!(store.list_pages().unwrap().iter().any(|page| page.path == path));
+            assert!(store.search("specialnameneedle", 10).unwrap().iter().any(|hit| hit.path == path));
+        }
+        store.write_page("concepts/link.md", "---\ntitle: Link\n---\n\n[colon](notes/會議 10:30.md)\n[tilde](entities/~draft.md)").unwrap();
+        let backlinks = store.build_backlink_index().unwrap();
+        for path in paths {
+            assert_eq!(backlinks[path], vec!["concepts/link.md"]);
+        }
+        for path in ["notes/new:page.md", "entities/~new.md"] {
+            let error = store.write_page(path, content).unwrap_err();
+            assert!(error.to_string().contains("Streams and short-name aliases are not allowed"), "{error}");
+            assert!(!tmp.path().join(path).exists());
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn existing_unix_names_remain_readable_listable_and_searchable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wiki = tmp.path().join("wiki");
+        let store = WikiStore::new(wiki.clone());
+        store.ensure_scaffold().unwrap();
+        let paths = [
+            "時間:10.md",
+            "2026-11-21 10:30 會議.md",
+            "v1./page.md",
+            "aux.md",
+            "space /page.md",
+            "auto./page.md",
+        ];
+        let content = "---\ntitle: Legacy\nlayer: core\ntrust: 0.8\n---\n\ncompatibilityneedle\n";
+        for path in paths {
+            let full = wiki.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+            assert_eq!(store.read_raw(path).unwrap(), content);
+            assert!(store.read_page(path).unwrap().body.contains("compatibilityneedle"));
+            assert!(store.read_export_page(path, 4096).is_ok());
+            assert!(store.write_page(path, content).is_err(), "write {path}");
+        }
+        let pages = store.list_pages().unwrap();
+        let hits = store.search("compatibilityneedle", 20).unwrap();
+        for path in paths {
+            assert!(pages.iter().any(|p| p.path == path), "list {path}");
+            assert!(hits.iter().any(|p| p.path == path), "search {path}");
+        }
+        assert_eq!(store.lint().unwrap().total_pages, paths.len());
+        let fts = WikiFts::open(&wiki).unwrap();
+        assert_eq!(fts.rebuild(&wiki).unwrap(), paths.len());
+        let hits = fts.search("compatibilityneedle", 20).unwrap();
+        for path in paths {
+            assert!(hits.iter().any(|p| p.path == path), "fts {path}");
+        }
+        // RM-209: adding a colliding disk spelling makes both names ambiguous.
+        std::fs::create_dir_all(wiki.join("auto ")).unwrap();
+        std::fs::write(wiki.join("auto /page.md"), content).unwrap();
+        assert!(store.read_raw("auto /page.md").is_err());
+        assert!(store.read_raw("auto./page.md").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shared_index_waiting_on_real_file_lock_refuses_revoked_write() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
+        let home = tempfile::tempdir().unwrap();
+        let store = WikiStore::new_shared(home.path());
+        store.ensure_scaffold().unwrap();
+        let index = store.wiki_dir().join("_index.md");
+        let before = std::fs::read(&index).unwrap();
+        let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(store.wiki_dir().join("_index.lock")).unwrap();
+        fs_lock(&held).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let checked_live = live.clone();
+        let (admitted, wait) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let admitted = Mutex::new(Some(admitted));
+            let result = store.update_index_checked("concepts/refused.md", "refused", || {
+                let allowed = checked_live.load(Ordering::SeqCst);
+                if let Some(sender) = admitted.lock().unwrap().take() { sender.send(()).unwrap(); }
+                if allowed { Ok(()) } else { Err("authority revoked".into()) }
+            });
+            finished.send(result).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert!(matches!(completion.recv_timeout(std::time::Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout)));
+        live.store(false, Ordering::SeqCst);
+        drop(held);
+        assert!(completion.recv_timeout(std::time::Duration::from_secs(2)).unwrap().is_err());
+        worker.join().unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        assert!(!index.with_extension("md.tmp").exists());
+    }
+
+    #[test]
+    fn shared_write_rechecks_after_delivery_fence_and_preserves_page_on_revoke() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
+        let home = tempfile::tempdir().unwrap();
+        let store = WikiStore::new_shared(home.path());
+        store.ensure_scaffold().unwrap();
+        store.write_page_with_author("concepts/test.md", "---\ntitle: Original\n---\noriginal", "alice").unwrap();
+        let paths = ["concepts/test.md", "_index.md", "_log.md"];
+        let before: Vec<_> = paths.iter().map(|path| std::fs::read(store.wiki_dir().join(path)).unwrap()).collect();
+        let lease = store.delivery_fence().try_shared().unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let revoked = live.clone();
+        let (admitted, wait) = mpsc::channel();
+        let admitted = Mutex::new(Some(admitted));
+        let releaser = std::thread::spawn(move || {
+            wait.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            revoked.store(false, Ordering::SeqCst);
+            drop(lease);
+        });
+        let result = store.write_page_with_author_checked("concepts/test.md", "replacement", "alice", || {
+            let allowed = live.load(Ordering::SeqCst);
+            if let Some(sender) = admitted.lock().unwrap().take() { sender.send(()).unwrap(); }
+            if allowed { Ok(()) } else { Err(DuDuClawError::Memory("authority revoked".into())) }
+        });
+        releaser.join().unwrap();
+        assert!(result.is_err());
+        for (path, bytes) in paths.iter().zip(before) {
+            assert_eq!(std::fs::read(store.wiki_dir().join(path)).unwrap(), bytes);
+        }
+    }
+
+    // F1 sink regression; written but not run (owner forbids builds).
+    #[test]
+    fn local_and_shared_wiki_writes_mask_before_indexing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WikiStore::new(tmp.path().join("wiki"));
+        store.ensure_scaffold().unwrap();
+        let content = "---\ntitle: password: fixture-title\n---\ntoken: fixture-body\n";
+        store.write_page("concepts/local.md", content).unwrap();
+        store.write_page_with_author("concepts/shared.md", content, "test").unwrap();
+        for path in ["concepts/local.md", "concepts/shared.md", "_index.md"] {
+            assert!(!store.read_raw(path).unwrap().contains("fixture-"));
+        }
+        let mut large = "x".repeat(100 * 1024);
+        large.push_str("\npassword: tail-secret\n");
+        store.write_page("concepts/large.md", &large).unwrap();
+        let written = store.read_raw("concepts/large.md").unwrap();
+        assert!(!written.contains("tail-secret"));
+        assert!(written.contains("password: [已遮罩的密碼]"));
+        let boundary = "x".repeat(MAX_PAGE_SIZE);
+        store.write_page("concepts/boundary.md", &boundary).unwrap();
+        assert_eq!(store.read_raw("concepts/boundary.md").unwrap().len(), MAX_PAGE_SIZE);
+        let secret_path = format!("concepts/ghp_{}.md", "a".repeat(36));
+        assert!(store.write_page(&secret_path, "safe").is_err());
+        assert!(store.write_page_with_author(&secret_path, "safe", "test").is_err());
+        assert!(!store.wiki_dir().join(&secret_path).exists());
+        assert!(!store.read_raw("_index.md").unwrap().contains("ghp_"));
+    }
     use tempfile::TempDir;
 
     fn sample_page(title: &str) -> String {
@@ -2919,6 +3558,118 @@ This is the body of the page.
         assert!(store.write_page("/etc/passwd", "bad").is_err());
         assert!(store.write_page("_index.md", "bad").is_err());
         assert!(store.write_page("_log.md", "bad").is_err());
+    }
+
+    #[test]
+    fn test_windows_and_nul_forms_blocked_and_read_raw_requires_md() {
+        let tmp = TempDir::new().unwrap();
+        let store = WikiStore::new(tmp.path().join("wiki"));
+        store.ensure_scaffold().unwrap();
+        for bad in ["C:\\x.md", "C:x.md", "a\0b.md", "\\\\srv\\x.md", "a/../b.md"] {
+            assert!(store.write_page(bad, "bad").is_err(), "{bad:?}");
+            assert!(store.read_raw(bad).is_err(), "{bad:?}");
+        }
+        std::fs::write(tmp.path().join("wiki/notes.txt"), "not a page").unwrap();
+        assert!(store.read_raw("notes.txt").is_err());
+        // Reserved files stay readable through read_raw (dashboard index view).
+        assert!(store.read_raw("_index.md").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_escapes_fail_closed() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let wiki = tmp.path().join("wiki");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), "---\ntitle: s\n---\nsecret").unwrap();
+        let store = WikiStore::new(wiki.clone());
+        store.ensure_scaffold().unwrap();
+        symlink(&outside, wiki.join("linked")).unwrap();
+        symlink(outside.join("secret.md"), wiki.join("concepts/alias.md")).unwrap();
+        symlink(tmp.path().join("missing.md"), wiki.join("concepts/dangling.md")).unwrap();
+
+        // Reads through a symlinked dir, a page link, or a dangling link.
+        assert!(store.read_raw("linked/secret.md").is_err());
+        assert!(store.read_raw("concepts/alias.md").is_err());
+        assert!(store.read_page("concepts/alias.md").is_err());
+        assert!(store.read_page("concepts/dangling.md").is_err());
+        // Writes through a symlinked dir create nothing outside.
+        assert!(store.write_page("linked/new/x.md", "x").is_err());
+        assert!(!outside.join("new").exists());
+        // Deleting through a symlinked dir removes nothing outside.
+        assert!(store.delete_page("linked/secret.md").is_err());
+        assert!(outside.join("secret.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_reserved_file_symlinks_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let wiki = tmp.path().join("wiki");
+        let outside_log = tmp.path().join("outside-log.md");
+        let outside_index = tmp.path().join("outside-index.md");
+        std::fs::write(&outside_log, "OUTSIDE LOG\n").unwrap();
+        std::fs::write(&outside_index, "OUTSIDE INDEX\n").unwrap();
+        let store = WikiStore::new(wiki.clone());
+        store.ensure_scaffold().unwrap();
+        std::fs::remove_file(wiki.join("_log.md")).unwrap();
+        std::fs::remove_file(wiki.join("_index.md")).unwrap();
+        symlink(&outside_log, wiki.join("_log.md")).unwrap();
+        symlink(&outside_index, wiki.join("_index.md")).unwrap();
+
+        // write_page logs and indexes: neither may write through the links.
+        assert!(store.write_page("concepts/a.md", "---\ntitle: A\n---\nbody").is_err());
+        assert_eq!(std::fs::read_to_string(&outside_log).unwrap(), "OUTSIDE LOG\n");
+        assert_eq!(std::fs::read_to_string(&outside_index).unwrap(), "OUTSIDE INDEX\n");
+
+        // Export must not copy the outside files into the vault.
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        assert!(store.export_obsidian(&vault).is_err());
+        assert!(!vault.join("_index.md").exists());
+
+        // Rebuilding must refuse linked control files too.
+        assert!(store.rebuild_index().is_err());
+        assert_eq!(std::fs::read_to_string(&outside_index).unwrap(), "OUTSIDE INDEX\n");
+        assert!(std::fs::symlink_metadata(wiki.join("_index.md")).unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_search_expand_ignores_related_outside_the_wiki() {
+        let tmp = TempDir::new().unwrap();
+        let wiki = tmp.path().join("wiki");
+        std::fs::write(
+            tmp.path().join("leak.md"),
+            "---\ntitle: LEAKED\n---\nsecret body",
+        )
+        .unwrap();
+        let store = WikiStore::new(wiki);
+        store.ensure_scaffold().unwrap();
+        store
+            .write_page(
+                "concepts/a.md",
+                "---\ntitle: Alpha\nrelated: [../leak.md]\n---\nalpha needle",
+            )
+            .unwrap();
+        let hits = store.search_filtered("needle", 10, None, None, true).unwrap();
+        assert!(hits.iter().all(|h| h.title != "LEAKED" && !h.path.contains("leak")));
+    }
+
+    #[test]
+    fn test_mermaid_depth_is_capped_and_stops_on_empty_frontier() {
+        let tmp = TempDir::new().unwrap();
+        let store = WikiStore::new(tmp.path().join("wiki"));
+        store.ensure_scaffold().unwrap();
+        store.write_page("a.md", "---\ntitle: A\nrelated: [b.md]\n---\n").unwrap();
+        store.write_page("b.md", "---\ntitle: B\n---\n").unwrap();
+        let started = std::time::Instant::now();
+        let out = store.export_mermaid(Some("a.md"), usize::MAX).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(out.contains("\"A\"") && out.contains("\"B\""));
     }
 
     #[test]
@@ -3277,6 +4028,29 @@ This is the body of the page.
         assert_eq!(hits[0].layer, WikiLayer::Core);
     }
 
+    #[tokio::test]
+    async fn scoped_fts_revoke_before_commit_restores_previous_index() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let dir = tempfile::tempdir().unwrap();
+        let fts = WikiFts::open(dir.path()).unwrap();
+        fts.upsert("before.md", "Before", "old body", &[], WikiLayer::Deep, 0.5).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let result = duduclaw_mcp_boundary::io_authority::scope(crate::isolation_io::test_context(live.clone()), async {
+            fts.checked_transaction(|conn| {
+                conn.execute("DELETE FROM wiki_fts", []).unwrap();
+                conn.execute("DELETE FROM wiki_meta", []).unwrap();
+                WikiFts::upsert_rows(conn, "after.md", "After", "new body", &[], WikiLayer::Deep, 0.5)?;
+                live.store(false, Ordering::SeqCst);
+                Ok(())
+            })
+        }).await;
+        assert!(result.is_err());
+        assert_eq!(fts.count().unwrap(), 1);
+        assert_eq!(fts.search("old", 5).unwrap().len(), 1);
+        assert!(fts.search("new", 5).unwrap().is_empty());
+        assert!(fts.conn.is_autocommit());
+    }
+
     #[test]
     fn test_fts_upsert_and_remove() {
         let tmp = TempDir::new().unwrap();
@@ -3548,6 +4322,30 @@ This is the body of the page.
         ]);
     }
 
+    /// v1.84.0: host maintenance rewrites keep the host-owned provenance
+    /// lines a `serialize_page` round-trip drops (trust sync included).
+    #[test]
+    fn host_owned_lines_survive_maintenance_rewrites() {
+        let raw = "---\ntitle: \"x\"\nlayer: context\ntrust: 0.300\n\
+                   host_sources: [\"conversation:telegram:A:m:1\"]\nhost_promoted: true\n---\n\nbody\n";
+        let page = parse_wiki_page("auto/sop/x.md", raw).unwrap();
+        let rewritten = serialize_page(&page);
+        assert!(!rewritten.contains("host_sources"), "the round-trip drops them: {rewritten}");
+        let carried = carry_host_owned_lines(raw, &rewritten);
+        assert!(carried.contains("\nhost_sources: [\"conversation:telegram:A:m:1\"]\n"), "{carried}");
+        assert!(carried.contains("\nhost_promoted: true\n"), "{carried}");
+        assert_eq!(parse_wiki_page("auto/sop/x.md", &carried).unwrap().body, page.body);
+        assert_eq!(carry_host_owned_lines("---\ntitle: y\n---\nb\n", &rewritten), rewritten);
+
+        let tmp = TempDir::new().unwrap();
+        let store = WikiStore::new(tmp.path().join("wiki"));
+        store.write_page("auto/sop/x.md", raw).unwrap();
+        store.update_frontmatter_trust("auto/sop/x.md", 0.25, false).unwrap();
+        let after = std::fs::read_to_string(tmp.path().join("wiki/auto/sop/x.md")).unwrap();
+        assert!(after.contains("host_sources: [\"conversation:telegram:A:m:1\"]"), "{after}");
+        assert!(after.contains("host_promoted: true"), "{after}");
+    }
+
     #[test]
     fn serialize_page_round_trip_preserves_counters_and_special_chars() {
         let tmp = TempDir::new().unwrap();
@@ -3641,5 +4439,44 @@ This is the body of the page.
         // Concept score should be at least 2× dialogue (verified 1.2 × trust 1.4
         // vs raw 0.6 × trust 0.9 → 1.68 vs 0.54 — > 3× separation).
         assert!(hits[0].weighted_score > hits[1].weighted_score * 2.0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rm209_store_refuses_reserved_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    let store = WikiStore::new(root.path().to_path_buf());
+    store.ensure_scaffold().unwrap();
+    for name in ["_INDEX.md", "_LOG.md", "_SCHEMA.md"] {
+        assert!(store.write_page(name, "overwrite").is_err());
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn rm209_both_store_writers_refuse_all_control_links() {
+    for name in ["_index.md", "_log.md", "_index.lock", ".scope.toml"] {
+        for dangling in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let wiki = root.path().join("wiki");
+            std::fs::create_dir(&wiki).unwrap();
+            let victim = root.path().join("victim");
+            if !dangling { std::fs::write(&victim, "").unwrap(); }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&victim, wiki.join(name)).unwrap();
+            #[cfg(windows)]
+            if let Err(error) = std::os::windows::fs::symlink_file(&victim, wiki.join(name)) {
+                eprintln!("RM-209: skipping control-link test: {error}");
+                return;
+            }
+            let store = WikiStore::new(wiki.clone());
+            assert!(store.ensure_scaffold().is_err(), "{name}");
+            assert!(store.write_page("notes/a.md", "---\ntitle: A\n---\nbody").is_err(), "{name}");
+            assert!(store.write_page_with_author("notes/a.md", "---\ntitle: A\n---\nbody", "alice").is_err(), "{name}");
+            assert!(!wiki.join("notes/a.md").exists());
+            if dangling { assert!(!victim.exists()); }
+            else { assert_eq!(std::fs::read_to_string(victim).unwrap(), ""); }
+        }
     }
 }

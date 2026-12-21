@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use duduclaw_core::company_timezone;
 
 impl MethodHandler {
     // ── Cron ────────────────────────────────────────────────
@@ -32,7 +33,11 @@ impl MethodHandler {
             "created_at": row.created_at,
             "updated_at": row.updated_at,
             "last_run_at": row.last_run_at,
+            "next_run": crate::cron_scheduler::next_run(row, Utc::now()).map(|at| at.to_rfc3339()),
             "last_status": row.last_status,
+            "skip_reason": row.skip_reason(),
+            "last_delivery_status": row.last_delivery_status,
+            "last_delivery_reason": row.last_delivery_reason,
             "last_error": row.last_error,
             "run_count": row.run_count,
             "failure_count": row.failure_count,
@@ -48,14 +53,35 @@ impl MethodHandler {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn handle_cron_list(&self) -> WsFrame {
+        self.handle_cron_list_for_user(None).await
+    }
+
+    pub(super) async fn handle_cron_list_for_user(&self, user: Option<&str>) -> WsFrame {
         let store = match self.cron_store().await {
             Ok(s) => s,
             Err(f) => return f,
         };
         match store.list_all().await {
             Ok(rows) => {
-                let tasks: Vec<Value> = rows.iter().map(Self::cron_row_to_json).collect();
+                let mut display = crate::dept_grants::DisplayCreatorAccessCache::load(self).await;
+                let mut tasks = Vec::new();
+                for row in &rows {
+                    let mut value = Self::cron_row_to_json(row);
+                    // Admin controls mirror the existing Admin RPC authority;
+                    // the dispatch response filter removes other owners' Personal rows.
+                    value["can_manage"] = json!(true);
+                    value["can_edit"] = json!(true);
+                    value["can_resume"] = json!(true);
+                    value["can_run"] = json!(true);
+                    let legacy = matches!(store.workflow_binding(&row.id).await, Ok(None));
+                    let target = crate::cron_scheduler::scoped_cron_target_allowed(&*self.registry.read().await, &row.agent_id);
+                    value["can_trial"] = json!(legacy && target && self.cron_mail_trial_available(row, user));
+                    value["creator_access_lost"] = json!(display.display_creator_access_lost(
+                        row.created_by_user_id.as_deref(), &row.agent_id));
+                    tasks.push(value);
+                }
                 WsFrame::ok_response("", json!({ "tasks": tasks }))
             }
             Err(e) => WsFrame::error_response("", &format!("list cron tasks: {e}")),
@@ -82,10 +108,18 @@ impl MethodHandler {
     }
 
     pub(crate) async fn handle_cron_add(&self, params: Value) -> WsFrame {
+        self.handle_cron_add_with_creator(params, None).await
+    }
+
+    // Creator identity is host-supplied, never read from RPC parameters.
+    pub(super) async fn handle_cron_add_with_creator(&self, params: Value, creator: Option<&UserContext>) -> WsFrame {
         let name = match params.get("name").and_then(|v| v.as_str()) {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => return WsFrame::error_response("", "Missing 'name' parameter"),
         };
+        if let Err(message) = crate::scheduled_webchat::check_name(&name) {
+            return WsFrame::error_response("", &message);
+        }
         // Accept both `cron` (new) and `schedule` (legacy) from the dashboard.
         let cron_expr = params
             .get("cron")
@@ -150,6 +184,13 @@ impl MethodHandler {
                 "notify_channel and notify_chat_id must be set together",
             );
         }
+        // RM-124: a WebChat target only ever comes from the conversation the
+        // schedule was created in, never from a form field.
+        if let Err(message) = crate::scheduled_webchat::refuse_supplied_target(
+            notify_channel.as_deref(), notify_chat_id.as_deref(), None,
+        ) {
+            return WsFrame::error_response("", message);
+        }
 
         // Optional cron_timezone — validated against the IANA database so
         // typos surface at the dashboard instead of at firing time.
@@ -169,6 +210,16 @@ impl MethodHandler {
                 );
             }
         }
+
+        let (cron_timezone, zone_note) = match cron_timezone {
+            Some(zone) => (Some(zone), None),
+            None => {
+                let choice = company_timezone::default_for_new_schedule(
+                    &company_timezone::read(&self.home_dir), false, Utc::now(),
+                );
+                (Some(choice.zone), company_timezone::zone_note_zh(&choice.source))
+            }
+        };
 
         // G3 event-trigger fields. `trigger_kind` defaults to "time" (legacy).
         // Unknown kinds are rejected (strict) so a typo surfaces here rather
@@ -228,6 +279,10 @@ impl MethodHandler {
             cron_expr.clone(),
             task_body,
         );
+        if let Some(ctx) = creator {
+            row.created_by_user_id = Some(ctx.user_id.clone());
+            row.on_behalf_of = Some(format!("user:{}", ctx.user_id));
+        }
         row.notify_channel = notify_channel;
         row.notify_chat_id = notify_chat_id;
         row.notify_thread_id = notify_thread_id;
@@ -250,7 +305,7 @@ impl MethodHandler {
         info!(name = %name, cron = %cron_expr, agent_id = %agent_id, "Cron task added");
         WsFrame::ok_response(
             "",
-            json!({ "success": true, "task": Self::cron_row_to_json(&row) }),
+            json!({ "success": true, "task": Self::cron_row_to_json(&row), "zone_note": zone_note }),
         )
     }
 
@@ -271,6 +326,14 @@ impl MethodHandler {
             Err(e) => return WsFrame::error_response("", &format!("lookup: {e}")),
         };
 
+        // A rename must respect the name cap; echoing a legacy name unchanged passes.
+        if let Some(n) = params.get("name").and_then(|v| v.as_str()) {
+            if n != existing.name {
+                if let Err(message) = crate::scheduled_webchat::check_name(n) {
+                    return WsFrame::error_response("", &message);
+                }
+            }
+        }
         let name = params
             .get("name")
             .and_then(|v| v.as_str())
@@ -302,6 +365,17 @@ impl MethodHandler {
         let normalised = crate::cron_scheduler::normalise_cron(&cron_expr);
         if normalised.parse::<cron::Schedule>().is_err() {
             return WsFrame::error_response("", &format!("Invalid cron expression: {cron_expr}"));
+        }
+        // RM-124: a WebChat target cannot be typed in; echoing the stored one
+        // back unchanged (an edit form round-trip) is fine.
+        if params.get("notify_channel").is_some() || params.get("notify_chat_id").is_some() {
+            let field = |key: &str| params.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            if let Err(message) = crate::scheduled_webchat::refuse_supplied_target(
+                field("notify_channel"), field("notify_chat_id"),
+                Some((existing.notify_channel.as_deref(), existing.notify_chat_id.as_deref())),
+            ) {
+                return WsFrame::error_response("", message);
+            }
         }
 
         match store
@@ -489,10 +563,20 @@ impl MethodHandler {
             Err(f) => return f,
         };
 
+        // The gateway deletes a removed job's origin proof record with it.
         let result = if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
-            store.delete(id).await
+            crate::recipient_guard::origin::delete_cron_task(&self.home_dir, &store, id).await
         } else if let Some(name) = params.get("name").and_then(|v| v.as_str()) {
-            store.delete_by_name(name).await
+            let proofs: Vec<String> = match store.list_all().await {
+                Ok(rows) => rows.into_iter().filter(|row| row.name == name)
+                    .filter_map(|row| row.notify_origin_proof).collect(),
+                Err(e) => return WsFrame::error_response("", &format!("delete: {e}")),
+            };
+            let deleted = store.delete_by_name(name).await;
+            if matches!(deleted, Ok(true)) {
+                crate::recipient_guard::origin::forget_async(&self.home_dir, proofs).await;
+            }
+            deleted
         } else {
             return WsFrame::error_response("", "Missing 'id' or 'name' parameter");
         };
@@ -520,6 +604,9 @@ impl MethodHandler {
     /// Returns immediately; the outcome lands in the task's run history, which
     /// the dashboard picks up on its next `cron.list` refresh.
     pub(crate) async fn handle_cron_run_now(&self, params: Value) -> WsFrame {
+        if params.get("trial").is_some_and(|v| v != &Value::Bool(false)) {
+            return WsFrame::error_response("", "Mail trial requires a scoped dashboard user");
+        }
         let id = match params.get("id").and_then(|v| v.as_str()) {
             Some(s) if !s.is_empty() => s.to_string(),
             _ => return WsFrame::error_response("", "Missing 'id' parameter"),
@@ -590,5 +677,75 @@ impl MethodHandler {
             "",
             json!({ "templates": crate::cron_templates::templates_json() }),
         )
+    }
+}
+
+#[cfg(test)]
+mod delivery_fields_tests {
+    use super::*;
+    #[test]
+    fn dashboard_keeps_execution_status_and_adds_delivery_status() {
+        let mut row = CronTaskRow::new("id".into(), "Daily".into(), "sales".into(), "0 9 * * *".into(), "report".into());
+        row.last_status = Some("success".into());
+        row.last_delivery_status = Some("delivery_failed".into());
+        row.last_delivery_reason = Some("notification_delivery_failed".into());
+        let value = MethodHandler::cron_row_to_json(&row);
+        assert_eq!(value["last_status"], "success");
+        assert_eq!(value["last_delivery_status"], "delivery_failed");
+        assert_eq!(value["last_delivery_reason"], "notification_delivery_failed");
+    }
+}
+
+#[cfg(test)]
+mod company_timezone_tests {
+    use super::*;
+
+    fn payload(frame: WsFrame) -> Value {
+        match frame {
+            WsFrame::Response { ok: true, payload: Some(value), .. } => value,
+            other => panic!("expected success: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn company_zone_change_does_not_move_rows_created_earlier() {
+        use chrono::TimeZone;
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        std::fs::write(&config, "[general]\ncompany_timezone = 'Asia/Taipei'\n").unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let store = Arc::new(CronStore::open(home.path()).unwrap());
+        handler.set_cron_store(store.clone()).await;
+        let first = payload(handler.handle_cron_add(json!({
+            "name": "First", "agent_id": "worker", "cron": "0 9 * * *", "task": "report",
+        })).await);
+        assert_eq!(first["task"]["cron_timezone"], "Asia/Taipei");
+        assert!(first["zone_note"].is_null());
+        let id = first["task"]["id"].as_str().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 27, 0, 0, 0).unwrap();
+        let expected = Some(Utc.with_ymd_and_hms(2026, 11, 27, 1, 0, 0).unwrap());
+        assert_eq!(crate::cron_scheduler::next_run(&store.get(id).await.unwrap().unwrap(), now), expected);
+        std::fs::write(&config, "[general]\ncompany_timezone = 'Asia/Tokyo'\n").unwrap();
+        payload(handler.handle_cron_update(json!({"id": id, "task": "updated report"})).await);
+        let stored = store.get(id).await.unwrap().unwrap();
+        assert_eq!(stored.cron_timezone.as_deref(), Some("Asia/Taipei"));
+        assert_eq!(crate::cron_scheduler::next_run(&stored, now), expected);
+        let second = payload(handler.handle_cron_add(json!({
+            "name": "Second", "agent_id": "worker", "cron": "0 9 * * *", "task": "report",
+        })).await);
+        assert_eq!(second["task"]["cron_timezone"], "Asia/Tokyo");
+    }
+
+    #[tokio::test]
+    async fn admin_default_with_dst_company_zone_keeps_zone() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[general]\ncompany_timezone = 'America/New_York'\n").unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        handler.set_cron_store(Arc::new(CronStore::open(home.path()).unwrap())).await;
+        let created = payload(handler.handle_cron_add(json!({
+            "name": "Morning", "agent_id": "worker", "cron": "0 9 * * *", "task": "report",
+        })).await);
+        assert_eq!(created["task"]["cron_timezone"], "America/New_York");
+        assert!(created["zone_note"].is_null());
     }
 }

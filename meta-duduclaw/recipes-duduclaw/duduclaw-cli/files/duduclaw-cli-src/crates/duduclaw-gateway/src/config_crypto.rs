@@ -35,6 +35,103 @@ use std::path::Path;
 use duduclaw_security::secret_manager::SecretManagerConfig;
 use duduclaw_security::secret_ref::{Secret, SecretRef, SecretStatus};
 
+fn opaque_data_key(home: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    use duduclaw_core::keychain::{MasterKeySource, resolve_master_key};
+    let key = match resolve_master_key(home) {
+        MasterKeySource::Filesystem => load_keyfile(home)?,
+        MasterKeySource::Keychain(secret) => {
+            let secret = zeroize::Zeroizing::new(secret);
+            decode_master_key(&secret)?
+        }
+    };
+    Some(zeroize::Zeroizing::new(key))
+}
+
+/// Read-only availability check for the same key source used by opaque data.
+pub fn opaque_data_key_available(home: &Path) -> bool {
+    opaque_data_key(home).is_some()
+}
+
+/// A purpose-separated, gateway-bound signing key. Read-only lookup keeps
+/// a missing/invalid machine key fail-closed instead of replacing it.
+pub(crate) fn watch_link_key(home: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    use ring::hkdf;
+    let master = opaque_data_key(home).ok_or("watch link key unavailable")?;
+    let namespace = std::fs::canonicalize(home).map_err(|_| "watch link key unavailable")?;
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"duduclaw/context-signing");
+    let prk = salt.extract(master.as_ref());
+    let info = [b"computer-watch-link/v1".as_slice(), b"\0", namespace.as_os_str().as_encoded_bytes()];
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    prk.expand(&info, hkdf::HKDF_SHA256).map_err(|_| "watch link key unavailable")?
+        .fill(key.as_mut()).map_err(|_| "watch link key unavailable")?;
+    Ok(key)
+}
+
+// Keychain secrets are text. Accept an explicit hex/base64 encoding of the
+// existing 32-byte machine key, or exactly 32 UTF-8 bytes; never derive a new
+// key or fall back to a different key when a stored entry is malformed.
+fn decode_master_key(secret: &str) -> Option<[u8; 32]> {
+    use base64::Engine;
+    let decoded = if secret.len() == 64 {
+        hex::decode(secret).ok()?
+    } else if secret.len() == 32 {
+        secret.as_bytes().to_vec()
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(secret)
+            .ok()?
+    };
+    let decoded = zeroize::Zeroizing::new(decoded);
+    decoded.as_slice().try_into().ok()
+}
+
+/// Seal opaque data with context binding. Read-only key lookup: unlike a
+/// credential write, a browser snapshot must never silently generate a new
+/// machine key. The caller supplies a versioned, unambiguous AAD encoding.
+pub(crate) fn seal_bytes(home: &Path, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use ring::{
+        aead,
+        rand::{SecureRandom, SystemRandom},
+    };
+    let key = opaque_data_key(home).ok_or("machine encryption key unavailable")?;
+    let key = aead::UnboundKey::new(&aead::AES_256_GCM, key.as_ref())
+        .map_err(|_| "encryption key unavailable")?;
+    let mut nonce = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "encryption RNG failed")?;
+    let mut data = plaintext.to_vec();
+    aead::LessSafeKey::new(key)
+        .seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(aad),
+            &mut data,
+        )
+        .map_err(|_| "encryption failed")?;
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&data);
+    Ok(out)
+}
+
+/// Open opaque data only with the same machine key and context.
+pub(crate) fn open_bytes(home: &Path, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    use ring::aead;
+    if ciphertext.len() < 28 {
+        return Err("invalid sealed data".into());
+    }
+    let key = opaque_data_key(home).ok_or("machine encryption key unavailable")?;
+    let key = aead::UnboundKey::new(&aead::AES_256_GCM, key.as_ref())
+        .map_err(|_| "encryption key unavailable")?;
+    let nonce = aead::Nonce::try_assume_unique_for_key(&ciphertext[..12])
+        .map_err(|_| "invalid sealed data")?;
+    let mut data = ciphertext[12..].to_vec();
+    let plain = aead::LessSafeKey::new(key)
+        .open_in_place(nonce, aead::Aad::from(aad), &mut data)
+        .map_err(|_| "sealed data authentication failed")?;
+    Ok(plain.to_vec())
+}
+
 /// Extract `[secret_manager]` from a config table already sitting in memory.
 ///
 /// Shared by [`decrypt_config_field_async`] and [`read_encrypted_config_field`]
@@ -59,7 +156,16 @@ pub fn load_keyfile_public(home_dir: &Path) -> Option<[u8; 32]> {
 
 fn load_keyfile(home_dir: &Path) -> Option<[u8; 32]> {
     let keyfile = home_dir.join(".keyfile");
-    let bytes = std::fs::read(&keyfile).ok()?;
+    let meta = std::fs::symlink_metadata(&keyfile).ok()?;
+    if !meta.is_file() { return None; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != nix::unistd::Uid::effective().as_raw() || meta.mode() & 0o077 != 0 {
+            tracing::warn!("Machine keyfile is not owned by the current user or is group/world-accessible");
+        }
+    }
+    let bytes = zeroize::Zeroizing::new(std::fs::read(&keyfile).ok()?);
     if bytes.len() == 32 {
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes);
@@ -81,51 +187,80 @@ fn load_keyfile(home_dir: &Path) -> Option<[u8; 32]> {
 /// stay read-only via [`load_keyfile`] so a missing keyfile never silently
 /// destroys an existing ciphertext.
 ///
-/// Returns `None` only when keyfile creation itself fails (RNG failure,
-/// disk full, permission denied) — those cases are logged at `error!`.
+/// Returns `None` on creation/read failure, an invalid existing key, or a
+/// missing key with existing MCP ciphertext. Never replaces such a key.
 fn load_or_create_keyfile(home_dir: &Path) -> Option<[u8; 32]> {
-    if let Some(key) = load_keyfile(home_dir) {
-        return Some(key);
-    }
-
-    // Ensure home_dir exists so the write below can succeed on a fresh install.
-    if !home_dir.exists() {
-        if let Err(e) = std::fs::create_dir_all(home_dir) {
-            tracing::error!(
-                path = %home_dir.display(),
-                "Failed to create DuDuClaw home dir for keyfile: {e}"
-            );
-            return None;
+    use std::io::Write;
+    let path = home_dir.join(".keyfile");
+    // Share the key-init lock with the MCP secret store. Re-read under the
+    // lock so a simultaneous first credential write never rotates its key.
+    let result = duduclaw_core::with_file_lock(&path, || {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                return load_keyfile(home_dir).ok_or_else(|| std::io::Error::other("invalid machine key"));
+            }
+            Ok(_) => return Err(std::io::Error::other("machine key is not a regular file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-    }
-
-    let key = match duduclaw_security::crypto::CryptoEngine::generate_key() {
-        Ok(k) => k,
+        for dir in [home_dir.join("secrets/mcp"), home_dir.join("backups/mcp-migrate")] {
+            match std::fs::read_dir(dir) {
+                Ok(files) => {
+                    for file in files {
+                        if file?.path().extension().is_some_and(|ext| ext == "enc") {
+                            return Err(std::io::Error::other("machine key missing for existing MCP secrets"));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // Never replace a lost key while remote MCP credentials still exist.
+        for name in ["servers.json", "company_servers.json", "member_servers.json"] {
+            match std::fs::symlink_metadata(home_dir.join("remote_mcp").join(name)) {
+                Ok(_) => return Err(std::io::Error::other("machine key missing for existing remote MCP secrets")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let key = duduclaw_security::crypto::CryptoEngine::generate_key()
+            .map_err(|_| std::io::Error::other("machine key generation failed"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        duduclaw_core::platform::set_owner_only(&path)?;
+        file.write_all(&key)?;
+        file.sync_all()?;
+        Ok(key)
+    });
+    match result {
+        Ok(key) => Some(key),
         Err(e) => {
-            tracing::error!("Failed to generate AES-256 keyfile (RNG failure): {e}");
-            return None;
+            tracing::error!("Cannot load or create machine encryption key: {e}");
+            None
         }
-    };
-
-    let keyfile = home_dir.join(".keyfile");
-    if let Err(e) = std::fs::write(&keyfile, key) {
-        tracing::error!(
-            path = %keyfile.display(),
-            "Failed to write new keyfile: {e}"
-        );
-        return None;
     }
+}
 
-    // Tighten permissions to owner-only — best-effort, don't fail the write.
-    if let Err(e) = duduclaw_core::platform::set_owner_only(&keyfile) {
-        tracing::warn!(
-            path = %keyfile.display(),
-            "Could not tighten keyfile permissions to owner-only: {e}"
-        );
-    }
-
-    tracing::info!(path = %keyfile.display(), "Generated new AES-256 keyfile");
-    Some(key)
+/// Context-bound remote MCP stores share the legacy machine key and wire
+/// cipher. Only writes may initialize a key; reads never repair key loss.
+pub(crate) fn remote_mcp_crypto(
+    home: &Path,
+    create: bool,
+) -> Result<duduclaw_security::crypto::CryptoEngine, String> {
+    let key = zeroize::Zeroizing::new(if create {
+        load_or_create_keyfile(home)
+    } else {
+        load_keyfile(home)
+    }.ok_or("remote MCP encryption key unavailable")?);
+    duduclaw_security::crypto::CryptoEngine::new(&key)
+        .map_err(|_| "remote MCP encryption key unavailable".into())
 }
 
 /// Decrypt a base64-encoded encrypted value using the per-machine keyfile.
@@ -367,9 +502,15 @@ pub async fn decrypt_config_field_async(
     home_dir: &Path,
 ) -> Option<Secret> {
     let sm_cfg = secret_manager_config_from_table(table);
-    let raw = config_secret_ref(table, section, field_base)
-        .resolve(&sm_cfg, home_dir)
-        .await?;
+    let reference = config_secret_ref(table, section, field_base);
+    let raw = match reference.resolve_local(home_dir) {
+        duduclaw_security::secret_ref::LocalOutcome::Resolved(secret) => secret,
+        duduclaw_security::secret_ref::LocalOutcome::Unset => return None,
+        duduclaw_security::secret_ref::LocalOutcome::NeedsBackend(_) => {
+            crate::egress_client::builtin_dispatch_started();
+            reference.resolve(&sm_cfg, home_dir).await?
+        }
+    };
     Some(apply_field_repairs(field_base, raw))
 }
 
@@ -424,9 +565,15 @@ pub async fn read_agent_channel_token(
     channel: &str,
     sm_cfg: &SecretManagerConfig,
 ) -> Option<Secret> {
-    agent_channel_token_ref(home_dir, agent_id, channel)?
-        .resolve(sm_cfg, home_dir)
-        .await
+    let reference = agent_channel_token_ref(home_dir, agent_id, channel)?;
+    match reference.resolve_local(home_dir) {
+        duduclaw_security::secret_ref::LocalOutcome::Resolved(secret) => Some(secret),
+        duduclaw_security::secret_ref::LocalOutcome::Unset => None,
+        duduclaw_security::secret_ref::LocalOutcome::NeedsBackend(_) => {
+            crate::egress_client::builtin_dispatch_started();
+            reference.resolve(sm_cfg, home_dir).await
+        }
+    }
 }
 
 /// The [`SecretRef`] for one agent's `[channels.<channel>] bot_token(_enc)`.
@@ -523,6 +670,14 @@ pub async fn resolve_agent_channel_token_via_reports_to(
     agent_id: &str,
     channel: &str,
 ) -> Option<Secret> {
+    resolve_agent_channel_token_owner_via_reports_to(home_dir, agent_id, channel)
+        .await.map(|(_, token)| token)
+}
+
+/// Keep the transport owner alongside the credential for outbound history routing.
+pub(crate) async fn resolve_agent_channel_token_owner_via_reports_to(
+    home_dir: &Path, agent_id: &str, channel: &str,
+) -> Option<(String, Secret)> {
     let sm_cfg = SecretManagerConfig::load_from_home(home_dir).await;
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut current = agent_id.to_string();
@@ -537,7 +692,7 @@ pub async fn resolve_agent_channel_token_via_reports_to(
             return None;
         }
         if let Some(tok) = read_agent_channel_token(home_dir, &current, channel, &sm_cfg).await {
-            return Some(tok);
+            return Some((current, tok));
         }
         match read_reports_to(home_dir, &current) {
             Some(parent) => current = parent,
@@ -569,12 +724,17 @@ pub async fn resolve_agent_channel_token_via_reports_to(
 /// is exactly the one the user has talked to. Callers should try each
 /// candidate in order until one send succeeds.
 pub async fn channel_dm_token_candidates(home_dir: &Path, channel: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    channel_dm_token_candidates_with_owners(home_dir, channel).await.into_iter().map(|(_, token)| token).collect()
+}
+
+/// Preserve the bot owner alongside each candidate for outbound history routing.
+pub(crate) async fn channel_dm_token_candidates_with_owners(home_dir: &Path, channel: &str) -> Vec<(Option<String>, String)> {
+    let mut out: Vec<(Option<String>, String)> = Vec::new();
     if let Some(field) = crate::otp_delivery::token_field(channel) {
         // No `is_empty` guard: the resolver cannot hand back an empty token
         // (WP-H1 — `Secret::new` refuses the empty string).
         if let Some(tok) = read_encrypted_config_field(home_dir, "channels", field).await {
-            out.push(tok);
+            out.push((None, tok));
         }
     }
     let agents_dir = home_dir.join("agents");
@@ -592,8 +752,8 @@ pub async fn channel_dm_token_candidates(home_dir: &Path, channel: &str) -> Vec<
     for id in ids {
         if let Some(tok) = read_agent_channel_token(home_dir, &id, channel, &sm_cfg).await {
             let tok = tok.expose_owned();
-            if !out.contains(&tok) {
-                out.push(tok);
+            if !out.iter().any(|(_, existing)| existing == &tok) {
+                out.push((Some(id.clone()), tok));
             }
         }
     }
@@ -822,6 +982,26 @@ mod telegram_token_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn opaque_key_decoding_preserves_the_machine_key_and_refuses_malformed_entries() {
+        use base64::Engine;
+        let key = [42u8; 32];
+        assert_eq!(decode_master_key(&hex::encode(key)), Some(key));
+        assert_eq!(
+            decode_master_key(&base64::engine::general_purpose::STANDARD.encode(key)),
+            Some(key)
+        );
+        assert_eq!(decode_master_key(&"a".repeat(32)), Some([b'a'; 32]));
+        for bad in [
+            "",
+            "bad-key",
+            &"x".repeat(64),
+            &base64::engine::general_purpose::STANDARD.encode([1u8; 31]),
+        ] {
+            assert!(decode_master_key(bad).is_none());
+        }
+    }
+
     struct TempHome(std::path::PathBuf);
     impl TempHome {
         fn new() -> Self {
@@ -1001,6 +1181,40 @@ mod tests {
         assert!(keyfile.exists(), "keyfile should now exist on disk");
         let bytes = std::fs::read(&keyfile).unwrap();
         assert_eq!(bytes.len(), 32, "keyfile must be a 32-byte AES-256 key");
+    }
+
+    #[test]
+    fn encrypted_config_and_mcp_first_writes_share_one_machine_key() {
+        let home = TempHome::new();
+        let path = home.path().to_owned();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other_barrier = barrier.clone();
+        let writer = std::thread::spawn(move || {
+            other_barrier.wait();
+            let env = serde_json::json!({"TOKEN":"mcp-secret"}).as_object().unwrap().clone();
+            duduclaw_security::mcp_secret_store::store_mcp_env(&path, "alice", "vendor", &env).unwrap()
+        });
+        barrier.wait();
+        let encrypted = encrypt_value("config-secret", home.path()).unwrap();
+        let references = writer.join().unwrap();
+        assert_eq!(decrypt_value(&encrypted, home.path()).as_deref(), Some("config-secret"));
+        assert_eq!(duduclaw_security::mcp_secret_store::resolve_mcp_env(
+            home.path(), "alice", "vendor", &references,
+        ).unwrap()["TOKEN"], "mcp-secret");
+    }
+
+    #[test]
+    fn config_write_does_not_replace_invalid_or_lost_mcp_key() {
+        let home = TempHome::new();
+        let keyfile = home.path().join(".keyfile");
+        std::fs::write(&keyfile, b"invalid").unwrap();
+        assert!(encrypt_value("config-secret", home.path()).is_none());
+        assert_eq!(std::fs::read(&keyfile).unwrap(), b"invalid");
+        std::fs::remove_file(&keyfile).unwrap();
+        std::fs::create_dir_all(home.path().join("secrets/mcp")).unwrap();
+        std::fs::write(home.path().join("secrets/mcp/alice.enc"), "encrypted-store").unwrap();
+        assert!(encrypt_value("config-secret", home.path()).is_none());
+        assert!(!keyfile.exists());
     }
 
     #[test]

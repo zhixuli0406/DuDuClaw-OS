@@ -9,13 +9,43 @@
 //! "agent has no tools" class — the M6 fail-closed auth gate killing the MCP
 //! server at boot when no `DUDUCLAW_MCP_API_KEY` reaches its env.
 //!
-//! Probe 2 (`grok_probe`): binary + version + live `grok -p "ping"` with the
-//! runtime's own HOME/env stamping and auth-signature verdict. The CLI keeps
-//! its richer evidence bundle (PTY one-shot retry) on top of this.
+//! Probe 2 (`grok_probe`): binary + `--version` only. Health checks never
+//! submit prompts or consume model quota; authentication is verified by turns.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+
+pub fn launchd_exit_78(output: &str) -> bool {
+    output.lines().any(|line| line.trim() == "last exit code = 78")
+}
+
+#[cfg(target_os = "macos")]
+pub async fn launchd_restart_warning() -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let home = dirs::home_dir().unwrap_or_default();
+    for label in [duduclaw_core::autostart::LAUNCHD_LABEL, duduclaw_core::autostart::LEGACY_LAUNCHD_LABEL] {
+        let plist = duduclaw_core::autostart::launchd_plist_path_in(&home, label);
+        if !plist.exists() { continue; }
+        let target = format!("gui/{uid}/{label}");
+        if let Ok(output) = tokio::process::Command::new("/bin/launchctl").args(["print", &target]).output().await {
+            if output.status.success() && launchd_exit_78(&String::from_utf8_lossy(&output.stdout)) {
+                return Some(format!("launchd reports exit code 78. Restart the service with `{}`.", "duduclaw service restart"));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    use super::launchd_exit_78;
+    #[test]
+    fn parses_launchd_last_exit_78() {
+        assert!(launchd_exit_78("gui/501/com.duduclaw.gateway = {\n state = waiting\n last exit code = 78\n}"));
+        assert!(!launchd_exit_78("state = running\nlast exit code = 0"));
+    }
+}
 
 // ── MCP server cold-start ───────────────────────────────────────
 
@@ -100,14 +130,10 @@ pub fn mcp_cold_start_status_and_message(
     }
 }
 
-/// Run the same internal-key provisioning the gateway does at startup, then
-/// spawn one `mcp-server` child and classify its cold-start behavior.
-/// Idempotent and side-effect-light: provisioning reuses the existing
-/// `gateway-internal` key (or mints it on a fresh home, exactly like a first
-/// gateway boot would). Same age rules as boot — a key past
-/// `mcp_internal_key::ROTATE_AFTER_DAYS` is rotated here too, so running
-/// `duduclaw doctor` on an install whose key expired both reports and repairs
-/// it.
+/// Rotate/provision a key in an existing config, then probe an MCP child.
+/// Without the running gateway's validated listener and edition this probe
+/// refuses to create a missing config. It also refuses an unreadable MFA
+/// policy store; start the gateway to initialize a fresh installation.
 pub async fn mcp_cold_start_probe(home: &Path) -> McpColdStartReport {
     let bin = duduclaw_core::resolve_duduclaw_bin();
     if !bin.is_absolute() {
@@ -138,6 +164,7 @@ pub async fn mcp_cold_start_probe(home: &Path) -> McpColdStartReport {
     // MCP server into a red doctor result. Signed ≠ authorized: `doctor-probe`
     // is no agent's ancestor and no system sender, so it still cannot delegate.
     let mut cmd = tokio::process::Command::new(&bin);
+    duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
     cmd.arg("mcp-server")
         .envs(duduclaw_core::agent_identity_env_vars(home, "doctor-probe"))
         .envs(forward.iter().map(|(k, v)| (k.clone(), v.clone())))
@@ -252,6 +279,132 @@ fn bind_is_loopback(bind: &str) -> bool {
     bind.parse::<std::net::IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
+}
+
+// ── Subscription accounts (2026-10-16 risk disclosure) ──────────
+//
+// Owner decision: subscription logins stay supported, but every surface that
+// configures one must say the policy risk. `doctor` is where an operator who
+// set the account up long ago (or by hand in config.toml) still sees it.
+
+/// Ids of Claude subscription accounts: `[[accounts]]` entries with
+/// `type = "oauth"` whose `provider` is `anthropic` or unset (the rotator's
+/// default), in file order. Other providers' oauth entries (a GitHub Copilot
+/// seat from `duduclaw auth device`, say) are left out: the line below quotes
+/// Anthropic's policy, which does not cover them. Entries with no id are
+/// counted as `"(未命名)"` so the count stays honest.
+pub fn subscription_account_ids_of(table: &toml::Table) -> Vec<String> {
+    table
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.as_table())
+                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("oauth"))
+                .filter(|t| {
+                    matches!(
+                        t.get("provider").and_then(|v| v.as_str()),
+                        None | Some("anthropic")
+                    )
+                })
+                .map(|t| {
+                    t.get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("(未命名)")
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// zh-TW doctor line for a deployment with at least one subscription
+/// account configured; `None` when there is none (or config is unreadable,
+/// which another check already reports).
+pub fn subscription_risk_notice_of(table: &toml::Table) -> Option<String> {
+    let ids = subscription_account_ids_of(table);
+    if ids.is_empty() {
+        return None;
+    }
+    let rotation = if ids.len() > 1 {
+        "用輪替多個訂閱帳號來避開用量上限，和 Pro / Max 以一般使用為前提的用量規定衝突。"
+    } else {
+        ""
+    };
+    Some(format!(
+        "已設定 {} 個 Claude 訂閱（OAuth）帳號：{}。{}{}",
+        ids.len(),
+        ids.join("、"),
+        rotation,
+        duduclaw_core::subscription_risk::subscription_risk_line_zh()
+    ))
+}
+
+/// [`subscription_risk_notice_of`] for the live home's `config.toml`.
+pub fn subscription_risk_notice(home: &Path) -> Option<String> {
+    std::fs::read_to_string(home.join("config.toml"))
+        .ok()
+        .and_then(|raw| raw.parse::<toml::Table>().ok())
+        .and_then(|t| subscription_risk_notice_of(&t))
+}
+
+#[cfg(test)]
+mod subscription_risk_notice_tests {
+    use super::*;
+
+    fn table(s: &str) -> toml::Table {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn no_oauth_account_means_no_line() {
+        assert!(subscription_risk_notice_of(&table("")).is_none());
+        assert!(
+            subscription_risk_notice_of(&table(
+                "[[accounts]]\nid='k'\ntype='api_key'\nanthropic_api_key_enc='x'\n"
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn one_oauth_account_is_named_with_the_policy_link() {
+        let msg = subscription_risk_notice_of(&table(
+            "[[accounts]]\nid='sub'\ntype='oauth'\noauth_token_enc='x'\n",
+        ))
+        .unwrap();
+        assert!(msg.contains("1 個"), "{msg}");
+        assert!(msg.contains("sub"), "{msg}");
+        assert!(msg.contains(duduclaw_core::subscription_risk::ANTHROPIC_LEGAL_URL));
+        assert!(!msg.contains("輪替"), "{msg}");
+    }
+
+    #[test]
+    fn other_providers_oauth_accounts_are_not_counted() {
+        assert!(
+            subscription_risk_notice_of(&table(
+                "[[accounts]]\nid='seat'\ntype='oauth'\nprovider='github'\n[[accounts]]\nid='c'\ntype='oauth'\nprovider='openai'\n"
+            ))
+            .is_none()
+        );
+        let msg = subscription_risk_notice_of(&table(
+            "[[accounts]]\nid='seat'\ntype='oauth'\nprovider='github'\n[[accounts]]\nid='claude'\ntype='oauth'\nprovider='anthropic'\n",
+        ))
+        .unwrap();
+        assert!(msg.contains("1 個"), "{msg}");
+        assert!(msg.contains("claude") && !msg.contains("seat"), "{msg}");
+    }
+
+    #[test]
+    fn several_oauth_accounts_mention_rotation() {
+        let msg = subscription_risk_notice_of(&table(
+            "[[accounts]]\nid='a'\ntype='oauth'\n[[accounts]]\nid='b'\ntype='oauth'\n[[accounts]]\nid='k'\ntype='api_key'\n",
+        ))
+        .unwrap();
+        assert!(msg.contains("2 個"), "{msg}");
+        assert!(msg.contains("a、b"), "{msg}");
+        assert!(msg.contains("輪替"), "{msg}");
+    }
 }
 
 // ── Credentials (WP-H1 P1) ──────────────────────────────────────
@@ -381,25 +534,12 @@ pub fn credential_audit(home: &Path) -> CredentialAudit {
 
 // ── Grok CLI ────────────────────────────────────────────────────
 
-/// Outcome of the live `grok -p "ping"` run.
+/// Outcome of the non-billable `grok --version` probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrokProbeOutcome {
-    /// Non-empty stdout on exit 0 — headless path healthy.
-    Ok {
-        stdout_chars: usize,
-    },
-    /// stderr matched a not-logged-in / expired-credential signature.
-    AuthFailed {
-        stderr_tail: String,
-    },
-    /// Exit 0 but empty stdout — the headless-under-pipe class (the runtime
-    /// applies a PTY one-shot retry for this; the CLI doctor demonstrates it).
+    Ok { stdout_chars: usize },
     EmptyExit0,
-    /// Non-zero exit without an auth signature.
-    Failed {
-        exit: Option<i32>,
-        stderr_tail: String,
-    },
+    Failed { exit: Option<i32>, stderr_tail: String },
     SpawnFailed(String),
     Timeout,
 }
@@ -412,79 +552,76 @@ pub struct GrokProbeReport {
     pub outcome: GrokProbeOutcome,
 }
 
-/// Probe the grok CLI the way `GrokRuntime` drives it (same HOME/env
-/// stamping, same auth-signature helper). Returns `None` when grok is not
-/// installed — callers omit the check instead of reporting a failure.
+/// Check installation with `--version` only. This deliberately makes no claim
+/// about login or model service health. Absence omits the doctor card.
 pub async fn grok_probe(home: &Path) -> Option<GrokProbeReport> {
     let path = duduclaw_core::which_grok().or_else(|| duduclaw_core::which_grok_in_home(home))?;
-
-    let version = match tokio::time::timeout(
-        Duration::from_secs(5),
-        duduclaw_core::platform::async_command_for(&path)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) => {
-            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!v.is_empty()).then_some(v)
-        }
-        _ => None,
-    };
-
-    // Same HOME/env stamping as the runtime (launchd/Docker HOME fix).
-    let user_home =
-        crate::runtime::grok::resolve_user_home(home, std::env::var("HOME").ok().as_deref());
-    let grok_home_override = std::env::var("GROK_HOME").ok();
-    let home_env = crate::runtime::grok::build_home_env(&user_home, grok_home_override.as_deref());
-
     let mut cmd = duduclaw_core::platform::async_command_for(&path);
-    cmd.args(["-p", "ping"]).stdin(Stdio::null());
-    for (k, v) in &home_env {
-        cmd.env(k, v);
-    }
-
-    let outcome = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
-        Err(_) => GrokProbeOutcome::Timeout,
-        Ok(Err(e)) => GrokProbeOutcome::SpawnFailed(e.to_string()),
-        Ok(Ok(out)) => {
+    duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
+    cmd.arg("--version");
+    let mut version = None;
+    let outcome = match crate::process_group::output(&mut cmd, None, Duration::from_secs(5)).await {
+        Err(crate::process_group::OutputError::Timeout) => GrokProbeOutcome::Timeout,
+        Err(crate::process_group::OutputError::Io(error)) => GrokProbeOutcome::SpawnFailed(error.to_string()),
+        Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stderr_tail = duduclaw_core::truncate_bytes(stderr.trim(), 300).to_string();
-            if crate::runtime::grok::looks_like_grok_auth_failure(&stderr) {
-                GrokProbeOutcome::AuthFailed { stderr_tail }
-            } else if out.status.success() {
-                let chars = stdout.trim().chars().count();
-                if chars == 0 {
-                    GrokProbeOutcome::EmptyExit0
-                } else {
-                    GrokProbeOutcome::Ok {
-                        stdout_chars: chars,
-                    }
-                }
-            } else {
+            if !out.status.success() {
                 GrokProbeOutcome::Failed {
                     exit: out.status.code(),
-                    stderr_tail,
+                    stderr_tail: duduclaw_core::truncate_bytes(String::from_utf8_lossy(&out.stderr).trim(), 300).to_string(),
                 }
+            } else if stdout.trim().is_empty() {
+                GrokProbeOutcome::EmptyExit0
+            } else {
+                version = Some(stdout.trim().to_string());
+                GrokProbeOutcome::Ok { stdout_chars: stdout.trim().chars().count() }
             }
         }
     };
-
-    Some(GrokProbeReport {
-        path,
-        version,
-        outcome,
-    })
+    Some(GrokProbeReport { path, version, outcome })
 }
-
-// ── Tests ───────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_doctor_and_detection_never_invoke_a_prompt() {
+        if let Ok(home) = std::env::var("DUDUCLAW_TEST_GROK_PROBE_HOME") {
+            let report = grok_probe(Path::new(&home)).await.unwrap();
+            assert_eq!(report.version.as_deref(), Some("fixture-version"));
+            assert!(matches!(report.outcome, GrokProbeOutcome::Ok { .. }), "{report:?}");
+            let runtime = crate::runtime::grok::GrokRuntime::new();
+            use crate::runtime::AgentRuntime;
+            assert!(runtime.is_available().await);
+            let calls = std::fs::read_to_string(Path::new(&home).join("calls")).unwrap();
+            assert!(calls.lines().count() >= 2, "{calls}");
+            assert!(calls.lines().all(|args| args == "--version" || args == "--help"), "{calls}");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("grok");
+        std::fs::write(&script, r#"#!/bin/sh
+if [ "${CLAUDE_CODE_MESSAGING_TOKEN+x}" = x ] || [ "${ANTHROPIC_API_KEY+x}" = x ]; then exit 71; fi
+printf '%s\n' "$*" >> "$HOME/calls"
+if [ "$#" = 1 ] && [ "$1" = --version ]; then printf 'fixture-version'; exit 0; fi
+exit 73
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "doctor_probes::tests::grok_doctor_and_detection_never_invoke_a_prompt", "--nocapture"])
+            .env("DUDUCLAW_TEST_GROK_PROBE_HOME", root.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", root.path().display())).env("HOME", root.path())
+            .env("GROK_HOME", root.path().join("grok-config"))
+            .env("XAI_API_KEY", "fixture-xai")
+            .env("CLAUDE_CODE_MESSAGING_TOKEN", "fixture-messaging")
+            .env("ANTHROPIC_API_KEY", "fixture-anthropic")
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
 
     #[test]
     fn classify_pass_on_initialize_result() {

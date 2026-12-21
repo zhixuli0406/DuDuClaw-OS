@@ -4,18 +4,31 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+reqwest = { workspace = true }
+ferrous-opencc = { workspace = true }
+duduclaw-isolation.workspace = true
+duduclaw-execution.workspace = true
+portable-pty = "0.9"
 serde = { workspace = true }
 serde_json = { workspace = true }
+rusqlite = { workspace = true }
+# Agent File frontmatter reuses the importer's already locked YAML parser.
+serde_yaml = "0.9"
 toml = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+iana-time-zone = "0.1"
 cron = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+zeroize = { workspace = true }
 fs2 = "0.4"
+# Reuse the version already locked for Windows path canonicalization.
+dunce = "1.0.5"
+semver = "1"
 # relay_protocol.rs (WP-E2): base64-encodes/decodes HookFrame.body_b64 — the
 # wire type shared verbatim with duduclaw-relay, which already depends on
 # this exact version.
@@ -27,6 +40,7 @@ base64 = { workspace = true }
 # once, to mint `~/.duduclaw/identity.key`.
 hmac = "0.12"
 sha2 = "0.10"
+minisign-verify = "0.2"
 getrandom = "0.3"
 # llm_contract (LLM output contract primitives): RFC 3986 encoding of canonical
 # coverage refs and NFC normalization before encoding. Both already in Cargo.lock.
@@ -35,6 +49,10 @@ unicode-normalization = "0.1.25"
 
 [features]
 default = []
+# Explicit fixture API only; production resolution never elevates.
+test-edition-override = []
+# Synthetic root-key intake for dependent-crate debug tests only.
+test-root-key = []
 # Synthetic policy for dependent-crate debug tests; ineffective in release libraries/binaries.
 installation-policy-test-hooks = []
 # `compat.d` declarative app-compatibility runner registry (src/compat_runners.rs).
@@ -67,7 +85,17 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_IO",
     "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_SystemServices",
     "Win32_System_Console",
+    "Win32_System_WindowsProgramming",
+    # windows_private_state::write_atomic: NtSetInformationFile(FileRenameInformation)
+    # renames relative to the pinned directory handle (Win32 FileRenameInfo rejects it).
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
 ] }
 
 [dev-dependencies]

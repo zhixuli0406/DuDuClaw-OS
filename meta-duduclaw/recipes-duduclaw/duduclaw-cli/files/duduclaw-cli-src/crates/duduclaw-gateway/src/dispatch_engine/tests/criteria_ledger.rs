@@ -15,7 +15,7 @@ struct RecordingJudge {
 
 #[async_trait]
 impl AcceptanceJudge for RecordingJudge {
-    async fn judge(&self, _c: &str, task: &str, result: &str) -> Result<AcceptanceVerdict, String> {
+    async fn judge(&self, _c: &str, task: &crate::session_notice::PreparedPrompt, result: &str) -> Result<AcceptanceVerdict, String> {
         *self.task.lock().unwrap() = Some(task.to_string());
         *self.result.lock().unwrap() = Some(result.to_string());
         Ok(AcceptanceVerdict {
@@ -28,7 +28,7 @@ impl AcceptanceJudge for RecordingJudge {
     async fn judge_with_criteria(
         &self,
         c: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
         handles: &[String],
     ) -> Result<AcceptanceVerdict, String> {
@@ -48,6 +48,7 @@ fn write_goal_loop_config(home: &std::path::Path, mode: &str) {
 /// Seed a `review` goal with a two-criterion ledger (or none) and an open
 /// iteration round, completed with `reply`.
 async fn seed(store: &TaskStore, id: &str, with_ledger: bool, reply: &str) {
+    ensure_autonomy_agent(store, "probe");
     let mut g = pending_goal(id);
     g.assigned_to = "probe".into();
     g.acceptance_criteria = Some("產出 hello.txt\n內容含「你好」".into());
@@ -280,12 +281,12 @@ fn prompt_without_handles_is_byte_identical_and_enforce_adds_the_contract() {
     for d in [Difficulty::Simple, Difficulty::Complex] {
         let plain = build_acceptance_prompt_for("crit", "task", "result", d);
         assert_eq!(
-            build_acceptance_prompt_with_criteria("crit", "task", "result", d, &[]),
+            build_acceptance_prompt_with_criteria("crit", &crate::session_notice::PreparedPrompt::data("task"), "result", d, &[]),
             plain
         );
         assert!(!plain.contains("\"criteria\""));
         let enforce =
-            build_acceptance_prompt_with_criteria("crit", "task", "result", d, &handles());
+            build_acceptance_prompt_with_criteria("crit", &crate::session_notice::PreparedPrompt::data("task"), "result", d, &handles());
         assert!(enforce.contains("acceptance ledger (C1, C2)"), "{enforce}");
         assert!(enforce.contains("a missing or duplicated handle counts as FAIL"));
         assert!(enforce.contains("\"criteria\": [{\"id\": \"C1\", \"pass\": true|false"));
@@ -473,7 +474,7 @@ async fn llm_judge_enforces_criteria_end_to_end() {
     let v = judge
         .judge_with_criteria(
             "產出 hello.txt\n內容含你好",
-            "研究 hello",
+            &crate::session_notice::PreparedPrompt::data("研究 hello"),
             "done",
             &handles(),
         )
@@ -483,7 +484,7 @@ async fn llm_judge_enforces_criteria_end_to_end() {
     // The same reply through the plain entry point ignores `criteria` in the
     // lenient (default, no home) path.
     let v = judge
-        .judge("產出 hello.txt\n內容含你好", "研究 hello", "done")
+        .judge("產出 hello.txt\n內容含你好", &crate::session_notice::PreparedPrompt::data("研究 hello"), "done")
         .await
         .unwrap();
     assert!(v.passed);
@@ -494,7 +495,7 @@ struct AcceptingJudge;
 
 #[async_trait]
 impl AcceptanceJudge for AcceptingJudge {
-    async fn judge(&self, _c: &str, _t: &str, _r: &str) -> Result<AcceptanceVerdict, String> {
+    async fn judge(&self, _c: &str, _t: &crate::session_notice::PreparedPrompt, _r: &str) -> Result<AcceptanceVerdict, String> {
         Ok(AcceptanceVerdict { passed: true, feedback: "ok".into(), aspects: None })
     }
 }

@@ -4,13 +4,8 @@
 // collide with the `winit` crate it wraps, and so it reads unambiguously as
 // "the winit *backend*" per the task's requested module split.
 //
-// This is the one piece of this spike that's inherently temporary: `winit`
-// runs the compositor nested inside a host Wayland/X11 session rather than
-// owning a real output via DRM/KMS. That's the correct shape for a Mac-
-// developed / Linux-VM-verified spike (see BUILD.md) — swapping in a real
-// DRM/libinput backend is out of scope here and would need `backend_drm` +
-// `backend_libinput` + `backend_udev` smithay features this crate
-// deliberately doesn't enable yet.
+// This backend runs inside a host Wayland/X11 session. Its output follows
+// the host window geometry and does not modeset the host display.
 
 use std::time::Duration;
 
@@ -133,15 +128,19 @@ pub fn init_winit(
 
         match event {
             WinitEvent::Resized { size, .. } => {
-                output.change_current_state(
-                    Some(Mode {
-                        size,
-                        refresh: 60_000,
-                    }),
-                    None,
-                    None,
-                    None,
-                );
+                if size.w <= 0 || size.h <= 0 {
+                    return;
+                }
+                let mode = Mode { size, refresh: 60_000 };
+                let previous = output.current_mode();
+                if previous == Some(mode) {
+                    return;
+                }
+                output.set_preferred(mode);
+                output.change_current_state(Some(mode), None, None, None);
+                if let Some(previous) = previous {
+                    output.delete_mode(previous);
+                }
                 // WM-3: layer surfaces are arranged against the output's MODE,
                 // so a resize leaves every anchored one at the old geometry
                 // (and the exclusive zone stale) unless the map is re-arranged

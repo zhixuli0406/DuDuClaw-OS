@@ -161,9 +161,11 @@ pub enum OpKind {
     PointerMove,
     /// `button`.
     PointerButton,
-    /// `key` / `key_name` / `text`. `gesture_modifier` is true only for a raw
+    /// `key` / `key_name` / ASCII `text`. `gesture_modifier` is true only for a raw
     /// `key` carrying a Logo/Alt keycode (see [`is_gesture_modifier_keycode`]).
     Keyboard { gesture_modifier: bool },
+    /// Unicode text uses the focused text-input object instead of the keyboard grab.
+    UnicodeText,
 }
 
 /// Live seat/session facts the routing decision reads. Gathered by
@@ -175,7 +177,8 @@ pub struct SynthesisEnv {
     /// `now - codrive_last_human_activity`.
     pub human_idle: Duration,
     /// Does an input method hold the HUMAN seat's keyboard grab? (Normal and
-    /// wanted for fcitx5 — it is only a problem for synthesis.)
+    /// wanted for fcitx5. This blocks raw key synthesis, while Unicode
+    /// checks the active text-input transaction separately.)
     pub human_ime_grabbed: bool,
     /// Does the human seat's keyboard have a focused surface to deliver to?
     pub human_has_kbd_focus: bool,
@@ -306,13 +309,11 @@ fn synthesis_blocker(kind: OpKind, env: &SynthesisEnv) -> Option<RefuseReason> {
     if env.human_idle < HUMAN_ACTIVE_WINDOW {
         return Some(RefuseReason::HumanActive);
     }
-    if matches!(kind, OpKind::Keyboard { .. }) {
-        if env.human_ime_grabbed {
-            return Some(RefuseReason::ImeGrabHumanSeat);
-        }
-        if !env.human_has_kbd_focus {
-            return Some(RefuseReason::NoHumanFocus);
-        }
+    if matches!(kind, OpKind::Keyboard { .. }) && env.human_ime_grabbed {
+        return Some(RefuseReason::ImeGrabHumanSeat);
+    }
+    if matches!(kind, OpKind::Keyboard { .. } | OpKind::UnicodeText) && !env.human_has_kbd_focus {
+        return Some(RefuseReason::NoHumanFocus);
     }
     None
 }
@@ -329,6 +330,7 @@ pub fn op_kind_of(cmd: &InjectCmd) -> OpKind {
         InjectCmd::Key { keycode, .. } => {
             OpKind::Keyboard { gesture_modifier: is_gesture_modifier_keycode(*keycode) }
         }
+        InjectCmd::Text { s } if !s.is_ascii() => OpKind::UnicodeText,
         InjectCmd::KeyName { .. } | InjectCmd::Text { .. } => {
             OpKind::Keyboard { gesture_modifier: false }
         }
@@ -403,12 +405,11 @@ impl DuduclawComp {
                 self.codrive_human_seat_key(xkb, pressed);
             }
             InjectCmd::Text { s } => {
-                // Same ASCII-only table and shift pairing as the agent-seat
-                // `Text` arm, so the two paths cannot disagree about what a
-                // string means.
+                // The Unicode path uses active text-input in text.rs.
+                // ASCII uses the same key pairs as the agent seat.
                 for c in s.chars() {
                     let Some((xkb, shift)) = super::ascii_to_xkb(c) else {
-                        continue; // already warned by the agent-seat arm
+                        continue; // Validation excludes unmapped ASCII controls.
                     };
                     if shift {
                         self.codrive_human_seat_key(super::SHIFT_XKB_KEYCODE, true);
@@ -462,7 +463,7 @@ impl DuduclawComp {
     /// helpers call `Seat` APIs directly, never `process_input_event`), so
     /// today the flag is pure defence in depth — which is precisely why it is
     /// here rather than in a comment.
-    fn codrive_while_synthesizing<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(super) fn codrive_while_synthesizing<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let previous = std::mem::replace(&mut self.codrive_synthesizing, true);
         let out = f(self);
         self.codrive_synthesizing = previous;
@@ -574,6 +575,19 @@ mod tests {
     }
 
     // ---- the "nothing changed" half of the decision table (DESIGN §6.1.3) --
+
+    #[test]
+    fn unicode_route_accepts_idle_ime_grab_but_checks_focus_and_human_activity() {
+        let mut env = quiet_env();
+        env.human_ime_grabbed = true;
+        assert!(route_inject(OpKind::UnicodeText, Some(true), &env).mirror_to_human_seat);
+        let key = OpKind::Keyboard { gesture_modifier: false };
+        assert_eq!(route_inject(key, Some(true), &env).drop_with, Some(RefuseReason::ImeGrabHumanSeat));
+        env.human_has_kbd_focus = false;
+        assert_eq!(route_inject(OpKind::UnicodeText, Some(true), &env).drop_with, Some(RefuseReason::NoHumanFocus));
+        env.human_idle = Duration::ZERO;
+        assert_eq!(route_inject(OpKind::UnicodeText, Some(true), &env).drop_with, Some(RefuseReason::HumanActive));
+    }
 
     #[test]
     fn a_visible_target_is_routed_exactly_as_before() {

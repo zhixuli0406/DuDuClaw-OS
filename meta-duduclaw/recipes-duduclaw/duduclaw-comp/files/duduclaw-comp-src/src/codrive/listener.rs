@@ -42,7 +42,7 @@
 // (`shadow::is_freeze_bypass_eligible`) makes the real, per-op decision.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -61,12 +61,17 @@ use super::{
 /// Generous but bounded — this is a local control channel, not a network
 /// API, but an unbounded `BufRead::lines()` loop on a line nobody ever
 /// terminates would still be an easy local DoS against this one thread.
-const MAX_LINE_BYTES: usize = 8192;
+pub(super) const MAX_LINE_BYTES: usize = 8192;
+
+// Allow CRLF and read one extra byte to distinguish a full-length line
+// from an overrun. The listener closes an overlong connection rather than
+// interpreting the tail of a truncated request as a new command.
+const WIRE_READ_LIMIT: u64 = (MAX_LINE_BYTES + 3) as u64;
 
 pub fn spawn(
     sock_path: PathBuf,
     shared: Arc<CodriveShared>,
-    tx: calloop::channel::Sender<InjectCmd>,
+    tx: calloop::channel::SyncSender<InjectCmd>,
 ) -> std::io::Result<()> {
     // Stale socket file from a previous crashed run of this same binary —
     // `bind` would otherwise fail with AddrInUse.
@@ -110,7 +115,7 @@ pub fn spawn(
         .map(|_handle| ())
 }
 
-fn accept_loop(listener: UnixListener, shared: Arc<CodriveShared>, tx: calloop::channel::Sender<InjectCmd>) {
+fn accept_loop(listener: UnixListener, shared: Arc<CodriveShared>, tx: calloop::channel::SyncSender<InjectCmd>) {
     // Single connection at a time by construction: `handle_conn` below only
     // returns once its connection disconnects (client EOF, read error, or a
     // force-close from `emergency_stop`), and we don't call `accept()` again
@@ -155,14 +160,16 @@ fn authenticate(reader: &mut BufReader<UnixStream>, writer: &mut UnixStream, sha
     }
 
     let mut line = String::new();
-    match reader.read_line(&mut line) {
+    match reader.take(WIRE_READ_LIMIT).read_line(&mut line) {
         Ok(0) => return deny(shared, writer, "connection closed before an auth line was sent"),
         Ok(_) => {}
         Err(e) => return deny(shared, writer, &format!("read error before auth: {e}")),
     }
 
     let trimmed = line.trim();
-    if trimmed.len() > MAX_LINE_BYTES {
+    if line.len() as u64 == WIRE_READ_LIMIT
+        || line.trim_end_matches(['\r', '\n']).len() > MAX_LINE_BYTES
+    {
         return deny(shared, writer, "auth line exceeded the max line length");
     }
 
@@ -180,7 +187,7 @@ fn authenticate(reader: &mut BufReader<UnixStream>, writer: &mut UnixStream, sha
     true
 }
 
-fn handle_conn(stream: UnixStream, shared: &Arc<CodriveShared>, tx: &calloop::channel::Sender<InjectCmd>) {
+fn handle_conn(stream: UnixStream, shared: &Arc<CodriveShared>, tx: &calloop::channel::SyncSender<InjectCmd>) {
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -219,7 +226,7 @@ fn handle_conn(stream: UnixStream, shared: &Arc<CodriveShared>, tx: &calloop::ch
     let mut line = String::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match (&mut reader).take(WIRE_READ_LIMIT).read_line(&mut line) {
             Ok(0) => {
                 tracing::info!("codrive: agent connection closed (EOF)");
                 break;
@@ -231,12 +238,14 @@ fn handle_conn(stream: UnixStream, shared: &Arc<CodriveShared>, tx: &calloop::ch
             }
         }
 
+        if line.len() as u64 == WIRE_READ_LIMIT
+            || line.trim_end_matches(['\r', '\n']).len() > MAX_LINE_BYTES
+        {
+            let _ = writeln!(writer, r#"{{"ok":false,"error":"line_too_long"}}"#);
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.len() > MAX_LINE_BYTES {
-            let _ = writeln!(writer, r#"{{"ok":false,"error":"line_too_long"}}"#);
             continue;
         }
 
@@ -432,10 +441,17 @@ fn handle_conn(stream: UnixStream, shared: &Arc<CodriveShared>, tx: &calloop::ch
             }
         }
 
-        if tx.send(cmd).is_err() {
-            tracing::error!("codrive: injection channel closed — compositor event loop gone");
-            let _ = writeln!(writer, r#"{{"ok":false,"error":"compositor_unavailable"}}"#);
-            break;
+        match tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                let _ = writeln!(writer, r#"{{"ok":false,"error":"injection_queue_busy"}}"#);
+                continue;
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                tracing::error!("codrive: injection channel closed — compositor event loop gone");
+                let _ = writeln!(writer, r#"{{"ok":false,"error":"compositor_unavailable"}}"#);
+                break;
+            }
         }
         // `frozen` here may be `true` (a shadow-bypass candidate just got
         // forwarded above) — the ack's `frozen` field always reflects
@@ -556,8 +572,8 @@ pub(super) fn validate(cmd: &InjectCmd) -> Result<(), String> {
             }
             Ok(())
         }
-        InjectCmd::Text { .. }
-        | InjectCmd::Resume
+        InjectCmd::Text { s } => super::text::validate_text(s).map_err(str::to_owned),
+        InjectCmd::Resume
         | InjectCmd::Status
         | InjectCmd::RotateToken
         | InjectCmd::Shadow { .. }

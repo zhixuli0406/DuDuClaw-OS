@@ -13,42 +13,7 @@
 // subset (letters/digits/space/enter/tab plus a handful of punctuation
 // marks needed for one specific live-run test).
 //
-// Non-ASCII (CJK/Unicode) — deliberately still unsupported, and the
-// reasoning is now backed by actual research rather than "deferred,
-// unresearched" (CD-1 checked, per repo doctrine "先查 vendored smithay
-// 0.7 的實際 API" before deciding): `smithay::input::keyboard::
-// KeyboardHandle` DOES expose the APIs that would be needed —
-// `set_keymap_from_string` (loads a whole new XKB_KEYMAP_FORMAT_TEXT_V1
-// keymap) and `set_xkb_config`/`with_xkb_state` (in-place xkb state
-// access). The capability is real. What makes using it for arbitrary
-// Unicode input a *new, non-trivial engineering effort* rather than a
-// same-round bolt-on, and why this round keeps the CD-0-era "skip + warn"
-// behavior instead:
-//   1. `set_keymap_from_string` REPLACES the entire keymap (keycodes +
-//      types + compat + symbols sections), not "add one symbol to the
-//      existing map" — there is no incremental-add API. Synthesizing one
-//      CJK character means generating a complete, syntactically valid XKB
-//      keymap-text-format-v1 document (a small custom compiler, in effect)
-//      that also still defines every OTHER key this seat might need,
-//      re-parsing it through libxkbcommon on every keymap swap.
-//   2. It's a whole-SEAT operation. `agent_seat`'s keyboard is the only
-//      one the injection channel drives; swapping its keymap mid-stream
-//      while a caller might have other keys logically "pressed" (shift
-//      held for `ascii_to_xkb`'s two-event press/release synthesis, etc.)
-//      risks corrupting modifier/pressed-key tracking that this file's
-//      existing ASCII path never has to worry about.
-//   3. No cheap way to validate a generated keymap string is correct
-//      without a real xkbcommon parse — this crate's container-level
-//      verification (BUILD.md) has no interactive way to visually confirm
-//      "the right glyph appeared," unlike the ASCII path's proof-by-shell-
-//      side-effect trick.
-// Net judgment: real capability, non-trivial and independently risky
-// engineering scope — not something to half-implement in the same round as
-// five other requirements. Tracked for a future round with the concrete
-// API names above already identified, so it isn't re-researched from
-// scratch. Unicode/CJK chars still hit the `_ => return None` fallthrough
-// below and are warned-and-skipped by `codrive::handle_agent_inject`'s
-// `Text` handling in `mod.rs`, same as CD-0.
+// Unicode text uses the text keymap in text.rs.
 
 const EVDEV_TO_XKB_OFFSET: u32 = 8;
 
@@ -62,8 +27,7 @@ const LETTER_EVDEV: [u32; 26] = [
 ];
 
 /// Returns `(xkb_keycode, needs_shift)` for the given ASCII char, or `None`
-/// if it's outside the printable-ASCII range this table covers (see module
-/// doc for the non-ASCII decision).
+/// if it's outside the printable-ASCII range and the supported control keys.
 pub fn ascii_to_xkb(c: char) -> Option<(u32, bool)> {
     let (evdev, shift) = match c {
         'a'..='z' => (LETTER_EVDEV[(c as u8 - b'a') as usize], false),

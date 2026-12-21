@@ -64,6 +64,9 @@ impl SeatHandler for DuduclawComp {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        if seat == &self.seat {
+            self.ime.human_focus_changed();
+        }
         let dh = &self.display_handle;
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client.clone());

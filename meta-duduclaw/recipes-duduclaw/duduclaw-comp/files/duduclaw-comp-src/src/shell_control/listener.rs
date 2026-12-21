@@ -449,7 +449,7 @@ pub(super) fn validate(req: &ShellControlRequest) -> Result<(), String> {
         ShellControlRequest::GetOutputs => Ok(()),
         // WP-comp-shell-display: this socket thread has no access to
         // `self.space`, so it cannot know which modes a real output
-        // actually has — that full check (`protocol::mode_request_matches`)
+        // actually has — that full check (`protocol::find_output_mode`)
         // runs on the main thread, in `mod.rs`'s handler. What CAN be
         // checked here without any state is the `output` field's shape
         // (same length discipline as `focus_window`'s `query`) and that
@@ -729,7 +729,7 @@ mod tests {
         // The socket thread has no access to `self.space`, so it cannot know
         // whether a specific (width, height, refresh_mhz) triple is a REAL
         // mode of a REAL output — only the main thread's
-        // `protocol::mode_request_matches` can answer that. This is the
+        // `protocol::find_output_mode` can answer that. This is the
         // deliberate split, not an oversight: a huge-but-positive value must
         // still reach the main thread to be told `invalid_mode` there.
         let req = ShellControlRequest::SetOutputMode {
@@ -1108,18 +1108,19 @@ mod tests {
         spawn(sock_path.clone(), wrong_own_uid, Some(current_uid()), Arc::clone(&shared), tx)
             .expect("listener failed to bind");
 
-        let conn = UnixStream::connect(&sock_path).expect("client failed to connect");
-        let mut writer = conn.try_clone().unwrap();
-        // `list_windows` is authenticated (agent_uid matches) but NOT in
-        // `agent_allowed` — must be refused with `forbidden_for_agent`,
-        // never `unauthorized` (that token means the UID gate failed, which
-        // it did not here), and never reach the main thread.
-        writeln!(writer, r#"{{"op":"list_windows"}}"#).unwrap();
+        for request in [
+            r#"{"op":"list_windows"}"#,
+            r#"{"op":"set_output_mode","params":{"output":"DP-1","width":1920,"height":1080,"refresh_mhz":60000}}"#,
+        ] {
+            let conn = UnixStream::connect(&sock_path).expect("client failed to connect");
+            let mut writer = conn.try_clone().unwrap();
+            writeln!(writer, "{request}").unwrap();
 
-        let mut reply = String::new();
-        BufReader::new(&conn).read_line(&mut reply).expect("no response from listener");
-        assert!(reply.contains(r#""ok":false"#), "unexpected response: {reply}");
-        assert!(reply.contains("forbidden_for_agent"), "unexpected response: {reply}");
+            let mut reply = String::new();
+            BufReader::new(&conn).read_line(&mut reply).expect("no response from listener");
+            assert!(reply.contains(r#""ok":false"#), "unexpected response: {reply}");
+            assert!(reply.contains("forbidden_for_agent"), "unexpected response: {reply}");
+        }
         assert_eq!(seen.load(Ordering::SeqCst), 0, "a human-only op from an agent-authority peer must never reach the main thread");
 
         let _ = stop_tx.send(());

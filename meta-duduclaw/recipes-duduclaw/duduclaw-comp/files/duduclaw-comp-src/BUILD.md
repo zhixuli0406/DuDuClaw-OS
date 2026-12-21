@@ -24,6 +24,26 @@ carry over" list in `src/main.rs`'s module doc.
 > backend, the extra system build dependencies it needs, its damage-driven
 > repaint scheduling, and exactly what is and is not verified.
 
+## v0.5.0 co-drive text and output modes
+
+The co-drive socket accepts UTF-8 `text` commands on the authenticated,
+focus-scoped keyboard path. Each command is limited to 1024 bytes and 247
+Unicode scalars. A full injection queue returns `injection_queue_busy`.
+Clients visible on the agent seat can receive Unicode through active Wayland
+text-input or a temporary agent-seat XKB keymap. The human-seat fallback
+requires an idle human seat and active text-input on the intended surface.
+An idle input-method grab is compatible with this path, while preedit or
+unfinished IME transactions block it. Tab and Return are emitted as keys
+between text-input commits. Other control characters are rejected.
+
+`get_outputs` reports the available modes on each DRM connector in pixels and
+millihertz. To switch an atomic DRM output, send `set_output_mode` with the
+exact advertised output name, width, height, and refresh rate. The reply
+contains the updated outputs after the KMS commit. If an in-flight frame
+prevents switching, the reply is `output_busy` and the request can be retried.
+The winit output follows host-window resizes. Legacy DRM outputs keep their
+initial mode. This operation does not persist a mode across restarts.
+
 ## Why Docker, not `cargo build` on this Mac
 
 smithay is **Linux-only**: it depends on `wayland-server`/`wayland-client`

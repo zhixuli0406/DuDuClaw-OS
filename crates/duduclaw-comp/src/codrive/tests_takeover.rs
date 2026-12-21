@@ -40,7 +40,7 @@ fn frozen_with_takeover_active_denies_even_with_shadow_active() {
     shared.frozen.store(true, Ordering::SeqCst);
     shared.shadow_active.store(true, Ordering::SeqCst);
     shared.takeover_active.store(true, Ordering::SeqCst);
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&path).expect("test client failed to connect");
@@ -72,7 +72,7 @@ fn frozen_with_shadow_active_and_no_takeover_still_forwards() {
     shared.frozen.store(true, Ordering::SeqCst);
     shared.shadow_active.store(true, Ordering::SeqCst);
     // takeover_active left false (the default) — deliberately not set.
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&path).expect("test client failed to connect");
@@ -99,7 +99,7 @@ fn status_reports_takeover_field() {
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
     shared.frozen.store(true, Ordering::SeqCst);
     shared.takeover_active.store(true, Ordering::SeqCst);
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&path).expect("test client failed to connect");
@@ -123,7 +123,7 @@ fn status_takeover_field_false_by_default() {
     let _ = std::fs::remove_file(&path);
 
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&path).expect("test client failed to connect");
@@ -147,7 +147,7 @@ fn take_over_can_be_sent_and_acked_when_not_frozen() {
     let _ = std::fs::remove_file(&path);
 
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&path).expect("test client failed to connect");

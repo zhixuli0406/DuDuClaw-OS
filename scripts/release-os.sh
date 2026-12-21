@@ -375,11 +375,12 @@ check_builder_idle() {
 
 # --- audit: OS-side version detail, read-only -------------------------------
 run_os_audit() {
-    local os_v platform_v distro_line distro_expr distro_v
+    local os_v platform_v distro_line distro_expr distro_v failed=0
     # OS release version — this repo's own line (VERSION). Independent of the
     # embedded platform version below since the 2026-09 split; there is no
     # top-level Cargo.toml in the OS repo to read anymore.
     os_v="$(read_os_version || echo '?')"
+    if [[ "$os_v" == '?' ]]; then failed=1; fi
     # Embedded platform/CLI version. Post-split, duduclaw-platform-version.inc
     # IS the source of truth for the vendored gateway snapshot's version (it
     # used to be cross-checked against the workspace Cargo.toml, which lives
@@ -387,6 +388,7 @@ run_os_audit() {
     # measures against this file, not a Cargo.toml.
     platform_v="$(grep -m1 -E "^DUDUCLAW_PLATFORM_VERSION = \"$SEMVER\"" "$PLATFORM_VERSION_INC" 2>/dev/null \
         | sed -E "s/.*\"($SEMVER)\".*/\1/" || true)"
+    if [[ -z "$platform_v" ]]; then failed=1; fi
     echo "DuDuClaw OS version audit"
     echo "------------------------------------------------------------------"
     printf "  %-60s %-12s\n" "OS release version (VERSION)" "$os_v"
@@ -405,9 +407,11 @@ run_os_audit() {
         else
             echo "  DISTRO_VERSION: ${distro_expr:-?} (cannot resolve embedded platform version)"
             echo "    NOTE: the include or the distro expression needs attention."
+            failed=1
         fi
     else
         echo "  $DISTRO_CONF: MISSING"
+        failed=1
     fi
 
     # Only the two PLATFORM-vendored recipes track the embedded platform
@@ -415,35 +419,57 @@ run_os_audit() {
     # crates/ since 2026-09-29 (platform feature audit S16-B) and keep their
     # own PV — see the crates block below.
     local pn bb_path bb_v
+    local -a recipes
     for pn in duduclaw-cli duduclaw-sysd; do
-        bb_path="$(find "meta-duduclaw/recipes-duduclaw/$pn" -maxdepth 1 -name "${pn}_*.bb" 2>/dev/null | head -1)"
-        if [[ -z "$bb_path" ]]; then
-            printf "  %-60s %-12s MISSING (no recipe found)\n" "$pn" "-"
+        recipes=(meta-duduclaw/recipes-duduclaw/"$pn"/"${pn}_"*.bb)
+        if [[ ${#recipes[@]} -ne 1 || ! -f ${recipes[0]} ]]; then
+            printf "  %-60s %-12s DRIFT (expected exactly one versioned recipe)\n" "$pn" "-"
+            failed=1
             continue
         fi
+        bb_path="${recipes[0]}"
         bb_v="$(basename "$bb_path" .bb | sed -E "s/^${pn}_($SEMVER)\$/\1/")"
         if [[ "$bb_v" == "$platform_v" ]]; then
             printf "  %-60s %-12s OK\n" "$bb_path" "$bb_v"
         else
             printf "  %-60s %-12s DRIFT (expected %s)\n" "$bb_path" "${bb_v:-?}" "$platform_v"
+            failed=1
         fi
     done
 
     # OS-owned Rust crates (crates/, moved in from the platform repo on
     # 2026-09-29). Policy: they keep their OWN version line, bumped by hand
     # when their code actually changes — this script never bumps anything
-    # (same doctrine as the VERSION file). What IS checked is the one thing
-    # that breaks a bake: a detached Cargo.lock whose self/sibling entries no
-    # longer agree with the manifests (`cargo build --frozen` cannot re-sync
-    # and dies trying to fetch the zed git source offline).
+    # (same doctrine as the VERSION file). Check the recipe filename and
+    # detached Cargo.lock entries against their respective Cargo manifests.
+    # `cargo build --frozen` cannot resync a detached lockfile whose versions
+    # drifted from its manifests.
     echo "  OS-owned crates (crates/, own version line — hand-bumped, never by this script):"
     local crate lock manifest_v lock_v entry sibling_v crate_status
     for crate in duduclaw-comp duduclaw-shell duduclaw-native-gui; do
         if [[ ! -f "crates/$crate/Cargo.toml" ]]; then
             printf "    %-58s %-12s MISSING (crates/%s not found)\n" "$crate" "-" "$crate"
+            failed=1
             continue
         fi
         manifest_v="$(awk '/^\[/{s=$0} (s=="[package]") && /^version = "/{gsub(/"/,"",$3); print $3; exit}' "crates/$crate/Cargo.toml")"
+        if [[ ! "$manifest_v" =~ ^$SEMVER$ ]]; then
+            printf "    %-58s %-12s DRIFT (invalid manifest version)\n" "crates/$crate" "${manifest_v:-?}"
+            failed=1
+            continue
+        fi
+        case "$crate" in
+            duduclaw-comp|duduclaw-shell)
+                recipes=(meta-duduclaw/recipes-duduclaw/"$crate"/"${crate}_"*.bb)
+                bb_path="meta-duduclaw/recipes-duduclaw/$crate/${crate}_$manifest_v.bb"
+                if [[ ${#recipes[@]} -eq 1 && ${recipes[0]} == "$bb_path" && -f "$bb_path" ]]; then
+                    printf "    %-58s %-12s OK\n" "$bb_path" "$manifest_v"
+                else
+                    printf "    %-58s %-12s DRIFT (expected exactly this recipe)\n" "$bb_path" "$manifest_v"
+                    failed=1
+                fi
+                ;;
+        esac
         crate_status="OK"
         lock="crates/$crate/Cargo.lock"
         if [[ -f "$lock" ]]; then
@@ -453,10 +479,14 @@ run_os_audit() {
                 sibling_v="$(awk '/^\[/{s=$0} (s=="[package]") && /^version = "/{gsub(/"/,"",$3); print $3; exit}' "crates/$entry/Cargo.toml" 2>/dev/null)"
                 if [[ "$lock_v" != "$sibling_v" ]]; then
                     crate_status="LOCK DRIFT ($entry $lock_v vs manifest ${sibling_v:-?}; run: cd crates/$crate && cargo metadata --offline --format-version 1 >/dev/null)"
+                    failed=1
                 fi
             done
-        else
+        elif [[ "$crate" == duduclaw-native-gui ]]; then
             crate_status="no Cargo.lock (resolved through duduclaw-shell's lock)"
+        else
+            crate_status="MISSING Cargo.lock"
+            failed=1
         fi
         printf "    %-58s %-12s %s\n" "crates/$crate" "${manifest_v:-?}" "$crate_status"
     done
@@ -466,6 +496,7 @@ run_os_audit() {
     echo "Kernel version (linux-yocto_6.18.bbappend) tracks Yocto LTS"
     echo "independently of the platform version — NOT part of this audit by"
     echo "design (see kernel-self-maintain-2026-08.md research doc)."
+    return "$failed"
 }
 
 # --- plan: print, never execute ----------------------------------------------

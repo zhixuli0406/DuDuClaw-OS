@@ -65,6 +65,9 @@ CARGO_LOCK_PATH = "${S}/Cargo.lock"
 # own recipe already).
 CARGO_SRC_DIR = "crates/duduclaw-cli"
 
+# Let Yocto split debug symbols before stripping the packaged binary.
+export CARGO_PROFILE_RELEASE_STRIP = "none"
+
 # Appliance convention (container/Dockerfile.server's rust-builder stage):
 # dashboard on, desktop off -- desktop pulls enigo/xcap, which on Linux pull
 # wayland/pipewire/gbm this recipe has no business depending on.

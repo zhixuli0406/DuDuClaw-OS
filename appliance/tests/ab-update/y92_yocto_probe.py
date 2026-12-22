@@ -61,6 +61,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import cache
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -74,6 +75,7 @@ OS_KEY = Path.home() / ".minisign" / "duduclaw-os-release.key"
 PAYLOAD_ROOT = _APPLIANCE / ".vm" / "ab-yocto-payload"
 
 
+@cache
 def _load(name: str):
     path = _APPLIANCE / ".vm" / "inject" / f"{name}.py"
     if not path.exists():
@@ -88,8 +90,6 @@ def _load(name: str):
     spec.loader.exec_module(mod)
     return mod
 
-
-serial_expect = _load("serial_expect")
 
 # `EFI stub: Booting Linux Kernel` / `Booting Linux on physical CPU` — kept
 # for the historical record only (see reboot_and_wait's own comment):
@@ -181,7 +181,8 @@ def serve(directory: Path, port: int) -> ThreadingHTTPServer:
 # --------------------------------------------------------------------------
 
 
-def connect(args) -> "serial_expect.Console":
+def connect(args):
+    serial_expect = _load("serial_expect")
     console = serial_expect.Console(args.host, args.serial)
     for _ in range(3):
         if serial_expect.ensure_shell(console, args.password):
@@ -362,6 +363,7 @@ def collect(console, checks: list[tuple[str, str]], timeout: float = 120) -> dic
 
 
 def reboot_and_wait(console, args, how: str = "guest", qmp=None) -> str:
+    serial_expect = _load("serial_expect")
     # Y9-2 correction (2026-08-27), SECOND pass: the ORIGINAL h3df_probe.py-
     # derived two-stage design (wait for a BOOT_START_PATTERNS "kernel
     # handoff" line, THEN wait for login) does not work on this line at
@@ -526,8 +528,19 @@ def cmd_t2(args) -> int:
 # t6 — manual rollback
 # --------------------------------------------------------------------------
 
+EXHAUSTED_UKI = re.compile(
+    r"(?:^|[ \t])(duduclaw-os_[0-9]+(?:\.[0-9]+)*"
+    r"(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?\+0-[0-9]+\.efi)[ \t]*$",
+    re.MULTILINE,
+)
+
+
+def newly_exhausted_ukis(before: str, after: str) -> set[str]:
+    return set(EXHAUSTED_UKI.findall(after)) - set(EXHAUSTED_UKI.findall(before))
+
 
 def cmd_t6(args) -> int:
+    serial_expect = _load("serial_expect")
     console = connect(args)
     guest_login(console, args)
 
@@ -568,9 +581,8 @@ def cmd_t6(args) -> int:
         failures.append(f"still on {start_dev} — the rollback did not change slots")
     if '"ok":true' not in after["healthz"]:
         failures.append("the rolled-back system is not serving")
-    if not re.search(r"duduclaw-os_[0-9.]+\+0-\d+\.efi", after["esp-ukis"]):
-        failures.append("no entry is in the exhausted (+0-N) state — nothing was actually "
-                        "marked bad, so the machine changed slots for some other reason")
+    if not newly_exhausted_ukis(start_entries, after["esp-ukis"]):
+        failures.append("rollback did not produce a new exhausted (+0-N) UKI entry")
 
     print("=" * 70)
     print(f"before: {start_dev}\n{start_entries}\nafter: {after['root-source'].strip()}")

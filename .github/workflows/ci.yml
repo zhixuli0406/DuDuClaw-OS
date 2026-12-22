@@ -21,6 +21,8 @@ jobs:
         run: scripts/release-os.sh audit
       - name: Smoke log patterns
         run: scripts/tests/smoke-patterns.sh
+      - name: Yocto rollback probe unit tests
+        run: python3 appliance/tests/ab-update/y92_yocto_probe_test.py
       - name: Maintenance SSH
         run: sudo bash scripts/tests/maintenance-ssh.sh
       - name: Shell syntax

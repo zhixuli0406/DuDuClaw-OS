@@ -9,6 +9,7 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 
 ### Fixed
 - Yocto 建置 `duduclaw-cli` 時保留二進位檔的符號，交由 Yocto 在打包時分離除錯符號，避免觸發 `already-stripped` QA 錯誤。
+- 補齊 Yocto 的 `duduclaw-spawnd` 快照中，`duduclaw-run` 以相對路徑載入的 Linux 系統呼叫模組。同步時會檢查快照內的 Rust 模組路徑。
 
 ## [0.5.0] - 待發布
 

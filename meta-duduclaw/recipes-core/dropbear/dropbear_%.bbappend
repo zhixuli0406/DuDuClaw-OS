@@ -11,16 +11,43 @@
 # the window closes (platform crates/duduclaw-sysd, from platform v1.73.3).
 SYSTEMD_AUTO_ENABLE:${PN} = "disable"
 
+inherit useradd
+USERADD_PACKAGES = "${PN}"
+GROUPADD_PARAM:${PN} = "--system duduclaw-maintenance"
+# Use a nonempty value that cannot be a password hash. Dropbear 2025.89's
+# non-PAM public-key path does not test the shadow hash, and -s disables
+# password authentication. OE-Core base-files lists /bin/sh in /etc/shells.
+USERADD_PARAM:${PN} = "--system --gid duduclaw-maintenance --home-dir / --no-create-home --shell /bin/sh --password '*' duduclaw-maintenance"
+RDEPENDS:${PN} += "openssh-keygen"
+
 # Stopping a session unit ends the whole session (see the drop-in's header).
 # duduclaw-sysd also kills everything under system-dropbear.slice when a
 # maintenance window closes, so images without this drop-in are covered too.
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
-SRC_URI += "file://duduclaw-session-killmode.conf"
+SRC_URI += "file://duduclaw-session-killmode.conf \
+            file://duduclaw-maintenance-session.conf \
+            file://duduclaw-maintenance-socket.conf \
+            file://duduclaw-maintenance-hostkey.conf \
+            file://duduclaw-ssh-prepare.sh"
 
 do_install:append() {
-	install -d ${D}${systemd_system_unitdir}/dropbear@.service.d
+	install -d ${D}${systemd_system_unitdir}/dropbear@.service.d \
+		${D}${systemd_system_unitdir}/dropbear.socket.d \
+		${D}${systemd_system_unitdir}/dropbearkey.service.d ${D}${libexecdir}
 	install -m 0644 ${UNPACKDIR}/duduclaw-session-killmode.conf \
 		${D}${systemd_system_unitdir}/dropbear@.service.d/duduclaw-session-killmode.conf
+	for entry in dropbear@.service:session dropbear.socket:socket dropbearkey.service:hostkey; do
+		unit=${entry%:*}
+		conf=duduclaw-maintenance-${entry#*:}.conf
+		sed -e 's,@LIBEXECDIR@,${libexecdir},g' -e 's,@SBINDIR@,${sbindir},g' \
+			"${UNPACKDIR}/$conf" > "${B}/$conf"
+		install -m 0644 "${B}/$conf" "${D}${systemd_system_unitdir}/$unit.d/$conf"
+	done
+	install -m 0755 ${UNPACKDIR}/duduclaw-ssh-prepare.sh \
+		${D}${libexecdir}/duduclaw-ssh-prepare
 }
 
-FILES:${PN} += "${systemd_system_unitdir}/dropbear@.service.d"
+FILES:${PN} += "${systemd_system_unitdir}/dropbear@.service.d \
+                ${systemd_system_unitdir}/dropbear.socket.d \
+                ${systemd_system_unitdir}/dropbearkey.service.d \
+                ${libexecdir}/duduclaw-ssh-prepare"

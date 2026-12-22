@@ -18,6 +18,7 @@
 #            3b. empty /data/system/windows-vm (Windows RemoteApp registry,
 #               owned by the gateway) and remove /data/system/legacy (root
 #               files the rootless migration parked there)
+#            3c. remove /data/maintenance-ssh (enrolled keys and SSH host key)
 #            4. remove /data/system/machine-id, so the next boot gets a new
 #               machine identity, as it did when machine-id still lived in
 #               the gateway home (moved out on 2026-10-15)
@@ -198,6 +199,7 @@ else
 fi
 wipe_contents /data/system/windows-vm || failed=1
 remove_tree /data/system/legacy || failed=1
+remove_tree /data/maintenance-ssh || failed=1
 if [[ -L /data/system/machine-id ]]; then
     log "refusing: /data/system/machine-id is a symlink"
     failed=1

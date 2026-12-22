@@ -43,7 +43,7 @@ JSON-LD，以及 `robots.txt`、`sitemap.xml`、`llms.txt`、`llms-full.txt`。G
 - 改完 JSON-LD 跑一次下面這行，每個 `application/ld+json` 區塊都要能解析：
 
 ```bash
-python3 -c 'import re,json,sys; n=[json.loads(b) for f in sys.argv[1:] for b in re.findall(r"<script type=\"application/ld\+json\">(.*?)</script>", open(f).read(), re.S)]; print(len(n), "JSON-LD blocks ok")' website/index.html website/download.html
+python3 scripts/tests/website-jsonld.py
 ```
 
 ## 品牌與視覺（C1，2026-10-16）

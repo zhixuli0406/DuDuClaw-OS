@@ -1,0 +1,30 @@
+Subject: Include maintenance tools in the private recipe workspace
+
+Upstream-Status: Inappropriate [Yocto snapshot composition]
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,4 +2,5 @@
+ resolver = "2"
+ members = [
++    "crates/duduclaw-maint-tools",
+     "crates/duduclaw-agent",
+     "crates/duduclaw-api-worker",
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2249,4 +2249,15 @@
+
+ [[package]]
++name = "duduclaw-maint-tools"
++version = "1.88.0"
++dependencies = [
++ "chrono",
++ "duduclaw-core",
++ "libc",
++ "serde_json",
++ "tempfile",
++]
++
++[[package]]
+ name = "duduclaw-mcp-boundary"
+ version = "1.88.0"

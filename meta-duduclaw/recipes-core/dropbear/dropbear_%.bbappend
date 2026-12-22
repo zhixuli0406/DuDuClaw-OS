@@ -11,43 +11,60 @@
 # the window closes (platform crates/duduclaw-sysd, from platform v1.73.3).
 SYSTEMD_AUTO_ENABLE:${PN} = "disable"
 
-inherit useradd
-USERADD_PACKAGES = "${PN}"
-GROUPADD_PARAM:${PN} = "--system duduclaw-maintenance"
-# Use a nonempty value that cannot be a password hash. Dropbear 2025.89's
-# non-PAM public-key path does not test the shadow hash, and -s disables
-# password authentication. OE-Core base-files lists /bin/sh in /etc/shells.
-USERADD_PARAM:${PN} = "--system --gid duduclaw-maintenance --home-dir / --no-create-home --shell /bin/sh --password '*' duduclaw-maintenance"
-RDEPENDS:${PN} += "openssh-keygen"
-
 # Stopping a session unit ends the whole session (see the drop-in's header).
 # duduclaw-sysd also kills everything under system-dropbear.slice when a
 # maintenance window closes, so images without this drop-in are covered too.
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
-SRC_URI += "file://duduclaw-session-killmode.conf \
-            file://duduclaw-maintenance-session.conf \
-            file://duduclaw-maintenance-socket.conf \
-            file://duduclaw-maintenance-hostkey.conf \
-            file://duduclaw-ssh-prepare.sh"
+SRC_URI += "file://duduclaw-session-killmode.conf"
+
+# Maintenance SSH account (2026-10-16). Authority:
+# commercial/docs/DESIGN-maintenance-ssh-account-2026-10.md (private
+# platform tree) section 4.4. Three more drop-ins, all named 60-* so they
+# sort after anything at 50-:
+#   dropbear@.service.d/60-duduclaw-maint.conf
+#       the per-connection server: only group duduclaw-maint may log in,
+#       public key only, keys from the window's tmpfs directory, the fixed
+#       menu as forced command, no forwarding, no IP sockets of its own,
+#       stops with duduclaw-sysd (BindsTo=);
+#   dropbear.socket.d/60-duduclaw-maint.conf
+#       the listener stops with duduclaw-sysd too, connection caps;
+#   dropbearkey.service.d/60-duduclaw-maint.conf
+#       one ed25519 host key in /data/system/dropbear instead of an RSA key
+#       in /etc/dropbear, which is read-only on the desktop edition.
+# duduclaw-sysd checks the first two (ExecStart token by token, BindsTo=)
+# before it opens a window. -G names a group that duduclaw-maint creates;
+# on an image without that package dropbear exits at start, so nobody can
+# log in. The shipping appliance and its QEMU test variant install that package.
+SRC_URI += " \
+    file://60-duduclaw-maint-dropbear.conf \
+    file://60-duduclaw-maint-socket.conf \
+    file://60-duduclaw-maint-dropbearkey.conf \
+"
 
 do_install:append() {
-	install -d ${D}${systemd_system_unitdir}/dropbear@.service.d \
-		${D}${systemd_system_unitdir}/dropbear.socket.d \
-		${D}${systemd_system_unitdir}/dropbearkey.service.d ${D}${libexecdir}
+	install -d ${D}${systemd_system_unitdir}/dropbear@.service.d
 	install -m 0644 ${UNPACKDIR}/duduclaw-session-killmode.conf \
 		${D}${systemd_system_unitdir}/dropbear@.service.d/duduclaw-session-killmode.conf
-	for entry in dropbear@.service:session dropbear.socket:socket dropbearkey.service:hostkey; do
-		unit=${entry%:*}
-		conf=duduclaw-maintenance-${entry#*:}.conf
-		sed -e 's,@LIBEXECDIR@,${libexecdir},g' -e 's,@SBINDIR@,${sbindir},g' \
-			"${UNPACKDIR}/$conf" > "${B}/$conf"
-		install -m 0644 "${B}/$conf" "${D}${systemd_system_unitdir}/$unit.d/$conf"
-	done
-	install -m 0755 ${UNPACKDIR}/duduclaw-ssh-prepare.sh \
-		${D}${libexecdir}/duduclaw-ssh-prepare
+	install -m 0644 ${UNPACKDIR}/60-duduclaw-maint-dropbear.conf \
+		${D}${systemd_system_unitdir}/dropbear@.service.d/60-duduclaw-maint.conf
+
+	install -d ${D}${systemd_system_unitdir}/dropbear.socket.d
+	install -m 0644 ${UNPACKDIR}/60-duduclaw-maint-socket.conf \
+		${D}${systemd_system_unitdir}/dropbear.socket.d/60-duduclaw-maint.conf
+
+	install -d ${D}${systemd_system_unitdir}/dropbearkey.service.d
+	sed -e 's,@BASE_BINDIR@,${base_bindir},g' \
+		-e 's,@SBINDIR@,${sbindir},g' \
+		${UNPACKDIR}/60-duduclaw-maint-dropbearkey.conf \
+		> ${D}${systemd_system_unitdir}/dropbearkey.service.d/60-duduclaw-maint.conf
+	chmod 0644 ${D}${systemd_system_unitdir}/dropbearkey.service.d/60-duduclaw-maint.conf
+	if grep -q '@[A-Z_]*@' ${D}${systemd_system_unitdir}/dropbearkey.service.d/60-duduclaw-maint.conf; then
+		bbfatal "dropbearkey drop-in still has an unexpanded @...@ placeholder"
+	fi
 }
 
-FILES:${PN} += "${systemd_system_unitdir}/dropbear@.service.d \
-                ${systemd_system_unitdir}/dropbear.socket.d \
-                ${systemd_system_unitdir}/dropbearkey.service.d \
-                ${libexecdir}/duduclaw-ssh-prepare"
+FILES:${PN} += " \
+    ${systemd_system_unitdir}/dropbear@.service.d \
+    ${systemd_system_unitdir}/dropbear.socket.d \
+    ${systemd_system_unitdir}/dropbearkey.service.d \
+"

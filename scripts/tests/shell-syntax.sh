@@ -7,6 +7,7 @@ git ls-files --cached --others --exclude-standard -z |
     posix=0
     bash_scripts=0
     while IFS= read -r -d '' path; do
+        [[ -f "$path" ]] || continue
         # Include shell scripts without extensions, such as initramfs hooks.
         case "${path##*/}" in
             *.sh) ;;

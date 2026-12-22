@@ -5,14 +5,15 @@
 #
 # What "one platform release" means here (決策 B, 2026-09-08 — same release
 # cadence as the platform, the OS keeps its own 0.x VERSION until GA):
-#   1. the two PLATFORM-vendored snapshots (duduclaw-cli / -sysd, each
+#   1. the CLI and sysd snapshots (each
 #      recipe's own refresh-src.sh) are regenerated from a platform checkout
-#      that is AT that version. duduclaw-comp / -shell are refreshed in the
+#      that is AT that version, along with the separate maintenance tools.
+#      duduclaw-comp / -shell are refreshed in the
 #      same pass but from THIS repo's own crates/ (the gpui/smithay crates
 #      moved here on 2026-09-29, platform feature audit S16-B) — they no
 #      longer follow the platform version;
 #   2. meta-duduclaw/conf/distro/include/duduclaw-platform-version.inc is
-#      bumped, and the two platform recipes are renamed <name>_<ver>.bb (PV)
+#      bumped, and the platform recipes are renamed <name>_<ver>.bb (PV)
 #      with the comments that cite those filenames updated (comp / shell keep
 #      their own PV);
 #   3. CHANGELOG.md [Unreleased] gets a "### Changed" stub listing the platform
@@ -68,17 +69,31 @@ if [[ ! -d "$SRC_ROOT/crates" || ! -f "$SRC_ROOT/Cargo.toml" ]]; then
     echo "  Check out github.com/zhixuli0406/DuDuClaw as 'DuDuClaw' next to this repo, or pass --src-root." >&2
     exit 1
 fi
+if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
+    echo "sync-platform: Python 3.11 or newer is required for the maintenance workspace lock." >&2
+    exit 1
+fi
+if [[ ! -f "$SRC_ROOT/crates/duduclaw-maint-tools/src/bin/maint_shell.rs" ]]; then
+    echo "sync-platform: maintenance tools are missing from $SRC_ROOT." >&2
+    exit 1
+fi
 export DUDUCLAW_CLI_SRC_ROOT="$SRC_ROOT"   # duduclaw-cli / -sysd refresh-src.sh honour this
 # duduclaw-comp / -shell read DUDUCLAW_OS_SRC_ROOT (default: this repo) — never the platform root.
 
 INC="$OS_ROOT/meta-duduclaw/conf/distro/include/duduclaw-platform-version.inc"
 RECIPES_DIR="$OS_ROOT/meta-duduclaw/recipes-duduclaw"
 RECIPES=(duduclaw-cli duduclaw-sysd)               # vendored from the platform checkout
+MAINT_RECIPE_DIR="$RECIPES_DIR/duduclaw-maint"
 OS_LOCAL_RECIPES=(duduclaw-comp duduclaw-shell)    # vendored from $OS_ROOT/crates/ (since 2026-09-29)
 ACTIVE_RECIPES=("${RECIPES[@]}")
 if [[ $PLATFORM_ONLY -eq 0 ]]; then ACTIVE_RECIPES+=("${OS_LOCAL_RECIPES[@]}"); fi
 OLD="$(sed -n 's/^DUDUCLAW_PLATFORM_VERSION = "\(.*\)"/\1/p' "$INC")"
 [[ -n "$OLD" ]] || { echo "sync-platform: cannot read DUDUCLAW_PLATFORM_VERSION from $INC" >&2; exit 1; }
+if [[ ! -f "$MAINT_RECIPE_DIR/duduclaw-maint-tools_$OLD.bb" ||
+      ( "$OLD" != "$NEW" && -e "$MAINT_RECIPE_DIR/duduclaw-maint-tools_$NEW.bb" ) ]]; then
+    echo "sync-platform: maintenance recipe version drift in $MAINT_RECIPE_DIR." >&2
+    exit 1
+fi
 
 fail=0
 say()  { printf '%s\n' "$*"; }
@@ -159,6 +174,10 @@ for r in "${ACTIVE_RECIPES[@]}"; do
     bash "$RECIPES_DIR/$r/refresh-src.sh"
 done
 
+say "==> refresh duduclaw-maint-tools"
+python3 "$OS_ROOT/scripts/sync-maintenance-tools.py" "$SRC_ROOT" \
+    "$RECIPES_DIR/duduclaw-cli/files/duduclaw-cli-src" "$MAINT_RECIPE_DIR/files" "$NEW"
+
 # ── 2. crates.io dependency sets vs HEAD (→ *-crates.inc regeneration?) ───
 NEED_INC=()
 for r in "${ACTIVE_RECIPES[@]}"; do
@@ -194,11 +213,14 @@ if [[ "$OLD" != "$NEW" ]]; then
             say "warn  $RECIPES_DIR/$r/${r}_$OLD.bb not found (already renamed?)"
         fi
     done
+    git -C "$OS_ROOT" mv "$MAINT_RECIPE_DIR/duduclaw-maint-tools_$OLD.bb" \
+        "$MAINT_RECIPE_DIR/duduclaw-maint-tools_$NEW.bb"
+    ok "renamed duduclaw-maint-tools_$OLD.bb → duduclaw-maint-tools_$NEW.bb"
     # Update recipe filename references. Leave the independent rollback floor alone.
     while IFS= read -r f; do
         if [[ $PLATFORM_ONLY -eq 1 && "$f" =~ /duduclaw-(comp|shell)/ ]]; then continue; fi
-        sed -i.bak -E "s/(duduclaw-(cli|sysd))_${OLD//./\\.}\.bb/\1_$NEW.bb/g" "$f" && rm -f "$f.bak"
-    done < <(grep -rlE "duduclaw-(cli|sysd)_${OLD//./\\.}\.bb" "$OS_ROOT/meta-duduclaw" "$OS_ROOT/scripts" 2>/dev/null | grep -v "/files/" || true)
+        sed -i.bak -E "s/(duduclaw-(cli|sysd|maint-tools))_${OLD//./\\.}\.bb/\1_$NEW.bb/g" "$f" && rm -f "$f.bak"
+    done < <(grep -rlE "duduclaw-(cli|sysd|maint-tools)_${OLD//./\\.}\.bb" "$OS_ROOT/meta-duduclaw" "$OS_ROOT/scripts" 2>/dev/null | grep -v "/files/" || true)
     sed -i.bak -E "s/e\.g\. \"${OLD//./\\.}\" — the vendored/e.g. \"$NEW\" — the vendored/" "$OS_ROOT/scripts/release-os.sh" && rm -f "$OS_ROOT/scripts/release-os.sh.bak"
     left="$(grep -rnE "\b${OLD//./\\.}\b" "$OS_ROOT/meta-duduclaw" "$OS_ROOT/scripts" --include='*.bb' --include='*.inc' --include='*.conf' --include='*.bbappend' --include='*.bbclass' --include='*.sh' 2>/dev/null | grep -v "/files/" || true)"
     [[ -z "$left" ]] && ok "no '$OLD' left in the layer outside snapshots" || { say "warn  '$OLD' still mentioned (review by hand):"; printf '        %s\n' "$left" | cut -c1-140; }

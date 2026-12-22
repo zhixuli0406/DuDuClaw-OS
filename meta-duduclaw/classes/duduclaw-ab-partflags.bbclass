@@ -182,25 +182,19 @@ DUDUCLAW_AB_ROOTB_PARTUUID ?= "dedec1a0-0000-4000-8000-00000000000b"
 DUDUCLAW_AB_ROOTA_VERITY_PARTUUID ?= "dedec1a0-0000-4000-8000-00000000000c"
 DUDUCLAW_AB_ROOTB_VERITY_PARTUUID ?= "dedec1a0-0000-4000-8000-00000000000d"
 
-# ESP (p1) and /data (p6) join the fixed-PARTUUID doctrine (VER-V round-8,
-# 2026-09-02 — real QEMU evidence, not tidiness): with root-A switched to
-# wic's rawcopy plugin, wic's own fstab-injection step is bypassed
-# entirely (partition.py only rewrites /etc/fstab inside partitions built
-# by the `rootfs` source plugin; a rawcopy'd prebuilt ext4 is never
-# touched), so the booted verity image's fstab carried NO /boot and NO
-# /data line at all — "systemd-journald.socket: Failed to queue service
-# startup job: Unit data.mount not found", verbatim from the failed boot,
-# and with it the whole /data bind chain (journal, gateway home, update
-# staging) silently gone. The fix ships those two fstab lines STATICALLY
-# inside the hashed rootfs (duduclaw-verity.bbclass's own
-# ROOTFS_POSTPROCESS hook), which is only possible if the mount sources
-# are build-time constants — same "trade global GPT uniqueness for a
-# deterministic build" call root-A made in Y9-2 and root-B/verity made
-# this wave. Fixed unconditionally (not verity-gated): nothing ever
-# depended on p1/p6 randomness, and one PARTUUID scheme across every build
-# mode beats two.
+# Preserve the existing GPT partition UUIDs for factory image compatibility.
 DUDUCLAW_AB_ESP_PARTUUID ?= "dedec1a0-0000-4000-8000-00000000000e"
 DUDUCLAW_AB_DATA_PARTUUID ?= "dedec1a0-0000-4000-8000-00000000000f"
+
+# The factory image and OTA payload share this fstab. These GPT names
+# also exist on v0.4.0 disks, whose ESP and data survive an A/B update.
+duduclaw_ab_static_fstab () {
+    cat >> "${IMAGE_ROOTFS}${sysconfdir}/fstab" <<EOF
+PARTLABEL=ESP	/boot	vfat	defaults	0	0
+PARTLABEL=duduclaw-data	/data	ext4	defaults,nosuid,nodev,x-systemd.growfs	0	2
+EOF
+}
+ROOTFS_POSTPROCESS_COMMAND += "duduclaw_ab_static_fstab; "
 
 # Partition numbers are 1-indexed positions in
 # files/wic/duduclaw-ab-bootdisk.wks.in's declaration order (GPT partition

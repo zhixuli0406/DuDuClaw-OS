@@ -27,6 +27,7 @@ SRC_URI = " \
     file://15-duduclaw-root-verity.transfer \
     file://duduclaw-health-check.service \
     file://duduclaw-health-check.sh \
+    file://20-appliance-port.conf \
     file://10-ab-home.conf \
     file://duduclaw-rollback-prune.service \
     file://duduclaw-rollback-prune.sh \
@@ -97,6 +98,8 @@ do_install() {
     install -d ${D}${systemd_unitdir}/system/duduclaw-gateway.service.d
     install -m 0644 ${UNPACKDIR}/10-ab-home.conf \
         ${D}${systemd_unitdir}/system/duduclaw-gateway.service.d/10-ab-home.conf
+    install -m 0644 ${UNPACKDIR}/20-appliance-port.conf \
+        ${D}${systemd_unitdir}/system/duduclaw-gateway.service.d/20-appliance-port.conf
 }
 
 FILES:${PN} += " \
@@ -104,6 +107,7 @@ FILES:${PN} += " \
     ${sysconfdir}/sysupdate.d/20-duduclaw-uki.transfer \
     /usr/local/sbin/duduclaw-health-check.sh \
     ${systemd_unitdir}/system/duduclaw-health-check.service \
+    ${systemd_unitdir}/system/duduclaw-gateway.service.d/20-appliance-port.conf \
     ${systemd_unitdir}/system/duduclaw-gateway.service.d/10-ab-home.conf \
     ${systemd_system_unitdir}/duduclaw-rollback-prune.service \
     ${libexecdir}/duduclaw/rollback-prune.sh \

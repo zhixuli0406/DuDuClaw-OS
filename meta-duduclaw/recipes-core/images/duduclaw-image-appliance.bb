@@ -339,3 +339,6 @@ DUDUCLAW_AB_DATA_SIZE_MB = "8192"
 # git-hotspot-analysis step (S3), which silently degrades without a git
 # binary on $PATH.
 IMAGE_INSTALL:append = " gitleaks git"
+
+IMAGE_INSTALL:append = " duduclaw-maint"
+require recipes-core/images/duduclaw-shipping-qa.inc

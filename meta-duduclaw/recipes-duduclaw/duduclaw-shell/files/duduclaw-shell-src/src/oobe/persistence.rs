@@ -413,7 +413,7 @@ mod tests {
 
         let mut flow = OobeFlow::new();
         flow.record_runtime_provider("anthropic", RuntimeCredentialKind::ApiKey);
-        flow.record_runtime_provider("gemini", RuntimeCredentialKind::Login);
+        flow.record_runtime_provider("xai", RuntimeCredentialKind::Login);
         save_state(flow.state());
         let loaded = load_state();
 
@@ -428,6 +428,7 @@ mod tests {
         assert_eq!(loaded.selections.runtime_providers.len(), 2);
         assert_eq!(loaded.selections.runtime_providers[0].provider, "anthropic");
         assert_eq!(loaded.selections.runtime_providers[0].kind, RuntimeCredentialKind::ApiKey);
+        assert_eq!(loaded.selections.runtime_providers[1].provider, "xai");
         assert_eq!(loaded.selections.runtime_providers[1].kind, RuntimeCredentialKind::Login);
         assert!(loaded.selections.runtime_authorized);
     }

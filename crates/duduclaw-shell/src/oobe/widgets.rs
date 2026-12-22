@@ -190,7 +190,7 @@ pub(crate) fn step_button_ex(
 ///
 /// Two things `step_button` above cannot do, both forced by a LIST rather
 /// than a fixed screen: the id has to carry a per-row discriminator (gpui
-/// needs distinct element identities across seventeen rows, so it takes any
+/// needs distinct element identities across provider rows, so it takes any
 /// `ElementId` — `("oobe-runtime-key", index)` at the call site — not a
 /// single `&'static str`), and the label can be a runtime `SharedString`
 /// (an interpolated 「{} 的 API 金鑰」). Same disabled contract as
@@ -650,7 +650,7 @@ pub(crate) struct RuntimeAuthFields {
 impl RuntimeAuthFields {
     pub(crate) fn new(cx: &mut App) -> Self {
         // Placeholder is a neutral hint, not a vendor's key prefix: the
-        // field serves all seventeen provider rows.
+        // field serves all provider rows.
         Self { api_key: OobeTextField::new(cx, "API key…", true, true, FieldChrome::Boxed) }
     }
 }

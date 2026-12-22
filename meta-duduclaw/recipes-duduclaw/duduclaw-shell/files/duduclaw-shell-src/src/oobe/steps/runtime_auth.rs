@@ -8,10 +8,8 @@
 //! RPC.
 //!
 //! ── WP-C (2026-09-05) — one key became a provider list ───────────────────
-//! `docs/todo/TODO-ai-runtimes-2026-09.md` §3 WP-C. Decision 2 of that TODO
-//! ships every runtime in the image, so the one screen where an operator is
-//! asked to hand the machine a credential now lists all of them
-//! (`oobe::runtime_providers::PROVIDERS`), each row with two actions:
+//! The provider list (`oobe::runtime_providers::PROVIDERS`) covers bundled
+//! runtimes, optional runtimes, and API-key providers. Each row offers:
 //!
 //!   「輸入 API 金鑰」 expands the step's single masked field for that row and
 //!   stores what is typed through `accounts.add`, now carrying `provider`
@@ -19,10 +17,10 @@
 //!   `oobe-<provider>`.
 //!
 //!   「登入帳號」 (only for providers whose CLI has an interactive login)
-//!   shows decision 1B's risk disclosure FIRST — Anthropic and Google block
+//!   shows decision 1B's risk disclosure FIRST — Anthropic blocks
 //!   consumer-subscription tokens in third-party products server-side and
-//!   have suspended accounts over it; OpenAI has said nothing definite — and
-//!   will not start anything until 「我了解風險，由我自行承擔」 is ticked
+//!   has suspended accounts over it. OpenAI has said nothing definite.
+//!   Login can start only after 「我了解風險，由我自行承擔」 is ticked
 //!   (`OobeUiState::start_runtime_login` is the single gate; see
 //!   `RuntimeLoginState::start_enabled`). It then drives the gateway's
 //!   `auth.cli_login.*` flow, surfaces the device code / verification URL
@@ -64,7 +62,7 @@ const MIN_KEY_LEN: usize = 20;
 /// `overlay/notifications.rs::POLL_INTERVAL`'s exact value.
 const BRIDGE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Height cap on the provider list. Seventeen rows do not fit a 900px screen
+/// Height cap on the provider list. The rows do not fit a 900px screen
 /// alongside the title, the hint and the bottom nav, so this is the first
 /// scroll container in this crate (`settings/mod.rs`'s own header comment
 /// records that there were none before) — the alternative, an explicit "還有
@@ -637,7 +635,7 @@ fn cancel_any_live_login(view: &mut ShellView) {
 
 /// Cheap shape check, deliberately loose: long enough and no whitespace.
 /// Never encodes a provider's exact prefix — those change, and this screen
-/// now accepts keys from seventeen different providers.
+/// accepts keys from multiple providers.
 pub(crate) fn looks_like_api_key(key: &str) -> bool {
     key.len() >= MIN_KEY_LEN && !key.chars().any(char::is_whitespace)
 }

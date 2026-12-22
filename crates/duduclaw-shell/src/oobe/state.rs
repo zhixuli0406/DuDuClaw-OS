@@ -845,10 +845,10 @@ mod tests {
     fn several_providers_each_get_their_own_row() {
         let mut flow = OobeFlow::new();
         flow.record_runtime_provider("anthropic", RuntimeCredentialKind::ApiKey);
-        flow.record_runtime_provider("gemini", RuntimeCredentialKind::Login);
+        flow.record_runtime_provider("xai", RuntimeCredentialKind::Login);
         flow.record_runtime_provider("groq", RuntimeCredentialKind::ApiKey);
         assert_eq!(flow.authorized_provider_count(), 3);
-        assert_eq!(flow.runtime_provider_kind("gemini"), Some(RuntimeCredentialKind::Login));
+        assert_eq!(flow.runtime_provider_kind("xai"), Some(RuntimeCredentialKind::Login));
         assert_eq!(flow.runtime_provider_kind("openai"), None);
     }
 

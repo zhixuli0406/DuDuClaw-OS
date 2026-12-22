@@ -1,196 +1,161 @@
 #!/usr/bin/env bash
-# Exercise key staging on a Linux filesystem as root, without changing accounts.
+# Validate the v1.88 maintenance integration without starting host services.
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-dropbear="$root/meta-duduclaw/recipes-core/dropbear"
-prepare="$dropbear/files/duduclaw-ssh-prepare.sh"
+layer=meta-duduclaw
+dropbear="$layer/recipes-core/dropbear"
+maint="$layer/recipes-duduclaw/duduclaw-maint"
+sysd="$layer/recipes-duduclaw/duduclaw-sysd/files/duduclaw-sysd-src"
+awk '$1 == "part" && $2 == "/" {
+    for (i = 3; i <= NF; i++) if ($i == "--no-fstab-update") found = 1
+} END { exit !found }' "$layer/files/wic/duduclaw-ab-bootdisk.wks.in"
+
+python3 scripts/tests/maint-ssh-close.py --platform-root "$sysd"
+
+python3 - "$dropbear" "$maint" "$sysd" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+dropbear, maint, sysd = map(Path, sys.argv[1:])
+source = (sysd / "src/maint_ssh/verify.rs").read_text()
+argv = re.search(r"pub const EXPECTED_DROPBEAR_ARGV:.*?= \[(.*?)\];", source, re.S)
+assert argv is not None
+expected = "ExecStart=-" + " ".join(re.findall(r'"([^"]+)"', argv[1]))
+session = (dropbear / "files/60-duduclaw-maint-dropbear.conf").read_text().splitlines()
+socket = (dropbear / "files/60-duduclaw-maint-socket.conf").read_text().splitlines()
+assert [line for line in session if line.startswith("ExecStart=")] == ["ExecStart=", expected]
+assert all("BindsTo=duduclaw-sysd.service" in unit for unit in (session, socket))
+assert 'SYSTEMD_AUTO_ENABLE:${PN} = "disable"' in (dropbear / "dropbear_%.bbappend").read_text().splitlines()
+assert (maint / "files/maint-ssh.ready").read_bytes() == b"1\n"
+print("maintenance-ssh: Dropbear policy matches the v1.88.0 sysd contract")
+PY
+
 fixture="$(mktemp -d)"
-fixture="$(cd "$fixture" && pwd -P)"
 trap 'rm -rf -- "$fixture"' EXIT
-key_dir="$fixture/maintenance-ssh"
-key_file="$key_dir/authorized_keys"
+etc="$fixture/etc"
+units="$fixture/usr/lib/systemd/system"
+stage="$fixture/usr/libexec/duduclaw"
+home="$fixture/usr/share/duduclaw-maint"
+wants="$etc/systemd/system/sockets.target.wants"
+helper=duduclaw-maint-helper.socket
+mkdir -p "$etc" "$units/duduclaw-gateway.service.d" "$stage" "$fixture/usr/lib/duduclaw"
+mkdir -m 0555 -p "$home"
+mkdir -p "$wants" "$units/dropbear@.service.d" "$units/dropbear.socket.d"
+cp "$maint/files/$helper" "$maint/files/duduclaw-maint-helper@.service" "$units/"
+ln -s "/usr/lib/systemd/system/$helper" "$wants/$helper"
+cp "$dropbear/files/60-duduclaw-maint-dropbear.conf" "$units/dropbear@.service.d/60-duduclaw-maint.conf"
+cp "$dropbear/files/60-duduclaw-maint-socket.conf" "$units/dropbear.socket.d/60-duduclaw-maint.conf"
+cp "$layer/recipes-duduclaw/duduclaw-firewall/files/nftables.conf" "$etc/"
+touch "$units/duduclaw-gateway.service"
+cp "$layer/recipes-duduclaw/duduclaw-ab-update/files/20-appliance-port.conf" \
+    "$units/duduclaw-gateway.service.d/"
+install -m 0644 "$maint/files/maint-ssh.ready" "$fixture/usr/lib/duduclaw/maint-ssh.ready"
+printf 'duduclaw-maint:x:4800:4800::/usr/share/duduclaw-maint:/usr/libexec/duduclaw/maint-shell\n' > "$etc/passwd"
+printf 'duduclaw-maint:x:4800:\n' > "$etc/group"
+printf 'root:!:::::::\nduduclaw-maint:*:::::::\n' > "$etc/shadow"
+printf '/usr/libexec/duduclaw/maint-shell\n' > "$etc/shells"
+for tool in maint-shell maint-helper maint-ssh-close; do
+    install -m 0700 /dev/null "$stage/$tool"
+done
+chmod 0755 "$stage/maint-shell"
 
-expected() {
-    grep -Fx -- "$1" "$2" >/dev/null || {
-        printf 'FAIL: expected %s in %s\n' "$1" "$2" >&2
-        exit 1
-    }
-}
-
-rejected=0
+# Execute the recipe functions with the same variable expansion as BitBake.
+export IMAGE_ROOTFS="$fixture" sysconfdir=/etc nonarch_libdir=/usr/lib datadir=/usr/share \
+    systemd_system_unitdir=/usr/lib/systemd/system libexecdir=/usr/libexec DUDUCLAW_IMAGE_TEST_LOGIN=0
+bbfatal() { printf '%s\n' "$*" >&2; exit 1; }
+eval "$(sed -n '/^duduclaw_ab_static_fstab () {$/,/^}$/p' "$layer/classes/duduclaw-ab-partflags.bbclass")"
+eval "$(sed -n '/^duduclaw_check_shipping_rootfs () {$/,/^}$/p' "$layer/recipes-core/images/duduclaw-shipping-qa.inc")"
+duduclaw_ab_static_fstab
+duduclaw_check_shipping_rootfs
 reject() {
-    local label="$1"
-    shift
-    if sh "$prepare" "$@" >"$fixture/result" 2>&1; then
-        printf 'FAIL: accepted %s\n' "$label" >&2
+    local expected="$1"
+    if (duduclaw_check_shipping_rootfs) >"$fixture/result" 2>&1; then
+        printf 'FAIL: rootfs QA accepted %s\n' "$expected" >&2
         exit 1
     fi
-    grep -F 'Maintenance SSH:' "$fixture/result" >/dev/null || {
-        cat "$fixture/result" >&2
-        printf 'FAIL: %s did not produce a validation error\n' "$label" >&2
-        exit 1
-    }
-    rejected=$((rejected + 1))
+    grep -F "$expected" "$fixture/result"
 }
+for mount in /boot /data; do
+    cp "$etc/fstab" "$fixture/fstab"
+    printf 'UUID=12345678 %s auto defaults 0 0\n' "$mount" >> "$etc/fstab"
+    reject 'GPT PARTLABEL mount'
+    mv "$fixture/fstab" "$etc/fstab"
+done
+mv "$units/duduclaw-gateway.service.d/20-appliance-port.conf" "$fixture/port"
+reject 'DUDUCLAW_PORT=18789'
+mv "$fixture/port" "$units/duduclaw-gateway.service.d/20-appliance-port.conf"
+mv "$fixture/usr/lib/duduclaw/maint-ssh.ready" "$fixture/marker"
+reject 'readiness marker'
+mv "$fixture/marker" "$fixture/usr/lib/duduclaw/maint-ssh.ready"
+cp "$etc/fstab" "$fixture/fstab"
+for option in nosuid nodev x-systemd.growfs; do
+    awk -v opt="$option" 'BEGIN { OFS = "\t" } $2 == "/data" {
+        n = split($4, options, ","); $4 = ""; sep = ""
+        for (i = 1; i <= n; i++) if (options[i] != opt) { $4 = $4 sep options[i]; sep = "," }
+    } { print }' "$fixture/fstab" > "$etc/fstab"
+    reject 'GPT PARTLABEL mount'
+done
+mv "$fixture/fstab" "$etc/fstab"
+printf '1' > "$fixture/usr/lib/duduclaw/maint-ssh.ready"
+reject 'readiness marker'
+printf '1\n\n' > "$fixture/usr/lib/duduclaw/maint-ssh.ready"
+reject 'readiness marker'
+install -m 0644 "$maint/files/maint-ssh.ready" "$fixture/usr/lib/duduclaw/maint-ssh.ready"
 
-reject "missing arguments"
-reject "extra arguments" "$key_dir" "$fixture/connection" extra
-reject "missing key directory" "$key_dir"
-mkdir -m 0700 "$key_dir"
-reject "missing key file" "$key_dir"
-install -m 0600 /dev/null "$key_file"
-reject "empty key file" "$key_dir"
+for entry in 'wheel:x:10:root,duduclaw-maint' 'duplicate:x:4800:'; do
+    cp "$etc/group" "$fixture/group"
+    printf '%s\n' "$entry" >> "$etc/group"
+    reject 'duduclaw-maint account'
+    mv "$fixture/group" "$etc/group"
+done
+cp "$etc/passwd" "$fixture/passwd"
+for entry in 'duplicate:x:4800:1000::/:/bin/sh' 'other:x:1000:4800::/:/bin/sh'; do
+    cp "$fixture/passwd" "$etc/passwd"
+    printf '%s\n' "$entry" >> "$etc/passwd"
+    reject 'duduclaw-maint account'
+done
+: > "$etc/passwd"
+reject 'duduclaw-maint account'
+mv "$fixture/passwd" "$etc/passwd"
 
-ssh-keygen -q -N '' -t ed25519 -f "$fixture/ed25519"
-ssh-keygen -q -N '' -t rsa -b 2048 -f "$fixture/rsa"
-ssh-keygen -q -N '' -t ecdsa -b 256 -f "$fixture/ecdsa"
-awk '{ print $1, $2 }' "$fixture/ed25519.pub" "$fixture/rsa.pub" "$fixture/ecdsa.pub" > "$fixture/normalized"
-{
-    printf '# administrator keys\n\n'
-    cat "$fixture/ed25519.pub" "$fixture/rsa.pub" "$fixture/ecdsa.pub"
-} > "$fixture/valid"
-cat "$fixture/valid" > "$key_file"
-
-chmod 0644 "$key_file"
-reject "key file readable by other users" "$key_dir"
-chmod 0600 "$key_file"
-chmod 0750 "$key_dir"
-reject "key directory accessible to the group" "$key_dir"
-chmod 0700 "$key_dir"
-chown 65534:65534 "$key_file"
-reject "key file owned by another user" "$key_dir"
-chown 0:0 "$key_file"
-chmod 0770 "$fixture"
-reject "group-writable parent" "$key_dir"
-reject "trailing slash under a group-writable parent" "$key_dir/"
-chmod 0700 "$fixture"
-reject "trailing slash" "$key_dir/"
-reject "path traversal" "$fixture/./maintenance-ssh"
-reject "relative key path" maintenance-ssh
-
-ln "$key_file" "$fixture/hard-keys"
-reject "hard-linked key file" "$key_dir"
-rm "$fixture/hard-keys"
-mv "$key_file" "$fixture/real-keys"
-ln -s "$fixture/real-keys" "$key_file"
-reject "symlinked key file" "$key_dir"
-rm "$key_file"
-mv "$fixture/real-keys" "$key_file"
-mv "$key_dir" "$fixture/real-key-dir"
-ln -s "$fixture/real-key-dir" "$key_dir"
-reject "symlinked key directory" "$key_dir"
-rm "$key_dir"
-mv "$fixture/real-key-dir" "$key_dir"
-
-host_key="$key_dir/dropbear_rsa_host_key"
-ln -s "$fixture/rsa" "$host_key"
-reject "symlinked host key" "$key_dir"
-rm "$host_key"
-install -m 0644 "$fixture/rsa" "$host_key"
-reject "host key with open permissions" "$key_dir"
-chmod 0600 "$host_key"
-
-printf '# no keys\n\n' > "$key_file"
-reject "comment-only key file" "$key_dir"
-printf 'ssh-dss AAAA\n' > "$key_file"
-reject "unsupported algorithm" "$key_dir"
-printf 'ssh-ed25519 ???=\n' > "$key_file"
-reject "invalid base64 characters" "$key_dir"
-printf 'ssh-ed25519 AAAA\n' > "$key_file"
-reject "invalid binary key blob" "$key_dir"
-sed 's/^ssh-ed25519 /ssh-rsa /' "$fixture/ed25519.pub" > "$key_file"
-reject "declared type and binary type mismatch" "$key_dir"
-cat "$fixture/valid" > "$key_file"
-printf 'ssh-ed25519 AAAA\n' >> "$key_file"
-reject "mixed valid and invalid keys" "$key_dir"
-printf 'restrict %s\n' "$(cat "$fixture/ed25519.pub")" > "$key_file"
-reject "authorized_keys options" "$key_dir"
-cat "$fixture/valid" > "$key_file"
-printf '# control\001character\n' >> "$key_file"
-reject "control character in a comment" "$key_dir"
-cat "$fixture/valid" > "$key_file"
-printf '# control\000character\n' >> "$key_file"
-reject "NUL byte in a comment" "$key_dir"
-cat "$fixture/valid" > "$key_file"
-awk 'BEGIN { printf "#%4096s\n", "" }' >> "$key_file"
-reject "oversized line" "$key_dir"
-cat "$fixture/valid" > "$key_file"
-awk 'BEGIN { for (i = 0; i < 200; i++) printf "#%400s\n", "" }' >> "$key_file"
-reject "oversized file with short lines" "$key_dir"
-awk 'NR == 1 { for (i = 0; i < 65; i++) print }' "$fixture/normalized" > "$key_file"
-reject "too many keys" "$key_dir"
-cat "$fixture/valid" > "$key_file"
-
-sh "$prepare" "$key_dir"
-mkdir -m 0755 "$fixture/bin" "$fixture/connection"
-reject "empty runtime path" "$key_dir" ""
-reject "nonexistent runtime path" "$key_dir" "$fixture/missing"
-reject "relative runtime path" "$key_dir" connection
-reject "runtime path with trailing slash" "$key_dir" "$fixture/connection/"
-ln -s "$fixture/connection" "$fixture/link"
-reject "symlinked runtime directory" "$key_dir" "$fixture/link"
-chmod 0775 "$fixture/connection"
-reject "writable runtime directory" "$key_dir" "$fixture/connection"
-chmod 0755 "$fixture/connection"
-mkdir -m 0755 "$key_dir/runtime"
-reject "runtime directory inside the credential store" "$key_dir" "$key_dir/runtime"
-ln -s "$fixture" "$fixture/connection/keys"
-reject "pre-existing symlink at the staging destination" "$key_dir" "$fixture/connection"
-rm "$fixture/connection/keys"
-# Map the image username to a numeric fixture user on the host.
-export MAINTENANCE_TEST_CHOWN
-MAINTENANCE_TEST_CHOWN="$(command -v chown)"
-cat > "$fixture/bin/chown" <<'SH'
-#!/bin/sh
-set -eu
-[ "$1" = duduclaw-maintenance:duduclaw-maintenance ]
-shift
-exec "$MAINTENANCE_TEST_CHOWN" 65534:65534 "$@"
-SH
-chmod +x "$fixture/bin/chown"
-PATH="$fixture/bin:$PATH" sh "$prepare" "$key_dir" "$fixture/connection"
-runtime_keys="$fixture/connection/keys"
-[[ "$(stat -c '%u:%g:%a' "$runtime_keys")" == 65534:65534:700 ]]
-[[ "$(stat -c '%u:%g:%a' "$runtime_keys/authorized_keys")" == 65534:65534:600 ]]
-[[ "$(stat -c '%u:%g:%a' "$key_file")" == 0:0:600 ]]
-cmp "$fixture/normalized" "$runtime_keys/authorized_keys"
-cmp "$fixture/valid" "$key_file"
-reject "pre-existing runtime snapshot" "$key_dir" "$fixture/connection"
-if compgen -G "$fixture/connection/.stage.*" >/dev/null; then
-    printf 'FAIL: staging directory was left behind\n' >&2
-    exit 1
-fi
-
-session="$dropbear/files/duduclaw-maintenance-session.conf"
-socket="$dropbear/files/duduclaw-maintenance-socket.conf"
-expected 'SYSTEMD_AUTO_ENABLE:${PN} = "disable"' "$dropbear/dropbear_%.bbappend"
-expected 'GROUPADD_PARAM:${PN} = "--system duduclaw-maintenance"' "$dropbear/dropbear_%.bbappend"
-recipe="$dropbear/dropbear_%.bbappend"
-hostkey="$dropbear/files/duduclaw-maintenance-hostkey.conf"
-grep -F -- "--password '*'" "$recipe" >/dev/null
-expected 'RDEPENDS:${PN} += "openssh-keygen"' "$recipe"
-expected 'AssertPathIsMountPoint=/data' "$socket"
-expected 'AssertPathIsMountPoint=/data' "$session"
-expected 'AssertPathIsMountPoint=/data' "$hostkey"
-expected 'Requires=dropbearkey.service' "$socket"
-expected 'RuntimeDirectory=duduclaw-maintenance-ssh' "$socket"
-expected 'RuntimeDirectoryMode=0755' "$socket"
-expected 'MaxConnections=8' "$socket"
-expected 'MaxConnectionsPerSource=3' "$socket"
-expected 'ExecStartPre=@LIBEXECDIR@/duduclaw-ssh-prepare /data/maintenance-ssh %t/duduclaw-maintenance-ssh' "$socket"
-expected 'BindReadOnlyPaths=%t/duduclaw-maintenance-ssh' "$session"
-expected 'NoNewPrivileges=yes' "$session"
-expected 'StandardError=journal' "$session"
-expected 'PrivateTmp=yes' "$session"
-expected 'ExecStart=' "$session"
-expected 'ExecStart=@SBINDIR@/dropbear -i -r /data/maintenance-ssh/dropbear_rsa_host_key -w -s -j -k -G duduclaw-maintenance -D %t/duduclaw-maintenance-ssh/keys' "$session"
-expected 'ConditionPathExists=' "$hostkey"
-expected 'ConditionPathExists=!/data/maintenance-ssh/dropbear_rsa_host_key' "$hostkey"
-expected 'UMask=0077' "$hostkey"
-expected 'ExecStart=' "$hostkey"
-expected 'ExecStart=@SBINDIR@/dropbearkey -t rsa -f /data/maintenance-ssh/dropbear_rsa_host_key' "$hostkey"
-expected 'KillMode=control-group' "$dropbear/files/duduclaw-session-killmode.conf"
-expected 'remove_tree /data/maintenance-ssh || failed=1' \
-    "$root/meta-duduclaw/recipes-duduclaw/duduclaw-firstboot/files/duduclaw-factory-reset.sh"
-printf 'maintenance-ssh: %s rejection cases, key staging and service policy passed\n' "$rejected"
+chmod 0755 "$home"
+reject 'empty root:root 0555'
+touch "$home/unexpected"
+chmod 0555 "$home"
+reject 'empty root:root 0555'
+rm "$home/unexpected"
+chown 4800:4800 "$home"
+reject 'empty root:root 0555'
+chown 0:0 "$home"
+for kind in file directory symlink; do
+    case "$kind" in
+        file) touch "$fixture/authorized_keys" ;;
+        directory) mkdir "$fixture/authorized_keys" ;;
+        symlink) ln -s /nonexistent "$fixture/authorized_keys" ;;
+    esac
+    reject 'no authorized_keys entries'
+    if [ "$kind" = directory ]; then
+        rmdir "$fixture/authorized_keys"
+    else
+        rm "$fixture/authorized_keys"
+    fi
+done
+rm "$wants/$helper"
+reject 'helper.socket must be installed and enabled'
+ln -s '/usr/lib/systemd/system/other.socket' "$wants/$helper"
+reject 'helper.socket enablement points to the wrong unit'
+ln -sfn "../../../../usr/lib/systemd/system/$helper" "$wants/$helper"
+for unit in 'dropbear@.service' dropbear.socket; do
+    dropin="$units/$unit.d/60-duduclaw-maint.conf"
+    mv "$dropin" "$fixture/dropin"
+    reject 'Missing maintenance binding'
+    mv "$fixture/dropin" "$dropin"
+done
+mv "$etc/nftables.conf" "$fixture/nft"
+sed '/meta skuid 4800 counter reject/d' "$fixture/nft" > "$etc/nftables.conf"
+reject 'maintenance SSH nftables rules'
+mv "$fixture/nft" "$etc/nftables.conf"
+duduclaw_check_shipping_rootfs
+printf 'maintenance-ssh: valid rootfs accepted and incomplete rootfs rejected\n'

@@ -132,31 +132,22 @@ hardware.
 - SSH (dropbear) is off by default on both editions. The dashboard's
   maintenance mode starts it and opens port 22 in the default-deny
   firewall; closing the window stops dropbear, ends every session and
-  closes the port. See [Maintenance SSH](#maintenance-ssh) for key enrollment
-  on development images.
+  closes the port. See [Maintenance SSH](#maintenance-ssh) for per-window public keys.
 - What remains: kernel bugs reachable from an unprivileged user namespace,
   and whatever `duduclaw-sysd`'s request handlers allow a uid-1000 caller to
   do (that code is in the platform repo).
 
 ## Maintenance SSH
 
-On development images, enroll the public key through trusted local
-provisioning or an offline mount of the persistent data partition. On a
-running device the directory is `/data/maintenance-ssh` (owner `root:root`,
-mode `0700`). Put the public keys into its `authorized_keys` file (one key
-per line, owner `root:root`, mode `0600`). It accepts up to 64 ED25519,
-RSA or NIST ECDSA public keys and blank or comment lines. The file may be
-up to 64 KiB, with a 4096-byte limit per line. Replace the file atomically
-when changing the enrolled keys.
+An administrator supplies one public key when opening an SSH maintenance
+window in the dashboard. Connect from an allowed LAN or VPN address as
+`duduclaw-maint` (UID and GID 4800). Its forced command is a restricted
+menu. Dropbear rejects root and password login and disables port forwarding.
 
-Open a maintenance window in the dashboard and enable SSH, then connect as
-`duduclaw-maintenance` with the private key that matches an enrolled public
-key. This is a dedicated unprivileged shell account. Dropbear rejects root and
-password login and disables TCP port forwarding. Close the maintenance window
-to terminate open sessions. Each window uses the keys enrolled when it opened.
-To revoke a key, close the window before replacing the file. The device stores
-its host key in the same persistent directory. Factory reset removes both the
-enrolled public keys and the host key.
+The window key is stored under `/run/duduclaw-maint-ssh`. Closing the window
+removes the key, stops the listener and terminates active sessions. The
+host key is stored in `/data/system/dropbear`. Factory reset removes the
+host key, window state, SSH audit history and any legacy enrolled keys.
 
 ## Disclosure Policy
 

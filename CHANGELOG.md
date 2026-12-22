@@ -8,13 +8,17 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 ## [Unreleased]
 
 ### Fixed
+- 維護 SSH 處理 Dropbear 強制指令傳入的空原始指令，讓無附帶指令的登入正常顯示選單。出貨 QA 同時檢查預埋金鑰、帳號權限、服務啟用與掛載選項。
+- A/B 更新以 GPT 分割區名稱 `ESP` 與 `duduclaw-data` 掛載 `/boot`、`/data`，可沿用 v0.4.0 安裝碟上的分割區。
+- 出貨映像的 Gateway 固定監聽 `18789`，與 nftables 和桌面程式一致。
+- 出貨映像補齊平台 v1.88.0 維護 SSH 的非 root 帳號、受限選單與就緒標記。映像建置會檢查 A/B 掛載、Gateway 連接埠與維護 SSH 必備檔案。
 - Yocto 建置 `duduclaw-cli` 時保留二進位檔的符號，交由 Yocto 在打包時分離除錯符號，避免觸發 `already-stripped` QA 錯誤。
 - 補齊 Yocto 的 `duduclaw-spawnd` 快照中，`duduclaw-run` 以相對路徑載入的 Linux 系統呼叫模組。同步時會檢查快照內的 Rust 模組路徑。
 
 ## [0.5.0] - 待發布
 
 ### Added
-- **維護模式 SSH 登入**：管理員可由受信任的本機佈署或離線掛載登錄公鑰。Dropbear 只接受 `duduclaw-maintenance` 帳號的公鑰登入，禁止 root、密碼登入及 TCP 轉送。公鑰存於 `/data/maintenance-ssh/authorized_keys`，工廠重置時清除。
+- **維護模式 SSH 登入**：管理員從儀表板為每次維護時段提供公鑰。Dropbear 僅允許 `duduclaw-maint` 使用該公鑰進入受限選單，禁止 root、密碼登入及連接埠轉送。關閉維護時段即撤銷暫存金鑰並結束連線，工廠重置會清除持久化主機金鑰與維護紀錄。
 - **儲存庫 CI**：檢查發佈版號、shell 語法、開機日誌判定與維護 SSH、官網 JSON-LD 和 compositor 的 Yocto 快照。
 - **Optional protected daemon packages**. The Yocto layer can build `duduclaw-spawnd` and `duduclaw-updated` from platform v1.88.0 with offline Cargo compilation. Image inclusion and service activation are opt-in.
 - **官網的 SEO／GEO 檔案**（`website/`）：兩頁加上 `robots` meta、canonical 與 hreflang（`zh-TW`、`x-default`）；首頁加 JSON-LD（`Organization` 為 Dudu Technology Ltd.／嘟嘟數位科技有限公司，`SoftwareApplication` 寫 v0.4.0、pre-GA、所有驗證在 QEMU、Apache-2.0），下載頁加 `BreadcrumbList`。新增 `robots.txt`（明列允許 GPTBot、ClaudeBot、PerplexityBot、Google-Extended 等 AI 爬蟲，列出 `sitemap.xml` 與文件站的 `docs/sitemap-index.xml`）、`sitemap.xml`、`llms.txt` 與 `llms-full.txt`，內容取自兩頁現有文案與 `site.js` 的 `RELEASE`。這組檔案原本寫在 #15 的分支上（v0.3.0 時的內容），#15 關閉沒有合併，正式站的 `/robots.txt`、`/llms.txt` 一直是 404；這次在 C1 版面上重做，版本與公司名稱改成現況。`scripts/build-site.sh` 組完 `_site/` 會檢查這四個檔案都在。`deploy/cloudrun/mime.types` 的 `.xml` 改送 `application/xml`，`nginx.conf` 加 `charset utf-8`，`.txt` 送 `text/plain; charset=utf-8`。`website/README.md` 補上 SEO 一節與出新版時要改的地方。

@@ -414,14 +414,16 @@ run_os_audit() {
         failed=1
     fi
 
-    # Only the two PLATFORM-vendored recipes track the embedded platform
+    # The PLATFORM-vendored recipes track the embedded platform
     # version. duduclaw-comp / duduclaw-shell are built from this repo's own
     # crates/ since 2026-09-29 (platform feature audit S16-B) and keep their
     # own PV — see the crates block below.
-    local pn bb_path bb_v
+    local pn recipe_dir bb_path bb_v
     local -a recipes
-    for pn in duduclaw-cli duduclaw-sysd; do
-        recipes=(meta-duduclaw/recipes-duduclaw/"$pn"/"${pn}_"*.bb)
+    for pn in duduclaw-cli duduclaw-sysd duduclaw-maint-tools; do
+        recipe_dir="$pn"
+        if [[ "$pn" == duduclaw-maint-tools ]]; then recipe_dir=duduclaw-maint; fi
+        recipes=(meta-duduclaw/recipes-duduclaw/"$recipe_dir"/"${pn}_"*.bb)
         if [[ ${#recipes[@]} -ne 1 || ! -f ${recipes[0]} ]]; then
             printf "  %-60s %-12s DRIFT (expected exactly one versioned recipe)\n" "$pn" "-"
             failed=1
@@ -436,6 +438,16 @@ run_os_audit() {
             failed=1
         fi
     done
+
+    local maint_patch="meta-duduclaw/recipes-duduclaw/duduclaw-maint/files/maintenance-workspace.patch"
+    local cli_snapshot="meta-duduclaw/recipes-duduclaw/duduclaw-cli/files/duduclaw-cli-src"
+    if grep -Fxq "+version = \"$platform_v\"" "$maint_patch" &&
+        git apply --check --directory="$cli_snapshot" "$maint_patch"; then
+        echo "  Maintenance workspace patch matches platform $platform_v"
+    else
+        echo "  Maintenance workspace patch: DRIFT (run sync-platform.sh)"
+        failed=1
+    fi
 
     # OS-owned Rust crates (crates/, moved in from the platform repo on
     # 2026-09-29). Policy: they keep their OWN version line, bumped by hand

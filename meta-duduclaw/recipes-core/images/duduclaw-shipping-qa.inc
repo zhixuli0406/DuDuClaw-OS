@@ -25,6 +25,19 @@ duduclaw_check_shipping_rootfs () {
         test "$(stat -c '%u:%g:%a' "$marker")" = 0:0:644 &&
         printf '1\n' | cmp -s - "$marker" ||
         bbfatal "Missing or invalid maintenance SSH readiness marker"
+    run_policy="$root${nonarch_libdir}/tmpfiles.d/duduclaw-maint-run.conf"
+    test -f "$run_policy" && test ! -L "$run_policy" &&
+        test "$(stat -c '%u:%g:%a' "$run_policy")" = 0:0:644 &&
+        awk '
+            NF && $1 !~ /^#/ {
+                count++
+                if (NF != 6 || $1 != "z" || $2 != "/run" || $3 != "0755" ||
+                    $4 != "root" || $5 != "root" || $6 != "-") bad = 1
+            }
+            END { exit (bad || count != 1) }
+        ' "$run_policy" ||
+        bbfatal "Maintenance SSH requires a root-owned 0755 /run tmpfiles policy"
+
     maint_home="${datadir}/duduclaw-maint"
     maint_shell="${libexecdir}/duduclaw/maint-shell"
     awk -F: -v home="$maint_home" -v shell="$maint_shell" '

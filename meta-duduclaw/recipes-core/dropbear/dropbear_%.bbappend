@@ -39,9 +39,14 @@ SRC_URI += " \
     file://60-duduclaw-maint-dropbear.conf \
     file://60-duduclaw-maint-socket.conf \
     file://60-duduclaw-maint-dropbearkey.conf \
+    file://duduclaw-maint-run.conf \
 "
 
 do_install:append() {
+	install -d ${D}${nonarch_libdir}/tmpfiles.d
+	install -m 0644 ${UNPACKDIR}/duduclaw-maint-run.conf \
+		${D}${nonarch_libdir}/tmpfiles.d/duduclaw-maint-run.conf
+
 	install -d ${D}${systemd_system_unitdir}/dropbear@.service.d
 	install -m 0644 ${UNPACKDIR}/duduclaw-session-killmode.conf \
 		${D}${systemd_system_unitdir}/dropbear@.service.d/duduclaw-session-killmode.conf
@@ -64,6 +69,7 @@ do_install:append() {
 }
 
 FILES:${PN} += " \
+    ${nonarch_libdir}/tmpfiles.d/duduclaw-maint-run.conf \
     ${systemd_system_unitdir}/dropbear@.service.d \
     ${systemd_system_unitdir}/dropbear.socket.d \
     ${systemd_system_unitdir}/dropbearkey.service.d \

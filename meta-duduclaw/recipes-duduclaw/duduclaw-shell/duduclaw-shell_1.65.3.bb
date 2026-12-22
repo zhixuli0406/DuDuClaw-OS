@@ -155,7 +155,7 @@ python do_unpack:append() {
 python do_patch:append() {
     import subprocess
     unpackdir = d.getVar("UNPACKDIR")
-    marker = "/* cold_path() stripped: unstable on Yocto rust_1.94.1, see duduclaw-shell_1.63.0.bb comment; pure optimizer hint, no behavior change (rust-lang/rust#136873) */"
+    marker = "/* cold_path() stripped: unstable on Yocto rust_1.94.1, see duduclaw-shell recipe comment; pure optimizer hint, no behavior change (rust-lang/rust#136873) */"
     for relpath in ("profiler.rs", "profiler/actions.rs"):
         target = os.path.join(unpackdir, "gpui", "src", relpath)
         if not os.path.exists(target):

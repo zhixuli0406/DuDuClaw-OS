@@ -6,6 +6,12 @@ be handed an API key and put to work without installing anything: `claude`,
 `opencode` and `vibe` are all on `PATH` at first boot, and `llama-server`
 is there for running a model locally with no network at all.
 
+The v0.5.0 development recipe targets bundle stamp `20261222` and ships
+nine vendor CLIs. Gemini CLI was removed from the dependency list, license
+manifest and dispatcher. Build that bundle with the generator before baking
+an image from this tree. The published v0.4.0 inventory and measurements
+below describe bundle `20260905`.
+
 The payload is the bundle generated on 2026-09-05
 (`DUDUCLAW_AI_RUNTIMES_DATE = "20260905"` in the recipe). v0.2.0, v0.3.0
 and v0.4.0 ship the same bundle, so the CLI versions below did not change
@@ -209,14 +215,15 @@ To regenerate, from the repo root:
 
 ```sh
 docker run --rm --platform linux/amd64 \
+  -e DATE_TAG=20261222 \
   -v "$PWD/meta-duduclaw/recipes-duduclaw/duduclaw-ai-runtimes:/gen" \
   -v "$PWD/meta-duduclaw/recipes-duduclaw/duduclaw-ai-runtimes/files:/out" \
   -w /gen node:22-bookworm \
   bash /gen/gen-ai-runtimes-bundle.sh 2>&1 | tee gen-ai-runtimes-bundle-$(date +%F).log
 ```
 
-Then bump `DUDUCLAW_AI_RUNTIMES_DATE` in `duduclaw-ai-runtimes.bb` to the
-new date stamp.
+When changing the bundle stamp, set `DATE_TAG` and
+`DUDUCLAW_AI_RUNTIMES_DATE` in `duduclaw-ai-runtimes.bb` to the same value.
 
 `--platform linux/amd64` is not optional. Half the payload is prebuilt
 native code — npm resolves `optionalDependencies` by `process.platform`,

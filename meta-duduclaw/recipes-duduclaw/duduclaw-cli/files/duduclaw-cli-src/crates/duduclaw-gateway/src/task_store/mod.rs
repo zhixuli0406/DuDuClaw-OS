@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::debug;
 
 /// Canonical column list for `tasks` SELECTs. Kept in one place so
 /// `row_to_task`'s positional indices stay in lock-step with every query.
@@ -22,7 +22,9 @@ pub(crate) const TASK_COLUMNS: &str = "id, title, description, status, priority,
      source_channel, source_chat_id, revision_round, diminishing, agent_seconds, goal_state_json, \
      source_discord_guild_id, deadline_at, risk_boundary, acceptance_criteria_baseline, \
      pause_reason, plan_pending, archived, pinned, team_spec_json, kind, discovery_spec_json,
-     discovery_run_id, discovery_approval_id, criteria_ledger, authority_revision";
+     discovery_run_id, discovery_approval_id, criteria_ledger, authority_revision, \
+     on_behalf_of, created_via, cost_cap_cents, timeout_secs, plan_review, a2a_owner, \
+     source_origin_proof, pending_question_json";
 
 /// I-3a marker stamped onto `judge_feedback` by [`TaskStore::continue_from_terminal`]
 /// so [`crate::goal_loop::GoalLoopDriver::enqueue_work`] can tell a dashboard
@@ -35,18 +37,29 @@ pub(crate) const TASK_COLUMNS: &str = "id, title, description, status, priority,
 /// 'needs_human')`, and `continue_from_terminal` always leaves the row in
 /// `pending`; the marker is fully overwritten the moment the task next
 /// passes through `accept_review`/`reject_review`.
+pub(crate) const HUMAN_ANSWER_PREFIX: &str = "\u{0}duduclaw:human_answer\u{0}";
+
 pub(crate) const CONTINUE_MESSAGE_PREFIX: &str = "\u{0}duduclaw:continue\u{0}";
 
 // ── Task row ────────────────────────────────────────────────
 
+mod a2a;
 mod activity;
+mod access;
+mod assign_schedules;
+pub(crate) use assign_schedules::AssignScheduleSlot;
 mod authority;
 mod claim;
 mod discovery;
 pub(crate) use discovery::DiscoveryDecisionReceipt;
 mod goals;
+pub(crate) mod goal_creator_backfill;
 mod iterations;
+mod isolation_queries;
+mod live_io;
+use live_io::{begin_live_write, commit_live_write, verify_live_io};
 mod plans;
+mod principal;
 mod pure;
 mod resp_occurrence;
 mod resp_schema;
@@ -54,16 +67,23 @@ mod resp_notice;
 mod resp_types;
 mod responsibility;
 mod review;
+mod goal_questions;
+pub use goal_questions::PendingQuestion;
 mod schema;
 mod steering;
 mod stop;
 mod tasks;
+mod team_counts;
+pub(crate) use team_counts::MAX_COUNTED_AGENTS;
+mod status_counts;
+pub use status_counts::{AgentStatusCounts, StatusBucket, StatusTaskRow};
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_survival_evidence;
 
+pub use assign_schedules::{ASSIGN_SCHEDULE_LIVE_STATUSES, AssignScheduleRow, ScheduleFireOutcome};
 pub use authority::{TaskAuthoritySnapshot, task_snapshot_hash};
 pub use resp_occurrence::{MaterializeOutcome, MaterializeRequest, PeriodUsage};
 pub use resp_schema::{RESP_SCHEMA_OWNER, RESP_SCHEMA_VERSION};
@@ -72,6 +92,7 @@ pub use responsibility::ResponsibilityContract;
 pub use steering::{DurableInfo, IntentBegin, NewSteering, SteeringSubmit};
 pub use stop::StopTreeOutcome;
 pub use plans::plan_order_for_insert;
+pub use principal::ACTIVE_STATUSES;
 pub use pure::{
     deps_satisfied, introduces_dependency_cycle, introduces_parent_cycle, lease_is_expired,
     parse_depends_on, zombie_action, zombie_reclaim_due,
@@ -105,6 +126,39 @@ impl TaskKind {
     }
 }
 
+/// Derived text may itself be JSON. Preserve its shape while masking values
+/// instead of running a text replacement over JSON punctuation.
+pub(crate) fn mask_derived_text(text: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) {
+        let original = value.clone();
+        duduclaw_security::credential_detect::mask_json(&mut value);
+        if value == original {
+            text.to_string()
+        } else {
+            value.to_string()
+        }
+    } else {
+        duduclaw_security::credential_detect::mask(text)
+    }
+}
+
+/// Frozen contracts are not rewritten after their authority/hash was checked.
+/// Refuse a secret-bearing contract rather than persist plaintext or change it.
+fn require_safe_contract(text: &str) -> Result<(), String> {
+    let safe = if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        let mut masked = value.clone();
+        duduclaw_security::credential_detect::mask_json(&mut masked);
+        value == masked
+    } else {
+        duduclaw_security::credential_detect::mask(text) == text
+    };
+    if safe {
+        Ok(())
+    } else {
+        Err("credentials are not accepted in frozen task contracts".into())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRow {
     pub id: String,
@@ -114,6 +168,9 @@ pub struct TaskRow {
     pub priority: String, // low | medium | high | urgent
     pub assigned_to: String,
     pub created_by: String,
+    /// Immutable dashboard principal for A2A work, inherited by descendants.
+    #[serde(default)]
+    pub a2a_owner: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     /// Host-controlled contract/authority epoch for bound decisions. Unlike
@@ -241,6 +298,14 @@ pub struct TaskRow {
     /// which takes the earlier of this and the global wall clock.
     #[serde(default)]
     pub deadline_at: Option<String>,
+    /// Optional measured task-tree spend ceiling in cents; None uses the deployment default.
+    #[serde(default)]
+    pub cost_cap_cents: Option<u64>,
+    /// Optional per-goal run limit in seconds (30–3600) for each CLI run /
+    /// API request of this goal's rounds; None uses the employee's own
+    /// `[runtime] timeout_secs`. Only an Admin may set more than that.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
     /// Optional per-goal risk boundary text the user explicitly typed into
     /// the assign form (≤2000 chars, `duduclaw_core::truncate_chars`).
     /// `None` ⇒ the deployment's baseline boundary
@@ -302,6 +367,8 @@ pub struct TaskRow {
     /// all — the planner-failure fail-closed path never sets this).
     #[serde(default)]
     pub plan_pending: Option<String>,
+    /// Human-only independent review JSON; never part of execution or judging.
+    pub plan_review: Option<String>,
 
     // ── I-3b task list operations (dashboard-ux-workbuddy 2026-08) ─────
     /// Archived tasks are deliberately taken out of active consideration:
@@ -353,6 +420,27 @@ pub struct TaskRow {
     /// own typed shape.
     #[serde(default, skip_serializing)]
     pub criteria_ledger: Option<String>,
+    /// The person a task was handed over for (`user:<dashboard account id>`),
+    /// written by the gateway when a person assigns work (`/交辦` in a
+    /// chat, the dashboard). Never taken from request input or tool
+    /// arguments. `None` for every row written before this column existed
+    /// and for work an employee or the system created on its own.
+    #[serde(default)]
+    pub on_behalf_of: Option<String>,
+    /// Where that person assigned it (`line`, `webchat`, `telegram`,
+    /// `dashboard`, …). `None` when `on_behalf_of` is `None`.
+    #[serde(default)]
+    pub created_via: Option<String>,
+    /// Opaque id of the gateway-held proof of the human behind an AI-created
+    /// goal's `source_channel`/`source_chat_id`
+    /// ([`crate::recipient_guard::origin`]), re-verified by id against the
+    /// gateway's record before every goal push to that conversation and
+    /// copied onto the goal's deferred-queue entries. Never serialized out.
+    #[serde(default, skip_serializing)]
+    pub source_origin_proof: Option<String>,
+    /// A pending human question, written only by the goal execution service.
+    #[serde(default)]
+    pub pending_question_json: Option<String>,
 }
 
 fn empty_deps() -> String {
@@ -413,10 +501,14 @@ impl TaskRow {
             goal_state_json: None,
             source_discord_guild_id: None,
             deadline_at: None,
+            cost_cap_cents: None,
+            timeout_secs: None,
             risk_boundary: None,
             acceptance_criteria_baseline: None,
             pause_reason: None,
             plan_pending: None,
+            plan_review: None,
+            a2a_owner: None,
             archived: false,
             pinned: false,
             team_spec_json: None,
@@ -425,6 +517,10 @@ impl TaskRow {
             discovery_run_id: None,
             discovery_approval_id: None,
             criteria_ledger: None,
+            on_behalf_of: None,
+            created_via: None,
+            source_origin_proof: None,
+            pending_question_json: None,
         }
     }
 }

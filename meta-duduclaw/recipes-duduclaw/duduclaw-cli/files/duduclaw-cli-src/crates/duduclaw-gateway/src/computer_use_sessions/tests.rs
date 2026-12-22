@@ -109,6 +109,8 @@ fn loopback() -> SocketAddr {
 
 #[derive(Default)]
 struct FakeState {
+    observed_attendance: Mutex<Vec<bool>>,
+    observed_action_turn: Mutex<Vec<Option<String>>>,
     executed: Mutex<Vec<ComputerAction>>,
     stops: AtomicU32,
     starts: AtomicU32,
@@ -134,6 +136,11 @@ struct FakeState {
     /// VNC server starts, by mode.
     vnc_starts: Mutex<Vec<&'static str>>,
     fail_vnc: AtomicBool,
+    owner_changed: AtomicBool,
+    login_discarded: AtomicBool,
+    login_calls: AtomicU32,
+    login_outcome: Mutex<Option<login::LoginStatus>>,
+    login_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 /// The fake container access a viewer gets.
@@ -189,6 +196,7 @@ impl SessionBackend for FakeBackend {
         self.state.stops.fetch_add(1, Ordering::SeqCst);
     }
     async fn screenshot(&self) -> Result<MaskedScreenshot, ComputerUseError> {
+        self.state.observed_attendance.lock().unwrap().push(attended_call::current("alice"));
         Ok(MaskedScreenshot {
             png_base64: self.state.frame.lock().unwrap().clone().unwrap_or_else(tiny_png_b64),
             full_mask: *self.state.full_mask.lock().unwrap(),
@@ -203,8 +211,25 @@ impl SessionBackend for FakeBackend {
             .unwrap_or_else(|| Ok("about:blank - Chromium".to_string()))
     }
     async fn execute(&self, action: &ComputerAction) -> Result<(), ComputerUseError> {
+        self.state.observed_action_turn.lock().unwrap().push(attended_call::current_turn("alice"));
         self.state.executed.lock().unwrap().push(action.clone());
         Ok(())
+    }
+    async fn fill_login(&self, input: &[u8]) -> login::LoginStatus {
+        // Prove that only the helper receives the secret; don't retain it.
+        let body: Value = serde_json::from_slice(input).unwrap();
+        assert_eq!(body["password"], "LOGIN-PASSWORD-CANARY");
+        assert_eq!(body["origin"], "https://example.com");
+        assert_eq!(body["login_path"], "/login");
+        assert_eq!(body["allowed_paths"], json!(["/password"]));
+        assert_eq!(self.state.navigated.lock().unwrap().last().map(String::as_str), Some("https://example.com/login"));
+        self.state.login_calls.fetch_add(1, Ordering::SeqCst);
+        let pause = self.state.login_pause.lock().unwrap().take();
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
+        }
+        self.state.login_outcome.lock().unwrap().unwrap_or(login::LoginStatus::LoggedIn)
     }
     async fn navigate(
         &self,
@@ -241,6 +266,23 @@ impl SessionBackend for FakeBackend {
     }
     fn control(&self) -> Arc<OrchestratorControl> {
         Arc::clone(&self.control)
+    }
+    fn login_owner_valid(&self) -> bool {
+        !self.state.owner_changed.load(Ordering::SeqCst)
+    }
+    fn login_owner_check(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let state = Arc::clone(&self.state);
+        Some(Arc::new(move || !state.owner_changed.load(Ordering::SeqCst)))
+    }
+    fn discard_login(&mut self) {
+        self.state.login_discarded.store(true, Ordering::SeqCst);
+    }
+    fn login_state(&self) -> &str {
+        if self.state.login_discarded.load(Ordering::SeqCst) {
+            "discarded"
+        } else {
+            "disabled"
+        }
     }
 }
 
@@ -340,6 +382,16 @@ fn insert_session(
     agent: &str,
     config: ComputerUseConfig,
 ) -> String {
+    insert_session_until(mgr, state, agent, config, Instant::now()+Duration::from_secs(600))
+}
+
+fn insert_session_until(
+    mgr: &ComputerUseSessions,
+    state: &Arc<FakeState>,
+    agent: &str,
+    config: ComputerUseConfig,
+    deadline: Instant,
+) -> String {
     let now = Instant::now();
     let id = format!("cu-{}", uuid::Uuid::new_v4().as_simple());
     mgr.insert(ManagedSession {
@@ -351,7 +403,7 @@ fn insert_session(
         }),
         config,
         started: now,
-        deadline: now + Duration::from_secs(600),
+        deadline,
         actions_used: 0,
         last_activity: now,
         shared: Arc::new(SessionShared::default()),
@@ -1549,10 +1601,34 @@ fn decide_when_pending(
 
 #[tokio::test]
 async fn listed_tools_need_a_human_decision_and_the_session_survives_the_wait() {
+    async fn pending_for(
+        broker: &crate::approval::ApprovalBroker,
+        tool: &str,
+        deadline: tokio::time::Instant,
+    ) -> crate::approval::ApprovalRecord {
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                let pending = broker.list_pending(Some("alice")).await.unwrap();
+                if let Some(rec) = pending.first() {
+                    assert_eq!(pending.len(), 1);
+                    assert_eq!(rec.payload["tool"], tool);
+                    return rec.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the real pending approval must appear within the fixture TTL")
+    }
+
     let tmp = home();
     let h = tmp.path();
     let state = Arc::new(FakeState::default());
-    let mgr = manager(h, &state, Duration::from_millis(100));
+    // Shared fixture budget includes SQLite IO, reaper scheduling and expiry
+    // on loaded Windows runners; this does not change production timing.
+    const FIXTURE_WAIT: Duration = Duration::from_secs(10);
+    let mut mgr = manager(h, &state, Duration::from_millis(100));
+    mgr.approval_ttl_secs = FIXTURE_WAIT.as_secs() as i64;
     insert_session(&mgr, &state, "alice", ComputerUseConfig::default());
     write_agent(
         h,
@@ -1560,34 +1636,80 @@ async fn listed_tools_need_a_human_decision_and_the_session_survives_the_wait() 
         "[capabilities]\ncomputer_use = true\napproval_required_tools = [\"computer_click\"]\n\
          irreversible_tools = [\"computer_type\"]\nmaybe_irreversible_tools = [\"computer_key\"]\n",
     );
+    assert_eq!(mgr.approval_ttl_secs, 10);
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(u64::try_from(mgr.approval_ttl_secs).unwrap());
 
-    // Approved after longer than the idle timeout: the reaper leaves the
-    // session alone during the wait and the action runs.
-    let decider = decide_when_pending(h.to_path_buf(), "alice", true, Duration::from_millis(250));
-    let reaper = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        mgr.reap_once().await
+    // These borrowed futures have no background tasks. On failure or expiry,
+    // dropping the shared fixture scope cancels every pending waiter.
+    let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
+    let (reaped_tx, reaped_rx) = tokio::sync::oneshot::channel();
+    let entry = mgr.entry("alice").unwrap();
+    let decider = async {
+        let broker = crate::approval::ApprovalBroker::open(h).unwrap();
+        let rec = pending_for(&broker, "computer_click", deadline).await;
+        assert_eq!(entry.shared.approvals_waiting.load(Ordering::Acquire), 1);
+        pending_tx.send(()).expect("the reaper is still waiting");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        reaped_rx.await.expect("the pending session passed its reaper check");
+        broker.decide(&rec.id, true, "test-operator").await.unwrap();
+        rec.summary
     };
-    let (done, reaped) = tokio::join!(
-        async {
-            let req = click(1, 1);
-            mgr.action("alice", None, None, &req).await
-        },
-        reaper
-    );
+    let reaper = async {
+        pending_rx.await.expect("the action reached a real pending approval");
+        assert_eq!(entry.shared.approvals_waiting.load(Ordering::Acquire), 1);
+        assert!(entry.session.try_lock().is_ok(), "approval holds no session lock");
+        assert!(state.executed.lock().unwrap().is_empty());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        {
+            let session = entry.session.try_lock().expect("pending wait stays unlocked");
+            assert!(session.last_activity.elapsed() >= Duration::from_millis(100));
+            assert!(!session.ended);
+            assert_eq!(session.actions_used, 0);
+        }
+        assert_eq!(entry.shared.approvals_waiting.load(Ordering::Acquire), 1);
+        assert!(state.executed.lock().unwrap().is_empty());
+        let reaped = mgr.reap_once().await;
+        assert_eq!(reaped, 0, "the pending session must survive before the decision");
+        assert_eq!(entry.shared.approvals_waiting.load(Ordering::Acquire), 1);
+        assert!(entry.session.try_lock().is_ok(), "the reaper released its lock");
+        assert!(state.executed.lock().unwrap().is_empty());
+        reaped_tx.send(()).expect("the human decision is still waiting");
+        reaped
+    };
+    let (done, reaped, summary) = tokio::time::timeout_at(deadline, async {
+        tokio::join!(
+            async {
+                let req = click(1, 1);
+                mgr.action("alice", None, None, &req).await
+            },
+            reaper,
+            decider
+        )
+    })
+    .await
+    .expect("the approval and reaper must finish within the original fixture TTL");
     assert_eq!(reaped, 0, "a pending approval is not idleness");
     assert_eq!(done.unwrap()["actions_used"], 1);
-    let summary = decider.await.unwrap();
     assert!(summary.contains("computer_click"), "{summary}");
+    assert_eq!(entry.shared.approvals_waiting.load(Ordering::Acquire), 0);
 
     // Denied: refused, nothing runs. Typed text never reaches the summary.
-    let decider = decide_when_pending(h.to_path_buf(), "alice", false, Duration::ZERO);
-    let err = mgr
-        .action("alice", None, None, &typed("hunter2"))
-        .await
-        .unwrap_err();
+    let decider = async {
+        let broker = crate::approval::ApprovalBroker::open(h).unwrap();
+        let rec = pending_for(&broker, "computer_type", deadline).await;
+        tokio::time::sleep(Duration::ZERO).await;
+        broker.decide(&rec.id, false, "test-operator").await.unwrap();
+        rec.summary
+    };
+    let request = typed("hunter2");
+    let (denied, summary) = tokio::time::timeout_at(deadline, async {
+        tokio::join!(mgr.action("alice", None, None, &request), decider)
+    })
+    .await
+    .expect("the denial must finish within the original fixture TTL");
+    let err = denied.unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalDenied);
-    let summary = decider.await.unwrap();
     assert!(
         summary.contains("7 個字元") && !summary.contains("hunter2"),
         "{summary}"
@@ -1597,15 +1719,18 @@ async fn listed_tools_need_a_human_decision_and_the_session_survives_the_wait() 
     let mut quick = manager(h, &state, IDLE_TIMEOUT);
     quick.approval_ttl_secs = 1;
     insert_session(&quick, &state, "alice", ComputerUseConfig::default());
-    let err = quick
-        .action(
+    let err = tokio::time::timeout_at(
+        deadline,
+        quick.action(
             "alice",
             None,
             None,
             &ActionRequest::Key { key: "Tab".into() },
-        )
-        .await
-        .unwrap_err();
+        ),
+    )
+    .await
+    .expect("the original one-second expiry must finish within the fixture TTL")
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalDenied);
     assert_eq!(
         state.executed.lock().unwrap().len(),
@@ -2508,7 +2633,7 @@ async fn durable_confirmation_deny_then_new_request_can_execute_and_never_persis
     );
     mgr.action("alice", None, Some("yes"), &req).await.unwrap();
     assert_eq!(state.executed.lock().unwrap().len(), 1);
-    let conn = rusqlite::Connection::open(tmp.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(tmp.path())).unwrap();
     for table in ["approvals", "approval_operations"] {
         let col = if table == "approvals" {
             "payload"
@@ -2573,11 +2698,25 @@ mod secret_persistence;
 #[path = "tests/workspace_cases.rs"]
 mod workspace_cases;
 
+#[path = "tests/on_behalf_of.rs"]
+mod on_behalf_of;
+#[path = "tests/attended_call.rs"]
+mod attended_call_cases;
+
 #[path = "tests/workspace_docker.rs"]
 mod workspace_docker;
 
 #[path = "tests/live_cases.rs"]
 mod live_cases;
+#[path = "tests/profile_cases.rs"]
+mod profile_cases;
+
+#[path = "tests/oversight_cases.rs"]
+mod oversight_cases;
+#[path = "tests/profile_docker.rs"]
+mod profile_docker;
+#[path = "tests/team_docker.rs"]
+mod team_docker;
 
 // ── 2026-10: action rules on the computer-use route ─────────────────────
 
@@ -2601,3 +2740,6 @@ async fn action_rules_block_and_ask_computer_tools_like_the_mcp_gate() {
     // No rules: unchanged.
     assert!(!gates::approval_required(tmp.path(), "bob", gates::TOOL_TYPE));
 }
+
+#[path = "tests/login_cases.rs"]
+mod login_cases;

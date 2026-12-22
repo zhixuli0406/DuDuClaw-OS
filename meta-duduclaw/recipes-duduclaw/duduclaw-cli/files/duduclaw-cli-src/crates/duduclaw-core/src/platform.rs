@@ -3,6 +3,11 @@
 //! This module abstracts away Unix-specific APIs (flock, chmod, signals) so the
 //! rest of the codebase compiles and runs on both Unix and Windows.
 
+#[cfg(windows)]
+mod windows_job;
+#[cfg(windows)]
+pub use windows_job::WindowsJob;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -598,6 +603,13 @@ pub fn kill_process(pid: u32) -> std::io::Result<()> {
     sys::kill_process(pid)
 }
 
+/// Is a process with this id still running? `0` and ids that do not fit
+/// are reported as not running. A process this user may not signal still
+/// counts as running (Unix `EPERM`).
+pub fn process_alive(pid: u32) -> bool {
+    pid != 0 && i32::try_from(pid).is_ok() && sys::process_alive(pid)
+}
+
 /// Forcefully kill a whole process group / tree.
 ///
 /// Unix: `kill(-pgid, SIGKILL)` — every process still in group `pgid` (spawn
@@ -605,7 +617,9 @@ pub fn kill_process(pid: u32) -> std::io::Result<()> {
 /// values 0 (the caller's own group), 1 (`kill(-1)` would signal every
 /// process the caller may signal) and anything that does not fit `i32` are
 /// refused with `InvalidInput` rather than sent.
-/// Windows: `taskkill /T /F /PID <pgid>` — the process and its descendants.
+/// Windows: legacy best-effort `taskkill /T /F /PID <pgid>`; it cannot find
+/// descendants after the leader exits. Managed CLI spawns must use `WindowsJob`
+/// (Windows only), assigned before resuming a CREATE_SUSPENDED child.
 pub fn kill_process_group(pgid: u32) -> std::io::Result<()> {
     sys::kill_process_group(pgid)
 }
@@ -642,6 +656,11 @@ pub fn restart_requested() -> bool {
 /// Path of the binary this process was started from, captured once per
 /// process. Self-update replaces the file at this path in place, so the
 /// same path is valid for re-exec after an update.
+///
+/// macOS: `current_exe()` keeps the spelling the process was launched with
+/// (e.g. the `~/.duduclaw/bin/duduclaw` symlink into
+/// `DuDuClaw Gateway.app`), so it is canonicalized once here — the
+/// LaunchAgent, bundle detection and the updater all need the real file.
 pub fn executable_path() -> std::path::PathBuf {
     static EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
@@ -650,12 +669,26 @@ pub fn executable_path() -> std::path::PathBuf {
         // running inode was already unlinked by an update — strip it so
         // re-exec targets the freshly installed binary at the same path.
         let s = p.to_string_lossy();
-        match s.strip_suffix(" (deleted)") {
+        let p = match s.strip_suffix(" (deleted)") {
             Some(stripped) => std::path::PathBuf::from(stripped),
             None => p,
-        }
+        };
+        canonical_executable(p)
     })
     .clone()
+}
+
+#[cfg(target_os = "macos")]
+fn canonical_executable(p: std::path::PathBuf) -> std::path::PathBuf {
+    if p.as_os_str().is_empty() {
+        return p;
+    }
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn canonical_executable(p: std::path::PathBuf) -> std::path::PathBuf {
+    p
 }
 
 /// Replace the current process with a fresh instance of the binary at
@@ -743,6 +776,11 @@ mod sys {
         std::fs::metadata(path)
             .map(|m| m.mode() & 0o077 != 0)
             .unwrap_or(false)
+    }
+
+    pub fn process_alive(pid: u32) -> bool {
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     pub fn terminate_process(pid: u32) -> std::io::Result<()> {
@@ -874,6 +912,24 @@ mod sys {
 
     pub fn has_loose_permissions(_path: &Path) -> bool {
         false
+    }
+
+    pub fn process_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        /// `STILL_ACTIVE`: the exit code of a process that has not exited.
+        const STILL_ACTIVE: u32 = 259;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // Access denied means it exists; anything else, it does not.
+            return std::io::Error::last_os_error().raw_os_error() == Some(5);
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe { CloseHandle(handle); }
+        ok != 0 && code == STILL_ACTIVE
     }
 
     pub fn terminate_process(pid: u32) -> std::io::Result<()> {

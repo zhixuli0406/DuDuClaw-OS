@@ -35,6 +35,8 @@ impl MethodHandler {
         match duduclaw_odoo::OdooConnector::connect(&odoo_cfg, &credential).await {
             Ok(conn) => {
                 let st = conn.status();
+                let profile = conn.schema_profile("default");
+                let schema = duduclaw_odoo::schema::load_scan_status(&self.home_dir, &profile);
                 WsFrame::ok_response(
                     "",
                     json!({
@@ -42,11 +44,12 @@ impl MethodHandler {
                         "edition": st.edition,
                         "version": st.version,
                         "uid": st.uid,
+                        "schema": schema,
                     }),
                 )
             }
             Err(e) => {
-                warn!("Odoo connection failed: {e}");
+                warn!("Odoo connection failed");
                 WsFrame::ok_response(
                     "",
                     json!({
@@ -56,6 +59,29 @@ impl MethodHandler {
                 )
             }
         }
+    }
+
+    /// Permission editor metadata. Reads the existing snapshot, never scans
+    /// business records or changes permissions. Authenticate the saved default
+    /// connection first so metadata cannot cross Odoo user/company boundaries.
+    pub(crate) async fn handle_odoo_permission_options(&self) -> WsFrame {
+        let table = self.read_config_table(&self.home_dir.join("config.toml")).await;
+        let cfg = duduclaw_odoo::OdooConfig::from_toml(&table);
+        let mut snapshot = None;
+        if cfg.is_configured() {
+            if let Some(credential) = self.resolve_odoo_credential(&table).filter(|s| !s.is_empty()) {
+                if let Ok(Ok(conn)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    duduclaw_odoo::OdooConnector::connect(&cfg, &credential),
+                ).await {
+                    let profile = conn.schema_profile("default");
+                    snapshot = duduclaw_odoo::schema::load_snapshot(&self.home_dir, &profile)
+                        .ok().flatten()
+                        .filter(|s| s.connection_identity == conn.connection_identity());
+                    }
+            }
+        }
+        WsFrame::ok_response("", odoo_permission_options(snapshot.as_ref()))
     }
 
     /// Return the current Odoo config (without secrets).
@@ -91,6 +117,9 @@ impl MethodHandler {
                 "has_webhook_secret": !cfg.webhook_secret_enc.is_empty()
                     || !cfg.webhook_secret.is_empty(),
                 "unblock_models": cfg.unblock_models,
+                "blocked_models": duduclaw_odoo::connector::BLOCKED_MODELS,
+                "read_only_models": duduclaw_odoo::connector::READ_ONLY_WHEN_UNBLOCKED,
+                "allow_private_network": cfg.allow_private_network,
                 "features_crm": cfg.features_crm,
                 "features_sale": cfg.features_sale,
                 "features_inventory": cfg.features_inventory,
@@ -125,62 +154,58 @@ impl MethodHandler {
     /// `evil.com`), and `https://user@10.0.0.1/` hid a private address behind
     /// userinfo. Any userinfo is refused outright.
     pub(crate) fn is_safe_odoo_url(url: &str) -> bool {
-        if url.len() > 512 {
-            return false;
-        }
-        let Ok(parsed) = url::Url::parse(url) else {
-            return false;
-        };
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return false;
-        }
-        let Some(host) = parsed.host_str() else {
-            return false;
-        };
-        match parsed.scheme() {
-            // Allow HTTP only for strict localhost.
-            "http" => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
-            // Reject private/reserved IPs to prevent SSRF against cloud metadata, LAN, etc.
-            "https" => !Self::is_private_host(host),
-            _ => false,
-        }
+        duduclaw_odoo::url_guard::is_safe_odoo_url(url)
     }
+}
 
-    /// Check if a hostname is a private/reserved IP or a known metadata endpoint.
-    /// Uses `std::net::IpAddr` parsing to correctly handle all IPv4/IPv6 representations,
-    /// including IPv4-mapped IPv6 (`::ffff:10.0.0.1`), compressed forms, etc.
-    pub(crate) fn is_private_host(host: &str) -> bool {
-        // Strip brackets for IPv6 literals (e.g. "[::1]" → "::1")
-        let raw = host.trim_start_matches('[').trim_end_matches(']');
-
-        // Bare IPv6 without brackets (contains ':' but no '[') — reject as ambiguous
-        if !host.starts_with('[') && raw.contains(':') {
-            return true;
-        }
-
-        if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
-            return Self::is_private_ip(ip);
-        }
-
-        // Hostname-based checks
-        let lower = host.to_ascii_lowercase();
-        lower == "localhost"
-            || lower.ends_with(".localhost")
-            || lower == "metadata.google.internal"
-            || lower == "metadata.azure.internal"
-    }
-
-    /// Check if an IP address is private, loopback, link-local, or otherwise
-    /// not a public internet address — the workspace-wide classifier
-    /// ([`duduclaw_core::net_addr::is_public_ip`]).
-    pub(crate) fn is_private_ip(ip: std::net::IpAddr) -> bool {
-        !duduclaw_core::net_addr::is_public_ip(&ip)
-    }
+fn odoo_permission_options(snapshot: Option<&duduclaw_odoo::schema::SchemaSnapshot>) -> Value {
+    let models: Vec<Value> = snapshot.into_iter().flat_map(|s| &s.models)
+        .map(|model| json!({ "model": model.model, "name": model.name, "access": snapshot.and_then(|s| s.access_rights.get(&model.model)) }))
+        .collect();
+    json!({
+        "models": models,
+        "scan_available": snapshot.is_some(),
+        "blocked_models": duduclaw_odoo::connector::BLOCKED_MODELS,
+        "read_only_models": duduclaw_odoo::connector::READ_ONLY_WHEN_UNBLOCKED,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_options_return_only_model_labels_from_snapshot() {
+        let snapshot: duduclaw_odoo::schema::SchemaSnapshot = serde_json::from_value(json!({
+            "schema_version": 1, "scanned_at": "2026-11-03T00:00:00Z",
+            "server_version": "19.0", "connection_identity": "private-identity",
+            "modules": [], "total_models": 1, "truncated": false, "truncation_reasons": [],
+            "models": [{ "model": "crm.lead", "name": "Leads", "transient": false,
+                "custom": false, "fields": [], "total_fields": 0, "truncated": false }],
+        })).unwrap();
+        let options = odoo_permission_options(Some(&snapshot));
+        assert_eq!(options["models"], json!([{ "model": "crm.lead", "name": "Leads", "access": null }]));
+        assert_eq!(options["scan_available"], true);
+        assert!(!options.to_string().contains("private-identity"));
+        assert!(options["blocked_models"].as_array().unwrap().contains(&json!("hr.employee")));
+    }
+
+    #[test]
+    fn permission_options_include_cached_tri_state_rights_without_connection_identity() {
+        let snapshot = serde_json::from_value::<duduclaw_odoo::schema::SchemaSnapshot>(json!({
+            "schema_version": 1, "scanned_at": "now", "server_version": "18.0",
+            "connection_identity": "private-identity", "modules": [], "total_models": 1,
+            "truncated": false, "truncation_reasons": [],
+            "models": [{"model":"crm.lead", "name":"Leads", "transient":false,
+                "custom":false, "fields":[], "total_fields":0, "truncated":false}],
+            "access_rights": {"crm.lead":{"read":true,"create":false,"write":null,"unlink":false,"checked_at":"now"}}
+        })).unwrap();
+        let options = odoo_permission_options(Some(&snapshot));
+        assert_eq!(options["models"][0]["access"]["create"], false);
+        assert!(options["models"][0]["access"]["write"].is_null());
+        assert_eq!(options["models"][0]["access"]["checked_at"], "now");
+        assert!(!options.to_string().contains("private-identity"));
+    }
 
     #[test]
     fn odoo_url_host_is_parsed_not_prefix_matched() {

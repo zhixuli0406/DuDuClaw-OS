@@ -117,6 +117,9 @@ pub struct OpenAiCompatProvider {
     /// O11: an owned client replacing the shared 120s singleton. `None` ⇒ the
     /// singleton, i.e. byte-identical behavior for every pre-O11 caller.
     client: Option<reqwest::Client>,
+    /// Per-request override that preserves the client's connection policy.
+    request_timeout: Option<std::time::Duration>,
+    guarded_endpoint: Option<bool>,
 }
 
 impl OpenAiCompatProvider {
@@ -141,6 +144,8 @@ impl OpenAiCompatProvider {
             extra_headers: Vec::new(),
             verbatim_model_id: false,
             client: None,
+            request_timeout: None,
+            guarded_endpoint: None,
         }
     }
 
@@ -181,6 +186,35 @@ impl OpenAiCompatProvider {
     pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.client = reqwest::Client::builder().timeout(timeout).build().ok();
         self
+    }
+
+    /// Supply a transport with explicit proxy/redirect policy (for example,
+    /// a loopback-only diagnostic). Other callers keep the shared client.
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    /// Override each completion request's deadline, including tool-loop rounds,
+    /// without replacing the shared client's connection timeout or pool.
+    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Enforce the account endpoint policy before every round and stream.
+    pub fn with_endpoint_policy(mut self, allow_private_network: bool) -> Self {
+        self.guarded_endpoint = Some(allow_private_network);
+        self
+    }
+
+    fn http_request(&self) -> reqwest::RequestBuilder {
+        let request = self.client.as_ref().unwrap_or_else(|| http_client())
+            .post(self.chat_url());
+        match self.request_timeout {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        }
     }
 
     fn chat_url(&self) -> String {
@@ -260,7 +294,9 @@ pub fn build_request_body_with(
                         // Tool calls never appear in user messages; reasoning
                         // is never replayed to compat providers (DeepSeek
                         // rejects echoed reasoning_content).
-                        ContentPart::ToolCall { .. } | ContentPart::Reasoning { .. } => {}
+                        ContentPart::ToolCall { .. }
+                        | ContentPart::Reasoning { .. }
+                        | ContentPart::RedactedReasoning { .. } => {}
                     }
                 }
                 if has_image {
@@ -601,7 +637,8 @@ impl CompatSse {
             .and_then(Value::as_array)
             .unwrap_or(&Vec::new())
         {
-            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let index = self.tool_call_index(tc);
+            if index >= 128 { continue; }
             while self.tool_calls.len() <= index {
                 self.tool_calls
                     .push((String::new(), String::new(), String::new()));
@@ -629,6 +666,37 @@ impl CompatSse {
                     });
                 }
             }
+        }
+    }
+}
+
+impl CompatSse {
+    /// Which accumulated tool call a streamed `tool_calls[]` entry belongs to.
+    /// The OpenAI shape carries `index`; some compatible servers omit it, and
+    /// defaulting to 0 merged parallel calls into one with concatenated
+    /// arguments. Without `index`: an `id` already seen continues that call,
+    /// a new `id` (or a function `name` with no `id`) starts a new call, and a
+    /// bare argument fragment continues the latest call.
+    fn tool_call_index(&self, tc: &Value) -> usize {
+        if let Some(i) = tc.get("index").and_then(Value::as_u64) {
+            return i as usize;
+        }
+        let id = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        if let Some(id) = id {
+            return self
+                .tool_calls
+                .iter()
+                .position(|(seen, _, _)| seen == id)
+                .unwrap_or(self.tool_calls.len());
+        }
+        let starts_call = tc
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| !n.is_empty());
+        if starts_call || self.tool_calls.is_empty() {
+            self.tool_calls.len()
+        } else {
+            self.tool_calls.len() - 1
         }
     }
 }
@@ -687,27 +755,37 @@ impl SseParser for CompatSse {
 impl OpenAiCompatProvider {
     async fn send(&self, req: &ChatRequest, stream: bool) -> Result<reqwest::Response, LlmError> {
         let body = build_request_body_with(req, stream, self.verbatim_model_id);
-        let mut http = self
-            .client
-            .as_ref()
-            .unwrap_or_else(|| http_client())
-            .post(self.chat_url())
-            .header("content-type", "application/json");
+        let mut http = if let Some(allow) = self.guarded_endpoint {
+            duduclaw_core::base_url_policy::guarded_request(&self.base_url, allow,
+                duduclaw_core::base_url_policy::Resource::ChatCompletions,
+                self.request_timeout.unwrap_or(std::time::Duration::from_secs(120))).await
+                .map_err(|e| LlmError::InvalidRequest(e.into()))?
+        } else { self.http_request() };
+        http = http.header("content-type", "application/json");
         if !self.auth.api_key.is_empty() {
             http = http.bearer_auth(&self.auth.api_key);
         }
         for (name, value) in &self.extra_headers {
             http = http.header(name, value);
         }
-        let response = http
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| classify_transport(&e))?;
+        let admission = duduclaw_core::autonomy_handoff::admit().await
+            .map_err(LlmError::InvalidRequest)?;
+        let response = super::send_model_request(http.json(&body), admission).await
+            .map_err(|error| match error {
+                // Guarded endpoints must not expose URLs or credentials in
+                // transport errors; preserve capability refusals unchanged.
+                LlmError::Network(_) if self.guarded_endpoint.is_some() =>
+                    LlmError::Network("endpoint transport failed".into()),
+                error => error,
+            })?;
 
         let status = response.status();
         if !status.is_success() {
             let retry_after = retry_after_of(response.headers());
+            if self.guarded_endpoint.is_some() {
+                // Do not expose server-controlled error bodies (they can echo secrets).
+                return Err(classify_http(status.as_u16(), "", retry_after));
+            }
             let text = response.text().await.unwrap_or_default();
             return Err(classify_http(status.as_u16(), &text, retry_after));
         }
@@ -732,11 +810,24 @@ impl OpenAiCompatProvider {
         req: &ChatRequest,
     ) -> Result<(ChatResponse, Option<ChoiceLogprobs>), LlmError> {
         let response = self.send(req, false).await?;
-        let text = response.text().await.map_err(|e| classify_transport(&e))?;
+        let text = if self.guarded_endpoint.is_some() {
+            let bytes = duduclaw_core::base_url_policy::bounded_body(response).await
+                .map_err(|e| match e {
+                    duduclaw_core::base_url_policy::BodyError::TooLarge => LlmError::Parse("response too large".into()),
+                    duduclaw_core::base_url_policy::BodyError::Read(e) if e.is_timeout() => LlmError::Timeout,
+                    duduclaw_core::base_url_policy::BodyError::Read(_) => LlmError::Network("response read failed".into()),
+                })?;
+            String::from_utf8(bytes).map_err(|_| LlmError::Parse("invalid response encoding".into()))?
+        } else { response.text().await.map_err(|e| classify_transport(&e))? };
         let body: Value =
-            serde_json::from_str(&text).map_err(|e| LlmError::Parse(snippet(&e.to_string())))?;
+            serde_json::from_str(&text).map_err(|e| LlmError::Parse(if self.guarded_endpoint.is_some() {
+                "invalid completion response".into()
+            } else { snippet(&e.to_string()) }))?;
         let logprobs = parse_logprobs(&body);
-        Ok((parse_response(&body, &self.id)?, logprobs))
+        let parsed = parse_response(&body, &self.id).map_err(|e| if self.guarded_endpoint.is_some() {
+            LlmError::Parse("invalid completion response".into())
+        } else { e })?;
+        Ok((parsed, logprobs))
     }
 }
 
@@ -756,7 +847,9 @@ impl ChatProvider for OpenAiCompatProvider {
         req: &ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
         let response = self.send(req, true).await?;
-        Ok(drive_sse(response, CompatSse::new(&self.id)))
+        if self.guarded_endpoint.is_some() {
+            Ok(crate::sse::drive_sse_bounded(response, CompatSse::new(&self.id)))
+        } else { Ok(drive_sse(response, CompatSse::new(&self.id))) }
     }
 }
 
@@ -768,6 +861,135 @@ impl ChatProvider for OpenAiCompatProvider {
 mod tests {
     use super::*;
     use crate::types::{ChatMessage, SystemBlock, ToolDef};
+
+    #[tokio::test]
+    async fn detached_provider_without_capture_restore_is_refused_before_http() {
+        // SAFETY: isolated host fixture; deliberately do not restore its scope
+        // inside the spawned task. Failure must precede any HTTP attempt.
+        let host = unsafe { duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+            std::sync::Arc::new(|| Ok(()))) };
+        host.scope(async {
+            tokio::spawn(async {
+                let provider = OpenAiCompatProvider::new("local", ApiAuth::new(""), "http://127.0.0.1:9");
+                let mut request = ChatRequest::new("fake");
+                request.messages.push(ChatMessage::user("hello"));
+                let error = provider.complete(&request).await.unwrap_err();
+                assert!(matches!(error, LlmError::InvalidRequest(ref reason) if reason == "model_call_scope_missing"));
+            }).await.unwrap();
+        }).await;
+    }
+
+    tokio::task_local! {
+        static ADMISSION_HOME: std::path::PathBuf;
+        static HANDOFF_NOTICE: std::sync::Arc<tokio::sync::Notify>;
+    }
+
+    fn test_admission() -> duduclaw_core::autonomy_handoff::AdmissionFuture {
+        let home = ADMISSION_HOME.with(Clone::clone);
+        Box::pin(async move {
+            duduclaw_core::autonomy_gate::admit(
+                &home, "alice", duduclaw_core::autonomy_gate::AutonomyPath::Background,
+            ).await.map(Some).map_err(|error| error.to_string())
+        })
+    }
+
+    fn test_handoff() {
+        HANDOFF_NOTICE.with(|notice| notice.notify_one());
+    }
+
+    struct ContinueTool(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl crate::tool_loop::ToolExecutor for ContinueTool {
+        fn defs(&self) -> Vec<crate::types::ToolDef> {
+            vec![crate::types::ToolDef {
+                name: "continue".into(), description: "Continue the fake model turn".into(),
+                input_schema: json!({"type": "object"}),
+            }]
+        }
+
+        async fn call(&self, name: &str, _args: Value) -> Result<crate::tool_loop::ToolOutcome, String> {
+            assert_eq!(name, "continue");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::tool_loop::ToolOutcome::ok("continue"))
+        }
+    }
+
+    #[tokio::test]
+    async fn response_headers_release_admission_before_slow_body_and_tool_loop_next_call_refuses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::time::Duration;
+        let home = tempfile::tempdir().unwrap();
+        let employee = home.path().join("agents/alice");
+        std::fs::create_dir_all(&employee).unwrap();
+        std::fs::write(employee.join("agent.toml"), "[agent]\nstatus = \"active\"\n").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (body_tx, body_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            let headers = String::from_utf8(request).unwrap();
+            let length: usize = headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+            }).unwrap();
+            let mut request_body = vec![0; length];
+            socket.read_exact(&mut request_body).await.unwrap();
+            let body = r#"{"model":"fake","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"one","type":"function","function":{"name":"continue","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            body_rx.await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            // A paused second call must fail before it opens another socket.
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+        });
+        let notice = std::sync::Arc::new(tokio::sync::Notify::new());
+        let call_home = home.path().to_path_buf();
+        let call_notice = notice.clone();
+        // SAFETY: isolated fixture for the fake local HTTP server.
+        let host_permit = unsafe { duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+            std::sync::Arc::new(|| Ok(()))) };
+        let call = tokio::spawn(host_permit.scope(ADMISSION_HOME.scope(call_home,
+            HANDOFF_NOTICE.scope(call_notice, duduclaw_core::autonomy_handoff::scope(
+                test_admission, test_handoff, async move {
+                    let provider = OpenAiCompatProvider::new("local", ApiAuth::new(""), url);
+                    let req = ChatRequest::new("fake");
+                    let tools = ContinueTool(std::sync::atomic::AtomicUsize::new(0));
+                    let result = crate::tool_loop::run_tool_loop(&provider, req, &tools, 3).await;
+                    assert!(matches!(result, Err(LlmError::InvalidRequest(_))));
+                    assert_eq!(tools.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+                },
+            )),
+        )));
+        tokio::time::timeout(Duration::from_secs(2), notice.notified()).await.unwrap();
+        let paused = tokio::time::timeout(Duration::from_secs(2),
+            duduclaw_core::autonomy_gate::mutate_async(home.path(), Some("alice"), Some(
+                duduclaw_core::autonomy_gate::PauseEntry {
+                    reason: "test".into(), who: "test".into(), at: "2026-10-29T00:00:00Z".into(),
+                },
+            )),
+        ).await.unwrap();
+        assert!(matches!(paused, duduclaw_core::autonomy_gate::MutationOutcome::Applied(_)));
+        assert!(!call.is_finished(), "body must still be pending when pause lands");
+        body_tx.send(()).unwrap();
+        call.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn request_timeout_overrides_shared_client_for_all_completion_modes() {
+        let provider = OpenAiCompatProvider::new("test", ApiAuth::new(""), "https://example.invalid/v1");
+        assert_eq!(provider.http_request().build().unwrap().timeout(), None);
+        let provider = provider.with_request_timeout(std::time::Duration::from_secs(900));
+        assert_eq!(provider.http_request().build().unwrap().timeout().copied(),
+            Some(std::time::Duration::from_secs(900)));
+    }
 
     #[test]
     fn presets_ported_from_gateway_table() {
@@ -1028,6 +1250,42 @@ mod tests {
         assert_eq!(resp.usage.output_tokens, 3);
         assert_eq!(resp.model_used, "deepseek-v3.2");
         assert!(matches!(&resp.parts[0], ContentPart::Reasoning { text, .. } if text == "think"));
+    }
+
+    #[test]
+    fn sse_parallel_tool_calls_without_index_stay_separate() {
+        let mut p = CompatSse::new("gemini");
+        let mut out = Vec::new();
+        for line in [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a1","function":{"name":"weather","arguments":"{\"city\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a1","function":{"arguments":"\"Taipei\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"b2","function":{"name":"time","arguments":"{}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"news","arguments":"{\"q\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"x\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "data: [DONE]",
+        ] {
+            p.on_line(line, &mut out);
+        }
+        let StreamEvent::Done(resp) = p.finalize().unwrap() else {
+            panic!()
+        };
+        let calls: Vec<(String, serde_json::Value)> = resp
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::ToolCall { name, args, .. } => Some((name.clone(), args.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("weather".to_string(), serde_json::json!({"city": "Taipei"})),
+                ("time".to_string(), serde_json::json!({})),
+                ("news".to_string(), serde_json::json!({"q": "x"})),
+            ]
+        );
     }
 
     #[test]

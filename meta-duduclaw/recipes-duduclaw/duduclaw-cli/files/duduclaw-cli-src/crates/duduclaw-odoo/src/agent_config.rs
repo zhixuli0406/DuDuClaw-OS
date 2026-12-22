@@ -10,12 +10,25 @@
 //! ```toml
 //! [odoo]
 //! profile         = "alpha"            # arbitrary label; appears in audit log
+//! url             = "https://erp.example.com"  # own Odoo server (admin-only, SSRF-checked)
+//! db              = "alpha_prod"       # database on that server
 //! username        = "agent_alpha_pm"   # service account
 //! api_key_enc     = "<encrypted>"      # AES-256-GCM via duduclaw-security
 //! allowed_models  = ["crm.lead", "sale.order"]
 //! allowed_actions = ["read", "search", "write:crm.lead"]
+//! # RM-120 opt-in for the generic odoo_create / odoo_write tools (default off):
+//! # allowed_actions += ["generic_create:crm.lead", "generic_write:crm.lead"]
+//! # RM-141 engine-mode opt-ins for dedicated tools (always model-qualified):
+//! # allowed_actions += ["activity:crm.lead", "note:crm.lead", "message:crm.lead", "attach:crm.lead"]
+//! permission_override = "inherit"  # inherit | engine | read_only; unknown => read_only
+//! act_as_requester = false         # use the verified requester's personal identity
 //! company_ids     = [1, 2]
 //! ```
+//!
+//! The four dedicated tokens grant only their named model, never a wildcard.
+//! An empty action list grants none of them. `activity` schedules an activity,
+//! `note` posts an internal note, `message` notifies followers, and `attach`
+//! adds a file through the dedicated attachment tool.
 //!
 //! Without an `[odoo]` block in `agent.toml`, the agent falls back to the
 //! global `config.toml [odoo]` exactly as before — no regression.
@@ -26,18 +39,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::OdooConfig;
 
+/// Error text when an agent's `[odoo]` settings cannot be read.
+pub const ODOO_UNREADABLE: &str =
+    "這位員工的 Odoo 設定讀不到，請管理員檢查 agent.toml 的 [odoo] 區塊";
+
 /// Per-agent override block parsed from `agent.toml [odoo]`.
 ///
 /// Every field is optional — present fields override the global default;
 /// absent fields inherit. `profile` defaults to `"default"` so deployments
 /// without overrides work unchanged.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentOdooConfig {
     /// Audit-log label for this connection. Falls back to `"default"` so
     /// agents without explicit `[odoo].profile` still produce a stable
     /// pool key.
     pub profile: Option<String>,
+    /// Odoo server URL. When set, replaces `OdooConfig::url`. Validated by
+    /// [`crate::url_guard::check_url`] in [`Self::apply_to`]; a URL
+    /// that fails the check refuses the connection (fail closed) instead of
+    /// falling back to the global server.
+    pub url: Option<String>,
+    /// Odoo database name. When set, replaces `OdooConfig::db`.
+    pub db: Option<String>,
     /// Service-account username. When set, replaces `OdooConfig::username`.
     pub username: Option<String>,
     /// Encrypted API key. When set, replaces `OdooConfig::api_key_enc`.
@@ -52,9 +76,19 @@ pub struct AgentOdooConfig {
     /// Whitelist of action verbs this agent may perform.
     ///
     /// Granular forms: `"read"`, `"search"`, `"create"`, `"write"`,
-    /// `"execute"`. Per-model qualification: `"write:crm.lead"` allows
+    /// `"unlink"`, `"action"`, `"execute"`. Per-model qualification: `"write:crm.lead"` allows
     /// only `write` on `crm.lead`. Empty / absent ⇒ no action restriction.
+    ///
+    /// RM-120 also stores the per-table generic-write opt-in here as
+    /// `"generic_create:<model>"` / `"generic_write:<model>"` (always
+    /// qualified); see [`Self::generic_opt_in`].
     pub allowed_actions: Vec<String>,
+    /// RM-141 mode narrowing only. Unknown strings become read-only when
+    /// interpreted by [`Self::permission_override_mode`].
+    pub permission_override: Option<String>,
+    /// Use a verified human requester's personal Odoo identity when available.
+    /// This does not itself grant any action or enable account-following mode.
+    pub act_as_requester: bool,
     /// Multi-company scope. When non-empty, queries are narrowed to these
     /// `res.company` ids. Empty ⇒ inherit Odoo user's default companies.
     pub company_ids: Vec<i32>,
@@ -62,8 +96,31 @@ pub struct AgentOdooConfig {
     /// models named here (e.g. `res.partner`) become reachable via the generic
     /// `odoo_search` / `odoo_execute` tools — still subject to `allowed_models`
     /// / `allowed_actions` and, for system metadata tables, read-only
-    /// enforcement. Empty ⇒ the default block list is fully in force.
-    pub unblock_models: Vec<String>,
+    /// enforcement. None inherits global settings; Some([]) explicitly blocks all defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblock_models: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+mod unblock_regression_tests {
+    use super::*;
+
+    #[test]
+    fn toml_preserves_absent_empty_and_explicit_unblocks() {
+        for (raw, expected) in [
+            ("[odoo]\nusername = 'own'", None),
+            ("[odoo]\nunblock_models = []", Some(vec![])),
+            ("[odoo]\nunblock_models = ['hr.employee']", Some(vec!["hr.employee".to_string()])),
+        ] {
+            let cfg = AgentOdooConfig::parse_agent_toml(raw).unwrap().unwrap();
+            assert_eq!(cfg.unblock_models, expected);
+            let roundtrip: AgentOdooConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(roundtrip.unblock_models, expected);
+            let mut global = OdooConfig { unblock_models: vec!["res.partner".into()], ..Default::default() };
+            cfg.apply_to(&mut global).unwrap();
+            assert_eq!(global.unblock_models, expected.unwrap_or_else(|| vec!["res.partner".into()]));
+        }
+    }
 }
 
 impl AgentOdooConfig {
@@ -78,13 +135,17 @@ impl AgentOdooConfig {
     /// default block from `#[serde(default)]`).
     pub fn is_empty(&self) -> bool {
         self.profile.is_none()
+            && self.url.is_none()
+            && self.db.is_none()
             && self.username.is_none()
             && self.api_key_enc.is_none()
             && self.password_enc.is_none()
             && self.allowed_models.is_empty()
             && self.allowed_actions.is_empty()
+            && self.permission_override.is_none()
+            && !self.act_as_requester
             && self.company_ids.is_empty()
-            && self.unblock_models.is_empty()
+            && self.unblock_models.is_none()
     }
 
     /// Parse from raw `agent.toml` text — looks for the `[odoo]` section.
@@ -123,6 +184,68 @@ impl AgentOdooConfig {
         if cfg.is_empty() { None } else { Some(cfg) }
     }
 
+    /// Strict parse of an already-parsed `agent.toml` table, for every path
+    /// that connects to Odoo (fail closed).
+    ///
+    /// * no `[odoo]` block, or a vacuous one ⇒ `Ok(None)` (use the global config);
+    /// * a block that does not parse ⇒ `Err` (refuse to connect — a half-read
+    ///   override must not silently send the agent to the global server).
+    pub fn from_table(table: &toml::Table) -> Result<Option<Self>, String> {
+        let Some(section) = table.get("odoo") else {
+            return Ok(None);
+        };
+        let cfg: Self = section.clone().try_into().map_err(|_| ODOO_UNREADABLE.to_string())?;
+        Ok(if cfg.is_empty() { None } else { Some(cfg) })
+    }
+
+    /// Strict parse from raw `agent.toml` text; see [`Self::from_table`]. A
+    /// file that is not valid TOML is also an `Err`, because it is then
+    /// unknowable whether an `[odoo]` override was meant to apply.
+    pub fn parse_agent_toml(raw: &str) -> Result<Option<Self>, String> {
+        let table: toml::Table = raw.parse().map_err(|_| ODOO_UNREADABLE.to_string())?;
+        Self::from_table(&table)
+    }
+
+    /// The single merge of this override over the global `[odoo]` block.
+    ///
+    /// Every place that dials Odoo on behalf of an agent (connector pool,
+    /// decision export, `odoo.agent_test`) goes through this function, so a
+    /// connectivity test can never pass for a config the runtime would not
+    /// use. Empty `url` / `db` count as unset. `url` / `db` are validated here and
+    /// a failure is an `Err` (fail closed): a malformed agent override must
+    /// not silently connect to the global server.
+    pub fn apply_to(&self, config: &mut OdooConfig) -> Result<(), String> {
+        fn set(v: &Option<String>) -> Option<&str> {
+            v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
+        if let Some(url) = set(&self.url) {
+            // Per-agent urls follow the single global admin switch
+            // (`config.allow_private_network`); an agent cannot opt itself in.
+            crate::url_guard::check_url(url, config.allow_private_network)?;
+            config.url = url.to_string();
+        }
+        if let Some(db) = set(&self.db) {
+            if !crate::url_guard::is_valid_odoo_db(db) {
+                return Err("agent [odoo].db must be at most 63 characters of [a-zA-Z0-9_-]".into());
+            }
+            config.db = db.to_string();
+        }
+        // Credentials keep their historical "present ⇒ replace" semantics.
+        if let Some(u) = &self.username {
+            config.username = u.clone();
+        }
+        if let Some(k) = &self.api_key_enc {
+            config.api_key_enc = k.clone();
+        }
+        if let Some(p) = &self.password_enc {
+            config.password_enc = p.clone();
+        }
+        if let Some(models) = &self.unblock_models {
+            config.unblock_models = models.clone();
+        }
+        Ok(())
+    }
+
     /// Verb part of an action token (`"write:crm.lead"` → `"write"`).
     fn verb_of(action: &str) -> &str {
         action.split(':').next().unwrap_or(action)
@@ -156,6 +279,162 @@ impl AgentOdooConfig {
     pub fn permits_model(&self, model: &str) -> bool {
         self.allowed_models.is_empty() || self.allowed_models.iter().any(|m| m == model)
     }
+
+    /// RM-120: explicit grant for the generic `odoo_create` / `odoo_write`
+    /// tools. Unlike [`Self::permits`] / [`Self::permits_model`], an empty
+    /// list grants nothing: `allowed_models` must name `model` exactly (no
+    /// wildcard) and `allowed_actions` must hold the bare `verb` or the
+    /// qualified `verb:model` token, compared exactly.
+    pub fn grants_explicitly(&self, verb: &str, model: &str) -> bool {
+        // A name the dispatch gate would refuse as invalid never grants, so
+        // `grants_explicitly_any` cannot list a tool through e.g. `"*"`.
+        crate::schema::valid_model_name(model)
+            && self.allowed_models.iter().any(|m| m == model)
+            && self.allowed_actions.iter().any(|tok| {
+                tok == verb || tok.split_once(':').is_some_and(|(v, m)| v == verb && m == model)
+            })
+    }
+
+    /// Whether [`Self::grants_explicitly`] holds for at least one model in
+    /// `allowed_models`.
+    pub fn grants_explicitly_any(&self, verb: &str) -> bool {
+        self.allowed_models.iter().any(|m| self.grants_explicitly(verb, m))
+    }
+
+    /// RM-120 separate opt-in (owner decision 2026-11-08): the per-table
+    /// `allowed_actions` token `generic_create:<model>` / `generic_write:<model>`
+    /// (dashboard toggle 允許通用新增／修改). Default off: existing settings
+    /// hold no such token, so they never gain the generic tools. Compared
+    /// exactly — there is no bare (all-tables) form and no wildcard. The
+    /// token grants nothing on its own; [`Self::grants_explicitly`] must hold
+    /// as well. Existing tools ignore it ([`Self::permits`] matches the verb
+    /// part, and `generic_create` / `generic_write` are not ORM verbs).
+    pub fn generic_opt_in(&self, verb: &str, model: &str) -> bool {
+        let Some(token) = generic_opt_in_verb(verb) else { return false };
+        crate::schema::valid_model_name(model)
+            && self
+                .allowed_actions
+                .iter()
+                .any(|tok| tok.split_once(':').is_some_and(|(v, m)| v == token && m == model))
+    }
+
+    /// RM-141 explicit opt-in for a dedicated tool on exactly one model.
+    /// Bare tokens, wildcards, unknown actions and empty lists grant nothing.
+    /// The caller must also enforce [`Self::permits_model`].
+    pub fn dedicated_opt_in(&self, action: &str, model: &str) -> bool {
+        DEDICATED_TOOL_TOKENS.contains(&action)
+            && crate::access_policy::valid_policy_model(model)
+            && self.allowed_actions.iter().any(|token| {
+                token.split_once(':').is_some_and(|(verb, target)| verb == action && target == model)
+            })
+    }
+
+    /// Interpret the optional override without allowing an unknown value to
+    /// widen the company policy.
+    pub fn permission_override_mode(&self) -> crate::access_policy::PermissionOverride {
+        crate::access_policy::PermissionOverride::from_config(self.permission_override.as_deref())
+    }
+}
+
+/// The `allowed_actions` verb of the generic-write opt-in for `verb`.
+pub fn generic_opt_in_verb(verb: &str) -> Option<&'static str> {
+    match verb {
+        "create" => Some(GENERIC_CREATE_TOKEN),
+        "write" => Some(GENERIC_WRITE_TOKEN),
+        _ => None,
+    }
+}
+
+/// Model-qualified `allowed_actions` verbs for the dedicated tools.
+pub const DEDICATED_TOOL_TOKENS: &[&str] = &["activity", "note", "message", "attach"];
+
+/// `allowed_actions` verb of the per-table opt-in for generic `odoo_create`.
+pub const GENERIC_CREATE_TOKEN: &str = "generic_create";
+/// `allowed_actions` verb of the per-table opt-in for generic `odoo_write`.
+pub const GENERIC_WRITE_TOKEN: &str = "generic_write";
+
+#[cfg(test)]
+mod explicit_grant_tests {
+    use super::*;
+
+    #[test]
+    fn empty_lists_grant_nothing() {
+        let cfg = AgentOdooConfig::default();
+        assert!(!cfg.grants_explicitly("create", "crm.lead"));
+        assert!(!cfg.grants_explicitly_any("create"));
+        let models_only = AgentOdooConfig { allowed_models: vec!["crm.lead".into()], ..Default::default() };
+        assert!(!models_only.grants_explicitly("create", "crm.lead"));
+        let actions_only = AgentOdooConfig { allowed_actions: vec!["create".into()], ..Default::default() };
+        assert!(!actions_only.grants_explicitly("create", "crm.lead"));
+        assert!(!actions_only.grants_explicitly_any("create"));
+    }
+
+    #[test]
+    fn exact_model_and_verb_required() {
+        let cfg = AgentOdooConfig {
+            allowed_models: vec!["crm.lead".into(), "*".into()],
+            allowed_actions: vec!["create".into(), "write:sale.order".into(), "write:*".into()],
+            ..Default::default()
+        };
+        assert!(cfg.grants_explicitly("create", "crm.lead"));
+        assert!(!cfg.grants_explicitly("create", "sale.order"), "'*' is not a wildcard");
+        assert!(!cfg.grants_explicitly("write", "crm.lead"), "qualified write names another model");
+        assert!(cfg.grants_explicitly_any("create"));
+        assert!(!cfg.grants_explicitly_any("write"));
+        let qualified = AgentOdooConfig {
+            allowed_models: vec!["sale.order".into()],
+            allowed_actions: vec!["write:sale.order".into()],
+            ..Default::default()
+        };
+        assert!(qualified.grants_explicitly("write", "sale.order"));
+        assert!(!qualified.grants_explicitly("create", "sale.order"));
+    }
+
+    #[test]
+    fn generic_opt_in_is_separate_exact_and_default_off() {
+        // An existing full grant holds no opt-in token: nothing changes.
+        let existing = AgentOdooConfig {
+            allowed_models: vec!["crm.lead".into()],
+            allowed_actions: vec!["read".into(), "create".into(), "write".into()],
+            ..Default::default()
+        };
+        assert!(existing.grants_explicitly("create", "crm.lead"));
+        assert!(!existing.generic_opt_in("create", "crm.lead"));
+        assert!(!existing.generic_opt_in("write", "crm.lead"));
+
+        let opted = AgentOdooConfig {
+            allowed_models: vec!["crm.lead".into()],
+            allowed_actions: vec![
+                "create".into(),
+                "generic_create:crm.lead".into(),
+                "generic_write:sale.order".into(),
+                "generic_write".into(),
+                "generic_write:*".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(opted.generic_opt_in("create", "crm.lead"));
+        assert!(!opted.generic_opt_in("write", "crm.lead"), "bare and '*' tokens are not all-tables forms");
+        assert!(opted.generic_opt_in("write", "sale.order"));
+        assert!(!opted.generic_opt_in("create", "sale.order"));
+        assert!(!opted.generic_opt_in("unlink", "crm.lead"));
+        assert!(!opted.generic_opt_in("write", "*"));
+
+        // The opt-in token is invisible to the existing (permissive) rules.
+        let token_only = AgentOdooConfig {
+            allowed_actions: vec!["generic_write:crm.lead".into()],
+            ..Default::default()
+        };
+        assert!(!token_only.permits("write", "crm.lead"));
+        assert!(!token_only.grants_explicitly("write", "crm.lead"));
+
+        // It survives the agent.toml round trip unchanged.
+        let raw = "[odoo]\nallowed_models = ['crm.lead']\nallowed_actions = ['write', 'generic_write:crm.lead']\n";
+        let cfg = AgentOdooConfig::parse_agent_toml(raw).unwrap().unwrap();
+        assert!(cfg.generic_opt_in("write", "crm.lead"));
+        let back: AgentOdooConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.generic_opt_in("write", "crm.lead"));
+    }
 }
 
 /// Resolves `(global, per-agent)` into the right configuration to hand to
@@ -179,6 +458,11 @@ impl OdooConfigResolver {
     /// Register an `agent.toml [odoo]` override for `agent_id`.
     pub fn upsert_agent(&mut self, agent_id: impl Into<String>, cfg: AgentOdooConfig) {
         self.per_agent.insert(agent_id.into(), cfg);
+    }
+
+    /// Forget the override for `agent_id` (its `agent.toml [odoo]` was removed).
+    pub fn remove_agent(&mut self, agent_id: &str) {
+        self.per_agent.remove(agent_id);
     }
 
     pub fn global(&self) -> &OdooConfig {
@@ -372,6 +656,103 @@ mod tests {
         // `allowed_models` should be a list of strings.
         let raw = "[odoo]\nallowed_models = 42\n";
         assert!(AgentOdooConfig::from_agent_toml(raw).is_none());
+    }
+
+    // ── url / db override (B1) ───────────────────────────────────────────
+
+    fn global_cfg() -> OdooConfig {
+        OdooConfig {
+            url: "https://global.example.com".into(),
+            db: "global_db".into(),
+            username: "global_user".into(),
+            ..OdooConfig::default()
+        }
+    }
+
+    #[test]
+    fn apply_to_overrides_url_and_db_over_global() {
+        let over = AgentOdooConfig {
+            url: Some("https://alpha.example.com".into()),
+            db: Some("alpha_db".into()),
+            ..Default::default()
+        };
+        let mut cfg = global_cfg();
+        over.apply_to(&mut cfg).expect("valid override");
+        assert_eq!(cfg.url, "https://alpha.example.com");
+        assert_eq!(cfg.db, "alpha_db");
+        assert_eq!(cfg.username, "global_user", "unset fields inherit");
+    }
+
+    #[test]
+    fn apply_to_without_url_db_inherits_global() {
+        let over = AgentOdooConfig { username: Some("u".into()), ..Default::default() };
+        let mut cfg = global_cfg();
+        over.apply_to(&mut cfg).unwrap();
+        assert_eq!(cfg.url, "https://global.example.com");
+        assert_eq!(cfg.db, "global_db");
+        assert_eq!(cfg.username, "u");
+    }
+
+    #[test]
+    fn apply_to_refuses_unsafe_url_and_leaves_config_untouched_on_url() {
+        for bad in [
+            "http://erp.example.com",
+            "https://169.254.169.254/",
+            "https://10.0.0.5",
+            "https://user@erp.example.com",
+            "file:///etc/passwd",
+        ] {
+            let over = AgentOdooConfig { url: Some(bad.into()), ..Default::default() };
+            let mut cfg = global_cfg();
+            assert!(over.apply_to(&mut cfg).is_err(), "{bad} must be refused");
+            assert_eq!(cfg.url, "https://global.example.com");
+        }
+    }
+
+    #[test]
+    fn apply_to_refuses_bad_db_name() {
+        let over = AgentOdooConfig { db: Some("a;drop".into()), ..Default::default() };
+        assert!(over.apply_to(&mut global_cfg()).is_err());
+    }
+
+    #[test]
+    fn url_db_alone_make_a_non_empty_override_and_parse() {
+        let raw = "[odoo]\nurl = \"https://alpha.example.com\"\ndb = \"alpha_db\"\n";
+        let cfg = AgentOdooConfig::from_agent_toml(raw).expect("url/db-only override survives");
+        assert_eq!(cfg.url.as_deref(), Some("https://alpha.example.com"));
+        assert_eq!(cfg.db.as_deref(), Some("alpha_db"));
+    }
+
+    #[test]
+    fn from_table_matches_from_agent_toml() {
+        // Test-vs-runtime parity: the RPC path parses a table, the runtime
+        // parses text; both must yield the same merged config.
+        let raw = "[odoo]\nurl = \"https://alpha.example.com\"\ndb = \"alpha_db\"\nusername = \"a\"\n";
+        let table: toml::Table = raw.parse().unwrap();
+        let (mut a, mut b) = (global_cfg(), global_cfg());
+        AgentOdooConfig::from_table(&table).unwrap().unwrap().apply_to(&mut a).unwrap();
+        AgentOdooConfig::parse_agent_toml(raw).unwrap().unwrap().apply_to(&mut b).unwrap();
+        assert_eq!((a.url, a.db, a.username), (b.url, b.db, b.username));
+    }
+
+    #[test]
+    fn strict_parse_absent_block_means_global() {
+        for raw in ["", "[agent]\nname = \"x\"\n", "[odoo]\n"] {
+            assert!(AgentOdooConfig::parse_agent_toml(raw).unwrap().is_none(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn strict_parse_unreadable_block_is_refused_not_global() {
+        for raw in [
+            "[odoo]\nallowed_models = 42\n",
+            "[odoo]\nurl = 5\n",
+            "odoo = 1\n",
+            "not toml [[[",
+        ] {
+            let err = AgentOdooConfig::parse_agent_toml(raw).unwrap_err();
+            assert!(err.contains("Odoo 設定讀不到"), "{raw:?}: {err}");
+        }
     }
 
     #[test]

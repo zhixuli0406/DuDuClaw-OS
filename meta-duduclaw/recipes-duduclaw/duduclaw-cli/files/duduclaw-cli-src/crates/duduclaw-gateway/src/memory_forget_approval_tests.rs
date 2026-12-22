@@ -125,7 +125,7 @@ async fn an_expired_request_is_refused() {
         .await
         .unwrap();
     // Age the row past its TTL.
-    let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     conn.execute(
         "UPDATE approvals SET created_at = '2000-01-01T00:00:00+00:00'",
         [],
@@ -195,8 +195,10 @@ fn the_notice_names_counts_but_no_content() {
         binding: None,
         answer: None,
         invalidated_reason: None,
+        on_behalf_of: None,
+        execution_result: None,
     };
-    let body = crate::approval_notify::dashboard_only_notice_body(&rec, false);
+    let body = crate::approval_notify::dashboard_only_notice_body(tempfile::tempdir().unwrap().path(), &rec, false);
     assert!(
         body.contains("記憶 2 筆") && body.contains("儀表板"),
         "{body}"

@@ -1,6 +1,16 @@
 use super::*;
 
-pub(crate) async fn handle_evolution_toggle(params: &Value, home_dir: &Path) -> Value {
+pub(crate) async fn handle_evolution_toggle(
+    params: &Value,
+    home_dir: &Path,
+    actor: RecordActor<'_>,
+) -> Value {
+    if let Err(reason) = check_actor_identity(home_dir, actor, "", "evolution_toggle") {
+        return serde_json::json!({
+            "content": [{"type": "text", "text": format!("Error: {reason}")}],
+            "isError": true
+        });
+    }
     let agent_id = match params.get("agent_id").and_then(|v| v.as_str()) {
         Some(id) if !id.is_empty() => id,
         _ => {
@@ -18,6 +28,25 @@ pub(crate) async fn handle_evolution_toggle(params: &Value, home_dir: &Path) -> 
             "isError": true
         });
     }
+
+    // Gate before reading the target file. Self-toggle covers the original
+    // four fields only; skill_budget_unlimited is administrator-only because
+    // it removes the cap on injected skill content.
+    if let Some(caller) = actor.agent() {
+        if let Err(reason) = check_org_subject_allowed(
+            home_dir,
+            caller,
+            agent_id,
+            "調整 AI 員工演化設定",
+        )
+        .await
+        {
+            return serde_json::json!({
+                "content": [{"type": "text", "text": format!("Error: {reason}")}],
+                "isError": true
+            });
+        }
+    }
     let field = match params.get("field").and_then(|v| v.as_str()) {
         Some(f) if !f.is_empty() => f,
         _ => {
@@ -27,6 +56,12 @@ pub(crate) async fn handle_evolution_toggle(params: &Value, home_dir: &Path) -> 
             });
         }
     };
+    if field == "skill_budget_unlimited" && actor.agent().is_some() {
+        return serde_json::json!({
+            "content": [{"type": "text", "text": "技能內容不設上限只能由管理員在員工設定調整。"}],
+            "isError": true
+        });
+    }
     let value_str = match params.get("value").and_then(|v| v.as_str()) {
         Some(v) => v,
         None => match params.get("value") {
@@ -95,7 +130,7 @@ pub(crate) async fn handle_evolution_toggle(params: &Value, home_dir: &Path) -> 
     }
 
     // Validate field name and apply to the correct TOML section.
-    let boolean_fields = ["gvu_enabled"];
+    let boolean_fields = ["gvu_enabled", "skill_budget_unlimited"];
     let numeric_fields = [
         "max_silence_hours",
         "skill_token_budget",
@@ -147,9 +182,12 @@ pub(crate) async fn handle_evolution_toggle(params: &Value, home_dir: &Path) -> 
         });
     }
 
-    // Write back
-    let new_content = toml::to_string_pretty(&doc).unwrap_or_default();
-    if let Err(e) = tokio::fs::write(&toml_path, &new_content).await {
+    // Write back through the gateway's profile file writer: only
+    // `[evolution].<field>` changes (format kept), under the shared lock, with
+    // a version and the `agent_file_changed` audit row. The value validated
+    // above is re-applied to the file as read under the lock.
+    let value = doc["evolution"][field].clone();
+    if let Err(e) = write_evolution_toggle(home_dir, agent_id, actor, field, value) {
         return serde_json::json!({
             "content": [{"type": "text", "text": format!("Error writing agent.toml: {e}")}],
             "isError": true
@@ -159,9 +197,116 @@ pub(crate) async fn handle_evolution_toggle(params: &Value, home_dir: &Path) -> 
     serde_json::json!({
         "content": [{"type": "text", "text": format!(
             "Evolution config updated: {agent_id}.evolution.{field} = {value_str}\n\
-             Changes take effect within 5 minutes (next heartbeat sync) or immediately on restart."
+             A running gateway may only pick it up after its next reload of the employee list (any dashboard save) or a restart."
         )}]
     })
+}
+
+/// Kept separate so tests can revoke authority after the front gate and
+/// before this same production write path acquires the file lock.
+pub(super) fn write_evolution_toggle(
+    home_dir: &Path,
+    agent_id: &str,
+    actor: RecordActor<'_>,
+    field: &str,
+    value: toml::Value,
+) -> std::result::Result<(), String> {
+    if field == "skill_budget_unlimited" && actor.agent().is_some() {
+        return Err("技能內容不設上限只能由管理員在員工設定調整。".to_string());
+    }
+    // The background admission is taken in the writer's final guard and held
+    // through commit, so a pause cannot land between the check and the write.
+    let mut admission = None;
+    let written = duduclaw_gateway::agent_files::external::edit_agent_toml_guarded(
+        home_dir,
+        agent_id,
+        "mcp",
+        actor.id(),
+        |t| {
+            // This closure runs synchronously under the shared agent.toml
+            // lock. Re-read authority after waiting for it, before mutation.
+            check_evolution_subject_locked(home_dir, actor, agent_id)?;
+            let evo = t
+                .entry("evolution")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or("[evolution] is not a table")?;
+            evo.insert(field.to_string(), value);
+            Ok(())
+        },
+        || {
+            // MCP dispatch sets the task-local caller, which wins; a direct
+            // call falls back to this actor. An operator has no employee
+            // identity to admit (same mapping as `with_background_caller`).
+            if let Some(agent) = actor.agent() {
+                admission = admit_background_identity_blocking(home_dir, agent, "evolution_toggle")?;
+                // Admission can wait behind a lifecycle barrier; re-read org
+                // authority after that wait so a revocation in between holds.
+                check_evolution_subject_locked(home_dir, actor, agent_id)?;
+            }
+            Ok(())
+        },
+        false,
+    )
+    .map(|_| ());
+    drop(admission);
+    written
+}
+
+fn check_evolution_subject_locked(
+    home_dir: &Path,
+    actor: RecordActor<'_>,
+    agent_id: &str,
+) -> std::result::Result<(), String> {
+    check_actor_identity(home_dir, actor, agent_id, "evolution_toggle")?;
+    let Some(caller) = actor.agent() else {
+        return Ok(());
+    };
+    let policy = duduclaw_core::delegation_policy_from_home(home_dir);
+    let caller = caller.trim();
+    if policy == duduclaw_core::DelegationPolicy::Open || caller == agent_id {
+        return Ok(());
+    }
+
+    // Synchronous equivalent of org_snapshot: authoritative store first,
+    // typed agent.toml fallback only for absent entries, bounded ancestor walk.
+    // Do not await while the writer holds the cross-process file lock.
+    let store = duduclaw_core::org_store::load(home_dir);
+    let mut org = duduclaw_core::MapOrgView::new();
+    let mut seen = std::collections::HashSet::new();
+    for start in [caller, agent_id] {
+        let mut current = start.to_string();
+        for _ in 0..=duduclaw_core::MAX_ANCESTOR_HOPS {
+            if current.is_empty() || !seen.insert(current.clone()) {
+                break;
+            }
+            let (parent, department) = match store.get(&current) {
+                Some(entry) => (entry.reports_to.clone(), entry.department.clone()),
+                None => {
+                    let path = home_dir.join("agents").join(&current).join("agent.toml");
+                    let config = std::fs::read_to_string(path)
+                        .ok()
+                        .and_then(|text| toml::from_str::<duduclaw_core::types::AgentConfig>(&text).ok());
+                    let Some(config) = config else { break };
+                    (
+                        normalize_reports_to(config.agent.reports_to.trim()).to_string(),
+                        config.agent.department.trim().to_string(),
+                    )
+                }
+            };
+            org.insert(&current, &parent, &department);
+            current = parent;
+        }
+    }
+    if duduclaw_core::is_org_ancestor(&org, caller, agent_id) {
+        return Ok(());
+    }
+    audit_org_placement_denied(home_dir, caller, agent_id, policy, "調整 AI 員工演化設定");
+    Err(format!(
+        "調整 AI 員工演化設定遭拒：「{}」不在你的團隊之內（委派政策：{}），未做任何變更。",
+        duduclaw_core::truncate_chars(agent_id, 64),
+        policy.label_zh()
+    ))
 }
 
 pub(crate) async fn handle_evolution_status_tool(
@@ -204,11 +349,13 @@ pub(crate) async fn handle_evolution_status_tool(
          Cognitive memory:  always on\n\
          \n\
          Skill token budget:   {}\n\
+         Unlimited skill content: {}\n\
          Max active skills:    {}\n\
          \n\
          Max silence hours:         {:.1}",
         evo.gvu_enabled,
         evo.skill_token_budget,
+        evo.skill_budget_unlimited,
         evo.max_active_skills,
         evo.max_silence_hours,
     );

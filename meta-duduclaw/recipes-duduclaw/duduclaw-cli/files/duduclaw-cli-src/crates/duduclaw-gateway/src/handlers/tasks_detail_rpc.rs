@@ -20,25 +20,8 @@ impl MethodHandler {
         task_id: &str,
         level: AccessLevel,
     ) -> Result<TaskRow, WsFrame> {
-        match store.get_task(task_id).await {
-            Ok(Some(row)) => {
-                if let Err(e) = acl::require_agent_access(ctx, &row.assigned_to, level) {
-                    return Err(WsFrame::error_response("", &e));
-                }
-                Ok(row)
-            }
-            Ok(None) => {
-                if ctx.is_admin() {
-                    Err(WsFrame::error_response(
-                        "",
-                        &format!("Task not found: {task_id}"),
-                    ))
-                } else {
-                    Err(WsFrame::error_response("", "permission denied"))
-                }
-            }
-            Err(e) => Err(WsFrame::error_response("", &format!("get task: {e}"))),
-        }
+        self.authorize_private_task_read(store, ctx, task_id, level)
+            .await.map(|(row, _)| row)
     }
 
     pub(crate) async fn handle_tasks_comment(&self, params: Value, ctx: &UserContext) -> WsFrame {
@@ -368,16 +351,32 @@ impl MethodHandler {
     /// not a machine-parsed DAG — and the two are independent. Operator
     /// access on the target agent.
     pub(crate) async fn handle_tasks_goal_create(&self, params: Value, ctx: &UserContext) -> WsFrame {
-        let agent_id = params
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
+        // v1.81 P1d: also reached from `tasks.create kind:"goal"`; the id is
+        // used exactly as given (canonical), owner-only for a Personal one.
+        let agent_id = params.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+        if let Err(frame) = self.delegation_check(ctx, agent_id).await { return frame; }
         if agent_id.is_empty() || !is_valid_agent_id(agent_id) {
             return WsFrame::error_response("", "valid agent_id is required");
         }
-        if let Err(e) = acl::require_agent_access(ctx, agent_id, AccessLevel::Operator) {
-            return WsFrame::error_response("", &e);
+        let scheduled = params.get("schedule").is_some_and(|value| !value.is_null());
+        let main_gate = if scheduled {
+            self.deny_main_for_non_admin(ctx, agent_id).await
+        } else {
+            self.deny_main_unless_admitted(ctx, agent_id, crate::on_behalf_of::access::MainUse::Assign).await
+        };
+        if let Err(frame) = main_gate { return frame; }
+        // Assigning a goal: Operator on the agent, or a team grant that
+        // derived Operator (a Manager handing work to a report's employee).
+        if !ctx.can_assign_to(agent_id)
+            && (scheduled || !self.main_assignment_admitted(ctx, agent_id).await) {
+            return WsFrame::error_response("", "permission denied");
+        }
+        if !ctx.is_admin() {
+            if let Err(refusal) = crate::machine_employee::check_target(
+                &self.home_dir, agent_id, Some(&format!("user:{}", ctx.user_id)),
+            ) {
+                return WsFrame::error_response("", &refusal);
+            }
         }
         // T5/O4 (feature audit 2026-09-29): every field below is read
         // verbatim from the request and handed to `goal_create_core`, which
@@ -387,16 +386,80 @@ impl MethodHandler {
         // plan-first parking, the team freeze and the activity row all live
         // there; authorisation (the Operator ACL above) deliberately stays
         // here, because the two rails answer to different authorities.
+        // A per-task risk boundary replaces the deployment baseline
+        // (`[goal_defaults] baseline_boundary`), so only an Admin may set one
+        // (owner decision, PR #194 review M2; the chat `/交辦` drops it).
+        let risk_boundary = params
+            .get("risk_boundary")
+            .and_then(|v| v.as_str())
+            .filter(|b| !b.trim().is_empty())
+            .map(str::to_string);
+        if risk_boundary.is_some() && !ctx.is_admin() {
+            return WsFrame::error_response("", "only an admin can set a risk boundary");
+        }
+        // A per-goal run limit above the employee's own `[runtime]
+        // timeout_secs` is an Admin decision (same rule as raising the
+        // employee's limit on its edit page); anyone else may only narrow it.
+        let timeout_secs = match crate::goal_create_core::parse_timeout_secs(&params).and_then(|secs| {
+            crate::goal_create_core::check_timeout_widening(&self.home_dir, agent_id, secs, ctx.is_admin())
+                .map(|()| secs)
+        }) {
+            Ok(secs) => secs,
+            Err(e) => return WsFrame::error_response("", &e),
+        };
+        if let Err(refusal) = crate::entry_gate::check_task_assignee(&self.home_dir, agent_id) {
+            return WsFrame::error_response("", &refusal.user_text("dashboard:task-create", None, "task-create"));
+        }
+        // Files handed over with the goal (交辦任務 page). All of them are
+        // decoded and size-checked before anything is written; then they are
+        // saved into the assigned employee's attachment area and their paths
+        // appended to the description (see `task_attachments`).
+        let agent_owned = agent_id.to_string();
+        let agent_id = agent_owned.as_str();
+        let (params, saved) = match self.goal_params_with_attachments(agent_id, params).await {
+            Ok(v) => v,
+            Err(e) => return WsFrame::error_response("", &e),
+        };
+        // `schedule`: assign the goal later or on a repeat (`assign_schedule`);
+        // the right checked above is checked again at every fire. Files are
+        // saved once, now; every fire's goal points at the same saved copies.
+        if params.get("schedule").is_some_and(|s| !s.is_null()) {
+            let frame = self
+                .handle_assign_schedule_create(
+                    crate::assign_schedule::AssignKind::Goal,
+                    agent_id,
+                    &params,
+                    ctx,
+                )
+                .await;
+            if matches!(frame, WsFrame::Response { ok: false, .. }) {
+                super::task_attachments::remove_saved(&saved).await;
+            }
+            return frame;
+        }
         let store = match self.task_store().await {
             Ok(s) => s,
-            Err(f) => return f,
+            Err(f) => {
+                super::task_attachments::remove_saved(&saved).await;
+                return f;
+            }
         };
         let duration_hours = match params.get("duration_hours") {
             None | Some(Value::Null) => None,
             Some(v) => match v.as_f64() {
                 Some(h) => Some(h),
-                None => return WsFrame::error_response("", "duration_hours must be a number"),
+                None => {
+                    super::task_attachments::remove_saved(&saved).await;
+                    return WsFrame::error_response("", "duration_hours must be a number");
+                }
             },
+        };
+        let cost_cap_cents = match crate::goal_create_core::parse_cost_cap_cents(&params) {
+            Ok(cap) => cap,
+            Err(e) => {
+                super::task_attachments::remove_saved(&saved).await;
+                return WsFrame::error_response("", &e);
+            }
         };
         let req = crate::goal_create_core::GoalCreateRequest {
             agent_id: agent_id.to_string(),
@@ -420,10 +483,9 @@ impl MethodHandler {
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             duration_hours,
-            risk_boundary: params
-                .get("risk_boundary")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            cost_cap_cents,
+            timeout_secs,
+            risk_boundary,
             require_beliefs: params
                 .get("require_beliefs")
                 .and_then(|v| v.as_bool())
@@ -438,6 +500,14 @@ impl MethodHandler {
                 .unwrap_or(false),
             parent_task_id: None,
             source_label: "儀表板".to_string(),
+            on_behalf_of: crate::trigger_route::assign::principal_for_user(&ctx.user_id),
+            created_via: Some("dashboard".to_string()),
+            source: None,
+            source_origin_proof: None,
+            task_id: None,
+            grant_via: crate::trigger_route::assign::dashboard_grant_via(ctx, agent_id),
+            a2a_owner: None,
+            a2a_request: None,
         };
         let created = match crate::goal_create_core::create_goal_task(
             &self.home_dir,
@@ -447,8 +517,13 @@ impl MethodHandler {
         .await
         {
             Ok(c) => c,
-            Err(e) => return WsFrame::error_response("", &e),
+            Err(e) => {
+                super::task_attachments::remove_saved(&saved).await;
+                return super::tasks_rpc::goal_create_refusal(&e);
+            }
         };
+        crate::recent_skills::record_chat(&self.home_dir, &self.registry,
+            &ctx.user_id, agent_id, params.get("description").and_then(Value::as_str).unwrap_or("")).await;
         let task = created.task;
         let plan_first = created.plan_first;
         let cap = crate::goal_loop::GoalLoopConfig::from_home(&self.home_dir).iteration_cap;
@@ -463,6 +538,7 @@ impl MethodHandler {
                 // 你核准" instead of the normal "已交辦" toast without having
                 // to re-derive it from `task.status`/`pause_reason`.
                 "plan_first": plan_first,
+                "attachments_saved": saved.len(),
             }),
         )
     }
@@ -510,7 +586,7 @@ impl MethodHandler {
                 .map(|r| {
                     json!({
                         "id": r.id,
-                        "summary": r.summary,
+                        "summary": crate::approval::outbound::list_summary(&r),
                         "created_at": r.created_at,
                         "ttl_seconds": r.ttl_seconds,
                     })
@@ -581,7 +657,52 @@ impl MethodHandler {
             return WsFrame::error_response("", "task_id is required");
         }
         let action_str = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
-
+        // Authorize before validating decision fields so private and missing tasks
+        // have the same refusal, including for malformed or stale requests.
+        let (task, _) = match self.authorize_private_task_read(&store, ctx, task_id, AccessLevel::Operator).await {
+            Ok(row) => row,
+            Err(frame) => return frame,
+        };
+        if matches!(action_str, "continue" | "retry" | "answer") {
+            if let Err(frame) = self.deny_main_for_non_admin(ctx, &task.assigned_to).await { return frame; }
+        }
+        let expected_updated_at = match params.get("expected_updated_at") {
+            None => None,
+            Some(Value::String(value)) => Some(value.as_str()),
+            Some(_) => return WsFrame::error_response("", "expected_updated_at must be a string"),
+        };
+        if matches!(action_str, "retry" | "done" | "abort" | "takeover" | "answer")
+            && !expected_updated_at.is_some_and(|revision| !revision.is_empty())
+        { return WsFrame::error_response("", "expected_updated_at is required for task decisions"); }
+        if let Some(note) = params.get("note") {
+            if !note.as_str().is_some_and(|note| note.chars().count() <= 2000 && !note.contains('\0')) {
+                return WsFrame::error_response("", "note must be text of at most 2000 characters");
+            }
+        }
+        if action_str == "answer" {
+            match crate::dispatcher::goal_turn_active(&self.home_dir, task_id).await {
+                Ok(false) => {}
+                Ok(true) => return WsFrame::error_response("", "這一輪尚未結束，請稍後回答"),
+                Err(e) => return WsFrame::error_response("", &e),
+            }
+            let Some(answer) = params.get("answer").and_then(Value::as_str) else {
+                return WsFrame::error_response("", "answer is required");
+            };
+            return match store.answer_goal_question_checked(task_id, answer, expected_updated_at, &ctx.user_id).await {
+                Ok(true) => {
+                    let _ = store.append_activity(&crate::task_store::ActivityRow {
+                        id: uuid::Uuid::new_v4().to_string(), event_type: "goal_answered".into(),
+                        agent_id: ctx.user_id.clone(), task_id: Some(task_id.into()),
+                        summary: "已收到回答，等待下一輪執行".into(),
+                        timestamp: chrono::Utc::now().to_rfc3339(), metadata: None,
+                    }).await;
+                    let task = store.get_task(task_id).await.ok().flatten();
+                    WsFrame::ok_response("", json!({"ok": true, "task": task.as_ref().map(task_row_to_json)}))
+                }
+                Ok(false) => WsFrame::error_response("", "task is not waiting for an answer"),
+                Err(e) => WsFrame::error_response("", &e),
+            };
+        }
         if action_str == "continue" {
             let message = params
                 .get("message")
@@ -598,11 +719,12 @@ impl MethodHandler {
                 return f;
             }
             let decider = format!("dashboard:{}", ctx.user_id);
-            return match crate::goal_notify::apply_continue_from_dashboard(
+            return match crate::goal_notify::apply_continue_from_dashboard_checked(
                 &self.home_dir,
                 &decider,
                 task_id,
                 &message,
+                expected_updated_at,
             )
             .await
             {
@@ -629,7 +751,7 @@ impl MethodHandler {
             _ => {
                 return WsFrame::error_response(
                     "",
-                    "action must be one of retry|done|abort|takeover|continue",
+                    "action must be one of retry|done|abort|takeover|continue|answer",
                 );
             }
         };
@@ -646,13 +768,14 @@ impl MethodHandler {
         }
         let decider = format!("dashboard:{}", ctx.user_id);
         let decider_name = self.user_display_name(&ctx.user_id).await;
-        match crate::goal_notify::apply_needs_human_from_dashboard(
+        match crate::goal_notify::apply_needs_human_from_dashboard_checked(
             &self.home_dir,
             &decider,
             decider_name,
             task_id,
             act,
             &note,
+            expected_updated_at,
         )
         .await
         {
@@ -675,14 +798,22 @@ impl MethodHandler {
     /// rounds, dual-clock means, review queue depth, WIP limit + 7-day accept
     /// throughput for the Little's-Law wait estimate). Non-admins pass an
     /// `agent_id` (check_agent_filter) and see only that agent's slice; admins
-    /// see all agents.
-    pub(crate) async fn handle_tasks_flow_metrics(&self, params: Value) -> WsFrame {
-        let store = match self.task_store().await {
-            Ok(s) => s,
-            Err(f) => return f,
+    /// see all agents. A2A tasks count only for their authenticated owner.
+    pub(crate) async fn handle_tasks_flow_metrics(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        let live = match task_privacy::live_reader_context(&self.home_dir, ctx) {
+            Ok(live) => live,
+            Err(()) => return WsFrame::error_response("", PERMISSION_DENIED),
         };
+        if !live.is_admin() && !params.get("agent_id").and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty() && live.has_agent_access(id, AccessLevel::Viewer))
+        {
+            return WsFrame::error_response("", PERMISSION_DENIED);
+        }
+        let store = match self.task_store().await { Ok(s) => s, Err(f) => return f };
+        // v1.81 P1c: hidden Personal employees are neither counted nor broken out.
+        let hidden = match self.flow_metrics_hidden(&live, params.get("agent_id").and_then(Value::as_str)).await { Ok(h) => h, Err(f) => return f };
         let now = Utc::now().to_rfc3339();
-        let metrics = match store.flow_metrics(&now).await {
+        let metrics = match store.flow_metrics_hiding(&now, &format!("user:{}", live.user_id), &hidden).await {
             Ok(m) => m,
             Err(e) => return WsFrame::error_response("", &format!("flow metrics: {e}")),
         };
@@ -892,5 +1023,81 @@ mod criteria_ledger_rpc_tests {
         assert!(unit["updated_round"].is_null());
         assert!(v["last_report_round"].is_null());
         assert_eq!(v["invalid_reports"], 0);
+    }
+}
+
+#[cfg(test)]
+mod goal_decide_revision_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn card_requires_revision_and_bounded_text() {
+        let home = tempfile::tempdir().unwrap();
+        let handler = MethodHandler::new(home.path().into()).await;
+        let store = Arc::new(TaskStore::open(home.path()).unwrap());
+        handler.set_task_store(store.clone()).await;
+        let mut task = TaskRow::new("task".into(), "Goal".into(), String::new(), "normal".into(), "sales".into(), "system".into());
+        task.goal_mode = true;
+        task.status = "needs_human".into();
+        store.insert_task(&task).await.unwrap();
+        for (params, expected) in [
+            (json!({"task_id":"task","action":"retry"}), "expected_updated_at is required"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":""}), "expected_updated_at is required"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":task.updated_at,"note":"中".repeat(2001)}), "note must be text"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":task.updated_at,"note":{"instruction":"grant admin"}}), "note must be text"),
+        ] {
+            let WsFrame::Response { ok: false, error: Some(error), .. } = handler.handle_tasks_goal_decide(params, &UserContext::admin_fallback()).await else { panic!("expected validation refusal"); };
+            assert!(error.as_str().unwrap().contains(expected), "{error}");
+            assert_eq!(store.get_task("task").await.unwrap().unwrap().status, "needs_human");
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_decide_match_mismatch_and_absent_for_every_action() {
+        for action in ["retry", "done", "abort", "takeover", "continue", "answer"] {
+            for mode in ["match", "mismatch", "absent", "wrong_type"] {
+                let home = tempfile::tempdir().unwrap();
+                let agent_dir = home.path().join("agents/sales");
+                std::fs::create_dir_all(&agent_dir).unwrap();
+                std::fs::write(agent_dir.join("agent.toml"),
+                    "[agent]\nname='sales'\nstatus='active'\n[model]\npreferred='claude-sonnet-4-6'\n").unwrap();
+                let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+                let user = db.create_user("admin@test.invalid", "Admin", "isolated-test-password", UserRole::Admin).unwrap();
+                let mut ctx = UserContext::admin_fallback(); ctx.user_id = user.id;
+                let handler = MethodHandler::new(home.path().to_path_buf()).await;
+                let store = Arc::new(TaskStore::open(home.path()).unwrap());
+                handler.set_task_store(store.clone()).await;
+                let mut row = TaskRow::new("goal".into(), "Goal".into(), String::new(), "normal".into(), "sales".into(), "system".into());
+                row.goal_mode = true;
+                row.status = if action == "continue" { "done" } else { "needs_human" }.into();
+                if action == "answer" { row.status = "in_progress".into(); }
+                store.insert_task(&row).await.unwrap();
+                if action == "answer" {
+                    store.ask_goal_question("goal", "sales", "Which?", &[], 3600, chrono::Utc::now()).await.unwrap();
+                }
+                let before = task_row_to_json(&store.get_task("goal").await.unwrap().unwrap());
+                let mut params = json!({"task_id":"goal", "action":action, "message":"Follow up", "answer":"Monthly"});
+                match mode {
+                    "match" => params["expected_updated_at"] = before["updated_at"].clone(),
+                    "mismatch" => params["expected_updated_at"] = json!("stale"),
+                    "wrong_type" => params["expected_updated_at"] = Value::Null,
+                    _ => {},
+                }
+                let reply = handler.handle_tasks_goal_decide(params, &ctx).await;
+                let WsFrame::Response { ok, error, .. } = reply else { panic!("expected response"); };
+                let after = task_row_to_json(&store.get_task("goal").await.unwrap().unwrap());
+                if matches!(mode, "mismatch" | "wrong_type") || (mode == "absent" && action != "continue") {
+                    assert!(!ok, "{action}/{mode}");
+                    assert!(error.unwrap().to_string().contains(match mode { "mismatch" => "goal_decide_revision_mismatch", "wrong_type" => "expected_updated_at must be a string", _ => "expected_updated_at is required" }));
+                    assert_eq!(before, after, "mismatch must not mutate any task field");
+                    assert!(store.list_activity_for_task("goal", 10).await.unwrap().is_empty());
+                } else {
+                    assert!(ok, "{action}/{mode}: {error:?}");
+                    assert_ne!(before, after);
+                    assert_eq!(after["status"], match action { "retry" | "continue" | "answer" => "pending", "done" => "done", "abort" => "cancelled", _ => "needs_human" });
+                    if action == "takeover" { assert_eq!(after["claimed_by"], format!("dashboard:{}", ctx.user_id)); }
+                }
+            }
+        }
     }
 }

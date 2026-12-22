@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use duduclaw_core::error::{DuDuClawError, Result};
 
+use crate::ai_session_guard::refuse_mcp_credentials_in_ai_session;
 use crate::mcp_auth::{EXTERNALLY_GRANTABLE_SCOPES, Scope, parse_scopes};
 
 /// The default standalone scope set: memory and wiki, read and write.
@@ -46,14 +47,6 @@ pub(crate) const SERVER_NAME: &str = "duduclaw";
 
 /// Environment label embedded in the issued token (`ddc_refresh_<label>_…`).
 const TOKEN_ENV_LABEL: &str = "prod";
-
-/// English first: a standalone user arriving from an MCP directory may not
-/// read Chinese.
-const AI_SESSION_REFUSAL: &str = "duduclaw mcp init refused: this looks like a DuDuClaw AI \
-     employee's session, and an AI employee may not issue MCP keys for itself. \
-     If this is your own terminal, unset the variable(s) named below and run it again.\n\
-     duduclaw mcp init 只能由操作者在自己的終端機執行，AI 員工的工作階段不能為自己簽發 MCP 金鑰。\
-     若這是你自己的終端機，請先 unset 下列變數再執行。";
 
 /// The AI client to configure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -319,15 +312,25 @@ pub(crate) fn prepare(
     custom_home: Option<&Path>,
     ai_markers: &[&str],
 ) -> Result<InitPlan> {
-    refuse_in_ai_session(ai_markers)?;
+    refuse_mcp_credentials_in_ai_session("duduclaw mcp init", ai_markers)?;
     let scopes = validate_scopes(&opts.scopes).map_err(DuDuClawError::Config)?;
     ensure_home(home)?;
     let client_id = opts.client.client_id();
+    // Operator-only initialization provisions the same signed identity that
+    // strict MCP startup verifies; never repair or replace an existing key.
+    let identity_key = duduclaw_core::identity_token::ensure_key(home)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| DuDuClawError::Config(format!("initialize MCP identity failed: {e}")))?;
+    // This reserved API-client identity can never be an employee or bridge
+    // identity; stdio verifies it together with its matching external API key.
+    let identity_token = duduclaw_core::mint_identity_token(&identity_key, &client_id);
     let (token, meta) =
         crate::mcp_refresh::issue_refresh_token(home, TOKEN_ENV_LABEL, &client_id, &scopes, true)
             .map_err(|e| DuDuClawError::Config(format!("issue refresh token failed: {e}")))?;
     let launch = launch_for_exe(exe);
-    let env = client_env(&token, custom_home);
+    let mut env = client_env(&token, custom_home);
+    env.push((duduclaw_core::ENV_AGENT_ID.into(), client_id.clone()));
+    env.push((duduclaw_core::ENV_AGENT_TOKEN.into(), identity_token));
     Ok(InitPlan {
         client_id,
         jti: meta.jti,
@@ -344,7 +347,7 @@ pub(crate) fn prepare(
 /// `duduclaw mcp-server` opens `memory.db` at start. There is no second
 /// initialisation path to keep in step with the platform's.
 fn ensure_home(home: &Path) -> Result<()> {
-    std::fs::create_dir_all(home).map_err(|e| {
+    duduclaw_core::config::create_home_dir(home).map_err(|e| {
         DuDuClawError::Config(format!(
             "cannot create the data directory {}: {e}",
             home.display()
@@ -362,17 +365,6 @@ fn earlier_active_jtis(home: &Path, client_id: &str, new_jti: &str) -> Vec<Strin
         .filter(|t| !t.is_revoked() && !t.is_expired(now))
         .map(|t| t.jti)
         .collect()
-}
-
-/// Refuse inside an AI employee's session (any marker variable present).
-fn refuse_in_ai_session(ai_markers: &[&str]) -> Result<()> {
-    if ai_markers.is_empty() {
-        return Ok(());
-    }
-    Err(DuDuClawError::Config(format!(
-        "{AI_SESSION_REFUSAL}\nVariables found / 偵測到的變數: {}",
-        ai_markers.join(", ")
-    )))
 }
 
 /// The path this binary was started from, as the client should start it.
@@ -395,7 +387,7 @@ pub(crate) fn client_exe_path(exe: PathBuf) -> PathBuf {
 /// `duduclaw mcp init`.
 pub(crate) fn run(home: &Path, opts: InitOptions) -> Result<()> {
     let markers = crate::ai_session_guard::markers();
-    refuse_in_ai_session(&markers)?;
+    refuse_mcp_credentials_in_ai_session("duduclaw mcp init", &markers)?;
 
     let exe = std::env::current_exe()
         .map(client_exe_path)
@@ -921,7 +913,15 @@ mod tests {
         assert!(p.is_external);
         assert_eq!(p.client_id, "standalone-claude-code");
         assert_eq!(p.scopes, validate_scopes(STANDALONE_SCOPES).unwrap());
-        assert_eq!(plan.env, vec![("DUDUCLAW_MCP_API_KEY".into(), token)]);
+        let env: std::collections::HashMap<_, _> = plan.env.iter().cloned().collect();
+        assert_eq!(env[duduclaw_core::ENV_AGENT_ID], plan.client_id);
+        assert_eq!(duduclaw_core::identity_token::verify_claim(
+            &home, &env[duduclaw_core::ENV_AGENT_ID], &env[duduclaw_core::ENV_AGENT_TOKEN], true,
+        ), duduclaw_core::IdentityVerdict::Rejected, "standalone credentials cannot become employee/bridge identities");
+        assert!(duduclaw_core::verify_identity_token(
+            &duduclaw_core::load_identity_key(&home).unwrap(),
+            &env[duduclaw_core::ENV_AGENT_ID], &env[duduclaw_core::ENV_AGENT_TOKEN],
+        ));
         assert_eq!(plan.launch.args, vec!["mcp-server".to_string()]);
     }
 
@@ -935,6 +935,29 @@ mod tests {
         assert_eq!(l.args, vec!["-y", pinned.as_str(), "mcp-server"]);
         let l = launch_for_exe(Path::new("/usr/local/lib/node_modules/x_npx/bin/duduclaw"));
         assert_eq!(l.command, "/usr/local/lib/node_modules/x_npx/bin/duduclaw");
+    }
+
+    #[test]
+    fn prepare_refuses_a_lost_initialized_identity_key_without_replacing_it() {
+        let home = tempfile::tempdir().unwrap();
+        duduclaw_core::identity_token::ensure_key(home.path()).unwrap();
+        std::fs::remove_file(home.path().join("identity.key")).unwrap();
+        let error = prepare(home.path(), &opts(InitClient::Print),
+            Path::new("/opt/bin/duduclaw"), None, &[]).unwrap_err();
+        assert!(error.to_string().contains("initialize MCP identity failed"));
+        assert!(!home.path().join("identity.key").exists());
+        assert!(!home.path().join("mcp_tokens.db").exists());
+    }
+
+    #[test]
+    fn prepare_refuses_a_damaged_identity_key_without_issuing_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("identity.key"), b"damaged").unwrap();
+        let error = prepare(home.path(), &opts(InitClient::Print),
+            Path::new("/opt/bin/duduclaw"), None, &[]).unwrap_err();
+        assert!(error.to_string().contains("initialize MCP identity failed"));
+        assert_eq!(std::fs::read(home.path().join("identity.key")).unwrap(), b"damaged");
+        assert!(!home.path().join("mcp_tokens.db").exists());
     }
 
     #[test]

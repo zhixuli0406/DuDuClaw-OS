@@ -5,13 +5,13 @@ pub(crate) async fn handle_transcribe_audio(args: &Value) -> Value {
 
     let audio_b64 = match args.get("audio_base64").and_then(|v| v.as_str()) {
         Some(s) => s,
-        None => return tool_error("Missing required parameter: audio_base64"),
+        None => return super::egress_gate::pre_dispatch_error("Missing required parameter: audio_base64"),
     };
 
     // Limit input size: 34MB base64 ≈ 25MB decoded
     const MAX_B64_LEN: usize = 34 * 1024 * 1024;
     if audio_b64.len() > MAX_B64_LEN {
-        return tool_error(&format!(
+        return super::egress_gate::pre_dispatch_error(&format!(
             "Audio too large: {} bytes (max 25MB)",
             audio_b64.len() * 3 / 4
         ));
@@ -24,7 +24,7 @@ pub(crate) async fn handle_transcribe_audio(args: &Value) -> Value {
 
     let audio_bytes = match base64::engine::general_purpose::STANDARD.decode(audio_b64) {
         Ok(b) => b,
-        Err(e) => return tool_error(&format!("Invalid base64: {e}")),
+        Err(e) => return super::egress_gate::pre_dispatch_error(&format!("Invalid base64: {e}")),
     };
 
     // Transcribe via Whisper API (sends raw audio bytes, format auto-detected)
@@ -40,18 +40,22 @@ pub(crate) async fn handle_transcribe_audio(args: &Value) -> Value {
     }
 }
 
-pub(crate) async fn handle_synthesize_speech(args: &Value) -> Value {
+pub(crate) async fn handle_synthesize_speech(args: &Value, home_dir: &Path) -> Value {
     use base64::Engine;
     use duduclaw_gateway::tts::TtsProvider;
 
     let text = match args.get("text").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s,
-        _ => return tool_error("Missing required parameter: text"),
+        _ => return super::egress_gate::pre_dispatch_error("Missing required parameter: text"),
     };
     let voice = args.get("voice").and_then(|v| v.as_str()).unwrap_or("");
 
-    let provider = duduclaw_gateway::tts::EdgeTtsProvider::new();
-    match provider.synthesize(text, voice).await {
+    let router = duduclaw_gateway::tts::TtsRouter::for_home(home_dir);
+    if !router.is_available() {
+        return tool_error("Speech synthesis is not available in this process; paid TTS keys are only held by the gateway.");
+    }
+    let text = duduclaw_gateway::markdown_render::to_line_plain(text);
+    match router.synthesize(&text, voice).await {
         Ok(audio_bytes) => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&audio_bytes);
             serde_json::json!({

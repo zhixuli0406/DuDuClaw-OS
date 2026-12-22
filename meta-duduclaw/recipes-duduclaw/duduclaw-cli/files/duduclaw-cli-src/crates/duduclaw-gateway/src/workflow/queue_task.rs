@@ -40,6 +40,10 @@ pub fn spawn(queue: Arc<MessageQueue>, home: PathBuf, message: QueueMessage) {
                 .acquire_owned()
                 .await
                 .map_err(|_| "workflow dispatch slots closed".to_string())?;
+            // Workflow steps are deterministic, but still act for this employee.
+            // A malformed target must fail the queue handoff, never be completed.
+            crate::entry_gate::check_task_assignee(&home, &message.target)
+                .map_err(|refusal| crate::entry_gate::background_refusal(&refusal))?;
             let store = Arc::new(WorkflowStore::open(&home)?);
             let broker = Arc::new(crate::approval::ApprovalBroker::open(&home)?);
             let service = WorkflowService::new(
@@ -88,10 +92,20 @@ pub fn spawn(queue: Arc<MessageQueue>, home: PathBuf, message: QueueMessage) {
                     queue.reset_to_pending(&id).await
                 }
             }
+            Ok(DispatchOutcome::Deferred) => {
+                tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECONDS)).await;
+                defer_autonomy_pause(&queue, &id).await
+            }
             Err(error) => queue.fail(&id, &error).await,
         };
         if let Err(e) = settled {
             warn!(message_id = %id, error = %e, "workflow queue message not settled");
         }
     });
+}
+
+/// Keep an operator-paused handoff runnable, even past the transient retry cap.
+/// Shared with the queue lifecycle regression test; no workflow state is changed.
+pub(super) async fn defer_autonomy_pause(queue: &MessageQueue, id: &str) -> Result<(), String> {
+    queue.defer_to_pending(id).await
 }

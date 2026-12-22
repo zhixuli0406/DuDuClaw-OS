@@ -24,6 +24,8 @@ pub enum DispatchOutcome {
     Done(WorkflowRun),
     /// Infrastructure was unavailable; dispatch the same message later.
     Retry(String),
+    /// Operator pause: retain the same run and queue row, without spending retries.
+    Deferred,
 }
 
 /// Counts from one sweep pass, for the log.
@@ -106,8 +108,12 @@ impl WorkflowService {
         let mut blocked = false;
         if row.kind == "enqueue" && run.status == RunStatus::Pending {
             if let Err(reason) = self.run_still_authorized(&run).await {
-                self.mark_blocked(&row.run_id, &reason).await?;
-                blocked = true;
+                // A pause narrows execution, not authority. Deliver the wake-up
+                // and let dispatch defer it; never turn a pause into a failed run.
+                if reason != super::runner::WORKFLOW_AUTONOMY_PAUSED {
+                    self.mark_blocked(&row.run_id, &reason).await?;
+                    blocked = true;
+                }
             }
         }
         self.deliver_handoff(&row.outbox_id, &run, row.payload.clone())
@@ -153,6 +159,8 @@ impl WorkflowService {
     ) -> Result<(), String> {
         let queue = MessageQueue::open(&self.home)?;
         let message = QueueMessage {
+            autopilot_department: None,
+            autopilot_rule_id: None,
             id: message_id.into(),
             sender: "workflow".into(),
             target: run.actor.clone(),
@@ -160,8 +168,8 @@ impl WorkflowService {
             status: MessageStatus::Pending,
             retry_count: 0,
             delegation_depth: 0,
-            origin_agent: None,
-            sender_agent: None,
+            origin_agent: Some("workflow".into()),
+            sender_agent: Some("workflow".into()),
             error: None,
             response: None,
             created_at: run.created_at.clone(),
@@ -173,6 +181,7 @@ impl WorkflowService {
             // A workflow step has no upstream channel turn to lose.
             upstream_unknown: false,
             lane: None,
+            on_behalf_of: run.on_behalf_of.clone(),
         };
         if queue.get_by_id(message_id).await?.is_none() {
             queue.enqueue(&message).await?;
@@ -200,6 +209,7 @@ impl WorkflowService {
         match self.dispatch_queue_message_outcome(message).await? {
             DispatchOutcome::Done(run) => Ok(run),
             DispatchOutcome::Retry(reason) => Err(reason),
+            DispatchOutcome::Deferred => Err(super::runner::WORKFLOW_AUTONOMY_PAUSED.into()),
         }
     }
 
@@ -230,6 +240,7 @@ impl WorkflowService {
             .ok_or("workflow run missing")?;
         if message.sender != "workflow"
             || message.target != run.actor
+            || message.on_behalf_of != run.on_behalf_of
             || payload != message.payload
             || run.grant.is_none()
             || self
@@ -243,6 +254,9 @@ impl WorkflowService {
         }
         match Box::pin(self.runner.execute(&id)).await {
             Ok(run) => Ok(DispatchOutcome::Done(run)),
+            Err(error) if error == super::runner::WORKFLOW_AUTONOMY_PAUSED => {
+                Ok(DispatchOutcome::Deferred)
+            }
             Err(error) if error == super::runner::WORKFLOW_BUSY => {
                 Ok(DispatchOutcome::Retry(error))
             }
@@ -468,7 +482,9 @@ impl WorkflowService {
             }
         };
         for run_id in runs {
-            if let Err(error) = self.sweep_run(&run_id, &mut report).await {
+            // Polling approvals can also deliver reminders; keep that nested
+            // state machine out of the resident sweep's stack frame.
+            if let Err(error) = Box::pin(self.sweep_run(&run_id, &mut report)).await {
                 report.errors.push(format!("{run_id}: {error}"));
             }
         }

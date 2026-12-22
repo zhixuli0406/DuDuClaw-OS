@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::google_signin::avatar::AvatarCreation;
 
 impl MethodHandler {
     /// Test entry point without a caller identity. Production goes through
@@ -13,11 +14,74 @@ impl MethodHandler {
 
     /// `agents.create`. `caller` is the authenticated dashboard user; it is
     /// recorded on the `runtime_provider_deprecated` audit row (R1, 2026-10).
+    ///
+    /// Native Linux protected mode (v1.81, A4): a protected employee exists
+    /// only through an approved Employee proposal and its root allocation, so
+    /// direct creation is refused here. Admins use `isolation.employee_propose`
+    /// (step-up, then the approval card); staff request a Personal employee
+    /// with `me.isolation.request_personal_employee`. Only where the isolation
+    /// architecture is installed: a protected single-binary host creates
+    /// employees directly, as in v1.80.
     pub(crate) async fn handle_agents_create_as(
         &self,
         params: Value,
         caller: Option<&UserContext>,
     ) -> WsFrame {
+        if crate::runtime_readiness::isolation_active() {
+            return WsFrame::error_response("", super::isolation_employee_rpc::DIRECT_CREATE_REFUSED);
+        }
+        self.create_agent_files(params, caller).await
+    }
+
+    /// The product writer behind `agents.create`: agent directory, agent.toml,
+    /// SOUL.md, hook settings, registry rescan. Callers own authorization; in
+    /// protected mode only the admin Employee proposal path may call it, and
+    /// the result is inert until its proposal is approved and allocated.
+    pub(crate) async fn create_agent_files(
+        &self,
+        params: Value,
+        caller: Option<&UserContext>,
+    ) -> WsFrame {
+        let avatar_member = match params.get("avatar_for_user") {
+            None => None,
+            Some(Value::String(id)) if !id.trim().is_empty() => Some(id.as_str()),
+            _ => return WsFrame::error_response("", "avatar_for_user 必須是成員 ID。"),
+        };
+        let avatar_db = if avatar_member.is_some() {
+            let Some(db) = self.user_db.read().await.clone() else {
+                return WsFrame::error_response("", "無法讀取成員資料，未建立分身。");
+            };
+            if !caller.is_some_and(|ctx| super::user_invites_rpc::live_admin(&db, ctx)) {
+                return WsFrame::error_response("", "只有管理員可以為成員建立 AI 分身。");
+            }
+            if params.get("role").and_then(Value::as_str).unwrap_or("specialist") != "specialist" {
+                return WsFrame::error_response("", "AI 分身必須使用 specialist 角色。");
+            }
+            Some(db)
+        } else { None };
+        let avatar = match (avatar_member, caller) {
+            (Some(member), Some(ctx)) => AvatarCreation::Admin { member, ctx },
+            _ => AvatarCreation::None,
+        };
+        drop(avatar_db);
+        self.create_agent_files_inner(&params, caller, avatar).await
+    }
+
+    /// Internal authority is a Rust argument, never a field in RPC params.
+    pub(crate) async fn create_agent_files_inner(
+        &self, params: &Value, caller: Option<&UserContext>, avatar: AvatarCreation<'_>,
+    ) -> WsFrame {
+        // Member creation is template-only and must consume a verified artifact.
+        if avatar.is_self_create() {
+            return WsFrame::error_response("", "self_create_policy_violation");
+        }
+        let avatar_member = avatar.member();
+        let avatar_db = if avatar_member.is_some() {
+            let Some(db) = self.user_db.read().await.clone() else {
+                return WsFrame::error_response("", "無法讀取成員資料，未建立分身。");
+            };
+            Some(db)
+        } else { None };
         let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let display_name = params
             .get("display_name")
@@ -129,11 +193,47 @@ impl MethodHandler {
             return WsFrame::error_response("", "部門名稱只能使用英數字、'-'、'_'（1–64 字元）");
         }
 
-        // Cloud-tier agent cap (self-host is never capped — Apache 2.0).
-        let agent_count = self.registry.read().await.list().len();
-        if let Some(msg) = self.tier_limit_message("agent", agent_count).await {
-            return WsFrame::error_response("", &msg);
+        // RM-146: the persona. `soul_md` is canonical, `soul` an alias; it is
+        // validated and scanned before anything is written, and a supplied
+        // persona is never replaced by the stock sentence.
+        let persona = match crate::agent_persona::requested_persona(&params, PERSONA_MAX_CHARS) {
+            Ok(p) => p,
+            Err(e) => return WsFrame::error_response("", &e),
+        };
+        let soul = match &persona {
+            Some(p) => {
+                let content = persona_soul_md(display_name, p);
+                // The same scan `templates.create_agent` runs on an edited
+                // SOUL.md (soul_scanner + input filter), over the file as it
+                // will be written. Findings are not logged (they may quote
+                // secrets); the refusal names only the reason categories.
+                if let Err(refused) = crate::agent_persona::scan_persona(&content) {
+                    warn!(agent = name, "agents.create refused: persona failed the SOUL.md scan");
+                    return WsFrame::error_response("", &refused);
+                }
+                content
+            }
+            None => format!("# {display_name}\n\nI am {display_name}, a specialist AI agent.\n"),
+        };
+        // Unknown request fields are not rejected in this version; they are
+        // reported back (bounded and sanitised) so a caller sees what had no
+        // effect.
+        let ignored = crate::agent_persona::ignored_fields(&params, AGENTS_CREATE_FIELDS);
+        if !ignored.is_empty() {
+            warn!(agent = name, fields = %ignored.summary(), "agents.create: unknown request fields ignored");
         }
+
+        // Licence seats (RM-149): counted on disk by the shared rule —
+        // deleted employees free their seat, archived ones keep it — under
+        // the cross-process seat admission lock, which is held until the
+        // directory is published below (lock order: seat admission, then
+        // the org lock, then agent.toml locks).
+        let seat_admission = match self.admit_agent_seats(usize::from(avatar_member.is_none()), None).await {
+            Ok(admission) => admission,
+            Err(refusal) => return super::agents_basic::seat_refusal_frame(refusal),
+        };
+
+        let seat_cap = self.effective_agent_cap().await;
 
         // Create agent directory and files. Own the agents-dir path and release
         // the read guard immediately — the post-create registry rescan below
@@ -141,38 +241,48 @@ impl MethodHandler {
         let agents_dir = self.registry.read().await.agents_dir().to_path_buf();
         let agent_dir = agents_dir.join(name);
 
-        // Atomic directory claim: `create_dir` (not `create_dir_all`) fails on
-        // AlreadyExists, so two concurrent creates can't both win the name.
+        // RM-027 round 4: the global org lock is taken at the START of the
+        // creation and held to its publish. The directory is built off to
+        // the side (`StagedAgentDir`, a dot-prefixed sibling nobody scans)
+        // and only renamed into place after its authority row committed —
+        // so while this waits for the lock nothing is visible, and an
+        // authority refusal (corrupt store, cycle) fails the whole create
+        // instead of leaving an employee governed by its own mirror.
+        let org = match super::org_change_rpc::lock_org(&self.home_dir).await {
+            Ok(org) => org,
+            Err(e) => return WsFrame::error_response("", &e),
+        };
         if let Err(e) = tokio::fs::create_dir_all(&agents_dir).await {
             return WsFrame::error_response("", &format!("Failed to create directory: {e}"));
         }
-        if let Err(e) = tokio::fs::create_dir(&agent_dir).await {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
+        // The name check runs under the org lock, so two concurrent creates
+        // cannot both pass it; `publish` re-checks right before the rename.
+        let staged = match duduclaw_core::org_store::StagedAgentDir::create(&org, &agent_dir, name) {
+            Ok(staged) => staged,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return WsFrame::error_response("", &format!("Agent '{name}' already exists"));
             }
-            return WsFrame::error_response("", &format!("Failed to create directory: {e}"));
-        }
+            Err(e) => return WsFrame::error_response("", &format!("Failed to create directory: {e}")),
+        };
+        // Every early return below drops `staged`, which removes the
+        // staging directory: an aborted create leaves no trace.
+        let stage_dir = staged.path().to_path_buf();
+        let publication = match avatar.publication(&stage_dir, &agent_dir) {
+            Ok(proof) => proof,
+            Err(e) => return WsFrame::error_response("", &format!("Failed to create directory: {e}")),
+        };
 
-        // If creating as main, demote the current main agent — only AFTER the
-        // name claim succeeded, so a doomed create (name collision) can no
-        // longer demote the live main as a side effect.
-        if role == "main" {
-            if let Err(e) = self.demote_current_main(name).await {
-                let _ = tokio::fs::remove_dir_all(&agent_dir).await;
-                return WsFrame::error_response("", &e);
-            }
-        }
-
-        let skills_dir = agent_dir.join("SKILLS");
+        let skills_dir = stage_dir.join("SKILLS");
         if let Err(e) = tokio::fs::create_dir_all(&skills_dir).await {
-            let _ = tokio::fs::remove_dir_all(&agent_dir).await;
             return WsFrame::error_response("", &format!("Failed to create directory: {e}"));
         }
-        Self::seed_builtin_skills(&skills_dir);
+        Self::seed_builtin_skills(&self.home_dir);
 
-        // WP22 T1 — kept for the post-commit `org.toml` write below; the
+        // WP22 T1 — kept for the authority commit in `publish` below; the
         // `toml!` macro consumes these by value.
         let org_entry = duduclaw_core::OrgEntry::new(&reports_to, &department);
+        // v1.81 (S2): only `main` may create employees by default.
+        let can_create_agents = duduclaw_core::agent_toml::default_can_create_agents(Some(role));
 
         let mut agent_config = toml::toml! {
             [agent]
@@ -207,13 +317,14 @@ impl MethodHandler {
             // v1.68: the four flags are enforced at the MCP gate; scaffold
             // them on (the marker tells the boot migration to leave this
             // file alone, so a later `false` from the dashboard sticks).
+            // v1.81 (S2): `can_create_agents` by role — `true` only for main.
             [permissions]
-            can_create_agents = true
+            can_create_agents = can_create_agents
             can_send_cross_agent = true
             can_modify_own_skills = true
             can_modify_own_soul = false
             can_schedule_tasks = true
-            allowed_channels = ["*"]
+            allowed_channels = []
             permissions_enforced_since = "1.68.0"
 
             // v1.68: the `*_reflection`, `skill_auto_activate` and
@@ -222,46 +333,153 @@ impl MethodHandler {
             // readonly_project / additional_mounts`).
             [evolution]
             enabled = true
+            gvu_enabled = true
         };
 
         // Optional `[runtime]` (provider/fallback) from the create params — lets
         // the dashboard onboarding pick a non-Claude backend at create time
         // instead of a follow-up update. No `runtime` key ⇒ no-op (existing
         // callers unaffected). Invalid provider ⇒ fail and clean up the dir.
-        let runtime_outcome = match apply_runtime_to_table_reporting(&mut agent_config, &params) {
+        let runtime_outcome = match super::runtime_apply::apply_runtime_with_limits(&mut agent_config, &params, crate::runtime_config::TimeoutPolicy::load(&self.home_dir).max_secs, duduclaw_core::turn_limits::TurnPolicy::load(&self.home_dir).limit) {
             Ok(o) => o,
-            Err(e) => {
-                let _ = tokio::fs::remove_dir_all(&agent_dir).await;
-                return WsFrame::error_response("", &e);
-            }
+            Err(e) => return WsFrame::error_response("", &e),
+        };
+
+        let alignment = match crate::runtime_config::align_model_runtime(&mut agent_config) {
+            Ok(value) => value,
+            Err(error) => return WsFrame::error_response("", &error),
         };
 
         if let Err(e) = crate::product_policy::load(&self.home_dir)
             .and_then(|policy| crate::product_policy::validate_table(policy, &agent_config)) {
-            let _ = tokio::fs::remove_dir_all(&agent_dir).await;
             return WsFrame::error_response("", &e);
         }
         let agent_toml = toml::to_string_pretty(&agent_config).unwrap_or_default();
 
-        // XC.2: atomic write (temp + rename) — mirror the per-agent update path.
-        let agent_toml_path = agent_dir.join("agent.toml");
-        let agent_toml_tmp = agent_toml_path.with_extension("toml.tmp");
-        if let Err(e) = tokio::fs::write(&agent_toml_tmp, &agent_toml).await {
-            return WsFrame::error_response("", &format!("Failed to write agent.toml.tmp: {e}"));
-        }
-        if let Err(e) = tokio::fs::rename(&agent_toml_tmp, &agent_toml_path).await {
-            let _ = tokio::fs::remove_file(&agent_toml_tmp).await;
-            return WsFrame::error_response("", &format!("Failed to commit agent.toml: {e}"));
+        if let Err(error) = crate::model_tier::save::check_create(&self.home_dir, name, avatar_member, &agent_toml) {
+            return WsFrame::error_response("", &error.encode());
         }
 
-        // WP22 T1 — the agent is committed, so record its authoritative org
-        // placement in `<home>/org.toml`. The `[agent] reports_to` /
-        // `department` keys written above are a display mirror from here on;
-        // delegation reads the store. Recorded *after* the commit so an
-        // aborted create never leaves a record behind for the id.
-        if let Err(e) = duduclaw_core::org_store::upsert(&self.home_dir, name, org_entry) {
-            warn!(agent = %name, error = %e, "org.toml upsert failed on agents.create");
+        // Built inside the (invisible) staging directory; the directory
+        // rename below is the single commit point.
+        if let Err(e) = tokio::fs::write(stage_dir.join("agent.toml"), &agent_toml).await {
+            return WsFrame::error_response("", &format!("Failed to write agent.toml: {e}"));
         }
+
+        // RM-146: SOUL.md (the persona validated above, or the stock one-liner
+        // when none was supplied). A failed write fails the create; dropping
+        // `staged` removes the half-built directory.
+        #[cfg(test)]
+        let injected = soul_write_seam::should_fail(name);
+        #[cfg(not(test))]
+        let injected = false;
+        let soul_write = if injected {
+            Err(std::io::Error::other("injected SOUL.md write failure"))
+        } else {
+            tokio::fs::write(stage_dir.join("SOUL.md"), &soul).await
+        };
+        if let Err(e) = soul_write {
+            warn!(agent = name, error = %e, "agents.create refused: SOUL.md not written");
+            return WsFrame::error_response("", &format!("Failed to write SOUL.md: {e}"));
+        }
+
+        // A previous employee with this id (folder removed by hand) left its
+        // profile file history behind: this new employee must not inherit it.
+        if let Err(e) = crate::agent_files::history::retire_before_creation(&org, name) {
+            warn!(agent = name, error = %e, "old profile file history could not be moved aside");
+        }
+
+        // If creating as main, demote the current main agent — only after
+        // every validation passed and right before the publish, so a doomed
+        // create can no longer demote the live main as a side effect. Taken
+        // under the org lock (lock order: org lock, then agent.toml locks;
+        // the agent.toml lock wait is bounded).
+        let demotion = if role == "main" {
+            match self.demote_current_main(name).await {
+                Ok(d) => d,
+                Err(e) => return WsFrame::error_response("", &e),
+            }
+        } else {
+            None
+        };
+
+        // WP22 T1 / RM-027 round 4 — inside the org lock: validate and commit
+        // the authoritative org placement in `<home>/org.toml`, then publish
+        // the directory. The `[agent] reports_to` / `department` keys above
+        // are a display mirror; delegation reads the store. Any authority
+        // failure (corrupt / newer store, a cycle) refuses the whole create:
+        // the staging directory is removed and nothing appears.
+        // Short synchronous file operations (as the upsert always was).
+        let prior_org = duduclaw_core::org_store::load(&self.home_dir).get(name).cloned();
+        // Commit the org policy fence before the avatar's users transaction.
+        // Publishing below repeats the same upsert under this org lock, so it
+        // is a no-op and cannot open a second SQLite writer inside that tx.
+        let mut prepared_org = false;
+        let prepare = if avatar_db.is_some() && avatar_member.is_some() {
+            duduclaw_core::org_store::upsert(&org, name, org_entry.clone())
+                .map(|_| { prepared_org = true; }).map_err(|e| e.to_string())
+        } else { Ok(()) };
+        let mut published = false;
+        let result = prepare.and_then(|()| {
+            let publish = |users: Option<&rusqlite::Connection>| {
+                let final_toml = crate::model_tier::save::staged_text(&stage_dir.join("agent.toml"), &agent_toml)
+                    .map_err(|error| error.encode())?;
+                match users {
+                    Some(conn) => crate::model_tier::save::check_create_in(&self.home_dir, conn, name, avatar_member, &final_toml),
+                    None => crate::model_tier::save::check_create(&self.home_dir, name, None, &final_toml),
+                }.map_err(|error| error.encode())?;
+                let result = match users {
+                    Some(conn) => staged.publish_in_users_transaction(&org, org_entry, conn),
+                    None => staged.publish(&org, org_entry),
+                };
+                // A nonce failure can happen after rename, while an authority
+                // refusal happens before it. Only compensate a published tree.
+                published = match &publication {
+                    Some(proof) => proof.published(),
+                    None => match std::fs::symlink_metadata(&agent_dir) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                        _ => true,
+                    },
+                };
+                result.map(|_| ()).map_err(|e| e.to_string())
+            };
+            match (avatar_db.as_ref(), avatar_member, avatar.actor()) {
+                (Some(db), Some(member), Some(actor)) => db.publish_new_avatar_under_as(
+                    actor, member, name, &seat_admission, seat_cap, |conn| publish(Some(conn)),
+                ),
+                _ => publish(None).and_then(|()| seat_admission.recount(seat_cap)),
+            }
+        });
+        if let Err(mut e) = result {
+            if published || prepared_org {
+                // These artifacts were created by this request while admission
+                // and org locks are held. Never touch a pre-existing agent.
+                let cleanup = if published { std::fs::remove_dir_all(&agent_dir) } else { Ok(()) };
+                let authority = match prior_org {
+                    Some(entry) => duduclaw_core::org_store::upsert(&org, name, entry).map(|_| ()),
+                    None => duduclaw_core::org_store::remove(&org, name).map(|_| ()),
+                };
+                if cleanup.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) || authority.is_err() {
+                    // Even when compensation fails, still restore a demoted main.
+                    e.push_str("；AI 建立失敗，清理未完成，請管理員檢查 AI 資料。未取得名額豁免。");
+                }
+            }
+            warn!(agent = %name, error = %e, "agents.create refused: org authority not committed");
+            // RM-027 round 5: the create did not happen, so the main it
+            // demoted is put back (still under the org lock).
+            let restore = match demotion {
+                Some(d) => self.restore_demoted_main(d).await.err(),
+                None => None,
+            };
+            drop(org);
+            drop(seat_admission);
+            return WsFrame::error_response("", &create_failed_text(&e.to_string(), restore.as_deref()));
+        }
+        drop(publication);
+        drop(org);
+        // Published: the new employee is on disk, so the next admission
+        // counts it.
+        drop(seat_admission);
 
         // R1 (2026-10): a deprecated runtime is still written, but the write
         // is audited with the caller so the migration is traceable.
@@ -273,24 +491,7 @@ impl MethodHandler {
             &runtime_outcome.deprecated,
         );
 
-        // Honor an optional `soul` param (the agent's persona / system prompt).
-        // Trim + cap defensively; fall back to a stock one-liner when absent.
-        // (Previously this param was silently dropped — see api.ts agents.create.)
-        let soul = params
-            .get("soul")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                format!(
-                    "# {display_name}\n\n{}\n",
-                    duduclaw_core::truncate_chars(s, 8000)
-                )
-            })
-            .unwrap_or_else(|| {
-                format!("# {display_name}\n\nI am {display_name}, a specialist AI agent.\n")
-            });
-        let _ = tokio::fs::write(agent_dir.join("SOUL.md"), &soul).await;
+        alignment.audit(&self.home_dir, name, "agents.create", caller.map(|c|c.user_id.as_str()).unwrap_or("unknown"));
 
         // Install the agent-file-guard PreToolUse hook so this newly-created
         // agent immediately gets protected against out-of-tree Write/Edit.
@@ -323,8 +524,71 @@ impl MethodHandler {
             "",
             json!({
                 "success": true,
-                "agent": { "name": name, "display_name": display_name, "role": role, "status": "active" }
+                "runtime_provider_auto_aligned": alignment.aligned_provider().map(|p|p.as_str().to_owned()),
+                "runtime_provider_align_skipped": alignment.skipped_reason(),
+                "agent": { "name": name, "display_name": display_name, "role": role, "status": "active" },
+                "persona_supplied": persona.is_some(),
+                "ignored_fields": ignored.shown,
+                "ignored_fields_more": ignored.more,
             }),
         )
+    }
+}
+
+/// Top-level `agents.create` fields this handler reads. Anything else is
+/// reported in `ignored_fields` (RM-146). `step_up_csrf` is added by the
+/// dashboard client on a step-up retry and is transport, not data.
+pub(crate) const AGENTS_CREATE_FIELDS: &[&str] = &[
+    "name",
+    "avatar_for_user",
+    "display_name",
+    "role",
+    "trigger",
+    "model_preferred",
+    "reports_to",
+    "department",
+    "runtime",
+    "soul_md",
+    "soul",
+    "step_up_csrf",
+];
+
+/// Longest persona `agents.create` accepts (characters). Longer text used to
+/// be cut silently; it is now refused (RM-146).
+pub(crate) const PERSONA_MAX_CHARS: usize = 8000;
+
+/// The SOUL.md written for a supplied persona.
+pub(crate) fn persona_soul_md(display_name: &str, persona: &str) -> String {
+    format!("# {display_name}\n\n{persona}\n")
+}
+
+/// Test seam: make the SOUL.md write of `agents.create` fail for one name.
+#[cfg(test)]
+pub(crate) mod soul_write_seam {
+    use std::sync::Mutex;
+
+    static FAIL_FOR: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn fail_for(name: &str) {
+        FAIL_FOR.lock().unwrap_or_else(|p| p.into_inner()).push(name.to_string());
+    }
+
+    pub(crate) fn should_fail(name: &str) -> bool {
+        FAIL_FOR.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|n| n == name)
+    }
+}
+
+/// The refusal of a create whose publish failed after the old main was
+/// demoted; says so when putting the old main back failed too.
+pub(crate) fn create_failed_text(error: &str, restore_error: Option<&str>) -> String {
+    if restore_error.is_none() && crate::model_tier::save::SaveRefusal::decode(error).is_some() {
+        return error.to_owned();
+    }
+    match restore_error {
+        None => format!("AI 員工沒有建立：{error}"),
+        Some(re) => format!(
+            "AI 員工沒有建立：{error}（另外，原本的主代理沒有成功恢復為主代理：{}；請管理員在 AI 員工設定把它改回主代理）",
+            duduclaw_core::truncate_chars(re, 300)
+        ),
     }
 }

@@ -3,11 +3,11 @@
 //!
 //! | op | body | answer |
 //! |---|---|---|
-//! | `start` | `width?`, `height?`, `task?`, `turn_id?` | session id, size, limits, `network`, `reachable_hosts`, `unreachable_hosts`, `network_message` |
+//! | `start` | `width?`, `height?`, `task?`, `turn_id?` | session id, size, limits, `network`, `reachable_hosts`, `unreachable_hosts`, `network_message`, `available_credentials` (labels only) |
 //! | `screenshot` | `session_id?` | `png_base64`, `fully_masked`, `mask_reason` (`helper_failed` / `several_pages` / `title_sensitive` / `title_unreadable`, or `null`) + counters |
-//! | `action` | `session_id?`, `turn_id?`, `action: {type: click/type/key/scroll/navigate, …}` | `message` (+ `host` for navigate) + counters |
+//! | `action` | `session_id?`, `turn_id?`, `action: {type: click/type/login/key/scroll/navigate, …}` | `message` (+ `host` for navigate) + counters; login returns only `status` + `message` |
 //! | `stop` | `session_id?` | statistics |
-//! | `status` | — | `active` + counters |
+//! | `status` | — | `active`, `available_credentials` (labels only) + counters |
 //! | `workspace_list` | — | own workspaces: state, usage, quota, files |
 //! | `workspace_read` | `workspace_id`, `path` | fenced `content`, `sha256`, `injection_scan` |
 //! | `workspace_write` | `workspace_id`, `path`, `content`, `expected_revision?` | `data_revision`, usage |
@@ -86,6 +86,8 @@ pub enum Request {
         session_id: Option<String>,
         #[serde(default)]
         turn_id: Option<String>,
+        #[serde(default)]
+        egress_turn_id: Option<String>,
         action: ActionRequest,
     },
     Stop {
@@ -160,6 +162,18 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Only a live host registration for the authenticated employee can name
+/// the person. A caller cannot borrow another employee's turn or supply
+/// `on_behalf_of` in the JSON body. Missing/unknown turns name nobody.
+pub(super) fn request_principal(home: &std::path::Path, agent: &str, request: &Request) -> Option<String> {
+    let turn = match request {
+        Request::Start { turn_id, .. } | Request::Action { turn_id, .. } => turn_id.as_deref()?,
+        _ => return None,
+    };
+    let requester = crate::knowledge::turn_requesters::lookup(agent, turn)?;
+    crate::on_behalf_of::principal_for_requester(home, &requester)
+}
+
 async fn handle(
     State(sessions): State<Arc<ComputerUseSessions>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -210,6 +224,20 @@ async fn handle(
         }
     };
     let budget = op_budget(&request);
+    let attendance = serde_json::from_slice::<Value>(&body).ok()
+        .and_then(|body|body.get("principal_context").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|reference|crate::on_behalf_of::context::attended_call(sessions.home(),&agent_id,&reference))
+        .filter(|call|match &request {
+            Request::Start{turn_id,..}|Request::Action{turn_id,..}=>turn_id.as_deref().is_some_and(|turn|call.matches_turn(&agent_id,turn)),
+            _=>true,
+        });
+    let principal = request_principal(sessions.home(), &agent_id, &request);
+    let host_task = serde_json::from_slice::<Value>(&body).ok()
+        .and_then(|body| body.get("principal_context").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|reference| crate::on_behalf_of::context::host_task(sessions.home(), &agent_id, &reference));
+    let host_run = serde_json::from_slice::<Value>(&body).ok()
+        .and_then(|body| body.get("principal_context").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|reference| crate::on_behalf_of::context::host_run(sessions.home(), &agent_id, &reference));
     let op = async {
         match request {
             Request::Start { width, height, task, turn_id, workspace } if valid_turn_id(&turn_id) => {
@@ -221,11 +249,11 @@ async fn handle(
             Request::Screenshot { session_id } if valid_session_id(&session_id) => {
                 sessions.screenshot(&agent_id, session_id.as_deref()).await
             }
-            Request::Action { session_id, turn_id, action }
-                if valid_session_id(&session_id) && valid_turn_id(&turn_id) =>
+            Request::Action { session_id, turn_id, egress_turn_id, action }
+                if valid_session_id(&session_id) && valid_turn_id(&turn_id) && valid_turn_id(&egress_turn_id) =>
             {
                 sessions
-                    .action(&agent_id, session_id.as_deref(), turn_id.as_deref(), &action)
+                    .action_with_egress(&agent_id, session_id.as_deref(), turn_id.as_deref(), egress_turn_id.as_deref().or(turn_id.as_deref()), &action)
                     .await
             }
             Request::Action { session_id, .. } if valid_session_id(&session_id) => {
@@ -248,6 +276,8 @@ async fn handle(
             _ => Err(super::not_found()),
         }
     };
+    let op = crate::computer_watch_links::delivery::task_scope(host_task, host_run, super::attended_call::request_scope(attendance,
+        crate::on_behalf_of::ON_BEHALF_OF.scope(principal, op)));
     let outcome: Result<Value, OpError> = match tokio::time::timeout(budget, op).await {
         Ok(outcome) => outcome,
         Err(_) => {
@@ -264,5 +294,25 @@ async fn handle(
     match outcome {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(err) => error_response(&err),
+    }
+}
+
+#[cfg(test)]
+mod egress_identity_tests {
+    use super::*;
+
+    #[test]
+    fn action_execution_turn_is_independent_and_malformed_values_are_rejected() {
+        for execution in ["runtime-execution", "", "bad\nexecution"] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "op": "action", "turn_id": "provenance",
+                "egress_turn_id": execution,
+                "action": {"type": "type", "text": "hello"},
+            })).unwrap();
+            let Request::Action { turn_id, egress_turn_id, .. } = request else { panic!("action expected"); };
+            assert_eq!(turn_id.as_deref(), Some("provenance"));
+            assert_eq!(valid_turn_id(&egress_turn_id), execution == "runtime-execution");
+            assert_eq!(egress_turn_id.as_deref().or(turn_id.as_deref()), Some(execution));
+        }
     }
 }

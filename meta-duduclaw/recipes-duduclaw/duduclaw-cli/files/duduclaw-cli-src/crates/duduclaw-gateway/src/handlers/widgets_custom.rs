@@ -226,7 +226,11 @@ impl MethodHandler {
         let caps = crate::night_llm::night_capabilities();
         let model = crate::custom_widgets::GENERATE_MODEL;
 
-        let cli_err = match crate::channel_reply::call_claude_cli_rotated(
+        if let Err(refusal) = crate::budget::gate_before_spawn(&self.home_dir, None, "", "widget_generate").await {
+            return WsFrame::error_response("", &refusal.to_string());
+        }
+        let cli_err = match crate::autonomous_runtime::human_interactive(&self.home_dir,
+            crate::channel_reply::call_claude_cli_rotated(
             &user,
             model,
             &system,
@@ -239,6 +243,8 @@ impl MethodHandler {
             // System-level utility call, not an agent turn — no account pool.
             &[],
             None, // P1/WP-3 effort: resolved from the agent dir in the callee
+            crate::runtime_dispatch::SpawnPurpose::Utility, // zero-tool allowlist above
+        )
         )
         .await
         {
@@ -256,6 +262,9 @@ impl MethodHandler {
             Err(e) => duduclaw_core::truncate_chars(&e, 200),
         };
 
+        if let Err(refusal) = crate::budget::gate_before_spawn(&self.home_dir, None, "", "widget_direct_fallback").await {
+            return WsFrame::error_response("", &refusal.to_string());
+        }
         let api_key = crate::claude_runner::get_api_key_from_home(&self.home_dir).await;
         if api_key.is_empty() {
             return WsFrame::error_response(
@@ -263,7 +272,10 @@ impl MethodHandler {
                 &format!("widget 產生失敗（{cli_err}），且未設定 API key 可作備援"),
             );
         }
-        match crate::direct_api::call_direct_api(&api_key, model, &system, &user, &[]).await {
+        match crate::autonomous_runtime::human_interactive(&self.home_dir,
+            crate::direct_api::call_direct_api(&api_key, model, &system, &user, &[])
+        )
+        .await {
             Ok(resp) if !resp.text.trim().is_empty() => {
                 let html = match crate::custom_widgets::extract_html_fragment(&resp.text) {
                     Ok(h) => h,

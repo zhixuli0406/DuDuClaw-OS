@@ -53,6 +53,41 @@ pub struct GrantSpec {
     pub expires_at: String,
     pub policy_revision: String,
 }
+
+/// Failure of a ledger read used at boot.
+///
+/// Only the three authority variants are safe to treat as "this activation has
+/// no live grant". [`RevisionGrantReadError::Store`] is the default for
+/// anything the store layer reports; callers that do not recognize a variant
+/// must take that same non-rewriting path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevisionGrantReadError {
+    StandingToolRefused { tool: String },
+    InvalidCurrentGrant,
+    MaterialCorrupt,
+    Store(String),
+}
+
+impl std::fmt::Display for RevisionGrantReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StandingToolRefused { tool } => write!(
+                f,
+                "purchase/delete tool requires single-call approval: {tool}"
+            ),
+            Self::InvalidCurrentGrant => f.write_str("invalid current grant"),
+            Self::MaterialCorrupt => f.write_str("current grant material corrupt"),
+            Self::Store(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<RevisionGrantReadError> for String {
+    fn from(error: RevisionGrantReadError) -> Self {
+        error.to_string()
+    }
+}
+
 impl GrantSpec {
     pub fn hash(&self) -> String {
         payload_hash(&serde_json::to_value(self).expect("grant serializable"))
@@ -67,7 +102,19 @@ impl GrantSpec {
         }
         Ok(())
     }
+    fn validate_standing_tools(&self) -> Result<(), RevisionGrantReadError> {
+        for template in self.templates.values() {
+            if !crate::capability_grants::standing_grant_allowed(&template.tool) {
+                return Err(RevisionGrantReadError::StandingToolRefused {
+                    tool: template.tool.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_standing_tools()?;
         self.operator_context.validate()?;
         if self.schema_version != 1
             || self.workflow_revision < 1
@@ -128,7 +175,7 @@ pub struct GrantRevocation {
     pub executing_operations: Vec<String>,
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 mod migration;
 
@@ -317,6 +364,7 @@ impl ApprovalBroker {
         if step_key.is_empty() || step_key.len() > 256 {
             return Err("invalid granted operation step".into());
         }
+        require_credential_free_payload(payload)?;
         binding.validate(payload)?;
         binding.validate_host_files()?;
         let home = self
@@ -326,11 +374,10 @@ impl ApprovalBroker {
             return Err("workflow operation policy changed".into());
         }
         let mut conn = self.store.conn.lock().await;
+        verify_live_io()?;
         self.attach_workflow_reader(&conn)?;
         self.attach_tasks(&conn, binding)?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
+        let tx = begin_live_write(&mut conn)?;
         Self::check_granted_material(&tx, reference, step_key, payload, binding)?;
         Self::check_task(&tx, binding)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -395,7 +442,7 @@ impl ApprovalBroker {
         {
             return Err("step already has different effect authority or contract".into());
         }
-        tx.commit().map_err(|e| e.to_string())?;
+        commit_live_write(tx)?;
         Ok(existing.0)
     }
     /// Capture server-owned run authority; human approval never replaces this fence.
@@ -490,6 +537,23 @@ impl ApprovalBroker {
                     .map_err(|e| e.to_string())?;
                 if !valid {
                     return Err("human operation authority revoked or expired".into());
+                }
+                // SR5 round 3 N1/N2: the approval's employee incarnation, in
+                // this same transaction (rule shared with `consume_approved`).
+                // Refused deterministically on every check; the operation
+                // never runs on a card of another incarnation or on a NULL
+                // card of a protected employee.
+                let (agent, stored): (String, Option<i64>) = tx
+                    .query_row(
+                        "SELECT agent_id,employee_incarnation FROM main.approvals WHERE id=?1",
+                        params![approval],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let home = tx.path().filter(|path| !path.is_empty())
+                    .and_then(|path| std::path::Path::new(path).parent());
+                if let Err((_, refusal)) = super::store::card_consumable(home, &agent, stored) {
+                    return Err(refusal);
                 }
                 if binding.run_origin_kind == "workflow" && binding.resume_handler == "workflow_v1"
                 {

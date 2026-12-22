@@ -313,26 +313,36 @@ fn load(state_dir: &Path) -> WorkingState {
 }
 
 /// Atomic persist: temp file + rename inside the caller-held lock.
+fn verify_io() -> std::io::Result<()> {
+    duduclaw_mcp_boundary::io_authority::verify_before_io()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+}
+
 fn persist(state_dir: &Path, state: &WorkingState) -> std::io::Result<()> {
+    verify_io()?;
     std::fs::create_dir_all(state_dir)?;
     let path = state_file(state_dir);
-    let tmp = path.with_extension("json.tmp");
-    let json = serde_json::to_string_pretty(state)
+    let mut masked = serde_json::to_value(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)
+    duduclaw_security::credential_detect::mask_json(&mut masked);
+    let json = serde_json::to_string_pretty(&masked)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    duduclaw_memory::wiki_path::atomic_write_nofollow_checked(&path, &json, verify_io)
 }
 
 /// Append one supersession-chain record. Best-effort: a history write
 /// failure never fails the mutation that already persisted.
 fn append_history(state_dir: &Path, record: &serde_json::Value) {
     let path = history_file(state_dir);
-    let line = record.to_string();
+    let mut masked = record.clone();
+    duduclaw_security::credential_detect::mask_json(&mut masked);
+    let line = masked.to_string();
+    if verify_io().is_err() { return; }
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .and_then(|mut f| writeln!(f, "{line}"));
+        .and_then(|mut f| { verify_io()?; writeln!(f, "{line}") });
 }
 
 /// Key hygiene: `^[a-z0-9][a-z0-9._-]{0,63}$`. Keys are map keys only
@@ -417,6 +427,7 @@ pub fn set_entry(
 
     let key_owned = key.to_string();
     with_file_lock(&state_file(&state_dir), || {
+        verify_io()?;
         let mut state = load(&state_dir);
         let now = now_rfc3339();
         // An expired entry is no longer the authority — CAS against it (or
@@ -497,6 +508,7 @@ pub fn clear_entry(
     }
     let key_owned = key.to_string();
     with_file_lock(&state_file(&state_dir), || {
+        verify_io()?;
         let mut state = load(&state_dir);
         let Some(prev) = state.states.remove(&key_owned) else {
             return Ok(Err(format!("查無此鍵：{key_owned}")));
@@ -602,6 +614,7 @@ pub fn set_handoff(
         };
 
     with_file_lock(&state_file(&state_dir), || {
+        verify_io()?;
         let mut state = load(&state_dir);
         let now = now_rfc3339();
         let prev = state.handoff.take().map(|h| h.note);
@@ -671,6 +684,7 @@ pub fn read_full(
     agent_id: &str,
     history_limit: usize,
 ) -> Result<serde_json::Value, String> {
+    verify_io().map_err(|e| e.to_string())?;
     let state_dir = resolve_state_dir(home_dir, agent_id)
         .ok_or_else(|| format!("unknown agent: {agent_id}"))?;
     let state = load(&state_dir);
@@ -731,13 +745,10 @@ fn read_history_tail(state_dir: &Path, limit: usize) -> Vec<serde_json::Value> {
     rows
 }
 
-/// Local-time display ("MM-DD HH:MM") for injected lines.
-fn display_time(ts: &str) -> String {
+/// Company-zone display ("MM-DD HH:MM" with a zone label) for injected lines.
+fn display_time(company: &duduclaw_core::company_timezone::CompanyZone, ts: &str) -> String {
     match chrono::DateTime::parse_from_rfc3339(ts) {
-        Ok(dt) => dt
-            .with_timezone(&chrono::Local)
-            .format("%m-%d %H:%M")
-            .to_string(),
+        Ok(dt) => duduclaw_core::company_timezone::format_local(company, dt.with_timezone(&chrono::Utc), "%m-%d %H:%M"),
         Err(_) => truncate_chars(ts, 16),
     }
 }
@@ -770,19 +781,20 @@ pub fn build_working_state_section(home_dir: &Path, agent_id: &str) -> Option<St
 
     // Byte budget: drop oldest-updated entries first, keep alphabetical
     // render order for the survivors (deterministic bytes).
+    let company = duduclaw_core::company_timezone::read(home_dir);
     let mut lines: Vec<(String, String)> = Vec::new(); // (updated_at, line)
     for (key, e) in live.drain(..) {
         let expiry = e
             .expires_at
             .as_deref()
-            .map(|x| format!("；有效至 {}", display_time(x)))
+            .map(|x| format!("；有效至 {}", display_time(&company, x)))
             .unwrap_or_default();
         lines.push((
             e.updated_at.clone(),
             format!(
                 "- {key} = {}（{} 設；理由：{}{expiry}）",
                 one_line(&e.value),
-                display_time(&e.updated_at),
+                display_time(&company, &e.updated_at),
                 one_line(&e.reason),
             ),
         ));
@@ -790,7 +802,7 @@ pub fn build_working_state_section(home_dir: &Path, agent_id: &str) -> Option<St
     let handoff_line = handoff.map(|h| {
         let base = format!(
             "交接註記（{} 留）：{}",
-            display_time(&h.updated_at),
+            display_time(&company, &h.updated_at),
             one_line(&h.note)
         );
         // H8: when the handoff carries a structured Ralph-style report,
@@ -855,7 +867,46 @@ pub fn build_working_state_section(home_dir: &Path, agent_id: &str) -> Option<St
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn display_time_labels_company_zone() {
+        let home = tempfile::tempdir().unwrap();
+        let ts = "2026-11-27T01:30:00Z";
+        assert_eq!(display_time(&duduclaw_core::company_timezone::read(home.path()), ts), "11-27 01:30 UTC");
+        std::fs::write(home.path().join("config.toml"), "[general]\ncompany_timezone = 'Asia/Taipei'").unwrap();
+        assert_eq!(display_time(&duduclaw_core::company_timezone::read(home.path()), ts), "11-27 09:30 CST");
+        assert_eq!(display_time(&duduclaw_core::company_timezone::read(home.path()), "bad timestamp"), "bad timestamp");
+    }
     use super::*;
+
+    #[tokio::test]
+    async fn isolation_working_state_blocking_job_keeps_revocation_scope() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let home = mk_home("worker");
+        set_entry(home.path(), "worker", "status", "before", "test", None, None).unwrap();
+        let before = read_full(home.path(), "worker", 10).unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        let authority = duduclaw_mcp_boundary::io_authority::scope(
+            crate::isolation_io_test_support::context(active.clone()), async { duduclaw_mcp_boundary::io_authority::capture() }).await;
+        active.store(false, Ordering::SeqCst);
+        let path = home.path().to_owned();
+        let result = tokio::task::spawn_blocking(move || authority.run(||
+            set_entry(&path, "worker", "status", "after", "test", None, None))).await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(read_full(home.path(), "worker", 10).unwrap(), before);
+    }
+
+
+    // Security regression; not run (owner forbids builds).
+    #[test]
+    fn state_and_history_mask_at_persistence() {
+        let home = mk_home("worker");
+        set_entry(home.path(), "worker", "status", "password: fixture-state", "token: fixture-reason", None, None).unwrap();
+        let stored = read_full(home.path(), "worker", 10).unwrap().to_string();
+        assert!(!stored.contains("fixture-state"));
+        assert!(!stored.contains("fixture-reason"));
+    }
+
 
     fn mk_home(agent: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

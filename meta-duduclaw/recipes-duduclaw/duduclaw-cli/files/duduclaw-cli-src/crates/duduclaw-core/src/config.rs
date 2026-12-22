@@ -10,6 +10,15 @@
 use crate::error::{DuDuClawError, Result};
 use std::path::Path;
 
+mod home;
+pub use home::{create_home_dir, home_permissions_warning};
+
+/// Factory-default HTTP/WebSocket port for the gateway.
+///
+/// Explicit `DUDUCLAW_PORT` and `[gateway] port` values always take priority,
+/// so upgrades do not rewrite an operator's existing endpoint.
+pub const DEFAULT_GATEWAY_PORT: u16 = 18889;
+
 /// Write a minimal but valid `config.toml` into `home`.
 ///
 /// Only the sections the operator cares about on first boot are written —
@@ -32,7 +41,7 @@ use std::path::Path;
 /// first; this function always overwrites, so don't call it when a config the
 /// user authored already exists.
 pub fn write_minimal_config(home: &Path, bind: &str, port: u16) -> Result<()> {
-    std::fs::create_dir_all(home)?;
+    create_home_dir(home)?;
 
     let content = format!(
         "# DuDuClaw configuration (auto-created on first run).\n\
@@ -48,7 +57,16 @@ pub fn write_minimal_config(home: &Path, bind: &str, port: u16) -> Result<()> {
     );
 
     let target = home.join("config.toml");
+    let _lock = crate::fs_lock::lock_exclusive(&target)?;
+    let before = match std::fs::read_to_string(&target) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    crate::company_tools::authority::guard_config_write(home, &before, &content)
+        .map_err(|e| DuDuClawError::Config(e.to_string()))?;
     let tmp = home.join("config.toml.tmp");
+    crate::isolation_policy::fence_change(home)?;
     std::fs::write(&tmp, content.as_bytes())?;
     std::fs::rename(&tmp, &target).map_err(|e| {
         // Best-effort cleanup so a failed rename doesn't leave the temp behind.
@@ -89,10 +107,10 @@ impl GatewaySettingSource {
 /// the first (the first run writes them via [`write_minimal_config`], but
 /// nothing ever read them back). A user who hand-edited the port in
 /// `config.toml` still got a gateway bound to the old value — meanwhile
-/// `duduclaw-gateway::deep_link::dashboard_base_url` reads `config.toml
-/// [gateway] port` directly to build dashboard links for channel
-/// notifications, so every 👉 link pointed at a port nothing was listening
-/// on. This lives in `duduclaw-core` (rather than duplicated in
+/// the gateway read `config.toml [gateway] port` directly to build dashboard
+/// links (today only `duduclaw-gateway::deep_link::local_dashboard_base_url`,
+/// for same-machine display), so every 👉 link pointed at a port nothing was
+/// listening on. This lives in `duduclaw-core` (rather than duplicated in
 /// `duduclaw-cli` and `duduclaw-gateway::mcp_oauth`) specifically so the
 /// CLI's actual bind and every other consumer that needs to predict it
 /// (e.g. the MCP OAuth redirect URI) can never disagree by construction.
@@ -170,11 +188,11 @@ pub fn gateway_bind_for_home(home: &Path) -> (String, GatewaySettingSource) {
 
 /// Convenience wrapper: resolve the effective gateway port for `home`,
 /// reading `DUDUCLAW_PORT` and `<home>/config.toml [gateway] port`. Default
-/// is `18789`, matching the CLI's historical default.
+/// is [`DEFAULT_GATEWAY_PORT`].
 pub fn gateway_port_for_home(home: &Path) -> (u16, GatewaySettingSource) {
     let (_, config_port) = read_gateway_raw_settings(home);
     let env_port = std::env::var("DUDUCLAW_PORT").ok();
-    resolve_gateway_port(env_port.as_deref(), config_port, 18789)
+    resolve_gateway_port(env_port.as_deref(), config_port, DEFAULT_GATEWAY_PORT)
 }
 
 #[cfg(test)]
@@ -216,16 +234,16 @@ mod tests {
 
     #[test]
     fn port_prefers_env_over_config_over_default() {
-        let (port, source) = resolve_gateway_port(Some("9000"), Some(9100), 18789);
+        let (port, source) = resolve_gateway_port(Some("9000"), Some(9100), 18889);
         assert_eq!(port, 9000);
         assert_eq!(source, GatewaySettingSource::Env);
 
-        let (port, source) = resolve_gateway_port(None, Some(9100), 18789);
+        let (port, source) = resolve_gateway_port(None, Some(9100), 18889);
         assert_eq!(port, 9100);
         assert_eq!(source, GatewaySettingSource::Config);
 
-        let (port, source) = resolve_gateway_port(None, None, 18789);
-        assert_eq!(port, 18789);
+        let (port, source) = resolve_gateway_port(None, None, 18889);
+        assert_eq!(port, 18889);
         assert_eq!(source, GatewaySettingSource::Default);
     }
 
@@ -233,12 +251,12 @@ mod tests {
     fn port_falls_through_on_unparseable_env_value() {
         // A malformed env var must not shadow a valid config.toml value —
         // it's treated as absent, not as "force default".
-        let (port, source) = resolve_gateway_port(Some("not-a-port"), Some(9100), 18789);
+        let (port, source) = resolve_gateway_port(Some("not-a-port"), Some(9100), 18889);
         assert_eq!(port, 9100);
         assert_eq!(source, GatewaySettingSource::Config);
 
-        let (port, source) = resolve_gateway_port(Some("not-a-port"), None, 18789);
-        assert_eq!(port, 18789);
+        let (port, source) = resolve_gateway_port(Some("not-a-port"), None, 18889);
+        assert_eq!(port, 18889);
         assert_eq!(source, GatewaySettingSource::Default);
     }
 
@@ -246,12 +264,12 @@ mod tests {
     fn port_config_value_out_of_u16_range_is_ignored() {
         // A corrupt/out-of-range config value (negative or > 65535) must not
         // panic and must fall through to the default.
-        let (port, source) = resolve_gateway_port(None, Some(999_999), 18789);
-        assert_eq!(port, 18789);
+        let (port, source) = resolve_gateway_port(None, Some(999_999), 18889);
+        assert_eq!(port, 18889);
         assert_eq!(source, GatewaySettingSource::Default);
 
-        let (port, source) = resolve_gateway_port(None, Some(-1), 18789);
-        assert_eq!(port, 18789);
+        let (port, source) = resolve_gateway_port(None, Some(-1), 18889);
+        assert_eq!(port, 18889);
         assert_eq!(source, GatewaySettingSource::Default);
     }
 
@@ -284,12 +302,12 @@ mod tests {
     }
 
     #[test]
-    fn backward_compat_neither_env_nor_config_set_behaves_as_before() {
-        // The exact pre-fix behavior (both absent) must be unchanged.
+    fn factory_default_avoids_the_competitor_gateway_port() {
         assert_eq!(
-            resolve_gateway_port(None, None, 18789),
-            (18789, GatewaySettingSource::Default)
+            resolve_gateway_port(None, None, DEFAULT_GATEWAY_PORT),
+            (18889, GatewaySettingSource::Default)
         );
+        assert_ne!(DEFAULT_GATEWAY_PORT, 18789);
         assert_eq!(
             resolve_gateway_bind(None, None, "127.0.0.1"),
             ("127.0.0.1".to_string(), GatewaySettingSource::Default)

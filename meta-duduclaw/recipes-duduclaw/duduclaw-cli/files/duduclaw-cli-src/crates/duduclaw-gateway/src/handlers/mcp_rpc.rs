@@ -24,23 +24,27 @@ impl MethodHandler {
                 };
                 let config = match read_mcp_config(&dir) {
                     Ok(c) => c,
-                    Err(_) => continue,
+                    Err(_) => duduclaw_agent::mcp_template::McpConfig { mcp_servers: Default::default() },
                 };
-                let servers: Vec<Value> = config
+                let mut servers: Vec<Value> = config
                     .mcp_servers
                     .iter()
                     .map(|(k, v)| {
-                        // Env values may be literal secrets (marketplace
-                        // installs write them that way): answer with
+                        // Legacy env may still be literal; new installs store
+                        // references. Answer with
                         // set / not_set / reference per name, never the value.
                         json!({
                             "name": k,
                             "command": v.command,
                             "args": v.args,
                             "env": masked_env(&v.env),
+                            "source": "mcp_json",
+                            "effective_runtimes": ["claude", "codex", "grok", "in_process"],
+                            "last_start": crate::mcp_start::last(&self.home_dir, &name, k),
                         })
                     })
                     .collect();
+                servers.extend(agent_toml_servers(&dir));
                 agents.push(json!({
                     "agent_id": name,
                     "servers": servers,
@@ -71,9 +75,20 @@ impl MethodHandler {
         WsFrame::ok_response("", json!({ "agents": agents, "catalog": catalog }))
     }
 
+    pub(crate) async fn handle_mcp_probe(&self, params: &Value) -> WsFrame {
+        let Some(agent) = params["agent_id"].as_str().filter(|id| is_valid_agent_id(id)) else {
+            return WsFrame::error_response("", "Invalid agent_id");
+        };
+        let Some(server) = params["server_name"].as_str().filter(|name| !name.is_empty()) else {
+            return WsFrame::error_response("", "server_name is required");
+        };
+        let status = crate::mcp_start::probe(&self.home_dir, agent, server).await;
+        WsFrame::ok_response("", json!(crate::mcp_start::ProbeResult::from(&status)))
+    }
+
     pub(crate) async fn handle_mcp_update(&self, params: &Value) -> WsFrame {
         use duduclaw_agent::mcp_template::{
-            McpServerDef, add_server_to_config, apply_required_env, remove_server_from_config,
+            McpServerDef, apply_required_env, remove_server_from_config,
         };
 
         let agent_id = match params.get("agent_id").and_then(|v| v.as_str()) {
@@ -82,7 +97,7 @@ impl MethodHandler {
         };
         let action = match params.get("action").and_then(|v| v.as_str()) {
             Some(a) => a,
-            None => return WsFrame::error_response("", "action is required (add/remove)"),
+            None => return WsFrame::error_response("", "action is required (add/edit/remove)"),
         };
         let server_name = match params.get("server_name").and_then(|v| v.as_str()) {
             Some(n) => n,
@@ -99,7 +114,7 @@ impl MethodHandler {
         }
 
         match action {
-            "add" => {
+            "add" | "edit" => {
                 let mut def: McpServerDef = match params.get("server_def") {
                     Some(v) => match serde_json::from_value(v.clone()) {
                         Ok(d) => d,
@@ -121,7 +136,7 @@ impl MethodHandler {
                     return WsFrame::error_response("", &e);
                 }
                 // A catalogue server installed under its catalogue id must carry
-                // literal values for every required env name (see
+                // supplied values or stored references for every required env name (see
                 // `apply_required_env`); refuse with the missing names.
                 let def = match self
                     .full_marketplace_catalog()
@@ -155,18 +170,22 @@ impl MethodHandler {
                         ),
                     );
                 }
-                let ad = agent_dir.clone();
                 let sn = server_name.to_string();
                 let home = self.home_dir.clone();
                 let aid = agent_id.to_string();
                 match tokio::task::spawn_blocking(move || {
                     let (installed, _) =
                         crate::remote_mcp::bridge_def::prepare_for_install(&home, &aid, &sn, &def)?;
-                    add_server_to_config(&ad, &sn, &installed)
+                    crate::company_tools_install::install_to_agent(&home, &aid, &sn, &installed, "admin:mcp.update",
+                        duduclaw_core::company_tools::Origin::Manual)?;
+                    Ok::<_, String>(())
                 })
                 .await
                 {
-                    Ok(Ok(())) => WsFrame::ok_response("", json!({ "success": true })),
+                    Ok(Ok(())) => {
+                        let probe = crate::company_tools_install::install_probe_result(&self.home_dir, agent_id, server_name).await;
+                        WsFrame::ok_response("", json!({ "success": true, "probe": probe }))
+                    },
                     Ok(Err(e)) => WsFrame::error_response("", &e),
                     Err(e) => WsFrame::error_response("", &format!("Internal error: {e}")),
                 }
@@ -182,9 +201,10 @@ impl MethodHandler {
                         .and_then(|c| c.mcp_servers.get(&sn).cloned())
                         .is_some_and(|d| crate::remote_mcp::bridge_def::is_bridge_def(&d));
                     remove_server_from_config(&ad, &sn)?;
+                    crate::mcp_start::clear(&home, &aid, Some(&sn));
                     // Removing a remote server also deletes its stored
-                    // credentials (no orphaned tokens), then revokes them
-                    // at the provider (best effort, after the local delete).
+                    // credentials (no orphaned tokens), then records the
+                    // local-only outcome for the unverified provider grant.
                     let target = if was_bridge {
                         crate::remote_mcp::connect::revocation_target(&home, &aid, &sn)
                     } else {
@@ -209,7 +229,10 @@ impl MethodHandler {
                                 );
                             });
                         }
-                        WsFrame::ok_response("", json!({ "success": true }))
+                        let forget_memories = crate::disconnect_forget::after_disconnect(&self.home_dir,
+                            &format!("remote_mcp:{agent_id}/{server_name}"), server_name,
+                            params.get("forget_memories").and_then(Value::as_bool).unwrap_or(true)).await;
+                        WsFrame::ok_response("", json!({ "success": true, "forget_memories":forget_memories }))
                     }
                     Ok(Err(e)) => WsFrame::error_response("", &e),
                     Err(e) => WsFrame::error_response("", &format!("Internal error: {e}")),
@@ -217,7 +240,7 @@ impl MethodHandler {
             }
             _ => WsFrame::error_response(
                 "",
-                &format!("Unknown action: {action}. Use 'add' or 'remove'"),
+                &format!("Unknown action: {action}. Use 'add', 'edit' or 'remove'"),
             ),
         }
     }
@@ -288,4 +311,20 @@ mod masked_env_tests {
             [("K".to_string(), "set".to_string())].into_iter().collect();
         assert!(resolve_masked_env(&mut env, None).is_err());
     }
+}
+
+/// Read-only metadata: credentials and headers never enter the RPC payload.
+fn agent_toml_servers(dir: &std::path::Path) -> Vec<Value> {
+    let Ok(raw) = duduclaw_core::agent_toml::read_effective_text(dir) else { return Vec::new(); };
+    let Ok(value) = raw.parse::<toml::Value>() else { return Vec::new(); };
+    value.get("mcp").and_then(|m| m.get("external")).and_then(toml::Value::as_array)
+        .into_iter().flatten().enumerate().map(|(index, entry)| {
+            let name = entry.get("name").and_then(toml::Value::as_str)
+                .or_else(|| entry.get("preset").and_then(toml::Value::as_str))
+                .map(str::to_string).unwrap_or_else(|| format!("external-{}", index + 1));
+            json!({"name":name, "command":entry.get("command").and_then(toml::Value::as_str).unwrap_or(""),
+                "args":[], "env":{}, "source":"agent_toml", "read_only":true,
+                "effective_runtimes":["in_process"],
+                "enabled":entry.get("enabled").and_then(toml::Value::as_bool).unwrap_or(true)})
+        }).collect()
 }

@@ -2,11 +2,11 @@ use super::*;
 
 /// Send a message to another agent via the bus queue.
 pub(crate) async fn handle_send_to_agent(params: &Value, home_dir: &Path, caller: &str) -> Value {
-    send_to_agent_with_ctx(params, home_dir, caller, DelegationContext::from_env()).await
+    send_to_agent_with_ctx(params, home_dir, caller, DelegationContext::from_env(home_dir, caller)).await
 }
 
 /// Core implementation with injectable delegation context.
-/// Production callers use `DelegationContext::from_env()`;
+/// Production callers use `DelegationContext::from_env(home_dir, caller)`;
 /// tests inject a specific context to avoid unsafe env var mutation.
 pub(crate) async fn send_to_agent_with_ctx(
     params: &Value,
@@ -26,6 +26,7 @@ pub(crate) async fn send_to_agent_with_ctx(
         .unwrap_or("");
 
     if target.is_empty() || prompt.is_empty() {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": "Error: agent_id and prompt are required"}],
             "isError": true
@@ -34,6 +35,7 @@ pub(crate) async fn send_to_agent_with_ctx(
 
     // Validate agent_id format
     if !is_valid_agent_id(target) {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": "Error: agent_id must be lowercase alphanumeric with hyphens"}],
             "isError": true
@@ -42,6 +44,7 @@ pub(crate) async fn send_to_agent_with_ctx(
 
     // ── WP21 C2: department × hierarchy delegation gate ────────
     if let Err(reason) = check_delegation_allowed(home_dir, caller, target, "send_to_agent").await {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": format!("Error: {reason}")}],
             "isError": true
@@ -53,6 +56,7 @@ pub(crate) async fn send_to_agent_with_ctx(
     let outgoing_depth = incoming_depth.saturating_add(1);
 
     if outgoing_depth >= duduclaw_core::MAX_DELEGATION_DEPTH {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": format!(
                 "Error: delegation depth limit ({}) would be exceeded. \
@@ -68,6 +72,7 @@ pub(crate) async fn send_to_agent_with_ctx(
     let origin = ctx.origin.as_deref().unwrap_or(caller);
 
     let msg_id = uuid::Uuid::new_v4().to_string();
+    super::delegation_roles::record_initiator(home_dir, "message", caller, target, &msg_id).await;
 
     // v1.8.18: SQLite `message_queue.db` is the authoritative dispatch rail.
     // Writing to `bus_queue.jsonl` as well created a dual-rail race: the
@@ -85,7 +90,7 @@ pub(crate) async fn send_to_agent_with_ctx(
     // target agent's Claude CLI when it spawns. Best-effort: if the
     // ALTER TABLE migration hasn't run yet the fallback INSERT (without
     // reply_channel) succeeds on the legacy schema.
-    let queued = {
+    let (queued, admission) = {
         let db_path = home_dir.join("message_queue.db");
         let msg_id_cl = msg_id.clone();
         let caller_cl = caller.to_string();
@@ -93,8 +98,9 @@ pub(crate) async fn send_to_agent_with_ctx(
         let prompt_cl = prompt.to_string();
         let origin_cl = origin.to_string();
         let ts_now = chrono::Utc::now().to_rfc3339();
-        let reply_channel = std::env::var(duduclaw_core::ENV_REPLY_CHANNEL)
+        let reply_channel = crate::mcp_isolation_identity::var(duduclaw_core::ENV_REPLY_CHANNEL)
             .ok()
+            .map(|s| duduclaw_core::session_conversation(&s).to_string())
             .filter(|s| !s.is_empty());
         // v1.10: Forward wiki RL trust feedback context so the dispatcher
         // can re-establish task_locals around the sub-agent dispatch and
@@ -103,8 +109,8 @@ pub(crate) async fn send_to_agent_with_ctx(
         // receiving run's memory sources depend on it.
         let (trust_turn_id, trust_session_id, missing) =
             duduclaw_gateway::memory_provenance::complete_upstream_pair(
-                std::env::var(duduclaw_core::ENV_TRUST_TURN_ID).ok(),
-                std::env::var(duduclaw_core::ENV_TRUST_SESSION_ID).ok(),
+                crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_TURN_ID).ok(),
+                crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_SESSION_ID).ok(),
             );
         // Tell the receiver the upstream is unknown rather than absent.
         let upstream_dropped = missing.is_some();
@@ -119,15 +125,77 @@ pub(crate) async fn send_to_agent_with_ctx(
         }
         // A run in the explore lane hands read-only work on (`lane`); the
         // legacy-schema fallback below cannot carry it, so it is not used.
-        let lane = duduclaw_core::ProcessLane::current().delegation_stamp();
-        tokio::task::spawn_blocking(move || -> bool {
-            let Ok(conn) = rusqlite::Connection::open(&db_path) else {
+        let lane = crate::mcp_isolation::process_lane().delegation_stamp();
+        // The person this run works for, from the host env only. When there
+        // is one it must reach the row: the legacy-schema fallback cannot
+        // carry it, so it is not used (losing it would lose the person's
+        // limits on the receiving run).
+        let on_behalf_of = host_on_behalf_of(home_dir, caller);
+        #[cfg(test)]
+        if let Ok(barrier) = SEND_BEFORE_COMMIT.try_with(Clone::clone) {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        let admission = match admit_background_identity(home_dir, caller, "send_to_agent").await {
+            Ok(guard) => guard.map(std::sync::Arc::new),
+            Err(reason) => return tool_error(&reason),
+        };
+        if duduclaw_core::execution_gate::isolation_required() {
+            let Some(call) = crate::mcp_isolation::current() else {
+                return tool_error("無法確認這次委派的原始執行授權。");
+            };
+            let material = duduclaw_gateway::isolation_background::material::delegation(
+                caller, target, prompt, trust_turn_id.as_deref(), trust_session_id.as_deref(),
+                lane.as_deref(), outgoing_depth, Some(origin), reply_channel.as_deref(),
+                Some(caller), upstream_dropped, 0, false, on_behalf_of.as_deref());
+            if let Err(error) = duduclaw_gateway::isolation_background::record_delegation(home_dir, caller,
+                &call.context, target, &msg_id, &material).await {
+                // A Personal source waits for its owner's approval card (SR2).
+                return tool_error(error.user_message().unwrap_or("這次委派的授權已失效，請由原交辦人重新交辦。"));
+            }
+        }
+        let writer_admission = admission.clone();
+        let authority = duduclaw_mcp_boundary::io_authority::capture();
+        let queued = tokio::task::spawn_blocking(move || authority.run(|| -> bool {
+            // The blocking writer owns the lease even if the request is cancelled.
+            let _admission = writer_admission;
+            if duduclaw_mcp_boundary::io_authority::verify_before_io().is_err() { return false; }
+            let Ok(mut conn) = rusqlite::Connection::open(&db_path) else {
                 return false;
             };
-            let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+            let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
+            with_live_delegation_write(&mut conn, |conn| {
             if lane.is_some() {
                 // Same column the gateway adds; ignore "duplicate column".
                 let _ = conn.execute("ALTER TABLE message_queue ADD COLUMN lane TEXT", []);
+            }
+            if on_behalf_of.is_some() {
+                let _ = conn.execute("ALTER TABLE message_queue ADD COLUMN on_behalf_of TEXT", []);
+                return conn
+                    .execute(
+                        "INSERT OR IGNORE INTO message_queue \
+                         (id, sender, target, payload, status, retry_count, delegation_depth, \
+                          origin_agent, sender_agent, created_at, reply_channel, turn_id, session_id, \
+                          upstream_unknown, lane, on_behalf_of) \
+                         VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                        rusqlite::params![
+                            msg_id_cl,
+                            caller_cl,
+                            target_cl,
+                            prompt_cl,
+                            outgoing_depth,
+                            origin_cl,
+                            caller_cl,
+                            ts_now,
+                            reply_channel,
+                            trust_turn_id,
+                            trust_session_id,
+                            upstream_dropped,
+                            lane,
+                            on_behalf_of,
+                        ],
+                    )
+                    .is_ok_and(|rows| rows > 0);
             }
             let inserted = if lane.is_some() {
                 conn.execute(
@@ -201,22 +269,35 @@ pub(crate) async fn send_to_agent_with_ctx(
             )
             .map(|rows| rows > 0)
             .unwrap_or(false)
-        })
+            })
+        }))
         .await
-        .unwrap_or(false)
+        .unwrap_or(false);
+        (queued, admission)
     };
 
     // Register delegation callback if running inside a channel context.
     // The dispatcher will use this to forward the sub-agent's response
     // back to the originating channel (Telegram/LINE/Discord/etc.).
-    if let Ok(reply_channel) = std::env::var(duduclaw_core::ENV_REPLY_CHANNEL) {
+    if let Ok(reply_channel) = crate::mcp_isolation_identity::var(duduclaw_core::ENV_REPLY_CHANNEL) {
         let db_path = home_dir.join("message_queue.db");
         let msg_id_cb = msg_id.clone();
         let caller_cb = caller.to_string();
         let channel_str = reply_channel;
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(conn) = rusqlite::Connection::open(&db_path) {
-                let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+        // B11: the employee whose own bot / app this conversation came in
+        // through, so the forwarded answer goes out through the same one.
+        let sender_cb: Option<String> = crate::mcp_isolation_identity::var(duduclaw_core::ENV_REPLY_SENDER)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| duduclaw_core::is_valid_agent_id(s));
+        let writer_admission = admission.clone();
+        let authority = duduclaw_mcp_boundary::io_authority::capture();
+        let _ = tokio::task::spawn_blocking(move || authority.run(|| {
+            let _admission = writer_admission;
+            if duduclaw_mcp_boundary::io_authority::verify_before_io().is_err() { return; }
+            if let Ok(mut conn) = rusqlite::Connection::open(&db_path) {
+                let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
+                with_live_delegation_write(&mut conn, |conn| {
                 // Ensure table exists (MCP process may open DB before gateway).
                 // Schema must match message_queue.rs init_schema — keep in sync.
                 let _ = conn.execute_batch(
@@ -227,10 +308,13 @@ pub(crate) async fn send_to_agent_with_ctx(
                          channel_id   TEXT NOT NULL,
                          thread_id    TEXT,
                          retry_count  INTEGER NOT NULL DEFAULT 0,
-                         created_at   TEXT NOT NULL
+                         created_at   TEXT NOT NULL,
+                         sender_agent TEXT
                      );
                      CREATE INDEX IF NOT EXISTS idx_dc_agent ON delegation_callbacks(agent_id);"
                 );
+                // Older tables lack the column; "duplicate column" is expected.
+                let _ = conn.execute("ALTER TABLE delegation_callbacks ADD COLUMN sender_agent TEXT", []);
                 // Parse channel context. Supported formats:
                 //   "telegram:12345"            → chat, no thread
                 //   "telegram:12345:6789"       → chat + topic/thread
@@ -242,7 +326,11 @@ pub(crate) async fn send_to_agent_with_ctx(
                 //   "line:<user_id>"            → LINE user
                 //   "slack:<channel_id>"        → Slack channel
                 //   "slack:<channel_id>:<ts>"   → Slack thread (ts = parent timestamp)
-                let parts: Vec<&str> = channel_str.splitn(3, ':').collect();
+                // An employee bucket (`#agent:`) is not part of the chat id
+                // (B11); the bot it came through travels separately.
+                let parts: Vec<&str> = duduclaw_core::session_conversation(&channel_str)
+                    .splitn(3, ':')
+                    .collect();
                 if parts.len() >= 2 && duduclaw_core::SUPPORTED_CHANNEL_TYPES.contains(&parts[0]) {
                     // Rate limit: max 100 pending callbacks per agent to prevent DoS
                     let count: i64 = conn.query_row(
@@ -268,16 +356,19 @@ pub(crate) async fn send_to_agent_with_ctx(
                     let now = chrono::Utc::now().to_rfc3339();
                     let _ = conn.execute(
                         "INSERT OR IGNORE INTO delegation_callbacks \
-                         (message_id, agent_id, channel_type, channel_id, thread_id, created_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        rusqlite::params![msg_id_cb, caller_cb, ch_type, ch_id, thread, now],
+                         (message_id, agent_id, channel_type, channel_id, thread_id, created_at, sender_agent) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        rusqlite::params![msg_id_cb, caller_cb, ch_type, ch_id, thread, now, sender_cb],
                     );
                     }
                 }
+                true
+                });
             }
-        }).await;
+        })).await;
     }
 
+    drop(admission);
     let ts = chrono::Utc::now().to_rfc3339();
     if queued {
         serde_json::json!({
@@ -311,7 +402,7 @@ pub(crate) async fn send_to_agent_with_ctx(
 /// re-spawn boundary so a re-generating feedback loop inherits (never resets)
 /// its depth.
 pub(crate) fn incoming_hop_depth() -> u8 {
-    std::env::var(duduclaw_core::ENV_HOP_DEPTH)
+    crate::mcp_isolation_identity::var(duduclaw_core::ENV_HOP_DEPTH)
         .ok()
         .and_then(|v| v.parse::<u8>().ok())
         .unwrap_or(0)
@@ -444,10 +535,46 @@ pub(crate) async fn check_delegation_allowed(
     target: &str,
     path_kind: &str,
 ) -> std::result::Result<(), String> {
-    let rules = duduclaw_core::delegation_rules_from_home(home_dir);
+    check_delegation_for_work(home_dir, sender, target, path_kind, false).await
+}
+
+/// Only ordinary task creation/hand-over opts into the main person list.
+/// Scheduling, discovery and message delegation retain the legacy entry point.
+pub(crate) async fn check_assignment_delegation_allowed(
+    home_dir: &Path, sender: &str, target: &str, path_kind: &str,
+) -> std::result::Result<(), String> {
+    check_delegation_for_work(home_dir, sender, target, path_kind, true).await
+}
+
+async fn check_delegation_for_work(
+    home_dir: &Path, sender: &str, target: &str, path_kind: &str, assignment: bool,
+) -> std::result::Result<(), String> {
+    let read = duduclaw_core::delegation_policy::read_delegation_config(home_dir);
+    let roles = super::delegation_roles::LoopbackOwnerRoles::load(home_dir, sender, &read).await;
+    let principal = host_on_behalf_of(home_dir, sender);
+    let mut boundaries = duduclaw_gateway::delegation_roles::sync_boundaries(home_dir, sender, target, principal.as_deref());
+    if assignment {
+        boundaries = Box::pin(duduclaw_gateway::delegation_roles::assignment_boundaries(
+            home_dir, sender, target, principal.as_deref(),
+        )).await?;
+    } else {
+        duduclaw_gateway::on_behalf_of::access::check_main_target(home_dir, principal.as_deref(), target).await?;
+    }
     let org = org_snapshot(home_dir, &[sender, target]).await;
-    match duduclaw_core::can_delegate_rules(&rules, &org, sender, target) {
-        Ok(()) => Ok(()),
+    match duduclaw_core::delegation_policy::evaluate_delegation(&read.rules, &org, sender, target,
+        &duduclaw_core::delegation_policy::DelegationContext {
+            overrides: &read.overrides, owner_roles: Some(&roles), boundaries, extra_system_senders: &[],
+        }) {
+        // The employee tree allows it; the person the work is for must too
+        // (`[delegation] human_principal = "enforce"`; record mode passes).
+        Ok(source) => {
+            // This Assign operation still uses the live human-authority bridge.
+            // Its main boundary was proved above; legacy on_behalf_of callers stay Admin-only.
+            let human_path = if assignment { "tasks_assign_admitted" } else { path_kind };
+            check_human_principal(home_dir, sender, target, human_path, read.rules.policy).await?;
+            super::delegation_roles::audit_allow(home_dir, sender, target, source, &roles, path_kind);
+            Ok(())
+        },
         Err(denied) => {
             duduclaw_security::audit::append_tool_call_with_extras(
                 home_dir,
@@ -470,23 +597,101 @@ pub(crate) async fn check_delegation_allowed(
     }
 }
 
+/// [`org_snapshot`] without `.await`: the same store-first walk, reading the
+/// `agent.toml` mirror with `std::fs`. For a re-check that runs inside a
+/// synchronous file-lock guard (RM-137 H4, `agent_update`).
+pub(crate) fn org_snapshot_blocking(home_dir: &Path, agents: &[&str]) -> duduclaw_core::MapOrgView {
+    let agents_dir = home_dir.join("agents");
+    let store = duduclaw_core::org_store::load(home_dir);
+    let mut view = duduclaw_core::MapOrgView::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for start in agents {
+        let mut current = start.trim().to_string();
+        for _ in 0..=duduclaw_core::MAX_ANCESTOR_HOPS {
+            if current.is_empty() || !seen.insert(current.clone()) {
+                break;
+            }
+            let (parent, department) = match store.get(&current) {
+                Some(entry) => (entry.reports_to.clone(), entry.department.clone()),
+                None => {
+                    let Some(cfg) = std::fs::read_to_string(agents_dir.join(&current).join("agent.toml"))
+                        .ok()
+                        .and_then(|c| toml::from_str::<duduclaw_core::types::AgentConfig>(&c).ok())
+                    else {
+                        break;
+                    };
+                    (
+                        normalize_reports_to(cfg.agent.reports_to.trim()).to_string(),
+                        cfg.agent.department.trim().to_string(),
+                    )
+                }
+            };
+            view.insert(current.as_str(), parent.as_str(), department.as_str());
+            if parent.is_empty() {
+                break;
+            }
+            current = parent;
+        }
+    }
+    view
+}
+
+/// RM-137 H4: the delegation predicate of [`check_delegation_allowed`]
+/// (policy, `[delegation] allow`, org tree) evaluated synchronously, with the
+/// same `delegation_denied` audit row on refusal. Used as the re-check inside
+/// a locked write; the front-door call has already run the human-principal
+/// half, so this only ever refuses more.
+pub(crate) fn check_delegation_allowed_blocking(
+    home_dir: &Path,
+    sender: &str,
+    target: &str,
+    path_kind: &str,
+) -> std::result::Result<(), String> {
+    let read = duduclaw_core::delegation_policy::read_delegation_config(home_dir);
+    let roles = super::delegation_roles::LoopbackOwnerRoles::load_blocking(home_dir, sender, &read);
+    let principal = host_on_behalf_of(home_dir, sender);
+    let boundaries = duduclaw_gateway::delegation_roles::sync_boundaries(home_dir, sender, target, principal.as_deref());
+    let org = org_snapshot_blocking(home_dir, &[sender, target]);
+    duduclaw_core::delegation_policy::evaluate_delegation(&read.rules, &org, sender, target,
+        &duduclaw_core::delegation_policy::DelegationContext {
+            overrides: &read.overrides, owner_roles: Some(&roles), boundaries, extra_system_senders: &[],
+        }).map(|source| super::delegation_roles::audit_allow(home_dir, sender, target, source, &roles, path_kind))
+        .map_err(|denied| {
+        duduclaw_security::audit::append_tool_call_with_extras(
+            home_dir,
+            sender,
+            "delegation_denied",
+            &format!(
+                "{path_kind}: '{sender}' -> '{target}' denied ({})",
+                denied.reason.as_str()
+            ),
+            false,
+            &[
+                ("target", serde_json::json!(target)),
+                ("reason", serde_json::json!(denied.reason.as_str())),
+                ("policy", serde_json::json!(denied.policy.as_str())),
+                ("path_kind", serde_json::json!(path_kind)),
+            ],
+        );
+        denied.message_zh()
+    })
+}
+
 /// WP21 T6 (design doc §2.5) — may `caller` see `target` in `list_agents` /
 /// `agent_status`?
 ///
-/// "A can delegate to B" and "A can see B" deliberately share the same
-/// hierarchy/department test, plus the whitelist: the design doc's own
-/// rationale for folding whitelist partners into the visible set is that a
-/// caller who can delegate to someone but cannot see them is a
-/// self-contradicting UX. `Open` policy, system senders, and `caller ==
-/// target` are each call site's responsibility to short-circuit *before*
-/// reaching this — `list_agents` always lists the caller unconditionally, and
-/// neither call site pays for an org read when the policy is `open`.
+/// New role/pair visibility uses the same evaluator and boundaries as calls.
+/// `none` retains the existing reporting-line view (read-only); one-way pairs
+/// and unrestricted roles never widen the reverse direction. Self stays visible.
 pub(crate) fn org_visible(
-    rules: &duduclaw_core::DelegationRules,
+    home: &Path,
+    read: &duduclaw_core::delegation_policy::DelegationConfigRead,
+    roles: &super::delegation_roles::LoopbackOwnerRoles,
     org: &impl duduclaw_core::OrgView,
     caller: &str,
     target: &str,
 ) -> bool {
+    let rules = &read.rules;
     if caller == target {
         return true;
     }
@@ -504,7 +709,17 @@ pub(crate) fn org_visible(
             return true;
         }
     }
-    rules.allows_pair(caller, target)
+    // RM-137: under `none` the whitelist grants nothing, so it widens no
+    // listing either (the reporting line stays visible, as under hierarchy).
+    if rules.policy.honors_allow_pairs() && rules.allows_pair(caller, target) { return true; }
+    if read.overrides.unrestricted_roles.is_empty() && read.overrides.allow_one_way.is_empty() { return false; }
+    let principal = host_on_behalf_of(home, caller);
+    let boundaries = duduclaw_gateway::delegation_roles::sync_boundaries(home, caller, target, principal.as_deref());
+    matches!(duduclaw_core::delegation_policy::evaluate_delegation(&read.rules, org, caller, target,
+        &duduclaw_core::delegation_policy::DelegationContext {
+            overrides: &read.overrides, owner_roles: Some(roles), boundaries, extra_system_senders: &[],
+        }), Ok(duduclaw_core::delegation_policy::DelegationAllowSource::UnrestrictedRole
+            | duduclaw_core::delegation_policy::DelegationAllowSource::OneWayPair))
 }
 
 /// WP21 T6 — the single "not found or not visible" response for
@@ -694,4 +909,74 @@ pub(crate) async fn validate_reports_to(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static SEND_BEFORE_COMMIT: std::sync::Arc<tokio::sync::Barrier>;
+}
+
+#[cfg(test)]
+mod autonomy_commit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_to_agent_pause_between_check_and_insert_lands_no_message() {
+        let home = tempfile::tempdir().unwrap();
+        super::super::tests::create_test_agent(&home.path().join("agents"), "sender", "");
+        super::super::tests::create_test_agent(&home.path().join("agents"), "receiver", "sender");
+        duduclaw_gateway::message_queue::MessageQueue::open(home.path()).unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("message_queue.db")).unwrap();
+        let params = serde_json::json!({"agent_id":"receiver", "prompt":"queued work"});
+        let actor = RecordActor::Agent("sender");
+        assert!(check_background_caller(home.path(), actor, "send_to_agent").is_ok());
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let call = SEND_BEFORE_COMMIT.scope(
+            barrier.clone(),
+            send_to_agent_with_ctx(&params, home.path(), "sender", DelegationContext {
+                depth: 0, origin: None,
+            }),
+        );
+        let pause = async {
+            barrier.wait().await;
+            let outcome = duduclaw_core::autonomy_gate::mutate_async(
+                home.path(), Some("sender"),
+                Some(duduclaw_core::autonomy_gate::PauseEntry {
+                    reason: "race".into(), who: "operator".into(),
+                    at: chrono::Utc::now().to_rfc3339(),
+                }),
+            ).await;
+            assert!(matches!(outcome, duduclaw_core::autonomy_gate::MutationOutcome::Applied(_)));
+            barrier.wait().await;
+        };
+        let (response, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(10), async { tokio::join!(call, pause) },
+        ).await.expect("handler must reach the commit barrier");
+        assert_eq!(response["isError"], true);
+        assert_eq!(response, tool_error(
+            &check_background_caller(home.path(), actor, "send_to_agent").unwrap_err(),
+        ));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM message_queue", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+        assert!(!home.path().join("bus_queue.jsonl").exists());
+        duduclaw_core::autonomy_gate::resume(home.path(), Some("sender")).unwrap();
+        let response = send_to_agent_with_ctx(&params, home.path(), "sender", DelegationContext {
+            depth: 0, origin: None,
+        }).await;
+        assert_ne!(response["isError"], true, "{response}");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM message_queue", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+
+fn with_live_delegation_write(
+    conn: &mut rusqlite::Connection,
+    write: impl FnOnce(&rusqlite::Connection) -> bool,
+) -> bool {
+    if duduclaw_mcp_boundary::io_authority::verify_before_io().is_err() { return false; }
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else { return false; };
+    if duduclaw_mcp_boundary::io_authority::verify_before_io().is_err() || !write(&tx) { return false; }
+    if duduclaw_mcp_boundary::io_authority::verify_before_io().is_err() { return false; }
+    tx.commit().is_ok()
 }

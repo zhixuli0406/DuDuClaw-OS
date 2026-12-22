@@ -2,8 +2,14 @@ use duduclaw_core::types::Message;
 
 use crate::registry::{AgentRegistry, LoadedAgent};
 
-/// Routes incoming messages to the appropriate agent based on trigger words,
-/// channel bindings, and fallback rules.
+/// Routes incoming messages to the appropriate agent based on channel
+/// bindings and fallback rules.
+///
+/// Calling an employee by `@name` is NOT handled here: who may call whom
+/// depends on the sender, so trigger routing lives in the gateway
+/// (`trigger_route`, built on [`crate::trigger_match`]) and runs before this
+/// resolver. This type only answers "who handles a message that names
+/// nobody".
 pub struct AgentResolver<'a> {
     registry: &'a AgentRegistry,
 }
@@ -14,87 +20,67 @@ impl<'a> AgentResolver<'a> {
         Self { registry }
     }
 
-    /// Resolve which agent should handle the given message.
+    /// Resolve which agent handles a message that calls no employee.
     ///
     /// Resolution order:
-    /// 1. Trigger word match (e.g. `@DuDu` at the start of the message text).
-    /// 2. **Channel/Thread binding** (RFC-22 Decision 3-D, Phase 3 W3) —
+    /// 1. **Channel/Thread binding** (RFC-22 Decision 3-D, Phase 3 W3) —
     ///    `[[channels.discord.bindings]]` entries in `agent.toml`. Resolves
     ///    `discord:thread:<id>` and `discord:<channel_id>` directly to the
     ///    bound agent so sub-agents receive channel messages without
     ///    going through the root agent first (which previously caused
     ///    14-day SOUL stagnation for 16 of 17 sub-agents).
-    /// 3. Coarse permission grant — the message channel name (e.g. "discord")
+    /// 2. Coarse permission grant — the message channel name (e.g. "discord")
     ///    is in the agent's `permissions.allowed_channels` list.
-    /// 4. Fall back to the main agent (role = Main).
+    /// 3. Fall back to the main agent (role = Main).
+    ///
+    /// Before 1.76 a step 0 matched `[agent] trigger` with an unanchored,
+    /// sender-blind `contains`; that let anyone reach any employee.
     pub fn resolve(&self, message: &Message) -> Option<&'a LoadedAgent> {
-        // `registry.list()` is backed by a HashMap, so its iteration order is
-        // non-deterministic. Sort by agent name so that when multiple agents
-        // match the same message, resolution is stable across runs.
-        let mut agents = self.registry.list();
-        agents.sort_by(|a, b| a.config.agent.name.cmp(&b.config.agent.name));
-
-        // 1. Trigger word match
-        for agent in &agents {
-            let trigger = &agent.config.agent.trigger;
-            if !trigger.is_empty() && self.match_trigger(&message.text, trigger) {
-                return Some(agent);
-            }
-        }
-
-        // 2. Channel/Thread binding (RFC-22 Decision 3-D)
-        if let Some(agent) = self.match_channel_binding(message, &agents) {
-            return Some(agent);
-        }
-
-        // 3. Coarse permission grant
-        for agent in &agents {
-            let allowed = &agent.config.permissions.allowed_channels;
-            if allowed.iter().any(|ch| ch == &message.channel) {
-                return Some(agent);
-            }
-        }
-
-        // 4. Fall back to main agent
-        self.registry.main_agent()
+        let agents = self.registry.list();
+        let configs: Vec<_> = agents.iter().map(|agent| &agent.config).collect();
+        // Conversation routing historically matches bindings by session shape,
+        // including WebChat threads. History authorization stays channel-bound.
+        resolve_config(&configs, message, true)
+            .and_then(|selected| agents.iter().copied().find(|agent| agent.config.agent.name == selected.agent.name))
+            .or_else(|| self.registry.main_agent())
     }
 
-    /// Check whether `text` contains the trigger word (case-insensitive).
-    fn match_trigger(&self, text: &str, trigger: &str) -> bool {
-        text.to_lowercase().contains(&trigger.to_lowercase())
+    /// Resolve only administrator-configured bindings or channel permissions.
+    /// History reads must never acquire access through the main-agent fallback.
+    pub fn resolve_explicit(&self, message: &Message) -> Option<&'a LoadedAgent> {
+        let agents = self.registry.list();
+        let configs: Vec<_> = agents.iter().map(|agent| &agent.config).collect();
+        let selected = resolve_explicit_config(&configs, message)?;
+        agents.into_iter().find(|agent| agent.config.agent.name == selected.agent.name)
     }
+}
 
-    /// RFC-22 Decision 3-D: walk every agent's `[[channels.discord.bindings]]`
-    /// looking for a kind/id pair that matches the message's session shape.
-    ///
-    /// `message.chat_id` carries the full session id from `channel_reply`
-    /// (e.g. `"discord:thread:1501..."` or `"discord:1495..."`).  We extract
-    /// `(kind, id)` from it and compare to each binding.
-    ///
-    /// Returns `None` when no agent has a matching binding (caller falls
-    /// through to coarse permission / main-agent rules — backwards-compat).
-    fn match_channel_binding(
-        &self,
-        message: &Message,
-        agents: &[&'a LoadedAgent],
-    ) -> Option<&'a LoadedAgent> {
-        let (binding_kind, binding_id) = parse_session_binding(&message.chat_id)?;
+/// The same explicit route over a read-only configuration snapshot. MCP reads
+/// do not load skills or materialize preset artifacts merely to authorize data.
+pub fn resolve_explicit_config<'a>(
+    configs: &[&'a duduclaw_core::types::AgentConfig], message: &Message,
+) -> Option<&'a duduclaw_core::types::AgentConfig> {
+    resolve_config(configs, message, false)
+}
 
-        for agent in agents {
-            // Only Discord wiring exposed in v1.11.0; telegram/line bindings
-            // can be added when their config types gain a `bindings` field.
-            if let Some(channels) = agent.config.channels.as_ref() {
-                if let Some(discord) = channels.discord.as_ref() {
-                    for b in &discord.bindings {
-                        if binding_matches(&b.kind, &b.id, binding_kind, binding_id) {
-                            return Some(*agent);
-                        }
+fn resolve_config<'a>(
+    configs: &[&'a duduclaw_core::types::AgentConfig], message: &Message,
+    conversation_routing: bool,
+) -> Option<&'a duduclaw_core::types::AgentConfig> {
+    let mut configs = configs.to_vec();
+    configs.sort_by(|a, b| a.agent.name.cmp(&b.agent.name));
+    if conversation_routing || message.channel == "discord" {
+        if let Some((kind, id)) = parse_session_binding(&message.chat_id) {
+            for config in &configs {
+                if let Some(discord) = config.channels.as_ref().and_then(|channels| channels.discord.as_ref()) {
+                    if discord.bindings.iter().any(|binding| binding_matches(&binding.kind, &binding.id, kind, id)) {
+                        return Some(*config);
                     }
                 }
             }
         }
-        None
     }
+    configs.into_iter().find(|config| config.permissions.allowed_channels.iter().any(|channel| channel == &message.channel))
 }
 
 /// Parse a session id string into a `(kind, id)` pair for binding lookup.
@@ -254,6 +240,7 @@ max_silence_hours = 168.0
 max_gvu_generations = 0
 observation_period_hours = 24.0
 skill_token_budget = 500
+skill_budget_unlimited = false
 max_active_skills = 2
 "#
         );
@@ -272,6 +259,33 @@ max_active_skills = 2
             text: "hello".to_string(),
             timestamp: Utc::now(),
             agent_id: None,
+        }
+    }
+
+    #[test]
+    fn allowed_channels_requires_exact_match_and_star_is_inert() {
+        let tmp = TempDir::new().unwrap();
+        write_agent(tmp.path(), "alpha-star");
+        let raw = std::fs::read_to_string(tmp.path().join("alpha-star/agent.toml")).unwrap();
+        let mut star: duduclaw_core::types::AgentConfig = toml::from_str(&raw).unwrap();
+        star.permissions.allowed_channels = vec!["*".into()];
+        let mut telegram: duduclaw_core::types::AgentConfig = toml::from_str(&raw).unwrap();
+        telegram.agent.name = "telegram-only".into();
+        telegram.permissions.allowed_channels = vec!["telegram".into()];
+
+        for channel in ["telegram", "line"] {
+            let mut message = discord_message();
+            message.channel = channel.into();
+            message.chat_id = format!("{channel}:999");
+            for conversation_routing in [false, true] {
+                assert!(resolve_config(&[&star], &message, conversation_routing).is_none());
+                let selected = resolve_config(&[&star, &telegram], &message, conversation_routing);
+                if channel == "telegram" {
+                    assert_eq!(selected.unwrap().agent.name, "telegram-only");
+                } else {
+                    assert!(selected.is_none());
+                }
+            }
         }
     }
 

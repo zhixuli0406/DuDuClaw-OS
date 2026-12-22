@@ -542,17 +542,12 @@ impl ExternalJudgeConfig {
 // Read timing matches `[dispatch] judge` itself: one small `config.toml` read
 // per adjudication, no cache, so the switch hot-reloads.
 
-/// Read `config.toml [dispatch] judge_provider` / `judge_model` into a hint.
-///
-/// `None` ⇒ no override (both keys absent/blank), **or** the configured
-/// provider id is not a runtime this build knows — an unusable hint is
-/// dropped whole rather than half-applied, so the judge simply runs on the
-/// default utility resolution.
-pub fn judge_model_hint_from_home(home_dir: Option<&Path>) -> Option<UtilityModelHint> {
-    let home_dir = home_dir?;
-    let content = std::fs::read_to_string(home_dir.join("config.toml")).ok()?;
-    let table = content.parse::<toml::Table>().ok()?;
-    let section = table.get("dispatch").and_then(|v| v.as_table())?;
+/// Read the judge override, refusing removed runtimes before utility fallback.
+pub fn judge_model_hint_from_home(home_dir: Option<&Path>) -> Result<Option<UtilityModelHint>, String> {
+    let Some(home_dir) = home_dir else { return Ok(None) };
+    let Ok(content) = std::fs::read_to_string(home_dir.join("config.toml")) else { return Ok(None) };
+    let Ok(table) = content.parse::<toml::Table>() else { return Ok(None) };
+    let Some(section) = table.get("dispatch").and_then(|v| v.as_table()) else { return Ok(None) };
     parse_judge_model_hint(section)
 }
 
@@ -562,7 +557,7 @@ pub fn judge_model_hint_from_home(home_dir: Option<&Path>) -> Option<UtilityMode
 /// A non-string value on either key reads as "unset" (fail-safe toward the
 /// default utility model, consistent with every other `[dispatch]` reader in
 /// this module).
-pub fn parse_judge_model_hint(section: &toml::Table) -> Option<UtilityModelHint> {
+pub fn parse_judge_model_hint(section: &toml::Table) -> Result<Option<UtilityModelHint>, String> {
     let raw_provider = section
         .get("judge_provider")
         .and_then(|v| v.as_str())
@@ -574,7 +569,10 @@ pub fn parse_judge_model_hint(section: &toml::Table) -> Option<UtilityModelHint>
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if raw_provider.is_none() && raw_model.is_none() {
-        return None;
+        return Ok(None);
+    }
+    if let Some(removed) = raw_provider.and_then(duduclaw_core::runtime_catalog::removed_runtime) {
+        return Err(removed.refusal("config.toml [dispatch] judge_provider"));
     }
     let provider = match raw_provider {
         None => None,
@@ -595,11 +593,11 @@ pub fn parse_judge_model_hint(section: &toml::Table) -> Option<UtilityModelHint>
                     valid = %RuntimeType::valid_values(),
                     "unknown [dispatch] judge_provider — ignoring the judge model override entirely"
                 );
-                return None;
+                return Ok(None);
             }
         },
     };
-    Some(UtilityModelHint {
+    Ok(Some(UtilityModelHint {
         provider,
         model: raw_model.map(str::to_string),
         // P1/WP-3: the judge does not yet take an effort override from
@@ -613,7 +611,7 @@ pub fn parse_judge_model_hint(section: &toml::Table) -> Option<UtilityModelHint>
         // `GoalAcceptanceCaller::complete` folds it on per call. `[dispatch]`
         // only ever decides WHICH model judges.
         output_schema: None,
-    })
+    }))
 }
 
 /// Has this `(agent, judge model)` pair already produced a same-family
@@ -651,7 +649,7 @@ pub async fn audit_judge_model_routing(home_dir: Option<&Path>, worker_agent_id:
     let Some(home) = home_dir else {
         return;
     };
-    let hint = judge_model_hint_from_home(Some(home));
+    let Ok(hint) = judge_model_hint_from_home(Some(home)) else { return };
     let (spec, degraded) =
         crate::runtime_dispatch::resolve_hinted_utility(home, None, hint.as_ref()).await;
 
@@ -1062,6 +1060,25 @@ impl ExternalAcceptanceJudge {
             .unwrap_or("")
     }
 
+    fn prepare_command(&self) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.config.command[0]);
+        duduclaw_core::ns_guard::guard_command(&mut cmd);
+        cmd.args(&self.config.command[1..]);
+        cmd.stdin(std::process::Stdio::piped());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        // Own process group / tree so a timeout can kill everything the judge
+        // spawned, not just its leader; `kill_on_drop` is the backstop for a
+        // cancelled review future.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+        cmd.kill_on_drop(true);
+
+        cmd
+    }
+
     /// Full-context adjudication. The trait method delegates here with an
     /// empty `tool_activity`; `review_goal_tasks` calls this directly because
     /// it is the one place that holds the unwrapped audit digest.
@@ -1091,24 +1108,16 @@ impl ExternalAcceptanceJudge {
         // Deliberately left untouched — flagged in the WP-8B report as a
         // same-family follow-up that needs its own decision + doc update,
         // not a silent fix.
-        let mut cmd = tokio::process::Command::new(&self.config.command[0]);
-        cmd.args(&self.config.command[1..]);
-        cmd.stdin(std::process::Stdio::piped());
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-        // Own process group / tree so a timeout can kill everything the judge
-        // spawned, not just its leader; `kill_on_drop` is the backstop for a
-        // cancelled review future.
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
-        cmd.kill_on_drop(true);
+        let mut cmd = self.prepare_command();
+        let home = self.config.home_dir.clone().unwrap_or_else(duduclaw_core::platform::duduclaw_home);
+        let _run_identity = crate::run_identity::issue(&home, "system", "external-judge", self.config.timeout_secs)?;
+        _run_identity.apply(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
+        let admission = duduclaw_core::autonomy_handoff::admit_autonomy().await?;
+        let mut child = duduclaw_core::execution_gate::spawn_bound(&mut cmd,
+            duduclaw_core::execution_gate::ExecutionClass::Judge, Some(_run_identity.spawn_binding())).await
             .map_err(|e| format!("spawn external judge `{}` failed: {e}", self.program()))?;
-        let pid = child.id();
+        admission.handed_off();
 
         // Feed stdin, drain both pipes and wait — all concurrently under ONE
         // deadline, so a child that fills a pipe before reading stdin cannot
@@ -1143,7 +1152,7 @@ impl ExternalAcceptanceJudge {
                     res.map_err(|e| format!("external judge `{}` io error: {e}", self.program()))?
                 }
                 Err(_) => {
-                    kill_judge_tree(&mut child, pid).await;
+                    kill_judge_tree(&mut child).await;
                     return Err(format!(
                         "external judge `{}` timed out after {}s",
                         self.program(),
@@ -1158,7 +1167,8 @@ impl ExternalAcceptanceJudge {
         // retry round on a platform defect) nor as "pass". Non-zero ⇒ Err ⇒
         // the MAV panel decides.
         if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let stderr_raw = String::from_utf8_lossy(&stderr_bytes);
+            let stderr = duduclaw_core::run_credential::redact(&stderr_raw);
             let tail = duduclaw_core::truncate_bytes(stderr.trim(), 500);
             return Err(format!(
                 "external judge `{}` exited {} — stderr tail: {tail}",
@@ -1167,7 +1177,8 @@ impl ExternalAcceptanceJudge {
             ));
         }
 
-        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stdout_raw = String::from_utf8_lossy(&stdout_bytes);
+        let stdout = duduclaw_core::run_credential::redact(&stdout_raw);
         // WP-G1: mode read per decision from the config's home.
         let home = self.config.home_dir.as_deref();
         let mode = crate::dispatch_engine::StrictReplyParsing::from_home(home);
@@ -1205,26 +1216,10 @@ where
 /// Kill a timed-out judge together with everything it spawned, then reap it.
 /// Best-effort: failures are logged, never returned (the caller is already
 /// on the degrade-to-MAV path).
-async fn kill_judge_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
-    if let Some(pid) = pid {
-        // Unix: the pid is the pgid (`process_group(0)`). Windows: `taskkill
-        // /T` is a blocking subprocess, so keep it off the async worker.
-        match tokio::task::spawn_blocking(move || {
-            duduclaw_core::platform::kill_process_group(pid)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::debug!(pid, "external judge group kill: {e}"),
-            Err(e) => tracing::debug!(pid, "external judge group kill task: {e}"),
-        }
-    }
-    let _ = child.start_kill();
-    if tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .is_err()
-    {
-        tracing::warn!(?pid, "external judge did not exit within 5s of SIGKILL");
+async fn kill_judge_tree(child: &mut duduclaw_core::execution_gate::Child) {
+    // The backend owns the process tree/cgroup; a remote run has no gateway PID.
+    if tokio::time::timeout(Duration::from_secs(5), child.kill()).await.is_err() {
+        tracing::warn!("external judge did not exit within 5s of cancellation");
     }
 }
 
@@ -1233,7 +1228,7 @@ impl AcceptanceJudge for ExternalAcceptanceJudge {
     async fn judge(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
     ) -> Result<AcceptanceVerdict, String> {
         self.judge_with_context(criteria, task, result, "").await
@@ -1273,6 +1268,21 @@ pub fn log_judge_seam_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_backend_equivalence_external_judge() {
+        let judge = ExternalAcceptanceJudge::new(ExternalJudgeConfig {
+            command: vec!["judge-fixture".into(), "--schema".into(), "繁體中文 $HOME;\nnext".into()],
+            timeout_secs: 30, home_dir: None,
+        });
+        let command = judge.prepare_command();
+        let before = duduclaw_core::execution_gate::command_snapshot(&command);
+        let mut expected = tokio::process::Command::new("judge-fixture");
+        expected.args(["--schema", "繁體中文 $HOME;\nnext"]);
+        assert_eq!(before, duduclaw_core::execution_gate::command_snapshot(&expected));
+        assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(), before);
+    }
+
 
     // ── mode parsing ────────────────────────────────────────────────────
 
@@ -1523,20 +1533,20 @@ mod tests {
     fn judge_model_hint_absent_without_keys() {
         // No keys ⇒ no hint ⇒ the default utility resolution, unchanged.
         assert_eq!(
-            parse_judge_model_hint(&dispatch_table("enabled = true")),
+            parse_judge_model_hint(&dispatch_table("enabled = true")).unwrap(),
             None
         );
         // Blank values read as unset.
         assert_eq!(
             parse_judge_model_hint(&dispatch_table(
                 "judge_provider = \"  \"\njudge_model = \"\""
-            )),
+            )).unwrap(),
             None
         );
         // Wrong types read as unset (fail-safe, same as every other
         // `[dispatch]` reader here).
         assert_eq!(
-            parse_judge_model_hint(&dispatch_table("judge_provider = 7\njudge_model = false")),
+            parse_judge_model_hint(&dispatch_table("judge_provider = 7\njudge_model = false")).unwrap(),
             None
         );
     }
@@ -1544,28 +1554,28 @@ mod tests {
     #[test]
     fn judge_model_hint_reads_both_keys() {
         let h = parse_judge_model_hint(&dispatch_table(
-            "judge_provider = \"gemini\"\njudge_model = \"gemini-3-pro-preview\"",
-        ))
+            "judge_provider = \"grok\"\njudge_model = \"grok-4.3\"",
+        )).unwrap()
         .unwrap();
-        assert_eq!(h.provider, Some(RuntimeType::Gemini));
-        assert_eq!(h.model.as_deref(), Some("gemini-3-pro-preview"));
+        assert_eq!(h.provider, Some(RuntimeType::Grok));
+        assert_eq!(h.model.as_deref(), Some("grok-4.3"));
         assert!(!h.is_empty());
 
         // Model only — legal; the family check at apply time decides whether
         // it is runnable on the resolved provider.
         let h =
-            parse_judge_model_hint(&dispatch_table("judge_model = \"claude-opus-4-6\"")).unwrap();
+            parse_judge_model_hint(&dispatch_table("judge_model = \"claude-opus-4-6\"")).unwrap().unwrap();
         assert_eq!(h.provider, None);
         assert_eq!(h.model.as_deref(), Some("claude-opus-4-6"));
 
         // Provider only.
-        let h = parse_judge_model_hint(&dispatch_table("judge_provider = \"codex\"")).unwrap();
+        let h = parse_judge_model_hint(&dispatch_table("judge_provider = \"codex\"")).unwrap().unwrap();
         assert_eq!(h.provider, Some(RuntimeType::Codex));
         assert_eq!(h.model, None);
 
         // Catalog aliases resolve (the alias list lives in `runtime_catalog`).
         assert_eq!(
-            parse_judge_model_hint(&dispatch_table("judge_provider = \"openai\""))
+            parse_judge_model_hint(&dispatch_table("judge_provider = \"openai\"")).unwrap()
                 .unwrap()
                 .provider,
             RuntimeType::parse("openai")
@@ -1579,36 +1589,39 @@ mod tests {
         // riding on whatever the default provider happens to be.
         assert_eq!(
             parse_judge_model_hint(&dispatch_table(
-                "judge_provider = \"kimi-typo\"\njudge_model = \"gemini-3-pro-preview\""
-            )),
+                "judge_provider = \"kimi-typo\"\njudge_model = \"grok-4.3\""
+            )).unwrap(),
             None
         );
+        assert!(parse_judge_model_hint(&dispatch_table(
+            "judge_provider = \"gemini\"\njudge_model = \"gemini-3-pro\""
+        )).is_err());
     }
 
     #[test]
     fn judge_model_hint_is_read_from_config_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(judge_model_hint_from_home(None), None);
-        assert_eq!(judge_model_hint_from_home(Some(dir.path())), None);
+        assert_eq!(judge_model_hint_from_home(None).unwrap(), None);
+        assert_eq!(judge_model_hint_from_home(Some(dir.path())).unwrap(), None);
 
         std::fs::write(
             dir.path().join("config.toml"),
-            "[dispatch]\njudge = \"mav\"\njudge_provider = \"gemini\"\njudge_model = \"gemini-3-pro-preview\"\n",
+            "[dispatch]\njudge = \"mav\"\njudge_provider = \"grok\"\njudge_model = \"grok-4.3\"\n",
         )
         .unwrap();
-        let h = judge_model_hint_from_home(Some(dir.path())).unwrap();
-        assert_eq!(h.provider, Some(RuntimeType::Gemini));
-        assert_eq!(h.model.as_deref(), Some("gemini-3-pro-preview"));
+        let h = judge_model_hint_from_home(Some(dir.path())).unwrap().unwrap();
+        assert_eq!(h.provider, Some(RuntimeType::Grok));
+        assert_eq!(h.model.as_deref(), Some("grok-4.3"));
 
         // Malformed TOML / no [dispatch] table ⇒ no hint.
         std::fs::write(dir.path().join("config.toml"), "[dispatch\njudge_model = ").unwrap();
-        assert_eq!(judge_model_hint_from_home(Some(dir.path())), None);
+        assert_eq!(judge_model_hint_from_home(Some(dir.path())).unwrap(), None);
         std::fs::write(
             dir.path().join("config.toml"),
             "[runtime]\nprovider = \"claude\"\n",
         )
         .unwrap();
-        assert_eq!(judge_model_hint_from_home(Some(dir.path())), None);
+        assert_eq!(judge_model_hint_from_home(Some(dir.path())).unwrap(), None);
     }
 
     #[test]
@@ -1625,7 +1638,7 @@ mod tests {
         // Cross-family ⇒ silent (this is the configuration we want).
         assert!(!same_model_family(
             "claude-opus-4-6",
-            "gemini-3-pro-preview"
+            "grok-4.3"
         ));
         assert!(!same_model_family("claude-opus-4-6", "gpt-5.6-sol"));
         // Unknown vs known ⇒ never guessed into a warning.
@@ -1896,7 +1909,7 @@ mod tests {
             "cat > /dev/null\necho '{\"pass\": false, \"feedback\": \"缺少測試\"}'",
         );
         let v = external(vec![bin.to_string_lossy().into_owned()], 30)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap();
         assert!(!v.passed);
@@ -1909,7 +1922,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = script(dir.path(), "slow.sh", "sleep 30\necho '{\"pass\": true}'");
         let err = external(vec![bin.to_string_lossy().into_owned()], 1)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -1933,7 +1946,7 @@ mod tests {
             ),
         );
         let err = external(vec![bin.to_string_lossy().into_owned()], 1)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -1974,7 +1987,7 @@ mod tests {
             "cat > /dev/null\nhead -c 8388608 /dev/zero | tr '\\0' 'x'",
         );
         let err = external(vec![bin.to_string_lossy().into_owned()], 30)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("no JSON object"), "{err}");
@@ -1994,7 +2007,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = script(dir.path(), "yes.sh", "cat > /dev/null\nexec yes");
         let err = external(vec![bin.to_string_lossy().into_owned()], 1)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -2010,7 +2023,7 @@ mod tests {
             "cat > /dev/null\necho 'LGTM, ship it'",
         );
         let err = external(vec![bin.to_string_lossy().into_owned()], 30)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("no JSON object"), "{err}");
@@ -2026,7 +2039,7 @@ mod tests {
             "cat > /dev/null\necho '{\"pass\": true}'\necho 'boom' >&2\nexit 3",
         );
         let err = external(vec![bin.to_string_lossy().into_owned()], 30)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("exited"), "{err}");
@@ -2043,34 +2056,15 @@ mod tests {
             timeout_secs: 5,
             home_dir: None,
         });
-        assert!(j.judge("c", "t", "r").await.is_err());
+        assert!(j.judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r").await.is_err());
     }
 
-    /// R1 (2026-10): a `gemini` judge provider keeps judging (the hint is
-    /// unchanged) and its deprecation notice fires once per process — every
-    /// parse consults it, the de-duplication lets exactly one through.
     #[test]
-    fn judge_provider_deprecation_notice_fires_once() {
-        use crate::runtime_config::{CONSULTED_NOTICES, DeprecatedRuntimeSource, deprecated_runtime_first_notice};
-        CONSULTED_NOTICES.with(|n| n.borrow_mut().clear());
-        for _ in 0..3 {
-            let h = parse_judge_model_hint(&dispatch_table("judge_provider = \"gemini\"")).unwrap();
-            assert_eq!(h.provider, Some(RuntimeType::Gemini));
+    fn removed_judge_provider_is_refused_without_defaulting() {
+        for removed in duduclaw_core::runtime_catalog::REMOVED_RUNTIMES {
+            let section = dispatch_table(&format!("judge_provider = {:?}", removed.id));
+            let error = parse_judge_model_hint(&section).unwrap_err();
+            assert!(error.contains(removed.removed_in), "{error}");
         }
-        let consulted = CONSULTED_NOTICES.with(|n| n.borrow().clone());
-        assert_eq!(consulted.len(), 3, "{consulted:?}");
-        assert!(consulted.iter().all(|(rt, src, agent)| *rt == "gemini"
-            && *src == DeprecatedRuntimeSource::JudgeProvider && agent.is_none()));
-        let mut seen = std::collections::HashSet::new();
-        let fired: Vec<String> = consulted
-            .iter()
-            .filter_map(|(_, src, agent)| deprecated_runtime_first_notice(&mut seen, RuntimeType::Gemini, *src, agent.as_deref()))
-            .collect();
-        assert_eq!(fired.len(), 1, "{fired:?}");
-        assert!(fired[0].starts_with("config.toml [dispatch] judge_provider"), "{fired:?}");
-        // A live judge provider consults nothing.
-        CONSULTED_NOTICES.with(|n| n.borrow_mut().clear());
-        parse_judge_model_hint(&dispatch_table("judge_provider = \"codex\"")).unwrap();
-        assert!(CONSULTED_NOTICES.with(|n| n.borrow().is_empty()));
     }
 }

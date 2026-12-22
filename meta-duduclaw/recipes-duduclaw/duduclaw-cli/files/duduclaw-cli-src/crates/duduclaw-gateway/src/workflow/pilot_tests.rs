@@ -38,7 +38,7 @@ fn assert_three_sources(evidence: &FixtureRunEvidence) {
         let step = &evidence.steps[i];
         assert_eq!(step.evidence_kind, ExecutionEvidenceKind::McpRead);
         let value = step.output.as_ref().unwrap();
-        let url = format!("http://example.com/p1-pilot/page-{page}");
+        let url = format!("http://1.1.1.1/p1-pilot/page-{page}");
         assert_eq!(value["url"], url);
         assert_eq!(items[i], *value);
         assert!(
@@ -416,7 +416,7 @@ async fn three_page_pilot_same_service_five_host_fixtures_real_artifact_and_rest
         "revoked_activation": revoked,
         "blocked_after_revoke": blocked
     }));
-    let ledger = rusqlite::Connection::open(pilot.home.path().join("approvals.db")).unwrap();
+    let ledger = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(pilot.home.path())).unwrap();
     assert_eq!(
         ledger
             .query_row(

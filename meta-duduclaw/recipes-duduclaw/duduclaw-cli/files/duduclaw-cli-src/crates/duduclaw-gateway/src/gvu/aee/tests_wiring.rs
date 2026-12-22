@@ -149,7 +149,7 @@ fn home_with_script(agent_toml: &str, script: impl FnOnce(&Path) -> String) -> H
         "# Agent\n\n## \u{6838}\u{5FC3}\u{50F9}\u{503C}\n\n- \u{8AA0}\u{5BE6}\n",
     )
     .unwrap();
-    std::fs::write(agent_dir.join("agent.toml"), agent_toml).unwrap();
+    std::fs::write(agent_dir.join("agent.toml"), format!("[agent]\nname = {AGENT:?}\nstatus = \"active\"\n{agent_toml}")).unwrap();
 
     // Eval suite: two visible cases plus one held-out.
     let suite = root.join("evals").join(AGENT);
@@ -237,8 +237,8 @@ fn add_delta(content: &str, case: &str) -> String {
 
 /// A scripted LLM: playbook deltas for the generator prompt, an approving
 /// verdict for the AEE judge prompt.
-fn scripted(delta_json: String) -> impl Fn(String) -> std::future::Ready<Result<String, String>> {
-    move |prompt: String| {
+fn scripted(delta_json: String) -> impl Fn(crate::session_notice::PreparedPrompt) -> std::future::Ready<Result<String, String>> {
+    move |prompt: crate::session_notice::PreparedPrompt| {
         let reply = if prompt.starts_with("You are an evolution quality judge") {
             r#"{"approved": true, "score": 0.9, "feedback": "concrete"}"#.to_string()
         } else {
@@ -813,7 +813,7 @@ async fn gvu_loop_reports_a_committed_round_as_playbook_evolved() {
 async fn b_window_second_attempt_is_rate_limited_not_retried() {
     let home = home_with("[evolution]\ngvu_enabled = true\n", &[]);
     let gvu = GvuLoop::new(&home.db());
-    let failing = |_p: String| std::future::ready(Err::<String, String>("no creds".to_string()));
+    let failing = |_p: crate::session_notice::PreparedPrompt| std::future::ready(Err::<String, String>("no creds".to_string()));
 
     let _first = gvu
         .run_with_context(AGENT, &home.agent_dir, "first", &[], &[], failing, Vec::new())

@@ -2,6 +2,10 @@
 //! Moved verbatim out of `task_store.rs`.
 
 use super::*;
+use duduclaw_mcp_boundary::io_authority::verify_before_io;
+
+/// Maximum extra metadata candidates inspected while filling a bounded list.
+pub(crate) const TASK_LIST_SCAN_ALLOWANCE: usize = 500;
 
 /// Fields of an occurrence task nobody may change through `update_task`.
 pub(crate) const OCCURRENCE_FROZEN_FIELDS: [&str; 11] = [
@@ -19,6 +23,16 @@ pub(crate) const OCCURRENCE_FROZEN_FIELDS: [&str; 11] = [
 ];
 
 impl TaskStore {
+    /// Bounded metadata read for untrusted dashboard invalidation hints.
+    /// Never migrate a database or create an absent installation on this path.
+    pub(crate) fn live_metadata(home: &Path, id: &str) -> Result<Option<(String, String)>, String> {
+        if !duduclaw_core::is_valid_agent_id(id) { return Ok(None); }
+        let conn = crate::review_evidence::audience::readonly_db(&home.join("tasks.db"))?;
+        conn.query_row("SELECT assigned_to, status FROM tasks WHERE id=?1", params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional().map_err(|e| format!("read task event metadata: {e}"))
+    }
+
     pub async fn list_tasks(
         &self,
         status: Option<&str>,
@@ -39,9 +53,63 @@ impl TaskStore {
         priority: Option<&str>,
         goal_mode: Option<bool>,
     ) -> Result<Vec<TaskRow>, String> {
+        self.list_tasks_filtered_inner(status, agent_id, priority, goal_mode, None, "", |_| true)
+            .await.map(|(rows, _)| rows)
+    }
+
+    /// Stream metadata through the visibility gate before cutting the page.
+    /// Only selected rows are materialized, newest-created first with a stable ID tie-break.
+    /// Unlike the board view, pinned/updated rows do not outrank newer tasks.
+    /// The predicate must only inspect in-memory assignee visibility. A2A
+    /// ownership is checked in SQL; the boolean reports an exhausted scan cap.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_tasks_filtered_bounded<F>(
+        &self,
+        status: Option<&str>,
+        agent_id: Option<&str>,
+        priority: Option<&str>,
+        goal_mode: Option<bool>,
+        limit: usize,
+        principal: &str,
+        visible: F,
+    ) -> Result<(Vec<TaskRow>, bool), String>
+    where F: FnMut(&str) -> bool + Send {
+        if !(1..=1000).contains(&limit) {
+            return Err("limit must be an integer between 1 and 1000".into());
+        }
+        self.list_tasks_filtered_inner(status, agent_id, priority, goal_mode, Some(limit), principal, visible).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn list_tasks_filtered_inner<F>(
+        &self,
+        status: Option<&str>,
+        agent_id: Option<&str>,
+        priority: Option<&str>,
+        goal_mode: Option<bool>,
+        limit: Option<usize>,
+        principal: &str,
+        mut visible: F,
+    ) -> Result<(Vec<TaskRow>, bool), String>
+    where F: FnMut(&str) -> bool + Send {
         let conn = self.conn.lock().await;
-        let mut sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE 1=1");
+        // Metadata, owner checks and selected full rows share one read snapshot.
+        let snapshot = conn.unchecked_transaction()
+            .map_err(|e| format!("list snapshot: {e}"))?;
+        let conn = &snapshot;
         let mut binds: Vec<String> = Vec::new();
+        let columns = if limit.is_some() {
+            let registry_exists: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_access_principals')",
+                [], |r| r.get(0),
+            ).map_err(|e| format!("list task access schema: {e}"))?;
+            if !registry_exists || principal.is_empty() {
+                return Err("task list access unavailable".into());
+            }
+            binds.push(principal.to_owned());
+            "id, assigned_to, created_at"
+        } else { TASK_COLUMNS };
+        let mut sql = format!("SELECT {columns} FROM tasks WHERE 1=1");
         if let Some(s) = status {
             binds.push(s.to_string());
             sql.push_str(&format!(" AND status = ?{}", binds.len()));
@@ -72,8 +140,19 @@ impl TaskStore {
         // a caller actually archives something. Callers that need to browse
         // the archive explicitly use `list_tasks_paginated` instead.
         sql.push_str(" AND archived = 0");
-        // Pinned tasks float to the top of every list (I-3b "置頂").
-        sql.push_str(" ORDER BY pinned DESC, updated_at DESC");
+        if let Some(limit) = limit {
+            sql.push_str(&format!(" ORDER BY created_at DESC, id ASC LIMIT {}", limit + TASK_LIST_SCAN_ALLOWANCE));
+            // Materialize the bounded metadata window before owner lookups,
+            // including hidden owners in the budget. No full task is loaded.
+            sql = format!("WITH candidates AS MATERIALIZED ({sql})
+                SELECT id, assigned_to, NOT EXISTS (
+                    SELECT 1 FROM task_access_principals p WHERE p.task_id = candidates.id
+                    AND (typeof(p.principal) != 'text' OR p.principal = '' OR p.principal != ?1)
+                ) FROM candidates ORDER BY created_at DESC, id ASC");
+        } else {
+            // Preserve the unlimited board view's pinned/updated ordering.
+            sql.push_str(" ORDER BY pinned DESC, updated_at DESC");
+        }
 
         let mut stmt = conn
             .prepare(&sql)
@@ -82,12 +161,38 @@ impl TaskStore {
             .iter()
             .map(|s| s as &dyn rusqlite::types::ToSql)
             .collect();
+        if let Some(limit) = limit {
+            let mut ids = Vec::with_capacity(limit);
+            let scan_cap = limit + TASK_LIST_SCAN_ALLOWANCE;
+            let mut scanned = 0;
+            {
+                let mut candidates = stmt.query(params_ref.as_slice())
+                    .map_err(|e| format!("query list metadata: {e}"))?;
+                // Test the bound before advancing SQLite: do not read one extra row.
+                while ids.len() < limit && scanned < scan_cap {
+                    let Some(row) = candidates.next()
+                        .map_err(|e| format!("read list metadata: {e}"))? else { break; };
+                    let id: String = row.get(0).map_err(|e| format!("read task id: {e}"))?;
+                    let assignee: String = row.get(1).map_err(|e| format!("read task assignee: {e}"))?;
+                    let owner_allows: bool = row.get(2).map_err(|e| format!("read task owner visibility: {e}"))?;
+                    scanned += 1;
+                    if visible(&assignee) && owner_allows {
+                        ids.push(id);
+                    }
+                }
+            }
+            let mut selected = conn.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"))
+                .map_err(|e| format!("prepare selected tasks: {e}"))?;
+            let rows = ids.iter().map(|id| selected.query_row(params![id], row_to_task)
+                .map_err(|e| format!("read selected task: {e}"))).collect::<Result<Vec<_>, _>>()?;
+            return Ok((rows, scanned == scan_cap));
+        }
         let rows = stmt
             .query_map(params_ref.as_slice(), row_to_task)
             .map_err(|e| format!("query list: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("collect list: {e}"))?;
-        Ok(rows)
+        Ok((rows, false))
     }
 
     /// I-3b: paginated task listing with a total count, for board views that
@@ -112,69 +217,20 @@ impl TaskStore {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<TaskRow>, i64), String> {
-        let conn = self.conn.lock().await;
-        let mut count_sql = "SELECT COUNT(*) FROM tasks WHERE 1=1".to_string();
-        let mut query_sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE 1=1");
-        let mut binds: Vec<String> = Vec::new();
-        if let Some(s) = status {
-            binds.push(s.to_string());
-            let clause = format!(" AND status = ?{}", binds.len());
-            count_sql.push_str(&clause);
-            query_sql.push_str(&clause);
-        }
-        if let Some(a) = agent_id {
-            binds.push(a.to_string());
-            let clause = format!(" AND assigned_to = ?{}", binds.len());
-            count_sql.push_str(&clause);
-            query_sql.push_str(&clause);
-        }
-        if let Some(p) = priority {
-            binds.push(p.to_string());
-            let clause = format!(" AND priority = ?{}", binds.len());
-            count_sql.push_str(&clause);
-            query_sql.push_str(&clause);
-        }
-        if let Some(g) = goal_mode {
-            let clause = if g {
-                " AND goal_mode = 1"
-            } else {
-                " AND goal_mode = 0"
-            };
-            count_sql.push_str(clause);
-            query_sql.push_str(clause);
-        }
-        let archived_clause = if archived == Some(true) {
-            " AND archived = 1"
-        } else {
-            " AND archived = 0"
-        };
-        count_sql.push_str(archived_clause);
-        query_sql.push_str(archived_clause);
+        self.list_tasks_page_for_principal(status, agent_id, priority, goal_mode, archived, limit, offset, None).await
+    }
 
-        let bounded_limit = limit.clamp(1, 200);
-        let bounded_offset = offset.max(0);
-        query_sql.push_str(&format!(
-            " ORDER BY pinned DESC, updated_at DESC LIMIT {bounded_limit} OFFSET {bounded_offset}"
-        ));
-
-        let params_ref: Vec<&dyn rusqlite::types::ToSql> = binds
-            .iter()
-            .map(|s| s as &dyn rusqlite::types::ToSql)
-            .collect();
-
-        let total: i64 = conn
-            .query_row(&count_sql, params_ref.as_slice(), |r| r.get(0))
-            .map_err(|e| format!("count tasks page: {e}"))?;
-
-        let mut stmt = conn
-            .prepare(&query_sql)
-            .map_err(|e| format!("prepare list page: {e}"))?;
-        let rows = stmt
-            .query_map(params_ref.as_slice(), row_to_task)
-            .map_err(|e| format!("query list page: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("collect list page: {e}"))?;
-        Ok((rows, total))
+    /// Dashboard pagination applies the owner restriction before LIMIT and COUNT.
+    /// (v1.81 P1c: the query lives in `personal_hiding.rs`, which can also
+    /// exclude hidden Personal employees; none are excluded here.)
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn list_tasks_page_for_principal(
+        &self, status: Option<&str>, agent_id: Option<&str>, priority: Option<&str>,
+        goal_mode: Option<bool>, archived: Option<bool>, limit: i64, offset: i64,
+        principal: Option<&str>,
+    ) -> Result<(Vec<TaskRow>, i64), String> {
+        self.list_tasks_page_hiding(status, agent_id, priority, goal_mode, archived, limit, offset, principal,
+            &std::collections::BTreeSet::new()).await
     }
 
     pub async fn get_task(&self, id: &str) -> Result<Option<TaskRow>, String> {
@@ -189,8 +245,10 @@ impl TaskStore {
     }
 
     pub async fn insert_task(&self, row: &TaskRow) -> Result<(), String> {
-        let conn = self.conn.lock().await;
-        insert_task_tx(&conn, row)
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        insert_task_tx(&conn, row)?;
+        commit_live_write(conn)
     }
 
     /// Freeze this task's team spec, **once**.
@@ -206,7 +264,10 @@ impl TaskStore {
     ///
     /// There is deliberately **no** setter that overwrites an existing value.
     pub async fn freeze_team_spec(&self, id: &str, spec_json: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().await;
+        require_safe_contract(spec_json)?;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        verify_before_io().map_err(|e| e.to_string())?;
         let n = conn
             .execute(
                 "UPDATE tasks SET team_spec_json = ?2, updated_at = ?3
@@ -214,6 +275,7 @@ impl TaskStore {
                 params![id, spec_json, Utc::now().to_rfc3339()],
             )
             .map_err(|e| format!("freeze team spec: {e}"))?;
+        commit_live_write(conn)?;
         Ok(n == 1)
     }
 
@@ -236,13 +298,16 @@ impl TaskStore {
     /// `assigned_to` — only succeeds if the task is currently unassigned (`''`).
     /// Returns `true` if this caller won the claim, `false` if already assigned.
     pub async fn claim_task(&self, id: &str, agent_id: &str, now: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().await;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        verify_before_io().map_err(|e| e.to_string())?;
         let n = conn
             .execute(
                 "UPDATE tasks SET assigned_to=?2, updated_at=?3 WHERE id=?1 AND assigned_to='' AND kind IN ('task','goal')",
                 params![id, agent_id, now],
             )
             .map_err(|e| format!("claim task: {e}"))?;
+        commit_live_write(conn)?;
         Ok(n > 0)
     }
 
@@ -261,7 +326,9 @@ impl TaskStore {
         to_agent: &str,
         now: &str,
     ) -> Result<u64, String> {
-        let conn = self.conn.lock().await;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        verify_before_io().map_err(|e| e.to_string())?;
         let n = conn
             .execute(
                 "UPDATE tasks
@@ -274,6 +341,7 @@ impl TaskStore {
                 params![from_agent, to_agent, now],
             )
             .map_err(|e| format!("reassign open tasks: {e}"))?;
+        commit_live_write(conn)?;
         Ok(n as u64)
     }
 
@@ -308,6 +376,24 @@ impl TaskStore {
         id: &str,
         fields: &serde_json::Value,
     ) -> Result<Option<TaskRow>, String> {
+        self.update_task_with_cost_policy(id, fields, None).await
+    }
+
+    /// Employee writes can narrow a ceiling, checked under the same write lock.
+    /// `Some(default)` refuses widening the current explicit/default ceiling.
+    pub async fn update_task_with_cost_policy(
+        &self,
+        id: &str,
+        fields: &serde_json::Value,
+        employee_default_cap: Option<u64>,
+    ) -> Result<Option<TaskRow>, String> {
+        // These creation-time fields are not part of the update whitelist.
+        // Refuse them explicitly: silently dropping a reparent request would
+        // report success without ever exercising the A2A SQL owner guard.
+        if fields.get("parent_task_id").is_some() || fields.get("a2a_owner").is_some() {
+            return Err("parent_task_id and a2a_owner cannot be updated".into());
+        }
+        let cost_cap_cents = crate::goal_create_core::parse_cost_cap_cents(fields)?;
         // depends_on rewires the dependency graph — gate it fail-closed at the
         // store boundary: must be a JSON array of ids, no self-dependency, and
         // must not close a cycle (visited-set walk over the current edges).
@@ -328,6 +414,7 @@ impl TaskStore {
         // Scoped block ensures all non-Send refs are dropped before the next await.
         {
             let mut conn = self.conn.lock().await;
+            verify_before_io().map_err(|e| e.to_string())?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| format!("update task: begin: {e}"))?;
@@ -382,6 +469,24 @@ impl TaskStore {
                     ));
                 }
             }
+            if cost_cap_cents.is_some() {
+                let (goal_mode, old_cap): (bool, Option<u64>) = tx
+                    .query_row(
+                        "SELECT goal_mode, cost_cap_cents FROM tasks WHERE id=?1",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| format!("update task: goal check: {e}"))?;
+                if let Some(default_cap) = employee_default_cap {
+                    let ceiling = old_cap.unwrap_or(default_cap);
+                    if ceiling > 0 && cost_cap_cents.is_some_and(|cap| cap > ceiling) {
+                        return Err("only an operator can raise a goal cost ceiling".into());
+                    }
+                }
+                if !goal_mode {
+                    return Err("cost_cap_cents is only supported for goals".into());
+                }
+            }
             let now = Utc::now().to_rfc3339();
             let mut sets = vec!["updated_at = ?1".to_string()];
             let mut binds: Vec<String> = vec![now];
@@ -389,10 +494,16 @@ impl TaskStore {
             macro_rules! opt_field {
                 ($key:expr, $col:expr) => {
                     if let Some(v) = fields.get($key).and_then(|v| v.as_str()) {
-                        binds.push(v.to_string());
+                        binds.push(if matches!($key, "title" | "description" | "blocked_reason" | "acceptance_criteria") {
+                            mask_derived_text(v)
+                        } else { v.to_string() });
                         sets.push(format!("{} = ?{}", $col, binds.len()));
                     }
                 };
+            }
+            if let Some(cap) = cost_cap_cents {
+                binds.push(cap.to_string());
+                sets.push(format!("cost_cap_cents = ?{}", binds.len()));
             }
             opt_field!("title", "title");
             opt_field!("description", "description");
@@ -414,7 +525,7 @@ impl TaskStore {
             // after `insert_task`.
             opt_field!("acceptance_criteria", "acceptance_criteria");
             if let Some(v) = fields.get("tags").and_then(|v| v.as_str()) {
-                binds.push(v.to_string());
+                binds.push(mask_derived_text(v));
                 sets.push(format!("tags = ?{}", binds.len()));
             }
             // I-3b task list operations: archived/pinned are booleans, not
@@ -451,8 +562,10 @@ impl TaskStore {
                 .iter()
                 .map(|s| s as &dyn rusqlite::types::ToSql)
                 .collect();
+            verify_before_io().map_err(|e| e.to_string())?;
             tx.execute(&sql, params_ref.as_slice())
                 .map_err(|e| format!("update task: {e}"))?;
+            verify_before_io().map_err(|e| e.to_string())?;
             tx.commit()
                 .map_err(|e| format!("update task: commit: {e}"))?;
         }
@@ -472,12 +585,15 @@ impl TaskStore {
         id: &str,
         state_json: Option<&str>,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().await;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        verify_before_io().map_err(|e| e.to_string())?;
         conn.execute(
             "UPDATE tasks SET goal_state_json = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, state_json, Utc::now().to_rfc3339()],
+            params![id, state_json.map(mask_derived_text), Utc::now().to_rfc3339()],
         )
         .map_err(|e| format!("set goal_state_json: {e}"))?;
+        commit_live_write(conn)?;
         Ok(())
     }
 
@@ -513,7 +629,8 @@ impl TaskStore {
         id: &str,
         f: impl FnOnce(&mut serde_json::Value),
     ) -> Result<(), String> {
-        let conn = self.conn.lock().await;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
         let current: Option<String> = conn
             .query_row(
                 "SELECT goal_state_json FROM tasks WHERE id = ?1",
@@ -531,13 +648,16 @@ impl TaskStore {
             value = serde_json::json!({});
         }
         f(&mut value);
+        duduclaw_security::credential_detect::mask_json(&mut value);
         let new_json = serde_json::to_string(&value)
             .map_err(|e| format!("merge_goal_state_json serialize: {e}"))?;
+        verify_before_io().map_err(|e| e.to_string())?;
         conn.execute(
             "UPDATE tasks SET goal_state_json = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, new_json, Utc::now().to_rfc3339()],
         )
         .map_err(|e| format!("merge_goal_state_json write: {e}"))?;
+        commit_live_write(conn)?;
         Ok(())
     }
 
@@ -546,7 +666,9 @@ impl TaskStore {
     /// (same rule as [`Self::update_task`]); the kind check and the delete are
     /// one statement, so no concurrent writer can slip a discovery row through.
     pub async fn remove_task(&self, id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().await;
+        let mut connection = self.conn.lock().await;
+        let conn = begin_live_write(&mut connection)?;
+        verify_before_io().map_err(|e| e.to_string())?;
         let count = conn
             .execute(
                 "DELETE FROM tasks WHERE id = ?1 AND kind <> 'discovery'",
@@ -564,6 +686,7 @@ impl TaskStore {
                 return Err("discovery tasks require the dedicated lifecycle service".into());
             }
         }
+        commit_live_write(conn)?;
         Ok(count > 0)
     }
 
@@ -617,6 +740,8 @@ pub(crate) fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         acceptance_criteria_baseline: row.get(35)?,
         pause_reason: row.get(36)?,
         plan_pending: row.get(37)?,
+        plan_review: row.get(51)?,
+        a2a_owner: row.get(52)?,
         archived: row.get::<_, i64>(38)? != 0,
         pinned: row.get::<_, i64>(39)? != 0,
         team_spec_json: row.get(40)?,
@@ -640,6 +765,12 @@ pub(crate) fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         discovery_approval_id: row.get(44)?,
         criteria_ledger: row.get(45)?,
         authority_revision: row.get(46)?,
+        on_behalf_of: row.get(47)?,
+        created_via: row.get(48)?,
+        cost_cap_cents: row.get(49)?,
+        timeout_secs: row.get(50)?,
+        source_origin_proof: row.get(53)?,
+        pending_question_json: row.get(54)?,
     })
 }
 
@@ -650,6 +781,26 @@ pub(crate) fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
 /// P2-A C7: a task whose `parent_task_id` lies inside a stop request's tree is
 /// refused — an employee cannot open new sub-tasks under a stopped run.
 pub(super) fn insert_task_tx(conn: &Connection, row: &TaskRow) -> Result<(), String> {
+    // F6h writer gate (protected mode only): no task for a tombstoned label.
+    crate::isolation_label_stores::check_label_writable_at(conn, &row.assigned_to)?;
+    for contract in [&row.team_spec_json, &row.discovery_spec_json, &row.criteria_ledger,
+        &row.acceptance_criteria_baseline].into_iter().flatten()
+    {
+        require_safe_contract(contract)?;
+    }
+    if row
+        .cost_cap_cents
+        .is_some_and(|cap| cap == 0 || cap > i64::MAX as u64)
+    {
+        return Err("cost_cap_cents must be a positive integer <= 9223372036854775807".into());
+    }
+    if row.cost_cap_cents.is_some() && !row.goal_mode {
+        return Err("cost_cap_cents is only supported for goals".into());
+    }
+    crate::goal_create_core::check_timeout_secs(row.timeout_secs)?;
+    if row.timeout_secs.is_some() && !row.goal_mode {
+        return Err("timeout_secs is only supported for goals".into());
+    }
     if row.kind == TaskKind::Discovery
         && (row.goal_mode || row.discovery_run_id.is_none() || row.discovery_spec_json.is_none())
     {
@@ -691,6 +842,7 @@ pub(super) fn insert_task_tx(conn: &Connection, row: &TaskRow) -> Result<(), Str
     } else {
         row.kind
     };
+    verify_before_io().map_err(|e| e.to_string())?;
     conn.execute(
         "INSERT INTO tasks
             (id, title, description, status, priority, assigned_to, created_by,
@@ -701,14 +853,17 @@ pub(super) fn insert_task_tx(conn: &Connection, row: &TaskRow) -> Result<(), Str
              goal_id, lease_renewed_at, source_channel, source_chat_id,
              revision_round, diminishing, agent_seconds, source_discord_guild_id,
              deadline_at, risk_boundary, acceptance_criteria_baseline, pause_reason,
-             plan_pending, archived, pinned, team_spec_json, kind, discovery_spec_json, discovery_run_id, discovery_approval_id, criteria_ledger, authority_revision)
+             plan_pending, archived, pinned, team_spec_json, kind, discovery_spec_json, discovery_run_id, discovery_approval_id, criteria_ledger, authority_revision,
+             on_behalf_of, created_via, cost_cap_cents, timeout_secs, plan_review, a2a_owner,
+             source_origin_proof)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                  ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                 ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)",
+                 ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46,
+                 ?47, ?48, ?49, ?50, ?51, ?52, ?53)",
         params![
             row.id,
-            row.title,
-            row.description,
+            mask_derived_text(&row.title),
+            mask_derived_text(&row.description),
             row.status,
             row.priority,
             row.assigned_to,
@@ -716,9 +871,9 @@ pub(super) fn insert_task_tx(conn: &Connection, row: &TaskRow) -> Result<(), Str
             row.created_at,
             row.updated_at,
             row.completed_at,
-            row.blocked_reason,
+            row.blocked_reason.as_deref().map(mask_derived_text),
             row.parent_task_id,
-            row.tags,
+            mask_derived_text(&row.tags),
             row.message_id,
             row.claimed_by,
             row.claimed_at,
@@ -727,9 +882,9 @@ pub(super) fn insert_task_tx(conn: &Connection, row: &TaskRow) -> Result<(), Str
             row.retry_count,
             row.max_retries,
             row.goal_mode as i64,
-            row.acceptance_criteria,
-            row.result_summary,
-            row.judge_feedback,
+            row.acceptance_criteria.as_deref().map(mask_derived_text),
+            row.result_summary.as_deref().map(mask_derived_text),
+            row.judge_feedback.as_deref().map(mask_derived_text),
             row.goal_id,
             row.lease_renewed_at,
             row.source_channel,
@@ -739,10 +894,10 @@ pub(super) fn insert_task_tx(conn: &Connection, row: &TaskRow) -> Result<(), Str
             row.agent_seconds,
             row.source_discord_guild_id,
             row.deadline_at,
-            row.risk_boundary,
+            row.risk_boundary.as_deref().map(mask_derived_text),
             row.acceptance_criteria_baseline,
-            row.pause_reason,
-            row.plan_pending,
+            row.pause_reason.as_deref().map(mask_derived_text),
+            row.plan_pending.as_deref().map(mask_derived_text),
             row.archived as i64,
             row.pinned as i64,
             row.team_spec_json,
@@ -752,8 +907,47 @@ pub(super) fn insert_task_tx(conn: &Connection, row: &TaskRow) -> Result<(), Str
             row.discovery_approval_id,
             row.criteria_ledger,
             row.authority_revision,
+            row.on_behalf_of,
+            row.created_via,
+            row.cost_cap_cents,
+            row.timeout_secs,
+            row.plan_review.as_deref().map(mask_derived_text),
+            row.a2a_owner,
+            // A proof only ever accompanies the source conversation it covers.
+            row.source_chat_id.as_ref().and(row.source_origin_proof.as_ref()),
         ],
     )
     .map_err(|e| format!("insert task: {e}"))?;
+    // Correlation comes from the gateway execution context, never TaskRow input.
+    if row.source_channel.as_deref() == Some("webchat") {
+        if let Some((session, turn)) = crate::approval::current_origin()? {
+            if row.source_chat_id.as_deref() == Some(session.as_str()) {
+                conn.execute("UPDATE tasks SET source_turn_id=?2 WHERE id=?1", params![row.id, turn])
+                    .map_err(|e| format!("record task turn: {e}"))?;
+            }
+        }
+    }
     Ok(())
+}
+
+impl TaskStore {
+    /// Bounded host-stamped WebChat origins; legacy rows without a turn stay unlinked.
+    pub(crate) async fn cards_for_session(&self, session: &str) -> Result<Vec<(Option<String>, TaskRow)>, String> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT source_turn_id, id FROM tasks WHERE source_channel='webchat'
+             AND source_chat_id=?1 ORDER BY created_at DESC, id DESC LIMIT 100"
+        ).map_err(|e| format!("prepare session tasks: {e}"))?;
+        // Keep row_to_task's canonical offsets by reading the turn separately.
+        let ids = stmt.query_map([session], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("query session tasks: {e}"))?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| format!("read session tasks: {e}"))?;
+        let mut out = Vec::new();
+        for (turn, id) in ids {
+            let row = conn.query_row(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id=?1"), [id], row_to_task)
+                .map_err(|e| format!("read session task: {e}"))?;
+            out.push((turn, row));
+        }
+        Ok(out)
+    }
 }

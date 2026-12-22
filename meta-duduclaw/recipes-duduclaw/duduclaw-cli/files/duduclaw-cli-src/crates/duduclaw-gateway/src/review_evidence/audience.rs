@@ -432,12 +432,22 @@ pub(crate) fn fresh_dashboard_context(
     // shut out of a task by an AI-written audience.
     if ctx.user_id == "system" {
         return if ctx.is_admin() {
-            Ok(duduclaw_auth::UserContext::admin_fallback())
+            let mut live = duduclaw_auth::UserContext::admin_fallback();
+            live.member_key_id = ctx.member_key_id.clone();
+            Ok(live)
         } else {
             Err("identity permission denied".into())
         };
     }
-    trusted_dashboard_principal(home, &ctx.user_id)
+    let mut live = trusted_dashboard_principal(home, &ctx.user_id)?;
+    if !duduclaw_auth::mfa::credential_epoch_matches(ctx.credential_epoch, live.credential_epoch) {
+        return Err("登入憑證已失效，請重新登入。".into());
+    }
+    // users.db refreshes account authority, not the request's credential kind.
+    // Preserve this authenticated restriction for history and artifact readers;
+    // dropping it would turn a member key into a browser login with Full history.
+    live.member_key_id = ctx.member_key_id.clone();
+    Ok(live)
 }
 /// Open an authority database read-only.
 ///
@@ -447,12 +457,20 @@ pub(crate) fn fresh_dashboard_context(
 /// containing directory is resolved first, the same way `ApprovalStore::open`
 /// does; a symlink at the database file itself or at its `-wal`/`-shm`
 /// sidecars is still refused, and `NOFOLLOW` stays on the final open.
-pub(crate) fn readonly_db(path: &Path) -> Result<rusqlite::Connection, String> {
+pub(crate) fn readonly_db(path: &Path) -> Result<crate::approval::PrivateConnection, String> {
     let name = path.file_name().ok_or("authority database unavailable")?;
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    #[cfg(windows)]
+    if matches!(name.to_str(), Some("approvals.db" | "autopilot.db")) {
+        if duduclaw_core::private_sqlite::database_home(path).is_none() {
+            return Err("authority database is outside secure-db".into());
+        }
+        return crate::fs_safe::sqlite::open_existing(dir, name.to_str().ok_or("invalid database name")?,
+            crate::fs_safe::sqlite::Access::ReadOnly).map(crate::approval::PrivateConnection::Disk);
+    }
     let dir = std::fs::canonicalize(dir).map_err(|_| "authority database unavailable")?;
     let path = dir.join(name);
     let sidecar = |suffix: &str| std::path::PathBuf::from(format!("{}{suffix}", path.display()));
@@ -470,6 +488,7 @@ pub(crate) fn readonly_db(path: &Path) -> Result<rusqlite::Connection, String> {
         &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
+    .map(Into::into)
     .map_err(|_| "authority database unavailable".into())
 }
 /// Resolve a server-persisted principal with read-only SQLite connections.
@@ -502,15 +521,15 @@ pub fn trusted_dashboard_principal(
             Err("identity permission denied".into())
         };
     }
-    let user: Option<(String, String, String, bool)> = db
+    let user: Option<(String, String, String, bool, u64)> = db
         .query_row(
-            "SELECT email,role,status,must_change_password FROM users WHERE id=?1",
+            "SELECT email,role,status,must_change_password,credential_epoch FROM users WHERE id=?1",
             [principal],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|_| "identity unavailable")?;
-    let (email, role, status, password) = user.ok_or("identity unavailable")?;
+    let (email, role, status, password, credential_epoch) = user.ok_or("identity unavailable")?;
     if status != "active" || password {
         return Err("identity permission denied".into());
     }
@@ -527,13 +546,35 @@ pub fn trusted_dashboard_principal(
         let (agent, level) = row.map_err(|_| "identity unavailable")?;
         bindings.insert(agent, level.parse()?);
     }
-    Ok(duduclaw_auth::UserContext {
+    let role: duduclaw_auth::UserRole = role.parse()?;
+    // Team grants (a Manager calling or assigning to a report's employee)
+    // are carried so the task board can apply `can_assign_to` on this same
+    // live identity. Review evidence, workflow audiences and the knowledge
+    // base authorize on direct bindings (`has_agent_access`), which ignores
+    // them, so nothing there widens. A team read error denies like any other.
+    // Personal edition: no team grants (`team_edition.rs`).
+    let team_access = if role.at_least(duduclaw_auth::UserRole::Manager)
+        && crate::team_edition::team_grants_enabled(home)
+    {
+        duduclaw_auth::org::team_grants_on(&db, principal)
+            .map_err(|_| "identity unavailable")?
+            .into_iter()
+            .collect()
+    } else {
+        Default::default()
+    };
+    Ok(crate::machine_employee::without_restricted_access(home, duduclaw_auth::UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch,
         user_id: principal.into(),
         email,
-        role: role.parse()?,
+        role,
         agent_access: bindings,
         must_change_password: false,
-    })
+        team_access,
+        acl_generation: 0,
+    }))
 }
 /// Artifact/review audience belongs to the human dashboard decision principal,
 /// not the worker actor. An empty audience still requires current task ACL.
@@ -560,6 +601,7 @@ pub async fn authorize_workflow_audience(
         None => is_overseer(&ctx),
     };
     if !allowed
+        || !crate::task_store::TaskStore::a2a_principal_allows(home, source_task, &format!("user:{}", ctx.user_id))
         || !dashboard_may_read(&ctx, saved_audience)
         || !dashboard_may_read_task(&ctx, &task_audience(home, source_task))
     {

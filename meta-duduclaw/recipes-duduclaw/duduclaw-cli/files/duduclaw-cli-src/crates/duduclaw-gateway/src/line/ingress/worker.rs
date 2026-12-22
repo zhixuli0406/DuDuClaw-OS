@@ -11,7 +11,7 @@ use super::super::*;
 use super::delivery::{
     ProgressLedger, RunReceipt, final_status, is_redelivery, reply_token_deadline,
 };
-use super::revision::{RevisionError, line_revision};
+use super::revision::{RevisionError, line_revision_with};
 use super::upkeep::{maintenance_loop, snapshot_loop};
 use super::{Binding, INGRESS_BINDING, PROGRESS, RUN};
 use crate::channel_ingress::alerts::{self, AlertKind};
@@ -141,7 +141,18 @@ async fn admit(
     row: &IngressRow,
     event: &LineEvent,
 ) -> Option<(String, String, String)> {
-    match line_revision(state, event, None).await {
+    let stored = match store.route_agent(&row.id).await {
+        Ok(r) => r.map(|(agent, one_shot)| super::super::trigger::StoredRoute { agent, one_shot }),
+        Err(_) => {
+            let now = chrono::Utc::now().timestamp();
+            if store.defer_unavailable(row, "route_unreadable", now).await == Ok(Deferred::Quarantined) {
+                alert(store, AlertKind::Quarantined, row, "revalidation_unavailable").await;
+            }
+            return None;
+        }
+    };
+    let mode = super::super::trigger::RouteMode::Replay(stored.as_ref());
+    match line_revision_with(state, event, None, mode).await {
         Err(RevisionError::Unavailable(reason)) => {
             let now = chrono::Utc::now().timestamp();
             if store.defer_unavailable(row, reason, now).await == Ok(Deferred::Quarantined) {
@@ -164,6 +175,7 @@ async fn admit(
                 cause,
             )
             .await;
+            notify_resend(state, event).await;
             None
         }
         Ok(rev) if rev.route == row.revision && rev.authority == row.authorization_revision => {
@@ -178,9 +190,39 @@ async fn admit(
                 "snapshot_changed",
             )
             .await;
+            notify_resend(state, event).await;
             None
         }
     }
+}
+
+/// A user's message that was accepted but can no longer run where it was
+/// accepted (for example its called employee changed): ask them to send it
+/// again instead of leaving them without any answer. Best effort, reply
+/// token only (no Push quota); the event itself stays quarantined.
+async fn notify_resend(state: &LineState, event: &LineEvent) {
+    if event.event_type != "message" || is_redelivery(event) {
+        return;
+    }
+    let Some(reply_token) = event.reply_token.as_deref() else {
+        return;
+    };
+    let Some(token) = read_line_config(&state.home_dir)
+        .await
+        .map(|(t, _)| t)
+        .filter(|t| !t.is_empty())
+    else {
+        return;
+    };
+    let lang = crate::trigger_route::texts::lang_for(&state.home_dir);
+    let text = crate::trigger_route::texts::please_resend(lang);
+    let _ = super::super::send_reply_rich(
+        &state.http,
+        &token,
+        reply_token,
+        vec![serde_json::json!({ "type": "text", "text": text })],
+    )
+    .await;
 }
 
 async fn process_claimed(
@@ -240,14 +282,23 @@ async fn process_claimed(
     // the operator's decision).
     // A redelivered webhook's token is never tried (review N2).
     let rerun = row.run_authorization_id.is_some();
+    // B10: messages that waited behind the previous turn are answered in
+    // this one, with the newest message's reply token.
+    let (event, payload, newest_received, merged) =
+        fold_waiting(store, &row, event, payload, &state.home_dir).await;
     let now = chrono::Utc::now().timestamp();
-    let token_deadline = reply_token_deadline(row.received_at, &event);
+    let token_deadline = reply_token_deadline(newest_received, &event);
     if cfg.late_reply == LateReply::Fail && now > token_deadline && event.reply_token.is_some() {
         let reason = if is_redelivery(&event) {
             "redelivered_reply_token_not_used"
         } else {
             "late_reply_expired"
         };
+        // The folded messages did not run either: put them back so each is
+        // handled on its own (they wait until the head leaves `claimed`).
+        if !merged.is_empty() && store.unfold(&row, &merged).await.is_err() {
+            error!(ingress_id = %row.id, "LINE ingress: folded messages could not be restored; they stay with the head");
+        }
         if store
             .transition(&row, "claimed", "failed_before_dispatch", Some(reason))
             .await
@@ -296,6 +347,43 @@ async fn process_claimed(
         _ => return,
     };
     alert(store, kind, &row, reason.unwrap_or("unknown")).await;
+    // The messages answered in this turn share its outcome; list them too.
+    for m in &merged {
+        alerts::record(store, kind, &m.id, reason.unwrap_or("unknown")).await;
+    }
+}
+
+/// Fold the `ready` messages directly behind `row` into this run (see
+/// `channel_ingress::merge`). Returns the event the turn runs as, the head
+/// payload (now listing the folded messages) and the receipt time the reply
+/// deadline counts from. Unchanged when nothing qualifies or the ledger
+/// cannot be read (the head then runs alone, as before).
+async fn fold_waiting(
+    store: &IngressStore,
+    row: &IngressRow,
+    event: LineEvent,
+    payload: serde_json::Value,
+    home: &std::path::Path,
+) -> (LineEvent, serde_json::Value, i64, Vec<crate::channel_ingress::MergedEvent>) {
+    if row.decision_fastlane || !super::merge::mergeable(&event) {
+        return (event, payload, row.received_at, Vec::new());
+    }
+    let merged = match store.absorb_followers(row, &super::merge::mergeable_json).await {
+        Ok(m) => m,
+        Err(_) => {
+            warn!(ingress_id = %row.id, "LINE ingress: waiting messages could not be folded; answering one by one");
+            return (event, payload, row.received_at, Vec::new());
+        }
+    };
+    let lang = crate::trigger_route::texts::lang_for(home);
+    let Some((combined, newest)) = super::merge::combined_event(&payload["event"], &merged, lang) else {
+        return (event, payload, row.received_at, Vec::new());
+    };
+    info!(ingress_id = %row.id, folded = merged.len(), "LINE ingress: answering waiting messages in one turn");
+    // Same shape as the stored payload, which now lists the folded messages.
+    let mut payload = payload;
+    payload["merged"] = crate::channel_ingress::merged_json(&merged);
+    (combined, payload, newest, merged)
 }
 
 /// Keep the dispatch lease alive. Ends only when the lease is definitely
@@ -380,7 +468,10 @@ async fn dispatch(
         None,
     )
     .map(|target| {
-        target.with_decision_access_scope(crate::decision_notify::DecisionAccessScope {
+        target.with_chat_type(event.source.as_ref().filter(|source|
+            source.group_id.is_none() && source.room_id.is_none()
+        ).and_then(|source| source.source_type.as_deref()))
+        .with_decision_access_scope(crate::decision_notify::DecisionAccessScope {
             channel_id: event
                 .source
                 .as_ref()
@@ -400,11 +491,25 @@ async fn dispatch(
                 INGRESS_BINDING.scope(
                     binding,
                     crate::approval::scope_trusted_reply(target, async {
+                        // Boxed: the five task-local layers around this
+                        // block each keep by-value copies of the future they
+                        // wrap in an unoptimised build; a pointer keeps the
+                        // worker's stack budget for the reply pipeline.
                         if row.decision_fastlane {
-                            process_line_decision(event, state, &token).await;
+                            Box::pin(process_line_decision(event, state, &token)).await;
                         } else {
-                            process_line_events(vec![event], state, &token, &resolved, &account_id)
-                                .await;
+                            let stored = store.route_agent(&row.id).await.ok().flatten().map(
+                                |(agent, one_shot)| super::super::trigger::StoredRoute { agent, one_shot },
+                            );
+                            Box::pin(process_line_events(
+                                vec![event],
+                                state,
+                                &token,
+                                &resolved,
+                                &account_id,
+                                stored.as_ref(),
+                            ))
+                            .await;
                         }
                     }),
                 ),

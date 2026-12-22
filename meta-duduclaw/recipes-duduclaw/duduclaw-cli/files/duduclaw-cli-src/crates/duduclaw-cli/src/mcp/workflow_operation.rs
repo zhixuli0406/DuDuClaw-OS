@@ -39,20 +39,28 @@ impl WorkflowSession {
         actor: &str,
         principal: &Principal,
     ) -> Result<Option<Arc<Self>>, String> {
-        let id = std::env::var(ENV_SESSION).ok();
-        let secret = std::env::var(ENV_SECRET).ok();
+        let id = crate::mcp_isolation_identity::var(ENV_SESSION).ok();
+        let secret = crate::mcp_isolation_identity::var(ENV_SECRET).ok();
         if id.is_none() && secret.is_none() {
             return Ok(None);
         }
         let id = id.ok_or("incomplete workflow session")?;
         let secret = secret.ok_or("incomplete workflow session")?;
-        if id.is_empty()
-            || id.len() > 128
+        if crate::mcp_namespace::verified_employee_from_env(home).as_deref() != Some(actor) {
+            return Err("workflow requires a verified employee service stdio session".into());
+        }
+        Self::from_verified_host(home, actor, principal, id, secret).map(Some)
+    }
+
+    /// Gateway-only material injection. The isolation dispatcher binds this
+    /// session to one verified employee/run; neither secret nor caller is wire data.
+    pub(crate) fn from_verified_host(home: &Path, actor: &str, principal: &Principal,
+        id: String, secret: String) -> Result<Arc<Self>, String> {
+        if id.is_empty() || id.len() > 128
             || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             || principal.is_external
             || principal.client_id != duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID
-            || crate::mcp_namespace::verified_employee_from_env(home).as_deref() != Some(actor)
-        {
+            {
             return Err("workflow requires a verified employee service stdio session".into());
         }
         if secret.len() != 64 || !secret.is_ascii() {
@@ -62,13 +70,13 @@ impl WorkflowSession {
             .step_by(2)
             .map(|i| u8::from_str_radix(&secret[i..i + 2], 16))
             .collect();
-        Ok(Some(Arc::new(Self {
+        Ok(Arc::new(Self {
             id,
             actor: actor.into(),
             secret: secret.map_err(|_| "invalid workflow session secret")?,
             home: std::fs::canonicalize(home).map_err(|e| e.to_string())?,
             prepared: Mutex::new(HashMap::new()),
-        })))
+        }))
     }
     fn verify<T: serde::Serialize>(
         &self,
@@ -310,6 +318,9 @@ impl HumanBoundProof {
     }
 }
 
+/// `_meta` key namespace the MCP specification reserves for itself.
+const MCP_META_PREFIX: &str = "io.modelcontextprotocol/";
+
 pub(crate) struct WorkflowCall {
     session: Arc<WorkflowSession>,
     metadata: WorkflowMetadata,
@@ -337,7 +348,13 @@ impl WorkflowCall {
         let Some(raw) = obj.get(META_KEY) else {
             return Ok(None);
         };
-        if obj.len() != 1 {
+        // A modern (MCP 2026-07-28) request also carries the protocol's own
+        // `io.modelcontextprotocol/*` keys in `_meta` on every call; only
+        // keys outside that namespace compete with the workflow metadata.
+        if obj
+            .keys()
+            .any(|k| k != META_KEY && !k.starts_with(MCP_META_PREFIX))
+        {
             return Err("unknown workflow metadata".into());
         }
         canonical_bytes(raw)?;
@@ -567,6 +584,16 @@ impl WorkflowCall {
             step_key: self.stored.step.step_id.clone(),
             tool: payload["name"].as_str().ok_or("missing tool")?.into(),
             effective_arguments: payload["arguments"].clone(),
+            approval_metadata: if let Some(grant) = payload.get("action_grant") {
+                Some(WorkflowApprovalMetadata {
+                    egress_guard: payload.get("egress_guard").cloned(),
+                    action_grant: grant.clone(),
+                    action_rule_matches: payload.get("action_rule_matches").cloned(),
+                    reason: payload.get("reason").cloned(),
+                })
+            } else {
+                None
+            },
             payload_hash: payload_hash(payload),
             policy_revision: self.policy_before.clone(),
             authority_digest: self.stored.authority_digest(),

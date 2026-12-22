@@ -14,12 +14,37 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::claude_runner::call_claude_for_agent_with_type;
+use crate::conversation_ledger::landing::{candidate_session_ids, with_agent_buckets};
 use duduclaw_agent::registry::AgentRegistry;
 
 use duduclaw_core::{
     ENV_DELEGATION_DEPTH, ENV_DELEGATION_ORIGIN, ENV_DELEGATION_SENDER, ENV_HOP_DEPTH,
     MAX_DELEGATION_DEPTH, is_valid_discord_snowflake, truncate_bytes,
 };
+
+tokio::task_local! {
+    static DISPATCH_FAILURE_REFERENCE: DispatchFailureDelivery;
+}
+
+/// Delivery diagnostics are separate from model-authored history.
+#[derive(Clone)]
+struct DispatchFailureDelivery {
+    reference: String,
+    language: Option<String>,
+    partial: String,
+    reason: crate::channel_reply::TurnFailureReason,
+}
+
+const AUTOPILOT_SCOPE_DENIED: &str = "部門範圍不符，已略過";
+
+async fn refuse_department_message(
+    home: &Path, queue: &crate::message_queue::MessageQueue,
+    message: &crate::message_queue::QueueMessage,
+) -> Result<bool, String> {
+    if crate::autopilot_scope::queued_work_allowed(home, message).await { return Ok(false); }
+    queue.fail(&message.id, AUTOPILOT_SCOPE_DENIED).await?;
+    Ok(true)
+}
 
 /// Message envelope stored in `bus_queue.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,11 +101,19 @@ struct BusMessage {
     /// P2-B: the sender dropped a half upstream turn identity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     upstream_unknown: bool,
+    /// Host-written spawn origin; completing a child never concludes its owner turn.
+    #[serde(default)]
+    spawned: bool,
     /// Lane of the run that wrote this delegation (`explore` ⇒ the receiving
     /// run is read-only too, like `message_queue.lane`; any other present
     /// value is read as explore as well). Absent ⇒ normal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lane: Option<String>,
+    /// The person the receiving run works for (`crate::on_behalf_of`), as
+    /// the MCP server wrote it from its host env. Validated before use;
+    /// absent ⇒ nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_behalf_of: Option<String>,
 }
 
 /// Starts the agent dispatcher as a background task.
@@ -151,6 +184,9 @@ pub fn start_agent_dispatcher_with_crypto(
 
             // Poll SQLite message queue (new path)
             if let Some(ref mq) = message_queue {
+                // H13b: protected `spawn_ephemeral` children whose parent run
+                // has exited are enqueued first, so this poll starts them.
+                crate::isolation_ephemeral_start::start_released(&home_dir, mq).await;
                 if let Err(e) = poll_and_dispatch_sqlite(
                     mq,
                     &home_dir,
@@ -203,6 +239,207 @@ pub fn start_agent_dispatcher_with_crypto(
     })
 }
 
+/// Resolve the dispatcher-only `default` alias before checking persisted
+/// autonomy state. Human conversation routing never calls this gate.
+async fn check_autonomous_dispatch(
+    home: &Path,
+    registry: &Arc<RwLock<AgentRegistry>>,
+    agent_id: &str,
+) -> Result<(), String> {
+    let resolved = resolve_dispatch_agent(registry, agent_id).await?;
+    duduclaw_core::autonomy_gate::check(
+        home, &resolved, duduclaw_core::autonomy_gate::AutonomyPath::Dispatcher,
+    ).map_err(|pause| pause.to_string())?;
+    if crate::ephemeral::is_ephemeral_id(&resolved) {
+        crate::ephemeral::check_autonomy(home, &resolved)?;
+    }
+    Ok(())
+}
+
+/// Queue eligibility is not execution permission: broken targets must reach
+/// the strict entry gate and settle Failed, rather than remain Pending forever.
+async fn target_ready_for_dispatch(home: &Path, registry: &Arc<RwLock<AgentRegistry>>, agent_id: &str) -> bool {
+    let Ok(resolved) = resolve_dispatch_agent(registry, agent_id).await else { return true; };
+    if !crate::ephemeral::is_ephemeral_id(&resolved)
+        && crate::entry_gate::check_task_assignee(home, &resolved).is_err() {
+        return true;
+    }
+    check_autonomous_dispatch(home, registry, &resolved).await.is_ok()
+}
+
+/// Host-stamped delegation identities constrain admission along with the target.
+async fn check_dispatch_sources(
+    home: &Path, registry: &Arc<RwLock<AgentRegistry>>,
+    sender: Option<&str>, origin: Option<&str>,
+) -> Result<(), String> {
+    for source in [sender, origin].into_iter().flatten() {
+        let source = source.trim();
+        if source.is_empty() || duduclaw_core::is_system_sender(source)
+            || duduclaw_core::is_reserved_queue_sender(source) { continue; }
+        check_autonomous_dispatch(home, registry, source).await?;
+    }
+    Ok(())
+}
+
+async fn resolve_dispatch_agent(
+    registry: &Arc<RwLock<AgentRegistry>>, agent_id: &str,
+) -> Result<String, String> {
+    if agent_id == "default" {
+        registry.read().await.main_agent()
+            .map(|agent| agent.config.agent.name.clone())
+            .ok_or_else(|| "autonomy: default agent unavailable".to_string())
+    } else {
+        Ok(agent_id.to_string())
+    }
+}
+
+/// A task may enter review through MCP before the model turn actually ends.
+/// Keep it untouched until the dispatcher/team composer reaches its boundary.
+pub(crate) async fn goal_turn_active(home: &Path, task_id: &str) -> Result<bool, String> {
+    if crate::responsibility::team_activity::registered(task_id) {
+        return Ok(true);
+    }
+    let queue = crate::message_queue::MessageQueue::open(home)?;
+    Ok(queue.open_task_messages().await?.iter().any(|message| {
+        matches!(message.status, crate::message_queue::MessageStatus::Acked
+            | crate::message_queue::MessageStatus::Processing)
+            && message.sender == crate::responsibility::GOAL_LOOP_SENDER
+            && extract_goal_loop_task_id_and_round(&message.payload)
+                .is_some_and(|(id, _)| id == task_id)
+    }))
+}
+
+/// The runtime turn has returned: pausing never interrupts it, but prevents
+/// automatic continuation even if the employee left its task in progress.
+async fn park_paused_goal_after_turn(
+    home: &Path, registry: &Arc<RwLock<AgentRegistry>>, agent: &str, task_id: &str,
+) -> Result<(), String> {
+    let resolved = resolve_dispatch_agent(registry, agent).await?;
+    let Err(pause) = duduclaw_core::autonomy_gate::check(
+        home, &resolved, duduclaw_core::autonomy_gate::AutonomyPath::GoalRound,
+    ) else { return Ok(()) };
+    let store = crate::task_store::TaskStore::open(home)?;
+    store.mark_needs_human_with_pause(
+        task_id, &pause.to_string(), crate::pause_reason::PauseReason::OperatorPaused,
+    ).await?;
+    store.stamp_iteration_pause(task_id, "operator_paused").await?;
+    Ok(())
+}
+
+/// Waiting for the stored approval must not consume a dispatch retry or poll
+/// the model future. Existing autonomy deferral retains the queued record.
+async fn pending_isolation_approval<F: std::future::Future<Output = Result<String, DispatchError>>>(
+    future: F) -> Result<String, DispatchError> {
+    if crate::isolation_background::approval_pending() {
+        return Err(DispatchError::AutonomyPaused("背景工作正在等候管理員核准。".into()));
+    }
+    // A scope that holds no authority and knows why (a task reassigned to
+    // another employee or deleted, a Personal employee, a pre-v1.81 receipt)
+    // records that reason instead of failing later at the protected launch.
+    if let Some(reason) = crate::isolation_background::refusal_reason() {
+        return Err(DispatchError::Other(reason.into()));
+    }
+    future.await
+}
+
+/// Resolve system wakes to the current task contract; employee markers never
+/// choose a task approval. Delegations stay bound to their exact message.
+async fn isolated_queue_scope<F: std::future::Future<Output = Result<String, DispatchError>>>(home: &Path,
+    message: &crate::message_queue::QueueMessage, future: F) -> Result<String, DispatchError> {
+    if !duduclaw_core::execution_gate::isolation_required() { return future.await; }
+    let task_id = if message.sender == crate::responsibility::GOAL_LOOP_SENDER {
+        extract_goal_loop_task_id(&message.payload)
+    } else if message.sender == "heartbeat-scheduler" {
+        extract_heartbeat_task_id(&message.payload)
+    } else { None };
+    if let Some(task_id) = task_id {
+        let row = match crate::task_store::TaskStore::open(home) {
+            Ok(store) => store.get_task(task_id).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let row = row.filter(|row| row.assigned_to == message.target
+            && row.on_behalf_of == message.on_behalf_of);
+        let material = row.as_ref().map(crate::isolation_background::material::task)
+            .unwrap_or(serde_json::Value::Null);
+        return crate::isolation_background::scope_record(home, "task", task_id,
+            &message.target, row.as_ref().and_then(|row| row.on_behalf_of.as_deref()),
+            &material, pending_isolation_approval(future)).await;
+    }
+    let material = crate::isolation_background::material::delegation(
+        &message.sender, &message.target, &message.payload, message.turn_id.as_deref(),
+        message.session_id.as_deref(), message.lane.as_deref(),
+        u8::try_from(message.delegation_depth).unwrap_or(u8::MAX), message.origin_agent.as_deref(),
+        message.reply_channel.as_deref(), message.sender_agent.as_deref(), message.upstream_unknown, 0, false,
+        message.on_behalf_of.as_deref());
+    crate::isolation_background::scope_record(home, "delegation", &message.id,
+        &message.target, message.on_behalf_of.as_deref(), &material, pending_isolation_approval(future)).await
+}
+
+/// v1.81 P1g: [`crate::personal_visibility::fire_time_refusal`] for one
+/// queue row (principal = `on_behalf_of`; acting = the sending employee).
+/// Protected mode only; the users.db read runs on the blocking pool.
+pub(crate) async fn fire_time_personal_refusal(
+    home: &Path,
+    msg: &crate::message_queue::QueueMessage,
+) -> Option<&'static str> {
+    if !crate::runtime_readiness::isolation_active() {
+        return None;
+    }
+    let (home, target) = (home.to_path_buf(), msg.target.clone());
+    let principal = msg.on_behalf_of.clone();
+    let acting = msg.sender_agent.clone().or_else(|| Some(msg.sender.clone()));
+    tokio::task::spawn_blocking(move || {
+        crate::personal_visibility::fire_time_refusal(&home, true, &[principal.as_deref()], acting.as_deref(), &target)
+    })
+    .await
+    .unwrap_or(Some(crate::personal_visibility::OWNERSHIP_UNAVAILABLE))
+}
+
+/// v1.81 P1g: the JSONL rail's fire-time check (principal `on_behalf_of`,
+/// acting = the sending employee).
+async fn bus_fire_time_refusal(home: &Path, msg: &BusMessage) -> Option<&'static str> {
+    if !crate::runtime_readiness::isolation_active() {
+        return None;
+    }
+    let (home, msg) = (home.to_path_buf(), msg.clone());
+    tokio::task::spawn_blocking(move || bus_fire_refusal_in(&home, true, &msg))
+        .await
+        .unwrap_or(Some(crate::personal_visibility::OWNERSHIP_UNAVAILABLE))
+}
+
+/// [`bus_fire_time_refusal`] without the process flag (tests). P1h (N4): the
+/// row's `sender_agent` / `origin_agent` are only consulted when it records
+/// no `on_behalf_of` — a forged line naming the target as its own sender
+/// cannot launder a non-owner principal.
+fn bus_fire_refusal_in(home: &Path, protected: bool, msg: &BusMessage) -> Option<&'static str> {
+    let acting = msg.sender_agent.as_deref().or(msg.origin_agent.as_deref());
+    crate::personal_visibility::fire_time_refusal(home, protected, &[msg.on_behalf_of.as_deref()], acting, &msg.agent_id)
+}
+
+/// v1.81 P1g: the `agent_response` that answers a refused JSONL row.
+fn bus_refusal_response(msg: &BusMessage, notice: String) -> BusMessage {
+    BusMessage {
+        msg_type: "agent_response".to_string(),
+        message_id: uuid::Uuid::new_v4().to_string(),
+        agent_id: msg.agent_id.clone(),
+        payload: notice,
+        timestamp: Utc::now().to_rfc3339(),
+        response: None,
+        in_reply_to: Some(msg.message_id.clone()),
+        delegation_depth: msg.delegation_depth,
+        hop_depth: msg.hop_depth,
+        origin_agent: msg.origin_agent.clone(),
+        sender_agent: Some(msg.agent_id.clone()),
+        coalesced_ids: vec![],
+        turn_id: msg.turn_id.clone(),
+        session_id: msg.session_id.clone(),
+        upstream_unknown: false,
+        spawned: false,
+        lane: None,
+        on_behalf_of: msg.on_behalf_of.clone(),
+    }
+}
+
 /// Poll the SQLite message queue for pending messages and dispatch them.
 pub(crate) async fn poll_and_dispatch_sqlite(
     queue: &Arc<crate::message_queue::MessageQueue>,
@@ -211,7 +448,34 @@ pub(crate) async fn poll_and_dispatch_sqlite(
     prediction_engine: Option<&Arc<crate::prediction::engine::PredictionEngine>>,
     gvu_ctx: Option<&Arc<crate::prediction::subagent_prediction::GvuTriggerCtx>>,
 ) -> Result<(), String> {
-    let messages = queue.pending_messages(10).await?;
+    Box::pin(async {
+    let mut messages = Vec::new();
+    let mut cursor: Option<(String, String)> = None;
+    let mut eligibility = std::collections::HashMap::new();
+    // A paused employee's backlog remains pending, but cannot occupy every
+    // slot of the fixed-size batch and starve unrelated employees.
+    while messages.len() < 10 {
+        let page = queue.pending_messages_after(
+            100, cursor.as_ref().map(|(at, id)| (at.as_str(), id.as_str())),
+        ).await?;
+        let Some(last) = page.last() else { break };
+        cursor = Some((last.created_at.clone(), last.id.clone()));
+        for msg in page {
+            let allowed = if let Some(allowed) = eligibility.get(&msg.target) {
+                *allowed
+            } else {
+                let allowed = target_ready_for_dispatch(home_dir, registry, &msg.target).await;
+                eligibility.insert(msg.target.clone(), allowed);
+                allowed
+            };
+            if allowed && check_dispatch_sources(home_dir, registry,
+                msg.sender_agent.as_deref().or(Some(msg.sender.as_str())),
+                msg.origin_agent.as_deref()).await.is_ok() {
+                messages.push(msg);
+                if messages.len() == 10 { break; }
+            }
+        }
+    }
     if messages.is_empty() {
         return Ok(());
     }
@@ -222,6 +486,8 @@ pub(crate) async fn poll_and_dispatch_sqlite(
     );
 
     for msg in messages {
+        // Check tags before sender-specific routing or readiness can bypass them.
+        if refuse_department_message(home_dir, queue, &msg).await? { continue; }
         // R-M1: workflow messages belong to the gateway holding this home's
         // instance lock; a second gateway leaves them untouched (not acked).
         if crate::workflow::queue_task::is_workflow_message(&msg)
@@ -229,8 +495,28 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         {
             continue;
         }
+        if !target_ready_for_dispatch(home_dir, registry, &msg.target).await
+            || check_dispatch_sources(home_dir, registry,
+                msg.sender_agent.as_deref().or(Some(msg.sender.as_str())),
+                msg.origin_agent.as_deref()).await.is_err() {
+            continue; // Do not claim it: resume can pick up the pending message.
+        }
         // ACK immediately to prevent double-pickup
-        queue.ack(&msg.id).await?;
+        if !queue.claim_pending(&msg.id).await? {
+            continue;
+        }
+        // ── v1.81 P1g fire-time check ─────────────────────────────────────
+        // Every queued job (delegation, goal round, heartbeat wake-up,
+        // autopilot / assign-schedule / workflow handoff, task dispatch)
+        // re-checks the CURRENT Personal ownership of its target before it
+        // runs, so rows queued before the upgrade or before an ownership
+        // change cannot make another person's Personal employee work.
+        if let Some(reason) = fire_time_personal_refusal(home_dir, &msg).await {
+            warn!(msg_id = %msg.id, "SQLite queue: Personal employee job refused at fire time");
+            queue.fail(&msg.id, reason).await?;
+            forward_delegation_response(home_dir, &msg.id, reason, &msg.target).await;
+            continue;
+        }
         // Workflow queue rows are authorized by the server-owned handoff outbox,
         // never by a sender spelling or a user-controlled JSON payload alone.
         // A run executes in its own task so this loop keeps serving other
@@ -300,6 +586,7 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             &msg.target,
             &msg.id,
             "sqlite_queue",
+            msg.on_behalf_of.as_deref(),
         )
         .await;
         if let crate::delegation_gate::GateOutcome::Deny(denied) = gate {
@@ -312,9 +599,12 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         }
 
         let delegation = DelegationEnv {
+            credential_source: format!("message_queue:{}", msg.id),
             depth: msg.delegation_depth as u8,
             origin: msg.origin_agent.clone().unwrap_or_default(),
-            sender: msg.sender_agent.clone().unwrap_or_default(),
+            sender: crate::delegation_gate::resolve_sender(
+                msg.sender_agent.as_deref(), msg.origin_agent.as_deref(),
+            ).unwrap_or_default().to_owned(),
             // SQLite queue rows do not carry hop_depth (no schema column); the
             // JSONL bus is the hop_depth-bearing rail. Seed from delegation_depth
             // so a SQLite-dispatched chain still inherits a non-resetting depth.
@@ -375,18 +665,12 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             }
         };
 
-        // M3-1: a durable round records that it is being handed to a runtime
-        // before anything is started; cost accounting treats a round with
-        // this mark as one that ran, whatever its queue message does later.
-        if msg.id.starts_with("goal:") {
-            if let Err(e) = crate::responsibility::mark_round_started(home_dir, &msg.id).await {
-                warn!(msg_id = %msg.id, error = %e, "SQLite queue: round start not recorded — round not started");
-                queue
-                    .fail(&msg.id, &format!("round start could not be recorded: {e}"))
-                    .await?;
-                crate::responsibility::return_unrun_round(home_dir, &msg.id).await;
-                continue;
-            }
+        if !target_ready_for_dispatch(home_dir, registry, &msg.target).await
+            || check_dispatch_sources(home_dir, registry,
+                msg.sender_agent.as_deref().or(Some(msg.sender.as_str())),
+                msg.origin_agent.as_deref()).await.is_err() {
+            queue.defer_to_pending(&msg.id).await?;
+            continue;
         }
 
         // L4-3: only the goal-loop driver's own messages may point the typing
@@ -423,8 +707,13 @@ pub(crate) async fn poll_and_dispatch_sqlite(
                 missing,
             );
         }
-        let dispatch_fut =
-            dispatch_to_agent_outcome(home_dir, registry, &msg.target, &msg.payload, &delegation);
+        // Keep the runtime off the stack before moving it through the scopes
+        // below. In debug builds those moves inflate this poll frame enough
+        // to overflow a 2 MiB worker during the nested spawn budget check.
+        let dispatch_fut = Box::pin(
+            dispatch_to_agent_outcome(home_dir, registry, &msg.target, &msg.payload, &delegation,
+                msg.id.starts_with("goal:").then_some(msg.id.as_str())),
+        );
         // v1.10: scope wiki RL trust feedback context so the sub-agent's
         // wiki RAG citations land in the same tracker bucket as the
         // originating turn. Pulled from `message_queue.{turn_id, session_id}`
@@ -438,6 +727,21 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         // Every spawn of this run (Claude CLI, the openai-compat tool loop's
         // MCP child) carries the read-only lane; other runtimes refuse.
         let dispatch_fut = crate::explore_lane::EXPLORE.scope(explore_lane, dispatch_fut);
+        // The person this run works for, from the queue row (the MCP server
+        // wrote it from its host env, or the gateway copied it from the task
+        // row). Every spawn of the run carries it as `DUDUCLAW_ON_BEHALF_OF`.
+        let principal = crate::on_behalf_of::from_stored(
+            home_dir,
+            msg.on_behalf_of.as_deref(),
+            &msg.target,
+            "message_queue",
+        );
+        let dispatch_fut = crate::on_behalf_of::scope_first(principal, dispatch_fut);
+        // Boxed: the isolation record scope holds the task-store lookup, the
+        // task row and the record verification frames beside the inner
+        // dispatch future; inline they dominate this poll frame.
+        let dispatch_fut = Box::pin(isolated_queue_scope(home_dir, &msg, dispatch_fut));
+        let dispatch_fut = Box::pin(crate::execution_source::queue_scope(home_dir, &msg, dispatch_fut));
 
         // WP-A4/A5/T10: only goal-loop dispatches get a native-tool
         // collector scoped — the design's A3 forward model only observes
@@ -490,6 +794,45 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         } else {
             None
         };
+        // A task's own run limit applies to the round / wake-up working on
+        // it, and only for the employee it is assigned to.
+        let task_timeout = match goal_attr.as_ref().or(heartbeat_attr.as_ref()) {
+            Some(attr) => lookup_task_timeout_secs(home_dir, &attr.episode_id, &msg.target).await,
+            None => None,
+        };
+        let dispatch_fut = crate::runtime_config::TASK_TIMEOUT_SECS
+            .scope(task_timeout.map(|secs| (msg.target.clone(), secs)), dispatch_fut);
+        // B11: a sub-agent working for an own-bot conversation keeps naming
+        // that bot, so its own delegations answer through it too.
+        let reply_sender = if msg.reply_channel.as_deref().is_some_and(|rc| !rc.is_empty()) {
+            let home = home_dir.to_path_buf();
+            let id = msg.id.clone();
+            tokio::task::spawn_blocking(move || lookup_callback_sender(&home, &id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        // Recheck immediately before polling the runtime: an MCP enqueue may
+        // have raced the cancellation's pending-row cleanup.
+        let mut downstream = crate::downstream_runs::register(
+            home_dir, msg.session_id.as_deref(), msg.turn_id.as_deref(), msg.on_behalf_of.as_deref(),
+        )?;
+        crate::responsibility::test_hooks::pause_point("downstream_registered", &msg.id).await;
+        if fence_cancelled_turn(home_dir, queue, &msg).await? {
+            continue;
+        }
+        // Last check before the runtime future is polled (and can spawn).
+        if refuse_department_message(home_dir, queue, &msg).await? { continue; }
+        let dispatch_fut = cancellable_dispatch(downstream.as_ref(), dispatch_fut);
+        let class = if msg.sender == crate::responsibility::HEARTBEAT_SENDER {
+            duduclaw_core::execution_gate::ExecutionClass::Heartbeat
+        } else {
+            duduclaw_core::execution_gate::ExecutionClass::Dispatch
+        };
+        let dispatch_fut = crate::process_group::with_class(class, dispatch_fut);
         let result = match (native_collector.clone().zip(goal_attr), msg.reply_channel.clone()) {
             (Some((collector, attr)), Some(rc)) if !rc.is_empty() => {
                 crate::runtime::NATIVE_TOOL_COLLECTOR
@@ -497,7 +840,10 @@ pub(crate) async fn poll_and_dispatch_sqlite(
                         collector,
                         crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(
                             attr,
-                            crate::claude_runner::REPLY_CHANNEL.scope(rc, dispatch_fut),
+                            crate::claude_runner::REPLY_CHANNEL.scope(
+                                rc,
+                                crate::claude_runner::REPLY_SENDER.scope(reply_sender, dispatch_fut),
+                            ),
                         ),
                     )
                     .await
@@ -511,7 +857,8 @@ pub(crate) async fn poll_and_dispatch_sqlite(
                     .await
             }
             (None, Some(rc)) if !rc.is_empty() => {
-                let fut = crate::claude_runner::REPLY_CHANNEL.scope(rc, dispatch_fut);
+                let fut = crate::claude_runner::REPLY_CHANNEL
+                    .scope(rc, crate::claude_runner::REPLY_SENDER.scope(reply_sender, dispatch_fut));
                 match heartbeat_attr {
                     Some(attr) => crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(attr, fut).await,
                     None => fut.await,
@@ -523,33 +870,29 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             },
         };
         drop(typing_guard);
+        if !matches!(&result, Err(DispatchError::OriginStopped)) { drop(downstream.take()); }
+        if matches!(&result, Err(DispatchError::AutonomyPaused(_))) {
+            queue.defer_to_pending(&msg.id).await?;
+            continue;
+        }
+        if result.is_err() && msg.id.starts_with("goal:") {
+            crate::responsibility::return_unrun_round(home_dir, &msg.id).await;
+        }
+        if let Some((task_id, _)) = goal_loop_ref {
+            park_paused_goal_after_turn(home_dir, registry, &msg.target, task_id).await?;
+        }
 
-        // H19: same turn-end invalidation as the JSONL bus rail above — this
-        // turn concluded, so any ephemeral spawn tickets it queued while over
-        // capacity are moot. Best-effort, fail-open no-op when absent.
-        if let Some(tid) = msg.turn_id.as_deref() {
-            let removed = duduclaw_core::spawn_admission::invalidate_owner(
-                home_dir,
-                crate::ephemeral::EPHEMERAL_ADMISSION_CLASS,
-                tid,
-            );
-            if !removed.is_empty() {
-                info!(
-                    turn = tid,
-                    count = removed.len(),
-                    "H19: turn ended — invalidated its queued ephemeral spawn ticket(s)"
-                );
-                for t in &removed {
-                    duduclaw_security::audit::append_tool_call_with_extras(
-                        home_dir,
-                        "system",
-                        "ephemeral_admission_invalidated",
-                        &format!("ticket_id={} turn_id={tid}", t.ticket_id),
-                        true,
-                        &[("ticket_id", serde_json::Value::String(t.ticket_id.clone()))],
-                    );
-                }
+
+        // SQLite turn IDs belong to the origin of a delegated child, so its
+        // completion must not invalidate the origin's ephemeral tickets.
+        // Tickets still expire by TTL; cancelled turns are fenced on replay.
+
+        if matches!(&result, Err(DispatchError::OriginStopped)) {
+            if let Err(error) = queue.fail(&msg.id, crate::downstream_runs::STOPPED).await {
+                if let Some(guard) = &downstream { guard.uncertain(); }
+                return Err(error);
             }
+            continue;
         }
 
         // WP-A4/A5/T10: bridge whatever the collector accumulated over to
@@ -614,18 +957,34 @@ pub(crate) async fn poll_and_dispatch_sqlite(
                 // sub-task died (silent drop). See `dispatch_failure_reply`:
                 // ordinary errors become a classified, non-leaking zh-TW notice;
                 // task-sandbox refusals carry their own operator-safe message.
-                let fallback_text = dispatch_failure_reply(&e);
-                forward_delegation_response(home_dir, &msg.id, &fallback_text, &msg.target).await;
+                let language = crate::prompt_identity::resolve_fixed_message_language_for_id(home_dir, &msg.target).await;
+                let code = match &e { DispatchError::Other(error) => crate::channel_reply::classify_cli_failure(error).as_str(), _ => "unknown" };
+                let reference = crate::work_outcome::WorkOutcome::reference(&host_text).unwrap_or_else(|| msg.id.clone());
+                let fallback_text = format!("{}\n{}", dispatch_failure_reply(&e),
+                    crate::channel_reply::failure_notice::notice_suffix(language.as_deref(), Some(code), &reference));
+                let partial = crate::work_outcome::WorkOutcome::decode(&host_text)
+                    .map(|outcome| outcome.partial().to_owned()).unwrap_or_default();
+                let reason = match &e {
+                    DispatchError::Other(error) => crate::channel_reply::classify_cli_failure(error).into(),
+                    _ => crate::channel_reply::TurnFailureReason::Unknown,
+                };
+                DISPATCH_FAILURE_REFERENCE.scope(DispatchFailureDelivery { reference, language, partial, reason },
+                    forward_delegation_response(home_dir, &msg.id, &fallback_text, &msg.target)).await;
             }
         }
     }
 
     Ok(())
+    }).await
 }
 
 /// Why a dispatch failed, as the two delegation reply paths need it.
 #[derive(Debug)]
 enum DispatchError {
+    OriginStopped,
+    Budget(String),
+    /// Admission was deferred; no runtime started and no failure is charged.
+    AutonomyPaused(String),
     /// The task sandbox refused or failed the task. Its `message` is built
     /// by `task_sandbox` without CLI output or host paths, so it may be
     /// forwarded to the requester.
@@ -636,11 +995,46 @@ enum DispatchError {
 }
 
 impl DispatchError {
+    fn from_string(error: String) -> Self {
+        Self::from_runtime(error)
+    }
+
+    fn from_runtime(error: String) -> Self {
+        if !crate::autonomous_runtime::was_handed_off()
+            && (crate::autonomous_runtime::was_denied() || error.starts_with("AUTONOMY_PAUSED:")) {
+            Self::AutonomyPaused(error)
+        } else if let Some(message) = crate::budget::budget_refusal_message(&error) {
+            Self::Budget(message.to_owned())
+        } else {
+            Self::Other(error)
+        }
+    }
+
+    fn from_sandbox(error: crate::task_sandbox::SandboxFailure) -> Self {
+        if crate::entry_gate::background_refusal_code(&error.message).is_some() {
+            return Self::Other(error.message);
+        }
+        if !crate::autonomous_runtime::was_handed_off()
+            && (crate::autonomous_runtime::was_denied() || error.message.starts_with("AUTONOMY_PAUSED:")) {
+            Self::AutonomyPaused("AUTONOMY_PAUSED: sandbox handoff refused".into())
+        } else if error.code == "budget_refused" {
+            Self::Budget(crate::budget::budget_refusal_message(&error.message)
+                .unwrap_or(&error.message).to_owned())
+        } else if let Some(message) = crate::budget::budget_refusal_message(&error.message) {
+            Self::Budget(message.to_owned())
+        } else {
+            Self::Sandbox(error)
+        }
+    }
+
     /// Full text for host-local records (logs, the queue row).
     fn host_text(&self) -> String {
         match self {
+            Self::OriginStopped => crate::downstream_runs::STOPPED.into(),
+            Self::Budget(message) => format!("{}{message}", crate::budget::BUDGET_REFUSAL_PREFIX),
+            Self::Sandbox(failure) if failure.code == "budget_refused" => format!("{}{}", crate::budget::BUDGET_REFUSAL_PREFIX, failure.message),
             Self::Sandbox(failure) => failure.host_text(),
-            Self::Other(e) => e.clone(),
+            Self::AutonomyPaused(e) | Self::Other(e) => e.clone(),
         }
     }
 }
@@ -652,6 +1046,9 @@ impl DispatchError {
 /// classified, non-leaking fallback: the raw text never leaves the host.
 fn dispatch_failure_reply(error: &DispatchError) -> String {
     match error {
+        DispatchError::OriginStopped => String::new(),
+        DispatchError::Budget(message) => message.clone(),
+        DispatchError::AutonomyPaused(_) => "自主工作已暫停，恢復後再執行。".into(),
         DispatchError::Sandbox(failure) if failure.unavailable => {
             format!("⚠️ 子任務未執行（任務沙箱）：{}", failure.message)
         }
@@ -659,10 +1056,83 @@ fn dispatch_failure_reply(error: &DispatchError) -> String {
             format!("⚠️ 子任務失敗（任務沙箱，{}）：{}", failure.code, failure.message)
         }
         DispatchError::Other(e) => {
+            if let Some(outcome) = crate::work_outcome::WorkOutcome::decode(e) {
+                let notice = crate::channel_reply::failure_notice::work_notice(&outcome, None);
+                return if outcome.partial().trim().is_empty() { notice } else { format!("{}\n\n{notice}", outcome.partial()) };
+            }
             let label = short_failure_label(crate::channel_reply::classify_cli_failure(e));
             format!("⚠️ 子任務處理失敗：{label}。請稍後再試或改寫指令。")
         }
     }
+}
+
+/// RM-087: if `message_id` is the generation request of a custom-skill row that
+/// is still `generating`, record a failure (error → reason, status → `draft`,
+/// the existing editable state) when the dispatch errored or left no draft.
+/// Best-effort: store errors are logged at debug and never affect dispatch.
+async fn settle_custom_skill_generation(
+    home_dir: &Path,
+    message_id: &str,
+    agent_id: &str,
+    outcome: Result<(), &str>,
+) {
+    let Ok(store) = crate::custom_skills::CustomSkillStore::open(home_dir) else {
+        return;
+    };
+    let Ok(Some(rec)) = store.get_by_generation_message(message_id).await else {
+        return;
+    };
+    // `rec` was looked up by this message id, so this is the attempt's own path.
+    let draft_nonempty =
+        crate::custom_skills::file_nonempty(&crate::custom_skills::current_draft_path(home_dir, &rec));
+    let Some(reason) = crate::custom_skills::generation_failure_reason(
+        &rec,
+        Some("dashboard"),
+        message_id,
+        outcome,
+        draft_nonempty,
+    ) else {
+        return;
+    };
+    match store.fail_generation(&rec.id, Some(message_id), &reason).await {
+        Ok(true) => warn!(
+            skill_id = %rec.id,
+            agent = %agent_id,
+            reason = %reason,
+            "custom skill generation failed"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::debug!(skill_id = %rec.id, error = %e, "could not record generation failure"),
+    }
+}
+
+/// Machine-readable reason code (`dispatch:<label>`) stored on a failed
+/// custom-skill generation; the dashboard localizes it. Never raw error text.
+fn dispatch_failure_code(error: &DispatchError) -> String {
+    use crate::channel_reply::FailureReason;
+    let label = match error {
+        DispatchError::OriginStopped => "stopped",
+        DispatchError::Budget(_) => "budget",
+        DispatchError::AutonomyPaused(_) => "autonomy_paused",
+        DispatchError::Sandbox(_) => "sandbox",
+        DispatchError::Other(e) => match crate::channel_reply::classify_cli_failure(e) {
+            FailureReason::BinaryMissing => "binary_missing",
+            FailureReason::AuthFailed => "auth_failed",
+            FailureReason::RateLimited => "rate_limited",
+            FailureReason::Billing => "billing",
+            FailureReason::Timeout | FailureReason::TimeoutTotal => "timeout_total",
+            FailureReason::TimeoutNoProgress => "timeout_no_progress",
+            FailureReason::MaxTurns => "max_turns",
+            FailureReason::SpawnError => "spawn_error",
+            FailureReason::EmptyResponse => "empty_response",
+            FailureReason::NoAccounts => "no_accounts",
+            FailureReason::AccountsCoolingDownLong
+            | FailureReason::AccountsCoolingDownShort
+            | FailureReason::AccountsCoolingDownUnknown => "cooling_down",
+            FailureReason::Unknown => "unknown",
+        },
+    };
+    format!("dispatch:{label}")
 }
 
 /// Short zh-TW category label for a classified dispatch failure, used only in
@@ -675,7 +1145,9 @@ fn short_failure_label(reason: crate::channel_reply::FailureReason) -> &'static 
         FailureReason::AuthFailed => "帳號未登入或認證失效",
         FailureReason::RateLimited => "API 使用量已達上限",
         FailureReason::Billing => "帳號額度已用完",
-        FailureReason::Timeout => "處理超時",
+        FailureReason::Timeout | FailureReason::TimeoutTotal => "已達執行時限，尚未產生最終答案",
+        FailureReason::TimeoutNoProgress => "長時間沒有進展，已停止",
+        FailureReason::MaxTurns => "這一輪的步數用完了",
         FailureReason::SpawnError => "子程序啟動失敗",
         FailureReason::EmptyResponse => "未產生回應內容",
         FailureReason::NoAccounts => "沒有可用帳號",
@@ -724,6 +1196,7 @@ async fn poll_and_dispatch(
     prediction_engine: Option<&Arc<crate::prediction::engine::PredictionEngine>>,
     gvu_ctx: Option<&Arc<crate::prediction::subagent_prediction::GvuTriggerCtx>>,
 ) -> Result<(), String> {
+    Box::pin(async {
     let queue_path = home_dir.join("bus_queue.jsonl");
 
     // Read all lines
@@ -739,7 +1212,7 @@ async fn poll_and_dispatch(
 
     let mut to_dispatch: Vec<BusMessage> = Vec::new();
     let mut remaining_lines: Vec<String> = Vec::new();
-    let mut proactive_sends: Vec<ProactiveSend> = Vec::new();
+    let mut proactive_sends: Vec<(ProactiveSend, String)> = Vec::new();
     // Messages consumed (removed from the queue) without producing a dispatch:
     // oversized, depth-exceeded, invalid id, delegation-denied. They still
     // require the queue rewrite below — without this counter a poll cycle that
@@ -759,7 +1232,11 @@ async fn poll_and_dispatch(
         // used to fall into the "unknown type" arm below and sit in the queue
         // as dead letters FOREVER — the whole proactive feature ended here.
         if let Some(send) = parse_proactive_line(line) {
-            proactive_sends.push(send);
+            if check_autonomous_dispatch(home_dir, registry, &send.agent_id).await.is_err() {
+                remaining_lines.push(line.to_string());
+            } else {
+                proactive_sends.push((send, line.to_string()));
+            }
             continue;
         }
         match serde_json::from_str::<BusMessage>(line) {
@@ -767,6 +1244,23 @@ async fn poll_and_dispatch(
                 if !duduclaw_core::is_valid_agent_id(&msg.agent_id) {
                     warn!("Invalid agent_id in bus queue, skipping");
                     consumed_without_dispatch += 1;
+                    continue;
+                }
+                // A stopped origin is terminal even if its carried identity is
+                // now revoked or malformed. Consume it before any admission
+                // refusal can create a reply to the already withdrawn turn.
+                // Keep the runtime fence below for cancellation after this read;
+                // unreadable fences still follow the existing error-reply path.
+                if let (Some(session), Some(turn)) = (&msg.session_id, &msg.turn_id) {
+                    if matches!(crate::approval::is_turn_cancelled(home_dir, session, turn).await, Ok(true)) {
+                        consumed_without_dispatch += 1;
+                        continue;
+                    }
+                }
+                if !target_ready_for_dispatch(home_dir, registry, &msg.agent_id).await
+                    || check_dispatch_sources(home_dir, registry,
+                        msg.sender_agent.as_deref(), msg.origin_agent.as_deref()).await.is_err() {
+                    remaining_lines.push(line.to_string());
                     continue;
                 }
                 // Enforce payload size limit (BE-H6) — drop, do NOT keep in queue
@@ -808,7 +1302,9 @@ async fn poll_and_dispatch(
                         turn_id: msg.turn_id.clone(),
                         session_id: msg.session_id.clone(),
                         upstream_unknown: false,
+                        spawned: false,
                         lane: None,
+                        on_behalf_of: msg.on_behalf_of.clone(),
                     };
                     consumed_without_dispatch += 1;
                     match serde_json::to_string(&err_response) {
@@ -818,6 +1314,14 @@ async fn poll_and_dispatch(
                             error = %e,
                             "Failed to serialize delegation depth-exceeded error response"
                         ),
+                    }
+                } else if let Some(reason) = bus_fire_time_refusal(home_dir, &msg).await {
+                    // v1.81 P1g: fire-time Personal ownership check (same rule
+                    // as the SQLite rail); consumed with a readable refusal.
+                    consumed_without_dispatch += 1;
+                    match serde_json::to_string(&bus_refusal_response(&msg, reason.to_string())) {
+                        Ok(json) => synthetic_responses.push(json),
+                        Err(e) => warn!(id = %msg.message_id, error = %e, "Failed to serialize Personal refusal"),
                     }
                 } else {
                     // ── WP21 C1: department × rank isolation ──────────────
@@ -833,6 +1337,7 @@ async fn poll_and_dispatch(
                         &msg.agent_id,
                         &msg.message_id,
                         "bus_dispatch",
+                        msg.on_behalf_of.as_deref(),
                     )
                     .await;
                     match outcome {
@@ -875,7 +1380,9 @@ async fn poll_and_dispatch(
             turn_id: msg.turn_id.clone(),
             session_id: msg.session_id.clone(),
             upstream_unknown: false,
+            spawned: false,
             lane: None,
+            on_behalf_of: msg.on_behalf_of.clone(),
         };
         match serde_json::to_string(&err_response) {
             Ok(json) => synthetic_responses.push(json),
@@ -897,7 +1404,14 @@ async fn poll_and_dispatch(
     // This reduces API calls and amortizes the system prompt overhead.
     // Max: 5 messages per coalesced group, 2-second window is implicit
     // (we batch within a single poll cycle which is 5 seconds).
-    let to_dispatch = coalesce_messages(to_dispatch);
+    // Keep the original messages so a late pause restores their exact payloads
+    // and callback identities rather than re-enqueuing a coalesced prompt.
+    let mut deferred_messages: std::collections::HashMap<_, _> = to_dispatch.iter()
+        .map(|message| (message.message_id.clone(), message.clone())).collect();
+    // A protected queue authority binds the exact message, not a merged prompt.
+    let to_dispatch = if duduclaw_core::execution_gate::isolation_required() {
+        to_dispatch
+    } else { coalesce_messages(to_dispatch) };
 
     info!(
         count = to_dispatch.len(),
@@ -931,8 +1445,8 @@ async fn poll_and_dispatch(
     }
 
     // ── Deliver proactive notifications (already removed from the queue) ──
-    for send in proactive_sends {
-        match forward_to_channel(
+    for (send, original) in proactive_sends {
+        match deliver_proactive_if_allowed(home_dir, registry, &queue_path, &original, &send, || forward_to_channel_as(
             home_dir,
             &send.channel,
             &send.channel_id,
@@ -941,10 +1455,10 @@ async fn poll_and_dispatch(
             &send.agent_id,
             &send.agent_id,
             None,
-        )
-        .await
-        {
-            Ok(()) => info!(
+            send.sender_agent.as_deref(),
+        )).await {
+            Ok(false) => continue,
+            Ok(true) => info!(
                 agent = %send.agent_id,
                 channel = %send.channel,
                 chat_id = %send.channel_id,
@@ -974,6 +1488,9 @@ async fn poll_and_dispatch(
 
     let mut handles = Vec::new();
     for msg in to_dispatch {
+        let originals: Vec<_> = std::iter::once(&msg.message_id)
+            .chain(msg.coalesced_ids.iter())
+            .filter_map(|id| deferred_messages.remove(id)).collect();
         let permit = semaphore
             .clone()
             .acquire_owned()
@@ -1010,9 +1527,12 @@ async fn poll_and_dispatch(
         handles.push(tokio::spawn(async move {
             let dispatch_start = Utc::now().to_rfc3339();
             let delegation_env = DelegationEnv {
+                credential_source: format!("bus:{}", msg.message_id),
                 depth: msg.delegation_depth,
                 origin: msg.origin_agent.clone().unwrap_or_default(),
-                sender: msg.sender_agent.clone().unwrap_or_default(),
+                sender: crate::delegation_gate::resolve_sender(
+                    msg.sender_agent.as_deref(), msg.origin_agent.as_deref(),
+                ).unwrap_or_default().to_owned(),
                 hop_depth: msg.hop_depth,
             };
             // Best-effort typing indicator for the duration of the CLI run —
@@ -1022,30 +1542,89 @@ async fn poll_and_dispatch(
                 &home, &msg.message_id, msg.origin_agent.as_deref(),
             ).await;
 
-            // H19: captured before the move below — the turn that is about
-            // to conclude is the natural "session end" boundary for any
-            // ephemeral spawn requests it queued while over capacity (Grok's
-            // "Stop blocks late spawns" analog). See the invalidation call
-            // after this dispatch resolves.
-            let turn_id_for_admission_invalidate = turn_id_for_scope.clone();
-            let dispatch_fut = dispatch_to_agent_outcome(&home, &reg, &msg.agent_id, &msg.payload, &delegation_env);
+            // H19 applies only to the concluding owner, never to a spawned
+            // child carrying that owner's lineage (including admission replay).
+            // Legacy rows without the host marker retain their old behavior.
+            let turn_id_for_admission_invalidate = if msg.spawned { None } else { turn_id_for_scope.clone() };
+            // The legacy queue needs the same boundary as the SQLite queue.
+            let (mut downstream, admission_error) = match crate::downstream_runs::register(
+                &home, msg.session_id.as_deref(), msg.turn_id.as_deref(), msg.on_behalf_of.as_deref(),
+            ) {
+                Ok(guard) => (guard, None),
+                Err(error) => {
+                    warn!(%error, "bus downstream admission refused");
+                    (None, Some(DispatchError::Other("Downstream run admission unavailable".into())))
+                }
+            };
+            let dispatch_fut = Box::pin(async {
+                if let Some(error) = admission_error { return Err(error); }
+                if let (Some(session), Some(turn)) = (&msg.session_id, &msg.turn_id) {
+                    match crate::approval::is_turn_cancelled(
+                        &home, session, turn,
+                    ).await {
+                        Ok(false) => {},
+                        Ok(true) => return Err(DispatchError::OriginStopped),
+                        Err(error) => {
+                            warn!(%error, "bus cancellation fence unavailable");
+                            return Err(DispatchError::Other("Origin turn cancellation check unavailable".into()));
+                        }
+                    }
+                }
+                dispatch_to_agent_outcome(
+                    &home, &reg, &msg.agent_id, &msg.payload, &delegation_env, None,
+                ).await
+            });
             let dispatch_fut = duduclaw_memory::feedback::CURRENT_SESSION_ID
                 .scope(session_id_for_scope, dispatch_fut);
             let dispatch_fut = duduclaw_memory::feedback::CURRENT_TURN_ID
                 .scope(turn_id_for_scope, dispatch_fut);
             let dispatch_fut =
                 crate::memory_provenance::UPSTREAM_UNKNOWN.scope(upstream_unknown, dispatch_fut);
+            let principal = crate::on_behalf_of::from_stored(
+                &home,
+                msg.on_behalf_of.as_deref(),
+                &msg.agent_id,
+                "bus_queue",
+            );
+            let dispatch_fut = crate::on_behalf_of::scope_first(principal, dispatch_fut);
+            let material = crate::isolation_background::material::delegation(
+                msg.sender_agent.as_deref().unwrap_or(""), &msg.agent_id, &msg.payload,
+                msg.turn_id.as_deref(), msg.session_id.as_deref(), msg.lane.as_deref(),
+                msg.delegation_depth, msg.origin_agent.as_deref(), None, msg.sender_agent.as_deref(),
+                msg.upstream_unknown, msg.hop_depth, msg.spawned, msg.on_behalf_of.as_deref());
+            let dispatch_fut = crate::isolation_background::scope_record(
+                &home, "delegation", &msg.message_id, &msg.agent_id,
+                msg.on_behalf_of.as_deref(), &material, pending_isolation_approval(dispatch_fut));
             // The delegation's lane (written by a run in the explore lane,
             // `spawn_agent` / `spawn_ephemeral`): the receiving run stays
             // read-only too, or is refused when the employee cannot carry
             // the lane (fail closed, same rule as `message_queue.lane`).
-            let result = match resolve_dispatch_lane(&home, &msg.agent_id, Ok(false), msg.lane.as_deref()) {
-                Ok(lane) => crate::explore_lane::EXPLORE.scope(lane, dispatch_fut).await,
-                Err(reason) => {
-                    warn!(id = %msg.message_id, agent = %msg.agent_id, reason = %reason, "bus queue: explore-lane run refused");
-                    Err(DispatchError::Other(reason))
+            let dispatch_fut = async {
+                match resolve_dispatch_lane(&home, &msg.agent_id, Ok(false), msg.lane.as_deref()) {
+                    Ok(lane) => crate::explore_lane::EXPLORE.scope(lane, dispatch_fut).await,
+                    Err(reason) => {
+                        warn!(id = %msg.message_id, agent = %msg.agent_id, reason = %reason, "bus queue: explore-lane run refused");
+                        Err(DispatchError::Other(reason))
+                    }
                 }
             };
+            let result = cancellable_dispatch(downstream.as_ref(), dispatch_fut).await;
+
+            if !matches!(&result, Err(DispatchError::OriginStopped)) { drop(downstream.take()); }
+            if matches!(&result, Err(DispatchError::AutonomyPaused(_))) {
+                for original in originals {
+                    match serde_json::to_string(&original) {
+                        Ok(line) => {
+                            if let Err(error) = append_line(&queue, &line).await {
+                                warn!(message_id = %original.message_id, %error,
+                                    "could not restore autonomy-deferred bus message");
+                            }
+                        }
+                        Err(error) => warn!(%error, "could not encode deferred bus message"),
+                    }
+                }
+                return;
+            }
 
             // H19: this turn has concluded — any ephemeral spawn tickets it
             // enqueued while over capacity are now moot (the turn that would
@@ -1079,6 +1658,11 @@ async fn poll_and_dispatch(
                 }
             }
             drop(typing_guard);
+            // The original JSONL entries were durably removed before dispatch.
+            // Do not write a response/retry line or consume any callback.
+            if matches!(&result, Err(DispatchError::OriginStopped)) {
+                return;
+            }
 
             let mut response_text = match &result {
                 Ok(text) => text.clone(),
@@ -1208,6 +1792,22 @@ async fn poll_and_dispatch(
                 "Agent dispatch completed"
             );
 
+            // RM-087: a dashboard-origin reply may be the outcome of a custom-skill
+            // "generate" request. Nobody else consumes it, so settle the row here.
+            if msg.origin_agent.as_deref() == Some("dashboard") {
+                let failure_code = result.as_ref().err().map(dispatch_failure_code);
+                settle_custom_skill_generation(
+                    &home,
+                    &msg.message_id,
+                    &msg.agent_id,
+                    match &failure_code {
+                        None => Ok(()),
+                        Some(code) => Err(code.as_str()),
+                    },
+                )
+                .await;
+            }
+
             // Clone response text before moving into BusMessage (needed for callback forwarding)
             let response_for_callback = response_text.clone();
 
@@ -1228,7 +1828,9 @@ async fn poll_and_dispatch(
                 turn_id: msg.turn_id.clone(),
                 session_id: msg.session_id.clone(),
                 upstream_unknown: false,
+            spawned: false,
                 lane: None,
+                on_behalf_of: msg.on_behalf_of.clone(),
             };
 
             if let Ok(json) = serde_json::to_string(&response_entry) {
@@ -1279,12 +1881,14 @@ async fn poll_and_dispatch(
     }
 
     Ok(())
+    }).await
 }
 
 /// Delegation context injected as environment variables into Claude CLI subprocesses.
 /// The MCP server reads these to track depth without relying on spoofable tool params.
 #[derive(Debug, Clone)]
 struct DelegationEnv {
+    credential_source: String,
     depth: u8,
     origin: String,
     sender: String,
@@ -1305,6 +1909,30 @@ impl DelegationEnv {
     }
 }
 
+async fn cancellable_dispatch<F: std::future::Future<Output = Result<String, DispatchError>>>(
+    guard: Option<&crate::downstream_runs::Guard>, future: F,
+) -> Result<String, DispatchError> {
+    match guard {
+        Some(guard) => guard.run(future).await.map_err(|()| DispatchError::OriginStopped)?,
+        None => future.await,
+    }
+}
+
+/// Returns true only after persisting the cancelled message's terminal state.
+async fn fence_cancelled_turn(
+    home: &Path,
+    queue: &crate::message_queue::MessageQueue,
+    msg: &crate::message_queue::QueueMessage,
+) -> Result<bool, String> {
+    let (Some(session), Some(turn)) = (&msg.session_id, &msg.turn_id) else { return Ok(false); };
+    if crate::approval::is_turn_cancelled(home, session, turn).await? {
+        warn!(message_id = %msg.id, "SQLite queue: cancelled origin turn; dropping delegation");
+        queue.fail(&msg.id, "origin turn cancelled").await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Dispatch a task to an agent — task sandbox (when enabled) → direct call.
 /// Errors flattened to host text, for callers that never reply to a
 /// requester (TaskSpec steps, the replanner).
@@ -1315,7 +1943,7 @@ async fn dispatch_to_agent(
     prompt: &str,
     delegation: &DelegationEnv,
 ) -> Result<String, String> {
-    dispatch_to_agent_outcome(home_dir, registry, agent_id, prompt, delegation)
+    dispatch_to_agent_outcome(home_dir, registry, agent_id, prompt, delegation, None)
         .await
         .map_err(|e| e.host_text())
 }
@@ -1328,74 +1956,163 @@ async fn dispatch_to_agent_outcome(
     agent_id: &str,
     prompt: &str,
     delegation: &DelegationEnv,
+    round_message_id: Option<&str>,
 ) -> Result<String, DispatchError> {
-    #[cfg(test)]
-    {
-        crate::model_call_probe::record("dispatch_to_agent_outcome");
-        if crate::model_call_probe::dry_run() {
-            crate::model_call_probe::set_last_round(
-                crate::runtime::round_task_env().map(|(_, v)| v),
-            );
-            crate::model_call_probe::set_last_lane(crate::explore_lane::in_explore());
-            return Ok("model-call-probe dry run".to_string());
-        }
-    }
-    // O2: ephemeral synthesized agents (`eph-*`) live under
-    // `<home>/agents/.ephemeral/` and are invisible to the registry scan.
-    // Route them through the ephemeral loader; everything downstream
-    // (response append, delegation callback forwarding, prediction record)
-    // is shared with normal agents because this branch sits inside the
-    // same dispatch flow.
-    if crate::ephemeral::is_ephemeral_id(agent_id) {
-        let env_map = delegation.to_env_map();
-        return crate::claude_runner::DELEGATION_ENV
-            .scope(
-                env_map,
-                crate::ephemeral::dispatch(home_dir, registry, agent_id, prompt),
-            )
-            .await
-            .map_err(DispatchError::Other);
-    }
-    // Read isolation flags from agent config.
-    let use_sandbox = {
+    // Freeze `default` before awaiting the final gate: later registry changes
+    // cannot retarget a dispatch that was admitted for another employee.
+    let resolved_agent = resolve_dispatch_agent(registry, agent_id)
+        .await.map_err(|_| DispatchError::Other(crate::entry_gate::background_refusal(
+            &crate::entry_gate::EntryRefusal::AgentNotFound)))?;
+    let agent_id = resolved_agent.as_str();
+    crate::responsibility::test_hooks::pause_point(
+        "autonomy_dispatch_handoff", round_message_id.unwrap_or(agent_id),
+    ).await;
+    check_dispatch_sources(home_dir, registry, Some(&delegation.sender), Some(&delegation.origin))
+        .await.map_err(DispatchError::AutonomyPaused)?;
+
+    // Also covers the task-sandbox branch, which bypasses claude_runner.
+    // Resolve before autonomy's lenient error envelope and credential ingestion.
+    let snapshot = if crate::ephemeral::is_ephemeral_id(agent_id) { None } else {
         let reg = registry.read().await;
-        let agent = if agent_id == "default" {
-            reg.main_agent()
-        } else {
-            reg.get(agent_id)
-        };
-        match agent {
-            Some(a) => a.config.container.sandbox_enabled,
-            None => false,
-        }
+        Some(Arc::new(crate::entry_gate::resolve_and_check(home_dir, &reg, agent_id)
+            .map_err(|refusal| DispatchError::Other(crate::entry_gate::background_refusal(&refusal)))?))
     };
-
-    // Pass delegation context via task-local so prepare_claude_cmd can
-    // inject it as per-subprocess env vars (thread-safe, no global state).
-    let env_map = delegation.to_env_map();
-
-    crate::claude_runner::DELEGATION_ENV
-        .scope(env_map, async {
-            if use_sandbox {
-                info!(agent = agent_id, "Dispatching via task sandbox");
-                match dispatch_sandboxed(home_dir, registry, agent_id, prompt).await {
-                    crate::task_sandbox::SandboxDispatch::Completed(result) => {
-                        return result.map_err(DispatchError::Sandbox);
-                    }
-                    crate::task_sandbox::SandboxDispatch::RunUnsandboxed => {}
+    check_autonomous_dispatch(home_dir, registry, agent_id)
+        .await.map_err(DispatchError::AutonomyPaused)?;
+    let mut callers: Vec<String> = [&delegation.sender, &delegation.origin].into_iter()
+        .filter(|id| !id.is_empty()
+            && !duduclaw_core::delegation_policy::is_system_sender(id)
+            && !duduclaw_core::delegation_policy::is_reserved_queue_sender(id))
+        .cloned().collect();
+    let task_id = if delegation.sender == crate::responsibility::GOAL_LOOP_SENDER {
+        extract_goal_loop_task_id(prompt)
+    } else if delegation.sender == "heartbeat-scheduler" {
+        extract_heartbeat_task_id(prompt)
+    } else { None };
+    if let Some(task_id) = task_id {
+        let store = crate::task_store::TaskStore::open(home_dir).map_err(DispatchError::Other)?;
+        let task = store.get_task(task_id).await.map_err(DispatchError::Other)?
+            .ok_or_else(|| DispatchError::Other("autonomy task source missing".into()))?;
+        if let Some(caller) = crate::autonomous_runtime::task_caller(home_dir, &task) {
+            check_autonomous_dispatch(home_dir, registry, &caller).await
+                .map_err(DispatchError::AutonomyPaused)?;
+            callers.push(caller);
+        }
+    }
+    let run = crate::autonomous_runtime::round_scope(home_dir, round_message_id,
+    crate::autonomous_runtime::scope(home_dir, agent_id, &callers, async {
+        {
+            let loaded = {
+                let reg = registry.read().await;
+                reg.get(agent_id).cloned().map(Box::new)
+            };
+            if let Some(agent) = loaded.as_deref() {
+                if delegation.credential_source.starts_with("message_queue:")
+                    || delegation.credential_source.starts_with("bus:")
+                {
+                    let sender = crate::delegation_gate::resolve_sender(
+                        Some(&delegation.sender), Some(&delegation.origin),
+                    ).unwrap_or_default();
+                    crate::on_behalf_of::access::check_loaded_queue_main_target_for_execution(
+                        home_dir, crate::on_behalf_of::current().as_deref(), agent,
+                        crate::delegation_gate::is_background_system_sender(sender),
+                    ).await.map_err(DispatchError::Other)?;
+                } else {
+                    crate::on_behalf_of::access::check_loaded_main_target_for_execution(
+                        home_dir, crate::on_behalf_of::current().as_deref(), agent,
+                    ).await.map_err(DispatchError::Other)?;
                 }
+                crate::machine_employee::check_loaded(
+                    home_dir, agent, crate::on_behalf_of::current().as_deref(),
+                ).map_err(DispatchError::Other)?;
             }
-            call_claude_for_agent_with_type(
-                home_dir,
-                registry,
-                agent_id,
-                prompt,
-                crate::cost_telemetry::RequestType::Dispatch,
-            )
+        }
+        let credential_prompt = crate::credential_ledger::process_message(
+            home_dir, prompt, &delegation.credential_source, &delegation.sender, agent_id, "dispatch",
+        ).await;
+        let prompt = credential_prompt.as_str();
+        #[cfg(test)]
+        {
+            if crate::model_call_probe::dry_run() {
+                let _admission = crate::autonomous_runtime::admit_current().await
+                    .map_err(DispatchError::from_runtime)?;
+                crate::autonomous_runtime::mark_handoff();
+                crate::model_call_probe::record("dispatch_to_agent_outcome");
+                crate::model_call_probe::set_last_round(
+                    crate::runtime::round_task_env().map(|(_, v)| v),
+                );
+                crate::model_call_probe::set_last_lane(crate::explore_lane::in_explore());
+                crate::model_call_probe::capture_bus_delegation(home_dir, prompt, agent_id).await;
+                crate::responsibility::test_hooks::pause_point("downstream_runtime", prompt).await;
+                return Ok("model-call-probe dry run".to_string());
+            }
+        }
+        // O2: ephemeral synthesized agents (`eph-*`) live under
+        // `<home>/agents/.ephemeral/` and are invisible to the registry scan.
+        // Route them through the ephemeral loader; everything downstream
+        // (response append, delegation callback forwarding, prediction record)
+        // is shared with normal agents because this branch sits inside the
+        // same dispatch flow.
+        if crate::ephemeral::is_ephemeral_id(agent_id) {
+            let env_map = delegation.to_env_map();
+            // Boxed: the ephemeral loader holds a full LoadedAgent across the
+            // runtime await; inline it would dominate this dispatch frame.
+            return crate::claude_runner::DELEGATION_ENV
+                .scope(
+                    env_map,
+                    crate::credential_ledger::DISPATCH_SCANNED.scope(true,
+                        Box::pin(crate::ephemeral::dispatch(home_dir, registry, agent_id, prompt))),
+                )
+                .await
+                .map_err(DispatchError::from_string);
+        }
+        // Read isolation flags from agent config.
+        let use_sandbox = {
+            let reg = registry.read().await;
+            let agent = if agent_id == "default" {
+                reg.main_agent()
+            } else {
+                reg.get(agent_id)
+            };
+            match agent {
+                Some(a) => a.config.container.sandbox_enabled,
+                None => false,
+            }
+        };
+
+        // Pass delegation context via task-local so prepare_claude_cmd can
+        // inject it as per-subprocess env vars (thread-safe, no global state).
+        let env_map = delegation.to_env_map();
+
+        crate::claude_runner::DELEGATION_ENV
+            .scope(env_map, crate::credential_ledger::DISPATCH_SCANNED.scope(true, async {
+                if use_sandbox {
+                    info!(agent = agent_id, "Dispatching via task sandbox");
+                    // The sandbox start transport owns the admission lease.
+                    let sandbox_result = Box::pin(dispatch_sandboxed(home_dir, registry, agent_id, prompt)).await;
+                    match sandbox_result {
+                        crate::task_sandbox::SandboxDispatch::Completed(result) => {
+                            return result.map_err(DispatchError::from_sandbox);
+                        }
+                        crate::task_sandbox::SandboxDispatch::RunUnsandboxed => {}
+                    }
+                }
+                call_claude_for_agent_with_type(
+                    home_dir,
+                    registry,
+                    agent_id,
+                    prompt,
+                    crate::cost_telemetry::RequestType::Dispatch,
+                )
+                .await
+                .map_err(DispatchError::from_runtime)
+            }))
             .await
-            .map_err(DispatchError::Other)
-        })
-        .await
+    }));
+    match snapshot {
+        Some(snapshot) => crate::runtime_dispatch::with_chat_turn_config(snapshot, Box::pin(run)).await,
+        None => run.await,
+    }
 }
 
 /// Execute a task inside the per-agent task sandbox (`crate::task_sandbox`).
@@ -1412,6 +2129,16 @@ async fn dispatch_sandboxed(
     agent_id: &str,
     prompt: &str,
 ) -> crate::task_sandbox::SandboxDispatch {
+    let runtime = {
+        let reg = registry.read().await;
+        let agent = if agent_id == "default" { reg.main_agent() } else { reg.get(agent_id) };
+        agent.and_then(|a| crate::runtime_dispatch::chat_turn_config(Some(&a.dir)))
+            .map(|turn| turn.runtime_settings.provider)
+    };
+    let _live_turn = crate::dashboard_feedback::LiveTurn::dispatch(
+        home_dir, agent_id, crate::cost_telemetry::RequestType::Dispatch,
+        runtime.map(|r| r.as_str()).unwrap_or("claude"),
+    ).await;
     crate::task_sandbox::dispatch(home_dir, registry, agent_id, prompt).await
 }
 
@@ -1440,6 +2167,9 @@ async fn poll_pending_taskspecs(home_dir: &Path, registry: &Arc<RwLock<AgentRegi
             _ => continue,
         };
 
+        if check_autonomous_dispatch(home_dir, registry, &agent_name).await.is_err() {
+            continue;
+        }
         let task_ids = crate::task_spec::TaskSpec::list(&agent_dir);
         for task_id in task_ids {
             let mut spec = match crate::task_spec::TaskSpec::load(&agent_dir, &task_id) {
@@ -1515,6 +2245,19 @@ pub async fn dispatch_taskspec(
     spec: &mut crate::task_spec::TaskSpec,
     agent_dir: &Path,
 ) -> Result<(), String> {
+    let principal = crate::on_behalf_of::from_stored(
+        home_dir, spec.on_behalf_of.as_deref(), &spec.agent_id, "task_spec",
+    );
+    crate::on_behalf_of::scope_first(principal,
+        dispatch_taskspec_inner(home_dir, registry, spec, agent_dir)).await
+}
+
+async fn dispatch_taskspec_inner(
+    home_dir: &Path,
+    registry: &Arc<RwLock<AgentRegistry>>,
+    spec: &mut crate::task_spec::TaskSpec,
+    agent_dir: &Path,
+) -> Result<(), String> {
     use crate::task_spec::*;
 
     info!(
@@ -1555,6 +2298,14 @@ pub async fn dispatch_taskspec(
             step.agent.clone()
         };
 
+        if check_autonomous_dispatch(home_dir, registry, &spec.agent_id).await.is_err()
+            || check_autonomous_dispatch(home_dir, registry, &target_agent).await.is_err()
+        {
+            spec.status = TaskStatus::Planned;
+            spec.save(agent_dir).map_err(|e| format!("Save paused TaskSpec: {e}"))?;
+            return Ok(());
+        }
+
         info!(
             task = %spec.task_id,
             step = step_index,
@@ -1562,6 +2313,16 @@ pub async fn dispatch_taskspec(
             "Executing step: {}",
             &step_desc,
         );
+
+        // Check self-target steps too, including a role/default change since creation.
+        if let Err(reason) = crate::on_behalf_of::access::check_main_target_for_execution(
+            home_dir, crate::on_behalf_of::current().as_deref(), &target_agent,
+        ).await {
+            spec.steps[step_index].status = StepStatus::Failed;
+            spec.status = TaskStatus::Failed;
+            spec.save(agent_dir).map_err(|e| format!("Save refused TaskSpec: {e}"))?;
+            return Err(reason);
+        }
 
         // ── WP21 C1 (TaskSpec rail) ──────────────────────────────────────
         // A `create_task` step may name ANY agent, and this executor reaches
@@ -1581,6 +2342,7 @@ pub async fn dispatch_taskspec(
                     &target_agent,
                     &spec.task_id,
                     "task_spec",
+                    crate::on_behalf_of::current().as_deref(),
                 )
                 .await
             {
@@ -1601,6 +2363,26 @@ pub async fn dispatch_taskspec(
                 return Err(notice);
             }
         }
+        // v1.81 P1g: fire-time Personal ownership check of the step's
+        // employee (owner principal, or the plan's own / same-owner employee).
+        if crate::runtime_readiness::isolation_active() {
+            let (home, target, acting) = (home_dir.to_path_buf(), target_agent.clone(), spec.agent_id.clone());
+            let principal = crate::on_behalf_of::current();
+            let refusal = tokio::task::spawn_blocking(move || {
+                crate::personal_visibility::fire_time_refusal(&home, true, &[principal.as_deref()], Some(&acting), &target)
+            })
+            .await
+            .unwrap_or(Some(crate::personal_visibility::OWNERSHIP_UNAVAILABLE));
+            if let Some(reason) = refusal {
+                warn!(task = %spec.task_id, step = step_index, "TaskSpec step refused: Personal employee");
+                if let Some(s) = spec.steps.get_mut(step_index) {
+                    s.status = StepStatus::Failed;
+                }
+                spec.status = TaskStatus::Failed;
+                spec.save(agent_dir).ok();
+                return Err(reason.to_string());
+            }
+        }
 
         // Build prompt with prior step context
         let prompt = match build_step_prompt(spec, step_index) {
@@ -1616,15 +2398,30 @@ pub async fn dispatch_taskspec(
 
         // Dispatch to agent
         let delegation = DelegationEnv {
+            credential_source: format!("task:{}:step:{step_index}", spec.task_id),
             depth: 0,
             origin: spec.agent_id.clone(),
             sender: spec.agent_id.clone(),
             hop_depth: 0,
         };
-        let result =
-            dispatch_to_agent(home_dir, registry, &target_agent, &prompt, &delegation).await;
+        crate::responsibility::test_hooks::pause_point("autonomy_taskspec_handoff", &spec.task_id).await;
+        let authority_id = format!("{}:{}:step:{step_index}", spec.agent_id, spec.task_id);
+        let material = crate::isolation_background::material::task_spec(spec, step_index);
+        let result = match check_autonomous_dispatch(home_dir, registry, &spec.agent_id).await {
+            Ok(()) => crate::isolation_background::scope_record(home_dir, "task_spec", &authority_id,
+                &target_agent, spec.on_behalf_of.as_deref(), &material, pending_isolation_approval(dispatch_to_agent_outcome(
+                home_dir, registry, &target_agent, &prompt, &delegation, None,
+            ))).await,
+            Err(reason) => Err(DispatchError::AutonomyPaused(reason)),
+        };
 
         match result {
+            Err(DispatchError::AutonomyPaused(_)) => {
+                spec.steps[step_index].status = StepStatus::Pending;
+                spec.status = TaskStatus::Planned;
+                spec.save(agent_dir).map_err(|e| format!("Save paused TaskSpec: {e}"))?;
+                return Ok(());
+            }
             Ok(output) => {
                 // Verify with Auto criteria
                 let criteria_results = verify_step_auto(&spec.steps[step_index], &output);
@@ -1657,7 +2454,7 @@ pub async fn dispatch_taskspec(
                 }
             }
             Err(e) => {
-                handle_step_failure(spec, step_index, &e, home_dir, registry, agent_dir).await?;
+                handle_step_failure(spec, step_index, &e.host_text(), home_dir, registry, agent_dir).await?;
             }
         }
 
@@ -1689,6 +2486,14 @@ async fn handle_step_failure(
     agent_dir: &Path,
 ) -> Result<(), String> {
     use crate::task_spec::*;
+
+    if crate::entry_gate::background_refusal_code(error).is_some()
+        || crate::budget::budget_refusal_message(error).is_some() {
+        spec.steps[step_index].status = StepStatus::Failed;
+        spec.status = TaskStatus::Failed;
+        spec.save(agent_dir).ok();
+        return Err(error.to_owned());
+    }
 
     let action = spec.mark_failed(step_index, error);
     spec.save(agent_dir).ok();
@@ -1733,9 +2538,10 @@ async fn handle_step_failure(
             );
 
             let delegation = DelegationEnv {
+                credential_source: format!("task:{}:replan:{failed_step}", spec.task_id),
                 depth: 0,
                 origin: spec.agent_id.clone(),
-                sender: "__planner__".to_string(),
+                sender: spec.agent_id.clone(),
                 hop_depth: 0,
             };
             let planner_response = dispatch_to_agent(
@@ -1783,13 +2589,18 @@ fn coalesce_messages(messages: Vec<BusMessage>) -> Vec<BusMessage> {
     use std::collections::HashMap;
 
     // Group by agent_id, preserving insertion order via Vec
-    let mut groups: HashMap<String, Vec<BusMessage>> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<_, Vec<BusMessage>> = HashMap::new();
+    let mut order = Vec::new();
 
     for msg in messages {
         // A read-only (lane) delegation is never merged with an ordinary one:
         // the merged run would take the lane of whichever came first.
-        let key = format!("{}\u{0}{}", msg.agent_id, if msg.lane.is_some() { "L" } else { "" });
+        // Nor is work for one person merged with work for another (or for
+        // nobody): the merged run would act for whoever came first.
+        let key = (
+            msg.agent_id.clone(), msg.lane.clone(), msg.on_behalf_of.clone(),
+            msg.session_id.clone(), msg.turn_id.clone(), msg.spawned,
+        );
         let entry = groups.entry(key.clone()).or_default();
         if entry.is_empty() {
             order.push(key);
@@ -1863,7 +2674,9 @@ fn coalesce_messages(messages: Vec<BusMessage>) -> Vec<BusMessage> {
                 turn_id: first.turn_id.clone(),
                 session_id: first.session_id.clone(),
                 upstream_unknown: first.upstream_unknown,
+                spawned: first.spawned,
                 lane: first.lane.clone(),
+                on_behalf_of: first.on_behalf_of.clone(),
             });
         }
     }
@@ -1879,22 +2692,14 @@ pub async fn append_line(path: &Path, line: &str) -> Result<(), String> {
     let line = line.to_string();
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
-        // `read(true)`: on Windows an append-only handle lacks FILE_WRITE_DATA,
-        // and LockFileEx needs read or write access, so the lock (and with it
-        // every bus response) failed there.
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-
-        duduclaw_core::platform::flock_exclusive(&file)
-            .map_err(|e| format!("flock failed on {}: {e}", path.display()))?;
-
-        writeln!(file, "{line}")
-            .map_err(|e| format!("Failed to write to {}: {e}", path.display()))?;
-        Ok(())
+        duduclaw_core::with_file_lock(&path, || {
+            // Keep the data-inode lock for legacy writers, and use the shared
+            // sidecar lock for writers which replace the queue atomically.
+            let mut file = std::fs::OpenOptions::new()
+                .create(true).read(true).append(true).open(&path)?;
+            duduclaw_core::platform::flock_exclusive(&file)?;
+            writeln!(file, "{line}")
+        }).map_err(|e| format!("Failed to append {}: {e}", path.display()))
     })
     .await
     .map_err(|e| format!("spawn_blocking: {e}"))?
@@ -1990,7 +2795,7 @@ async fn cleanup_stale_delegation_callbacks(home_dir: &Path) {
     let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
     let result = tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(&db_path).ok()?;
-        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+        let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
         conn.execute(
             "DELETE FROM delegation_callbacks WHERE created_at < ?1",
             rusqlite::params![cutoff],
@@ -2245,6 +3050,8 @@ pub async fn reforward_message(
 /// `duduclaw-cli::mcp::send_to_agent_with_ctx` — kept local to avoid
 /// a cross-crate dep on the MCP server module.
 fn parse_reply_channel(rc: &str) -> Result<(String, String, Option<String>), String> {
+    // An employee bucket (`#agent:`) is not part of the chat id (B11).
+    let rc = duduclaw_core::session_conversation(rc);
     let parts: Vec<&str> = rc.splitn(3, ':').collect();
     if parts.len() < 2 {
         return Err(format!(
@@ -2274,6 +3081,49 @@ struct ProactiveSend {
     channel_id: String,
     thread_id: Option<String>,
     message: String,
+    /// B11: the employee whose own bot / app the target conversation came in
+    /// through (`None` = the default token cascade).
+    sender_agent: Option<String>,
+}
+
+/// Re-check immediately before delivery; restore the exact queued notification
+/// if the operator paused after classification. Direct human replies bypass it.
+async fn deliver_proactive_if_allowed<F, Fut>(
+    home: &Path,
+    registry: &Arc<RwLock<AgentRegistry>>,
+    queue: &Path,
+    original: &str,
+    send: &ProactiveSend,
+    deliver: F,
+) -> Result<bool, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if check_autonomous_dispatch(home, registry, &send.agent_id).await.is_err() {
+        append_line(queue, original).await?;
+        return Ok(false);
+    }
+    let chat = if send.channel == "discord" {
+        send.thread_id.as_deref().unwrap_or(&send.channel_id)
+    } else { &send.channel_id };
+    if crate::takeover::is_target_paused(home, &send.channel, chat) { return Ok(false); }
+    let cascade = matches!(send.channel.as_str(), "telegram" | "line" | "discord" | "slack")
+        .then_some(send.agent_id.as_str());
+    let sender = Box::pin(crate::conversation_ledger::delivery::sender_agent(home, &send.channel, chat,
+        send.sender_agent.as_deref(), cascade)).await;
+    let landing = {
+        let registry = registry.read().await;
+        let thread = if matches!(send.channel.as_str(), "telegram" | "slack") { send.thread_id.as_deref() } else { None };
+        Box::pin(crate::conversation_ledger::resolve_landing(home, &send.channel, chat, thread,
+            sender.as_deref(), &send.agent_id, Some(&registry))).await.ok()
+    };
+    Box::pin(crate::conversation_ledger::delivery::record_delivery(home, landing.as_ref(), &send.channel,
+        crate::session_notice::NoticeKind::Proactive, "heartbeat", "", async {
+            deliver().await?;
+            Ok::<_, String>(prepare_channel_text(&send.message))
+        })).await?;
+    Ok(true)
 }
 
 /// Parse one bus-queue line as a `proactive_notification`, `None` for every
@@ -2288,7 +3138,20 @@ fn parse_proactive_line(line: &str) -> Option<ProactiveSend> {
     }
     let agent_id = v.get("agent_id")?.as_str()?.trim().to_string();
     let channel = v.get("channel")?.as_str()?.trim().to_string();
-    let chat_id = v.get("chat_id")?.as_str()?.trim().to_string();
+    let raw_chat = v.get("chat_id")?.as_str()?.trim();
+    // A chat id taken from a bucketed session id (`<chat>#agent:<id>`) is
+    // the chat plus the employee whose own bot the conversation used (B11).
+    let (chat_part, bucket_sender) = match raw_chat.split_once("#agent:") {
+        Some((chat, agent)) => (chat, Some(agent.to_string())),
+        None => (raw_chat, None),
+    };
+    let chat_id = chat_part.to_string();
+    let sender_agent = v
+        .get("sender_agent")
+        .and_then(|s| s.as_str())
+        .map(str::to_string)
+        .or(bucket_sender)
+        .filter(|a| duduclaw_core::is_valid_agent_id(a));
     let message = v.get("message")?.as_str()?.trim().to_string();
     if agent_id.is_empty() || channel.is_empty() || chat_id.is_empty() || message.is_empty() {
         return None;
@@ -2309,12 +3172,13 @@ fn parse_proactive_line(line: &str) -> Option<ProactiveSend> {
         channel_id,
         thread_id,
         message,
+        sender_agent,
     })
 }
 
 /// Check if a delegation callback exists for this message and forward
 /// the response to the originating channel.
-async fn forward_delegation_response(
+pub(crate) async fn forward_delegation_response(
     home_dir: &Path,
     original_message_id: &str,
     response_text: &str,
@@ -2332,20 +3196,28 @@ async fn forward_delegation_response(
             Ok(c) => c,
             Err(_) => return None,
         };
-        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+        let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
+        // B11 column; a table created by an older writer may lack it, and a
+        // RETURNING over a missing column would drop the forward. "Duplicate
+        // column" is the expected error once it exists.
+        let _ = conn.execute("ALTER TABLE delegation_callbacks ADD COLUMN sender_agent TEXT", []);
 
         conn.query_row(
             "DELETE FROM delegation_callbacks WHERE message_id = ?1 \
-             RETURNING message_id, agent_id, channel_type, channel_id, thread_id, retry_count",
+             RETURNING message_id, agent_id, channel_type, channel_id, thread_id, retry_count, sender_agent",
             rusqlite::params![msg_id],
             |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, i32>(5)?,
+                    (
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i32>(5)?,
+                    ),
+                    row.get::<_, Option<String>>(6)?
+                        .filter(|s| duduclaw_core::is_valid_agent_id(s)),
                 ))
             },
         )
@@ -2355,7 +3227,8 @@ async fn forward_delegation_response(
     .ok()
     .flatten();
 
-    let Some((_, callback_agent_id, channel_type, channel_id, thread_id, retry_count)) = callback
+    let Some(((_, callback_agent_id, channel_type, channel_id, thread_id, retry_count), sender_agent)) =
+        callback
     else {
         // No callback registered — this is the legitimate case for purely
         // internal delegations (cron/reminder/heartbeat), but it is ALSO
@@ -2372,6 +3245,16 @@ async fn forward_delegation_response(
         );
         return;
     };
+
+    // Apply the public-visitor boundary after resolving the actual callback.
+    let visitor_notice = DISPATCH_FAILURE_REFERENCE.try_with(|failure| {
+        let sid = format!("{channel_type}:{channel_id}");
+        (crate::channel_reply::assembly::public_session(&sid)
+            || (channel_type == "webchat" && crate::webchat::is_widget_visitor(&channel_id)))
+            .then(|| format!("{}\n{}", crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE,
+                crate::channel_reply::failure_notice::notice_suffix(failure.language.as_deref(), None, &failure.reference)))
+    }).ok().flatten();
+    let response_text = visitor_notice.as_deref().unwrap_or(response_text);
 
     // v1.8.20: look up the chain root (original origin_agent) so
     // `forward_to_channel` can cascade token resolution from the
@@ -2398,7 +3281,7 @@ async fn forward_delegation_response(
         "Forwarding sub-agent response to originating channel"
     );
 
-    match forward_to_channel(
+    let (forwarded, partial) = crate::telegram_send::track_partial(forward_to_channel_as(
         home_dir,
         &channel_type,
         &channel_id,
@@ -2407,9 +3290,10 @@ async fn forward_delegation_response(
         responder_agent,
         &callback_agent_id,
         chain_root.as_deref(),
+        sender_agent.as_deref(),
     )
-    .await
-    {
+    ).await;
+    match forwarded {
         Ok(()) => {
             // v1.8.17 Fix 2 (Option A): forward succeeded — also persist the
             // sub-agent's reply into the PARENT agent's session history so
@@ -2437,13 +3321,13 @@ async fn forward_delegation_response(
         }
         Err(e) => {
             let next_retry = retry_count + 1;
-            if next_retry >= 5 {
+            if partial || next_retry >= 5 {
                 warn!(
                     channel = %channel_type,
                     chat_id = %channel_id,
                     error = %e,
                     retries = retry_count,
-                    "Delegation callback forwarding permanently failed after 5 retries — dropping"
+                    "Delegation callback forwarding stopped after partial delivery or retry limit — dropping"
                 );
             } else {
                 warn!(
@@ -2459,72 +3343,19 @@ async fn forward_delegation_response(
                 let ch_type = channel_type.clone();
                 let ch_id = channel_id.clone();
                 let tid = thread_id.clone();
+                let sender = sender_agent.clone();
                 let now = chrono::Utc::now().to_rfc3339();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(conn) = rusqlite::Connection::open(&db_path) {
-                        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+                        let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
                         let _ = conn.execute(
                             "INSERT OR IGNORE INTO delegation_callbacks \
-                             (message_id, agent_id, channel_type, channel_id, thread_id, retry_count, created_at) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                            rusqlite::params![msg_id, agent, ch_type, ch_id, tid, next_retry, now],
+                             (message_id, agent_id, channel_type, channel_id, thread_id, retry_count, created_at, sender_agent) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            rusqlite::params![msg_id, agent, ch_type, ch_id, tid, next_retry, now, sender],
                         );
                     }
                 }).await;
-            }
-        }
-    }
-}
-
-/// Candidate session_id forms to try for a given channel context.
-///
-/// Different channels use different session_id grammars (see `channel_reply.rs`
-/// and each channel handler). Unfortunately, the delegation_callbacks row
-/// stores `(channel_type, channel_id, thread_id)` as flat columns, and for
-/// Discord the `discord:thread:<id>` prefix is collapsed to `channel_id=<id>,
-/// thread_id=None` (see `mcp.rs::send_to_agent`). That loses information, so
-/// we return ALL plausible session_ids and the caller tries them in order —
-/// appending to whichever session already exists (we never want to create a
-/// brand-new session from the forward path).
-///
-/// Order matters: we return the more-specific (thread-scoped) form first.
-fn candidate_session_ids(
-    channel_type: &str,
-    channel_id: &str,
-    thread_id: Option<&str>,
-) -> Vec<String> {
-    match channel_type {
-        "discord" => {
-            // Could be either `discord:<id>` or `discord:thread:<id>` —
-            // try thread form first since the information was lost on insert.
-            vec![
-                format!("discord:thread:{channel_id}"),
-                format!("discord:{channel_id}"),
-            ]
-        }
-        "telegram" => {
-            if let Some(tid) = thread_id {
-                vec![format!("telegram:{channel_id}:{tid}")]
-            } else {
-                vec![format!("telegram:{channel_id}")]
-            }
-        }
-        "slack" => {
-            if let Some(ts) = thread_id {
-                vec![format!("slack:{channel_id}:{ts}")]
-            } else {
-                vec![format!("slack:{channel_id}")]
-            }
-        }
-        // Generic `<channel>:<id>[:<thread_id>]`
-        _ => {
-            if let Some(tid) = thread_id {
-                vec![
-                    format!("{channel_type}:{channel_id}:{tid}"),
-                    format!("{channel_type}:{channel_id}"),
-                ]
-            } else {
-                vec![format!("{channel_type}:{channel_id}")]
             }
         }
     }
@@ -2600,7 +3431,7 @@ async fn append_subagent_reply_to_parent_session(
         chain_root_agent,
         responder_agent,
         response_text,
-        crate::redaction_sources::current(),
+        crate::redaction_sources::current(home_dir),
     )
     .await
 }
@@ -2626,7 +3457,7 @@ async fn append_subagent_reply_to_parent_session_with(
     chain_root_agent: Option<&str>,
     responder_agent: &str,
     response_text: &str,
-    redaction: Option<std::sync::Arc<duduclaw_redaction::RedactionManager>>,
+    redaction: crate::redaction_sources::RedactionState,
 ) {
     let db_path = home_dir.join("sessions.db");
     if !db_path.exists() {
@@ -2644,15 +3475,28 @@ async fn append_subagent_reply_to_parent_session_with(
     // Two variants of the content — direct vs relayed. The reply body is
     // redacted per owning agent inside the closure (the owner is only known
     // once the session row is read), so only the owned strings move in.
-    let response_owned = response_text.to_string();
+    let failure = DISPATCH_FAILURE_REFERENCE.try_with(Clone::clone).ok();
+    let response_owned = failure.as_ref().map(|f| f.partial.clone()).unwrap_or_else(|| response_text.to_string());
+    let failed = failure.is_some();
     let responder_owned = responder_agent.to_string();
 
-    let candidates = candidate_session_ids(channel_type, channel_id, thread_id);
     let parent = parent_agent_id.to_string();
     let root = chain_root_agent
         .filter(|s| !s.is_empty() && *s != parent_agent_id)
         .map(str::to_string);
+    // An employee's own-bot or `@`-called turn lives in its bucket of the
+    // conversation (`<sid>#agent:<id>`, B11): try the parent's and the chain
+    // root's bucket before the conversation itself.
+    let candidates = with_agent_buckets(
+        candidate_session_ids(channel_type, channel_id, thread_id),
+        std::iter::once(parent.as_str()).chain(root.as_deref()),
+    );
 
+    // Capture task-local widget identity before entering spawn_blocking.
+    let candidates: Vec<_> = candidates.into_iter().map(|sid| {
+        let public = crate::channel_reply::assembly::public_session(&sid);
+        (sid, public)
+    }).collect();
     let ch_type = channel_type.to_string();
     let ch_id = channel_id.to_string();
     let responder_for_log = responder_agent.to_string();
@@ -2660,16 +3504,21 @@ async fn append_subagent_reply_to_parent_session_with(
     let result = tokio::task::spawn_blocking(move || -> Result<Option<(String, bool)>, String> {
         let conn =
             rusqlite::Connection::open(&db_path).map_err(|e| format!("open sessions.db: {e}"))?;
-        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+        let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
         let now = chrono::Utc::now().to_rfc3339();
 
         // Try each candidate session_id in order. Accept a session whose
         // owner matches either the direct parent OR the chain root.
         // Direct match wins if both are available for the same session.
-        for sid in &candidates {
+        for (sid, public) in &candidates {
+            // RM-173: a user clear left at its original id
+            // (`STUCK_USER_CLEAR`) is not a live conversation — skip it.
             let existing: Option<String> = conn
                 .query_row(
-                    "SELECT agent_id FROM sessions WHERE id = ?1",
+                    &format!(
+                        "SELECT agent_id FROM sessions WHERE id = ?1 AND NOT {}",
+                        crate::session::STUCK_USER_CLEAR
+                    ),
                     rusqlite::params![sid],
                     |row| row.get(0),
                 )
@@ -2692,8 +3541,14 @@ async fn append_subagent_reply_to_parent_session_with(
                 continue;
             };
 
+            // Match direct-channel history: public visitors retain no failed
+            // partials; other sessions retain only nonempty model partials.
+            if failed && (*public || response_owned.trim().is_empty()) {
+                return Ok(Some((sid.clone(), is_relayed)));
+            }
+
             let content = subagent_reply_turn_content(
-                redaction.as_ref(),
+                &redaction,
                 &owner,
                 sid,
                 &responder_owned,
@@ -2711,8 +3566,13 @@ async fn append_subagent_reply_to_parent_session_with(
             .map_err(|e| format!("insert session_messages: {e}"))?;
 
             conn.execute(
-                "UPDATE sessions SET total_tokens = total_tokens + ?1, last_active = ?2 \
-                 WHERE id = ?3",
+                // RM-173: a new message lifts a retention archive (never a
+                // user clear).
+                &format!(
+                    "UPDATE sessions SET total_tokens = total_tokens + ?1, last_active = ?2, \
+                     {} WHERE id = ?3",
+                    crate::session::UNARCHIVE_ON_ACTIVITY
+                ),
                 rusqlite::params![tokens, now, sid],
             )
             .map_err(|e| format!("update sessions: {e}"))?;
@@ -2726,6 +3586,18 @@ async fn append_subagent_reply_to_parent_session_with(
 
     match result {
         Ok(Ok(Some((sid, is_relayed)))) => {
+            if let Some(failure) = failure {
+                match crate::session::SessionManager::new(&home_dir.join("sessions.db")) {
+                    Ok(manager) => {
+                        if let Err(error) = manager.record_turn_failure(&sid, &failure.reference,
+                            failure.reason, failure.language.as_deref(), None).await {
+                            warn!(%error, "Delegation failure notice persistence failed");
+                        }
+                    }
+                    Err(error) => warn!(%error, "Delegation failure session store unavailable"),
+                }
+            }
+
             info!(
                 parent = %parent_agent_id,
                 responder = %responder_for_log,
@@ -2774,13 +3646,13 @@ async fn append_subagent_reply_to_parent_session_with(
 /// Build the `<subagent_reply>` turn written into the owner's session.
 ///
 /// `[redaction.sources] sub_agent` decides the body: `inherit` / `off` /
-/// `selective` (and no manager at all) leave it byte-identical to the
-/// pre-wiring format; `on` replaces values matched by the owner's rules with
+/// `selective` (or confirmed Disabled) leave it byte-identical to the
+/// pre-wiring format; Poisoned withholds it; `on` replaces values matched by the owner's rules with
 /// tokens minted under `(owner, session_id)`. A redaction error never lets
 /// the raw body through: the turn carries the fixed withheld notice instead,
 /// so the owner still sees that a reply arrived.
 fn subagent_reply_turn_content(
-    redaction: Option<&std::sync::Arc<duduclaw_redaction::RedactionManager>>,
+    redaction: &crate::redaction_sources::RedactionState,
     owner_agent: &str,
     session_id: &str,
     responder_agent: &str,
@@ -2865,29 +3737,148 @@ pub(crate) fn prepare_channel_text(text: &str) -> String {
 
 /// Sanitize agent response text before forwarding to a public channel.
 /// Strips internal paths, DUDUCLAW_SYSTEM markers, and other implementation details.
-fn sanitize_for_channel(text: &str) -> String {
+pub(crate) fn sanitize_for_channel(text: &str) -> String {
     text.lines()
         .filter(|line| !line.contains("[DUDUCLAW_SYSTEM:"))
-        .map(|line| {
-            // Redact absolute paths like /Users/xxx/... or /home/xxx/...
-            if line.contains("/Users/") || line.contains("/home/") {
-                let mut result = line.to_string();
-                for prefix in &["/Users/", "/home/"] {
-                    while let Some(start) = result.find(prefix) {
-                        let end = result[start..]
-                            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == ')')
-                            .map(|e| start + e)
-                            .unwrap_or(result.len());
-                        result.replace_range(start..end, "[path]");
-                    }
-                }
-                result
-            } else {
-                line.to_string()
-            }
-        })
+        .map(redact_channel_paths)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Mask only home-directory tokens, retaining the v1.83 scope rather than
+/// treating every slash command, route, or rooted path as private information.
+/// Unix `Users`/`home` must be the first segment, or follow one of the explicit
+/// filesystem roots below: this hides temporary/mounted home prefixes without
+/// mistaking `/api/Users/list` for a home. A nonempty following segment is required.
+/// Drive paths also accept case-insensitive `Users` and backslash separators.
+/// `file://` authorities are skipped before applying the same path rules; HTTP(S),
+/// UNC and tilde paths are not candidates. Unix segment matching is case-sensitive.
+/// Scan left to right once, truncating already copied prefixes on qualification
+/// so the whole token is hidden. Only qualified paths consume quoted/bracketed
+/// spaces through the matching closer; full-width prose punctuation always ends
+/// a path. All offsets come from char_indices, including output truncation points.
+///
+/// As a v1.83.0 privacy floor for paths containing spaces, an otherwise unmasked
+/// mid-token `/Users/` or `/home/` with a nonempty name hides that suffix through
+/// the next whitespace, closer, or full-width punctuation. HTTP(S) URLs up to
+/// their end, UNC paths, tilde paths, and slash-rooted tokens whose first segment
+/// is unlisted remain exempt; this floor does not extend to Windows backslash paths.
+fn redact_channel_paths(line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut chars = line.char_indices().peekable();
+    let mut closers = Vec::new();
+    let mut boundary = true;
+    let mut floor_exempt = false;
+    while let Some((at, c)) = chars.next() {
+        let rest = line.get(at..).unwrap_or_default();
+        if boundary {
+            floor_exempt = c == '~' || c == '\\';
+        }
+        if boundary && (rest.starts_with("https://") || rest.starts_with("http://")) {
+            output.push(c);
+            while let Some(&(_, next)) = chars.peek() {
+                if next.is_whitespace() || is_path_closer(next) || is_full_width_path_punctuation(next) { break; }
+                output.push(next);
+                chars.next();
+            }
+            boundary = false;
+            continue;
+        }
+        let bytes = rest.as_bytes();
+        let drive = c.is_ascii_alphabetic() && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'/' | b'\\'));
+        let file = rest.starts_with("file://");
+        if boundary && (c == '/' || drive || file) {
+            let output_start = output.len();
+            output.push(c);
+            // Consume only the fixed introducer, never scan the token twice.
+            let prefix_len = if file { 7 } else if drive { 3 } else { 1 };
+            for _ in 1..prefix_len {
+                if let Some((_, next)) = chars.next() { output.push(next); }
+            }
+            let mut authority = file;
+            let mut segment_start = at + prefix_len;
+            let mut first = true;
+            let mut filesystem_root = false;
+            let mut awaiting_name = false;
+            let mut qualified = false;
+            let closer = closers.last().copied();
+            while let Some(&(pos, next)) = chars.peek() {
+                if is_full_width_path_punctuation(next) || closer == Some(next)
+                    || ((!qualified || closer.is_none()) && (next.is_whitespace() || is_path_closer(next))) {
+                    break;
+                }
+                let separator = next == '/' || (drive && next == '\\');
+                if authority {
+                    if separator {
+                        authority = false;
+                        segment_start = pos + next.len_utf8();
+                    }
+                } else if separator {
+                    let segment = line.get(segment_start..pos).unwrap_or_default();
+                    if first {
+                        filesystem_root = matches!(segment, "private" | "var" | "tmp" | "Volumes"
+                            | "mnt" | "media" | "data" | "srv" | "opt" | "root" | "System" | "Library");
+                    }
+                    awaiting_name = (first || filesystem_root)
+                        && (segment == "home" || segment == "Users"
+                            || (drive && segment.eq_ignore_ascii_case("Users")));
+                    first = false;
+                    segment_start = pos + next.len_utf8();
+                } else if awaiting_name && !qualified {
+                    qualified = true;
+                    output.truncate(output_start);
+                    output.push_str("[path]");
+                }
+                if !qualified { output.push(next); }
+                chars.next();
+            }
+            boundary = false;
+            continue;
+        }
+        let home_prefix_len = if rest.starts_with("/Users/") { 7 }
+            else if rest.starts_with("/home/") { 6 } else { 0 };
+        if !boundary && !floor_exempt && home_prefix_len != 0
+            && rest.get(home_prefix_len..).and_then(|name| name.chars().next())
+                .is_some_and(|name| !name.is_whitespace() && !is_path_closer(name)
+                    && !is_full_width_path_punctuation(name)) {
+            output.push_str("[path]");
+            while let Some(&(_, next)) = chars.peek() {
+                if next.is_whitespace() || is_path_closer(next) || is_full_width_path_punctuation(next) { break; }
+                chars.next();
+            }
+            boundary = false;
+            continue;
+        }
+        output.push(c);
+        if closers.last() == Some(&c) {
+            closers.pop();
+        } else if let Some(closer) = path_matching_closer(c) {
+            closers.push(closer);
+        }
+        boundary = c.is_whitespace() || path_matching_closer(c).is_some()
+            || is_path_closer(c) || is_full_width_path_punctuation(c)
+            || matches!(c, ':' | '=' | ',' | ';');
+    }
+    output
+}
+
+fn path_matching_closer(c: char) -> Option<char> {
+    match c {
+        '\'' | '"' | '`' => Some(c),
+        '(' => Some(')'), '[' => Some(']'), '{' => Some('}'),
+        '（' => Some('）'), '「' => Some('」'), '『' => Some('』'),
+        '【' => Some('】'),
+        _ => None,
+    }
+}
+
+fn is_path_closer(c: char) -> bool {
+    matches!(c, '\'' | '"' | '`' | ')' | ']' | '}' | '）' | '」' | '』' | '】')
+}
+
+fn is_full_width_path_punctuation(c: char) -> bool {
+    matches!(c, '：' | '，' | '。' | '；' | '、' | '！' | '？')
 }
 
 /// Validate that a channel_id contains only safe characters (alphanumeric, hyphen, underscore).
@@ -2956,6 +3947,36 @@ async fn forward_to_channel(
     originating_agent: &str,
     chain_root_agent: Option<&str>,
 ) -> Result<(), String> {
+    forward_to_channel_as(
+        home_dir,
+        channel_type,
+        channel_id,
+        thread_id,
+        text,
+        responder_agent,
+        originating_agent,
+        chain_root_agent,
+        None,
+    )
+    .await
+}
+
+/// [`forward_to_channel`] for a conversation that came in through an AI
+/// employee's own bot / app (`sender`, B11): the answer goes out through that
+/// same bot / app and nothing else — a missing token is an error, never a
+/// switch to the shared bot or to the callback agent's own bot.
+#[allow(clippy::too_many_arguments)]
+async fn forward_to_channel_as(
+    home_dir: &Path,
+    channel_type: &str,
+    channel_id: &str,
+    thread_id: Option<&str>,
+    text: &str,
+    responder_agent: &str,
+    originating_agent: &str,
+    chain_root_agent: Option<&str>,
+    sender: Option<&str>,
+) -> Result<(), String> {
     // Validate channel_id format to prevent URL injection / SSRF
     validate_channel_id(channel_type, channel_id)?;
     if let Some(tid) = thread_id {
@@ -3009,6 +4030,15 @@ async fn forward_to_channel(
     // Escape agent name for Telegram MarkdownV1 to prevent formatting injection
     let safe_agent = escape_markdown_v1(responder_agent);
 
+    // Chat must see the whole table schema before any chunking. Its sender
+    // converts once, then splits the converted text for the API limit.
+    if channel_type == "googlechat" {
+        let report = format!("📨 **{}** 的回報：\n\n{}", safe_agent, safe_text);
+        return crate::googlechat::send_text_to_space_as(home_dir, sender, channel_id, &report)
+            .await
+            .map_err(|e| e.user_message(home_dir));
+    }
+
     // Split the body into paragraph/line-aligned chunks instead of truncating.
     // For everything except Telegram/Slack MarkdownV1 escaping, the splitter
     // prefers `\n\n`, then `\n`, then spaces, and only hard-cuts as a last
@@ -3039,73 +4069,31 @@ async fn forward_to_channel(
 
     match channel_type {
         "telegram" => {
-            let token = resolve_forward_token(
-                home_dir,
-                originating_agent,
-                chain_root_agent,
-                "telegram",
-                &config,
-                "telegram_bot_token_enc",
-                "telegram_bot_token",
-            )
-            .await;
+            let token = match sender {
+                Some(agent) => own_telegram_token(home_dir, agent).await?,
+                None => {
+                    resolve_forward_token(
+                        home_dir,
+                        originating_agent,
+                        chain_root_agent,
+                        "telegram",
+                        &config,
+                        "telegram_bot_token_enc",
+                        "telegram_bot_token",
+                    )
+                    .await
+                }
+            };
             if token.is_empty() {
                 return Err("telegram_bot_token not configured".into());
             }
-            let url = format!("https://api.telegram.org/bot{}/sendMessage", token);
-            for (i, body) in chunks.iter().enumerate() {
-                let mut payload = serde_json::json!({
-                    "chat_id": channel_id,
-                    "text": body,
-                    "parse_mode": "Markdown",
-                });
-                if let Some(tid) = thread_id {
-                    if let Ok(tid_num) = tid.parse::<i64>() {
-                        payload["message_thread_id"] = serde_json::json!(tid_num);
-                    }
-                }
-                let resp = http.post(&url).json(&payload).send().await.map_err(|e| {
-                    format!(
-                        "telegram send chunk {}/{}: {}",
-                        i + 1,
-                        total,
-                        crate::secret_redact::redact_secrets(&e.to_string())
-                    )
-                })?;
-                if !resp.status().is_success() {
-                    // Retry without parse_mode in case Markdown causes issues on this chunk.
-                    // A failure here (network error or non-2xx) MUST propagate as Err —
-                    // this used to only `warn!` and fall through to `Ok(())`, which
-                    // silently swallowed the delivery failure and starved the
-                    // `forward_delegation_response` 5-attempt retry (every other
-                    // channel in this match already returns Err on the equivalent
-                    // path). Multi-chunk replies may re-send earlier chunks on the
-                    // outer retry — same accepted tradeoff as LINE/Discord/Slack above.
-                    let fallback_payload = serde_json::json!({
-                        "chat_id": channel_id,
-                        "text": body,
-                    });
-                    let fallback_resp = http
-                        .post(&url)
-                        .json(&fallback_payload)
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            format!("telegram fallback send chunk {}/{}: {e}", i + 1, total)
-                        })?;
-                    if !fallback_resp.status().is_success() {
-                        return Err(format!(
-                            "Telegram API returned {} on chunk {}/{} (markdown and plain-text attempts both failed)",
-                            fallback_resp.status(),
-                            i + 1,
-                            total
-                        ));
-                    }
-                }
-                if i + 1 < total {
-                    tokio::time::sleep(chunk_gap).await;
-                }
-            }
+            let prefix = format!("📨 {} 的回報：\n\n", responder_agent);
+            let mut options = crate::telegram_send::Options::new(home_dir, "delegation", originating_agent);
+            options.thread = thread_id.and_then(|id| id.parse().ok());
+            options.literal_prefix = Some(&prefix);
+            crate::telegram_send::send(http, &crate::telegram::telegram_poll_api_base(&token),
+                channel_id, &safe_text, crate::telegram_send::Format::MarkdownHtml, options)
+                .await.map_err(|error| error.to_string())?;
         }
         "line" => {
             let token = resolve_forward_token(
@@ -3353,16 +4341,6 @@ async fn forward_to_channel(
                 }
             }
         }
-        "googlechat" => {
-            for (i, body) in chunks.iter().enumerate() {
-                crate::googlechat::send_text_to_space(home_dir, channel_id, body)
-                    .await
-                    .map_err(|e| format!("googlechat send chunk {}/{}: {e}", i + 1, total))?;
-                if i + 1 < total {
-                    tokio::time::sleep(chunk_gap).await;
-                }
-            }
-        }
         "teams" => {
             for (i, body) in chunks.iter().enumerate() {
                 crate::msteams::send_text_to_conversation(home_dir, channel_id, body)
@@ -3473,6 +4451,15 @@ async fn resolve_forward_token(
     get_config_token(config, enc_key, plain_key, home_dir).await
 }
 
+/// The employee's own Telegram bot token (B11): required, no cascade.
+async fn own_telegram_token(home_dir: &Path, agent: &str) -> Result<String, String> {
+    let sm_cfg = duduclaw_security::secret_manager::SecretManagerConfig::load_from_home(home_dir).await;
+    crate::config_crypto::read_agent_channel_token(home_dir, agent, "telegram", &sm_cfg)
+        .await
+        .map(|t| crate::config_crypto::repair_telegram_token(t.expose()).into_owned())
+        .ok_or_else(|| format!("AI employee {agent}'s own Telegram bot is no longer configured"))
+}
+
 /// Look up the origin_agent for a message_id. Used by
 /// `forward_delegation_response` to feed the token-cascade in
 /// `forward_to_channel` so nested sub-agent replies can inherit the
@@ -3481,6 +4468,21 @@ async fn resolve_forward_token(
 /// Returns None if the message_queue.db is missing, the query fails,
 /// or the row has no origin_agent — callers then cascade directly to
 /// the global config token (original v1.8.14 behaviour).
+/// The own-bot sender recorded with the delegation callback of `message_id`
+/// (B11), if any.
+fn lookup_callback_sender(home_dir: &Path, message_id: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(home_dir.join("message_queue.db")).ok()?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
+    conn.query_row(
+        "SELECT sender_agent FROM delegation_callbacks WHERE message_id = ?1",
+        rusqlite::params![message_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|s| duduclaw_core::is_valid_agent_id(s))
+}
+
 fn lookup_origin_agent(home_dir: &Path, message_id: &str) -> Option<String> {
     let db_path = home_dir.join("message_queue.db");
     let conn = rusqlite::Connection::open(&db_path).ok()?;
@@ -3720,6 +4722,36 @@ async fn lookup_task_revision_round(home_dir: &Path, task_id: &str) -> Option<i6
     .flatten()
 }
 
+/// The task's own run limit (`tasks.timeout_secs`). Any read failure gives
+/// `None`, i.e. the employee's own limit — never a longer one.
+async fn lookup_task_timeout_secs(home_dir: &Path, task_id: &str, agent_id: &str) -> Option<u64> {
+    let db_path = home_dir.join("tasks.db");
+    if !db_path.exists() {
+        return None;
+    }
+    let id = task_id.to_string();
+    let agent = agent_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(&db_path).ok()?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
+        match conn.query_row(
+            "SELECT timeout_secs FROM tasks WHERE id = ?1 AND assigned_to = ?2",
+            rusqlite::params![id, agent],
+            |row| row.get::<_, Option<i64>>(0),
+        ) {
+            Ok(secs) => secs.and_then(|secs| u64::try_from(secs).ok()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                warn!(task = %id, error = %e, "task run limit unreadable; using the employee's own");
+                None
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Read + parse `config.toml`. Shared by the typing-guard resolvers below.
 async fn read_config_toml(home_dir: &Path) -> Option<toml::Value> {
     let config_str = tokio::fs::read_to_string(home_dir.join("config.toml"))
@@ -3870,18 +4902,15 @@ mod tests {
     /// reporting relation between them.
     fn seed_two_department_home() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
+        // Main-target admission requires readable gateway configuration.
+        std::fs::write(tmp.path().join("config.toml"), "").unwrap();
         let agents = tmp.path().join("agents");
         for (name, department) in [("sales_rep", "業務"), ("mkt_rep", "行銷")] {
-            let dir = agents.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("agent.toml"),
-                format!(
-                    "[agent]\nname = \"{name}\"\nrole = \"worker\"\n\
-                     reports_to = \"\"\ndepartment = \"{department}\"\n"
-                ),
-            )
-            .unwrap();
+            crate::trigger_route::tests::write_agent(&agents, name, name, "", "worker", "");
+            let path = agents.join(name).join("agent.toml");
+            let raw = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, raw.replace("reports_to = \"\"",
+                &format!("reports_to = \"\"\ndepartment = \"{department}\""))).unwrap();
         }
         tmp
     }
@@ -3975,19 +5004,21 @@ mod tests {
     async fn bus_delegation_lane_is_honoured_and_never_coalesced_away() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_path_buf();
-        for (name, extra) in [("reader", ""), ("coder", "[runtime]\nprovider = \"gemini\"\n")] {
-            let dir = home.join("agents").join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("agent.toml"),
-                format!("[agent]\nname = \"{name}\"\nrole = \"worker\"\nreports_to = \"\"\n{extra}"),
-            )
-            .unwrap();
+        for (name, provider, model) in [
+            ("reader", "claude", "claude-sonnet-4-6"),
+            ("coder", "grok", "grok-4.3"),
+        ] {
+            crate::trigger_route::tests::write_agent(&home.join("agents"), name, name,
+                &format!("@{name}"), "specialist", &format!("[runtime]\nprovider = \"{provider}\"\n"));
+            let path = home.join("agents").join(name).join("agent.toml");
+            let config = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, config.replace("claude-haiku-4-5", model)).unwrap();
         }
         let line = |id: &str, agent: &str, lane: Option<&str>| {
             let mut v = serde_json::json!({
                 "type": "agent_message", "message_id": id, "agent_id": agent, "payload": "look",
                 "timestamp": "2026-10-08T00:00:00Z", "delegation_depth": 0,
+                "sender_agent": "dashboard", "origin_agent": "dashboard",
             });
             if let Some(l) = lane {
                 v["lane"] = serde_json::json!(l);
@@ -4007,6 +5038,7 @@ mod tests {
         crate::model_call_probe::set_dry_run(true);
         let queue_path = home.join("bus_queue.jsonl");
         let registry = Arc::new(RwLock::new(AgentRegistry::new(home.join("agents"))));
+        registry.write().await.scan().await.unwrap();
         let mut answered = Vec::new();
         for (id, agent, lane, expect_call, expect_lane) in [
             ("l1", "reader", Some("explore"), true, Some(true)),
@@ -4050,6 +5082,7 @@ mod tests {
             "mkt_rep",
             "forged-1",
             "bus_dispatch",
+            None,
         )
         .await;
         assert!(matches!(
@@ -4164,7 +5197,9 @@ mod tests {
             turn_id: None,
             session_id: None,
             upstream_unknown: false,
+            spawned: false,
             lane: None,
+            on_behalf_of: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         // None fields with skip_serializing_if should be absent
@@ -4204,6 +5239,46 @@ mod tests {
             .await
             .unwrap();
         (tmp, home)
+    }
+
+    #[tokio::test]
+    async fn dispatch_failure_history_keeps_only_non_public_model_partial() {
+        for (channel, chat) in [("telegram", "42"), ("odoolivechat", "site:42"), ("webchat", "widget-visitor:42")] {
+            for partial in ["", "模型完成的部分"] {
+                let sid = format!("{channel}:{chat}");
+                let (_tmp, home) = setup_parent_session(&sid, "agnes").await;
+                let failure = DispatchFailureDelivery {
+                    reference: "failure-ref".into(), language: Some("zh-TW".into()), partial: partial.into(),
+                    reason: crate::channel_reply::TurnFailureReason::TimeoutNoProgress,
+                };
+                crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.scope(
+                    if channel == "webchat" { "widget-visitor:42" } else { "member" }.into(),
+                    DISPATCH_FAILURE_REFERENCE.scope(failure,
+                        append_subagent_reply_to_parent_session(&home, channel, chat, None, "agnes", None,
+                            "worker", "platform notice and failure-ref")),
+                ).await;
+                let sm = SessionManager::new(&home.join("sessions.db")).unwrap();
+                let messages = sm.get_messages(&sid).await.unwrap();
+                let assistants: Vec<_> = messages.iter().filter(|m| m.role == "assistant").collect();
+                assert_eq!(assistants.len(), usize::from(channel == "telegram" && !partial.is_empty()));
+                if let Some(message) = assistants.first() {
+                    assert!(message.content.contains(partial));
+                    assert!(!message.content.contains("failure-ref"));
+                    assert!(!message.content.contains("platform notice"));
+                }
+                let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+                let visible_notices: i64 = conn.query_row(
+                    "SELECT count(*) FROM session_messages WHERE role='assistant' AND hidden=0 AND content LIKE '%failure-ref%'",
+                    [], |r| r.get(0)).unwrap();
+                assert_eq!(visible_notices, 0);
+                if channel == "telegram" {
+                    let hidden: i64 = conn.query_row(
+                        "SELECT count(*) FROM session_messages WHERE hidden=1 AND notice_kind='turn_failure'",
+                        [], |r| r.get(0)).unwrap();
+                    assert_eq!(hidden, 1);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -4250,6 +5325,18 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn n1sec_poisoned_subagent_reply_persists_only_withheld_body() {
+        let (_tmp, home) = setup_parent_session("telegram:77", "agnes").await;
+        append_subagent_reply_to_parent_session_with(&home, "telegram", "77", None, "agnes", None,
+            "duduclaw-tl", "alice@example.com", crate::redaction_sources::RedactionState::Poisoned).await;
+        let manager = SessionManager::new(&home.join("sessions.db")).unwrap();
+        let rows = manager.get_messages("telegram:77").await.unwrap();
+        let stored = &rows.last().unwrap().content;
+        assert!(!stored.contains("alice@example.com"));
+        assert!(stored.contains(crate::redaction_sources::SUB_AGENT_REPLY_WITHHELD));
+    }
+
     /// RFC-23 `sub_agent = "on"`: a sub-agent reply carrying a value the
     /// parent's rules match lands in the parent's session as a token, and the
     /// parent's channel-reply restore (owner, same session) gives it back.
@@ -4266,7 +5353,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m.clone()),
+            crate::redaction_sources::RedactionState::Active(m.clone()),
         )
         .await;
         let sm = SessionManager::new(&home.join("sessions.db")).unwrap();
@@ -4300,7 +5387,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m),
+            crate::redaction_sources::RedactionState::Active(m),
         )
         .await;
         let sm = SessionManager::new(&home.join("sessions.db")).unwrap();
@@ -4324,7 +5411,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m2),
+            crate::redaction_sources::RedactionState::Active(m2),
         )
         .await;
         let sm2 = SessionManager::new(&home2.join("sessions.db")).unwrap();
@@ -4634,25 +5721,6 @@ mod tests {
     }
 
     #[test]
-    fn candidate_session_ids_discord_returns_both_forms() {
-        let ids = candidate_session_ids("discord", "9876", None);
-        assert_eq!(ids[0], "discord:thread:9876");
-        assert_eq!(ids[1], "discord:9876");
-    }
-
-    #[test]
-    fn candidate_session_ids_telegram_with_thread() {
-        let ids = candidate_session_ids("telegram", "42", Some("7"));
-        assert_eq!(ids, vec!["telegram:42:7".to_string()]);
-    }
-
-    #[test]
-    fn candidate_session_ids_slack_with_ts() {
-        let ids = candidate_session_ids("slack", "C123", Some("1700000.0001"));
-        assert_eq!(ids, vec!["slack:C123:1700000.0001".to_string()]);
-    }
-
-    #[test]
     fn subagent_token_estimate_is_nonzero() {
         assert!(subagent_reply_token_estimate("hello") > 0);
         assert!(subagent_reply_token_estimate("你好世界") >= 3);
@@ -4677,7 +5745,9 @@ mod tests {
                 turn_id: None,
                 session_id: None,
                 upstream_unknown: false,
+            spawned: false,
                 lane: None,
+                on_behalf_of: None,
             },
             BusMessage {
                 msg_type: "agent_message".to_string(),
@@ -4695,7 +5765,9 @@ mod tests {
                 turn_id: None,
                 session_id: None,
                 upstream_unknown: false,
+            spawned: false,
                 lane: None,
+                on_behalf_of: None,
             },
         ];
         let coalesced = coalesce_messages(msgs);
@@ -4972,7 +6044,8 @@ bot_token = "{token}"
                 channel_id TEXT NOT NULL,
                 thread_id TEXT,
                 retry_count INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                sender_agent TEXT
             );",
         )
         .unwrap();
@@ -4984,6 +6057,28 @@ bot_token = "{token}"
             rusqlite::params![id, sender, target, response, reply_channel],
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_delegation_is_not_requeued_and_notifies_once() {
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        provider.enqueue_response("sendMessage", serde_json::json!({"ok":true,"result":{}}));
+        provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            format!("[channels]\ntelegram_bot_token = {:?}\n", provider.token)).unwrap();
+        setup_done_message(home.path(), "partial-forward", "worker", "responder", "report", None);
+        let conn = rusqlite::Connection::open(home.path().join("message_queue.db")).unwrap();
+        conn.execute("INSERT INTO delegation_callbacks (message_id, agent_id, channel_type, channel_id, retry_count, created_at) VALUES ('partial-forward', 'worker', 'telegram', '12345', 0, '2026-11-17')", []).unwrap();
+        forward_delegation_response(home.path(), "partial-forward", &"a".repeat(6000), "responder").await;
+        let remaining: i64 = conn.query_row("SELECT COUNT(*) FROM delegation_callbacks WHERE message_id = 'partial-forward'", [], |r| r.get(0)).unwrap();
+        assert_eq!(remaining, 0, "partially delivered callback must not be requeued");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.iter().filter(|r| r.body["text"] == crate::telegram_send::delivery_notice(None, true)).count(), 1);
+        assert!(requests[2].body.get("parse_mode").is_none());
+        let record = std::fs::read_to_string(home.path().join("channel_failures.jsonl")).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(record.trim()).unwrap()["delivered_chunks"], 1);
     }
 
     #[tokio::test]
@@ -5065,6 +6160,34 @@ bot_token = "{token}"
         assert_eq!(goal_evidence_round(Some(0), 2), 1);
         assert_eq!(goal_evidence_round(Some(3), 1), 4);
         assert_eq!(goal_evidence_round(None, 2), 2);
+    }
+
+    /// A task's run limit reaches only the employee it is assigned to; a
+    /// missing column, row or value falls back to the employee's own limit.
+    #[tokio::test]
+    async fn task_run_limit_is_read_only_for_the_assignee() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(lookup_task_timeout_secs(dir.path(), "t", "anna").await, None, "no tasks.db");
+        {
+            let c = rusqlite::Connection::open(dir.path().join("tasks.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, assigned_to TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+        assert_eq!(lookup_task_timeout_secs(dir.path(), "t", "anna").await, None, "no column");
+        {
+            let c = rusqlite::Connection::open(dir.path().join("tasks.db")).unwrap();
+            c.execute_batch(
+                "ALTER TABLE tasks ADD COLUMN timeout_secs INTEGER;
+                 INSERT INTO tasks VALUES ('t', 'anna', 1800);
+                 INSERT INTO tasks VALUES ('u', 'anna', NULL);",
+            )
+            .unwrap();
+        }
+        assert_eq!(lookup_task_timeout_secs(dir.path(), "t", "anna").await, Some(1800));
+        assert_eq!(lookup_task_timeout_secs(dir.path(), "t", "bob").await, None, "not the assignee");
+        assert_eq!(lookup_task_timeout_secs(dir.path(), "u", "anna").await, None);
     }
 
     /// FX4: a stall re-dispatch sends marker `iter=2` while the task's
@@ -5325,6 +6448,35 @@ bot_token = "{token}"
         );
     }
 
+    #[tokio::test]
+    async fn proactive_notice_records_success_only_and_skips_takeover() {
+        use crate::conversation_ledger::delivery::tests::{seed, notices};
+        let home = tempfile::tempdir().unwrap();
+        crate::trigger_route::tests::write_agent(&home.path().join("agents"), "main", "Main", "@main", "main", "");
+        let mut registry = AgentRegistry::new(home.path().join("agents"));
+        registry.scan().await.unwrap();
+        let registry = Arc::new(RwLock::new(registry));
+        seed(home.path(), "main", "line:member").await;
+        let send = ProactiveSend { agent_id: "main".into(), channel: "line".into(), channel_id: "member".into(),
+            thread_id: None, message: "主動檢查結果".into(), sender_agent: None };
+        let queue = home.path().join("bus_queue.jsonl");
+        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { Err("failed".into()) }).await.is_err());
+        assert!(notices(home.path()).is_empty());
+        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { Ok(()) }).await.unwrap());
+        let rows = notices(home.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "proactive");
+        duduclaw_core::takeover_state::begin(home.path(), &duduclaw_core::takeover_state::BeginRequest {
+            conversation: "line:member".into(), agent_id: "main".into(), holder_user_id: "owner".into(),
+            holder_display: "Owner".into(),
+        }, &duduclaw_core::takeover_state::TakeoverConfig::default(), chrono::Utc::now()).unwrap();
+        assert!(!deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { panic!("takeover must skip the send") }).await.unwrap());
+        assert_eq!(notices(home.path()).len(), 1);
+    }
+
     // ── WP-OS: proactive_notification consumption ──
 
     #[test]
@@ -5343,6 +6495,15 @@ bot_token = "{token}"
         let send = parse_proactive_line(line).unwrap();
         assert_eq!(send.channel_id, "-100");
         assert_eq!(send.thread_id, Some("77".to_string()));
+        assert_eq!(send.sender_agent, None);
+
+        // B11: a bucketed chat id is the chat plus the own-bot sender.
+        let line = r#"{"type":"proactive_notification","agent_id":"sales","channel":"telegram","chat_id":"555#agent:sales","message":"m"}"#;
+        let send = parse_proactive_line(line).unwrap();
+        assert_eq!(send.channel_id, "555");
+        assert_eq!(send.sender_agent.as_deref(), Some("sales"));
+        let line = r#"{"type":"proactive_notification","agent_id":"sales","channel":"telegram","chat_id":"555","sender_agent":"sales","message":"m"}"#;
+        assert_eq!(parse_proactive_line(line).unwrap().sender_agent.as_deref(), Some("sales"));
     }
 
     #[test]
@@ -5527,7 +6688,7 @@ bot_token = "{token}"
             assert_eq!(reply, "⚠️ 子任務處理失敗：未知錯誤。請稍後再試或改寫指令。", "{raw}");
         }
         let reply = dispatch_failure_reply(&DispatchError::Other("hard timeout after 300s".into()));
-        assert_eq!(reply, "⚠️ 子任務處理失敗：處理超時。請稍後再試或改寫指令。");
+        assert_eq!(reply, "⚠️ 子任務處理失敗：已達執行時限，尚未產生最終答案。請稍後再試或改寫指令。");
     }
 
     /// One explore lane, two sources: a responsibility round's contract lane
@@ -5548,14 +6709,14 @@ bot_token = "{token}"
             "[agent]\nname = \"compat\"\n[runtime]\nprovider = \"openai-compat\"\n",
         );
         write("codex", "[agent]\nname = \"codex\"\n[runtime]\nprovider = \"codex\"\n");
-        write("gemini", "[agent]\nname = \"gemini\"\n[runtime]\nprovider = \"gemini\"\n");
+        write("grok", "[agent]\nname = \"grok\"\n[runtime]\nprovider = \"grok\"\n");
         write(
             "boxed",
             "[agent]\nname = \"boxed\"\n[container]\nsandbox_enabled = true\n",
         );
 
         // Neither source ⇒ normal lane, whatever the runtime.
-        assert_eq!(resolve_dispatch_lane(home, "gemini", Ok(false), None), Ok(false));
+        assert_eq!(resolve_dispatch_lane(home, "grok", Ok(false), None), Ok(false));
         // Each source alone puts a supported runtime in the lane.
         for agent in ["claude", "compat", "codex"] {
             assert_eq!(resolve_dispatch_lane(home, agent, Ok(true), None), Ok(true));
@@ -5565,7 +6726,7 @@ bot_token = "{token}"
             );
         }
         // Each source refuses an unsupported runtime and a sandboxed employee.
-        for agent in ["gemini", "boxed"] {
+        for agent in ["grok", "boxed"] {
             for (resp, lane) in [(Ok(true), None), (Ok(false), Some("explore"))] {
                 let err = resolve_dispatch_lane(home, agent, resp, lane).unwrap_err();
                 assert!(err.starts_with("explore_lane_unsupported"), "{agent}: {err}");
@@ -5582,11 +6743,187 @@ bot_token = "{token}"
                     (
                         crate::explore_lane::in_explore(),
                         crate::explore_lane::lane_env().is_some(),
-                        crate::explore_lane::refuse_unsupported_runtime("gemini").is_err(),
+                        crate::explore_lane::refuse_unsupported_runtime("grok").is_err(),
                     )
                 })
                 .await;
             assert_eq!(seen, (true, true, true));
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_refusal_tests {
+    #[test]
+    fn budget_402_refusal_bypasses_cli_failure_classification() {
+        let text = crate::budget::BudgetRefusal(crate::budget::BudgetVerdict::Deny {
+            scope: "daily", spent_cents: 40200, cap_cents: 40200,
+        }).legacy_message();
+        let error = super::DispatchError::from_string(text);
+        assert!(matches!(error, super::DispatchError::Budget(_)));
+        let reply = super::dispatch_failure_reply(&error);
+        assert!(reply.contains("402.00") && reply.contains("花費達上限"));
+        assert!(!reply.contains("請稍後再試"));
+    }
+}
+
+#[cfg(test)]
+mod path_redaction_tests {
+    #[test]
+    fn only_home_path_tokens_are_masked() {
+        for (input, expected) in [
+            ("/Users/a/x.txt", "[path]"),
+            ("/home/b/私人/k.txt", "[path]"),
+            ("/private/tmp/claude/live184/v3/home/.codex/config.toml", "[path]"),
+            ("/Volumes/Data/Users/bob/k.txt", "[path]"),
+            ("/Volumes/My Disk/Users/bob/k.txt", "/Volumes/My Disk[path]"),
+            ("'/private/tmp/測試 空間/home/.codex/config.toml'", "'/private/tmp/測試 空間[path]'"),
+            ("回到/home/畫面", "回到[path]"),
+            ("/srv/live184/home/agents/probe/.codex/config.toml", "[path]"),
+            (r"C:\Users\secret\file.txt", "[path]"),
+            ("\"c:/users/Secret/a b.txt\"", "\"[path]\""),
+            ("file:///Users/a/private.txt", "[path]"),
+            ("file://localhost/home/a/private.txt", "[path]"),
+            ("'/Users/a/secret folder/x'", "'[path]'"),
+            ("（/home/a/secret folder/file）", "（[path]）"),
+            ("at [prefix /home/a/secret folder/x] now", "at [prefix [path]] now"),
+            ("/Users/a/one：two", "[path]：two"),
+            ("https://host/a b/home/report", "https://host/a b[path]"), // URL ends at the space; `b/home/report` is a separate token and v1.83.0 masked it too.
+            ("保留\n[DUDUCLAW_SYSTEM: secret /home/a/x]\n結束", "保留\n結束"),
+        ] {
+            assert_eq!(super::sanitize_for_channel(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn non_home_content_is_byte_identical() {
+        for input in [
+            "/goal 幫我整理報表", "請輸入 /交辦 或 /takeover", "/model opus", "/stop",
+            "設定檔在 /etc/hosts 與 /var/log/nginx/error.log", "編輯 ~/.zshrc",
+            "GET /api/v1/users/42", "/api/Users/list", "<div>內容</div>", "</b>",
+            "s/foo/bar/g", "本月預算 US$5.00 / 上限 US$10.00", "1/2 的進度", "11/21 開會",
+            "https://host/home/report", "https://example.com/Users/x?y=1",
+            r"\\server\share\file.txt", "請到 /home 頁面", "/tmp/build/output.log",
+            "```sh\ncd /usr/local/bin && ls\n```",
+            "請先確認資料，再整理報表。若有疑問：請提出；我們會逐項核對、回覆。",
+            "/Users/", "/home//", "/users/a", "/api/home/a",
+            "'/tmp/secret folder/x'", "（/srv/secret folder/file）", "file:///tmp/private.txt",
+            "http://host/home/report，/tmp/private", "'/tmp/secret：拒絕'",
+            r"C:\x", r"\\server\home\a", "~/home/a", "/opt/x", "/root/x",
+            "'/tmp/no-home /goal'", "GET /api/v1/home/feed",
+            r"D:\My Docs\Users\bob\a.txt",
+        ] {
+            assert_eq!(super::sanitize_for_channel(input), input, "{input}");
+        }
+        assert_eq!(super::sanitize_for_channel("and/home/a/x"), "and[path]");
+    }
+
+    #[test]
+    fn twenty_thousand_path_tokens_are_redacted() {
+        let input = vec!["/Users/a/x"; 20_000].join(" ");
+        assert_eq!(super::sanitize_for_channel(&input), vec!["[path]"; 20_000].join(" "));
+    }
+
+    #[test]
+    fn codex_refusal_sentence_survives_path_redaction() {
+        let shown = "Codex 外部設定 /Users/sam/.codex/work.config.toml：定義了 mcp_servers；拒絕啟動。請由管理者移除原生 MCP 設定，改用 DuDuClaw 的代理設定。";
+        let sanitized = super::sanitize_for_channel(shown);
+        assert_eq!(sanitized, "Codex 外部設定 [path]：定義了 mcp_servers；拒絕啟動。請由管理者移除原生 MCP 設定，改用 DuDuClaw 的代理設定。");
+        // Closers preserve prose; quoted whitespace remains part of the path.
+        assert_eq!(super::sanitize_for_channel("see /home/a/b.txt) now"), "see [path]) now");
+        assert_eq!(super::sanitize_for_channel("at '/Users/a/b c'"), "at '[path]'");
+    }
+
+    /// Full-width punctuation terminates paths, including ambiguous filenames.
+    #[test]
+    fn full_width_punctuation_always_terminates_the_path() {
+        for (shown, expected) in [
+            ("/Users/alice/private：finance/keys.txt", "[path]：finance/keys.txt"),
+            ("看 /Users/alice/private：finance/keys.txt 這個", "看 [path]：finance/keys.txt 這個"),
+            ("/home/bob/報表，第二季/草稿。docx/x.txt。", "[path]，第二季/草稿。docx/x.txt。"),
+            ("C:\\x /Users/a/b、c\\d.txt", "C:\\x [path]、c\\d.txt"),
+        ] {
+            let sanitized = super::sanitize_for_channel(shown);
+            assert_eq!(sanitized, expected, "{shown}");
+        }
+    }
+
+    /// L1: a path followed by full-width punctuation and plain prose keeps the prose.
+    #[test]
+    fn prose_after_full_width_punctuation_survives() {
+        assert_eq!(super::sanitize_for_channel("檔案在 /Users/a/b.txt，請確認。"), "檔案在 [path]，請確認。");
+        assert_eq!(super::sanitize_for_channel("「/home/a/b.toml」無法讀取"), "「[path]」無法讀取");
+        assert_eq!(super::sanitize_for_channel("/Users/a/b：定義了"), "[path]：定義了");
+        assert_eq!(super::sanitize_for_channel("（/Users/a/b）見 a/b"), "（[path]）見 a/b");
+        // Preserve the matching closer and the prose after the full-width colon.
+        assert_eq!(super::sanitize_for_channel("（/Users/a/b：x）a/b"), "（[path]：x）a/b");
+    }
+
+    /// L1: several paths in one sentence, mixing both cases.
+    #[test]
+    fn mixed_paths_in_one_sentence() {
+        assert_eq!(
+            super::sanitize_for_channel("比較 /Users/a/x.txt，與 /home/b/私人：帳本/k.txt；然後回報。"),
+            "比較 [path]，與 [path]：帳本/k.txt；然後回報。",
+        );
+        assert_eq!(
+            super::sanitize_for_channel("/Users/a/one：two/three、/home/b/c。完成"),
+            "[path]：two/three、[path]。完成",
+        );
+        assert_eq!(
+            super::sanitize_for_channel("Codex 外部設定 /Users/s/.codex/config.toml：定義了 mcp_servers；拒絕啟動。另見 /home/t/a：b/c.toml"),
+            "Codex 外部設定 [path]：定義了 mcp_servers；拒絕啟動。另見 [path]：b/c.toml",
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "dispatcher_stack_tests.rs"]
+mod dispatch_stack_tests;
+
+#[cfg(test)]
+#[path = "dispatcher_main_agent_tests.rs"]
+mod main_agent_tests;
+
+#[cfg(all(test, unix))]
+mod p1h_bus_fire_tests {
+    use super::{BusMessage, bus_fire_refusal_in};
+    use crate::personal_visibility::tests::{PERSONAL, SHARED, home};
+    use crate::personal_visibility::PERSONAL_FIRE_REFUSED;
+
+    fn line(on_behalf_of: Option<&str>, sender: Option<&str>, origin: Option<&str>) -> BusMessage {
+        let mut value = serde_json::json!({"type": "agent_message", "message_id": "m-p1h", "agent_id": PERSONAL,
+            "payload": "do the thing", "timestamp": "2026-11-09T00:00:00Z"});
+        for (key, field) in [("on_behalf_of", on_behalf_of), ("sender_agent", sender), ("origin_agent", origin)] {
+            if let Some(field) = field {
+                value[key] = serde_json::json!(field);
+            }
+        }
+        // Round-trip through the JSONL text form, exactly as the rail reads it.
+        serde_json::from_str(&value.to_string()).unwrap()
+    }
+
+    /// N4: a forged `bus_queue.jsonl` line that names the Personal employee as
+    /// its own sender (or origin) must not launder a recorded non-owner
+    /// principal through the "acting employee" exception.
+    #[test]
+    fn p1h_forged_bus_line_with_non_owner_principal_is_refused() {
+        let h = home();
+        let admin = format!("user:{}", h.admin);
+        let owner = format!("user:{}", h.alice);
+        let refusal = |msg: &BusMessage| bus_fire_refusal_in(h.path(), true, msg);
+        for forged in [line(Some(&admin), Some(PERSONAL), None), line(Some(&admin), None, Some(PERSONAL)),
+            line(Some("unmapped:line:abc"), Some(PERSONAL), None), line(Some("system"), Some(PERSONAL), None)] {
+            assert_eq!(refusal(&forged), Some(PERSONAL_FIRE_REFUSED), "{:?}", forged.on_behalf_of);
+        }
+        // The owner's own principal passes, with or without a sender.
+        assert_eq!(refusal(&line(Some(&owner), Some(SHARED), None)), None);
+        assert_eq!(refusal(&line(Some(&owner), None, None)), None);
+        // No principal recorded: the acting employee decides (itself passes,
+        // another employee does not).
+        assert_eq!(refusal(&line(None, Some(PERSONAL), None)), None);
+        assert_eq!(refusal(&line(None, Some(SHARED), None)), Some(PERSONAL_FIRE_REFUSED));
+        // Unprotected installs are unchanged.
+        assert_eq!(bus_fire_refusal_in(h.path(), false, &line(Some(&admin), Some(PERSONAL), None)), None);
     }
 }

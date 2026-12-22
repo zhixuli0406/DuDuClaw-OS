@@ -33,9 +33,10 @@ fn defaults_when_the_section_is_missing() {
     assert_eq!(s.workspace_bytes, 512 << 20);
     assert_eq!(s.when_unavailable, WhenUnavailable::Fail);
     for (family, path) in [
-        (RuntimeFamily::Claude, "/usr/bin/claude"), (RuntimeFamily::Codex, "/usr/bin/codex"),
-        (RuntimeFamily::Gemini, "/usr/bin/gemini"), (RuntimeFamily::Antigravity, "/usr/local/bin/agy"),
-        (RuntimeFamily::Grok, "/usr/local/bin/grok"), (RuntimeFamily::OpenAiCompat, "/usr/local/bin/python3"),
+        (RuntimeFamily::Claude, "/usr/bin/claude"),
+        (RuntimeFamily::Codex, "/usr/bin/codex"),
+        (RuntimeFamily::Grok, "/usr/local/bin/grok"),
+        (RuntimeFamily::OpenAiCompat, "/usr/local/bin/python3"),
     ] {
         assert_eq!(s.executable(family), Path::new(path), "{family:?}");
     }
@@ -54,14 +55,14 @@ workspace_bytes = 2097152
 max_turns = 7
 when_unavailable = "run_unsandboxed"
 [container.sandbox.executables]
-agy = "/opt/agy/bin/agy"
+codex = "/opt/codex/bin/codex"
 openai_compat = "/usr/bin/python3"
 "#)).unwrap();
     assert_eq!(s.image, "registry.local/dudu@sha256:abc");
     assert_eq!((s.memory_bytes, s.pids, s.cpu_millis, s.tmp_bytes, s.max_turns), (1 << 30, 64, 500, 1 << 20, 7));
     assert_eq!(s.workspace_bytes, 2 << 20);
     assert_eq!(s.when_unavailable, WhenUnavailable::RunUnsandboxed);
-    assert_eq!(s.executable(RuntimeFamily::Antigravity), Path::new("/opt/agy/bin/agy"));
+    assert_eq!(s.executable(RuntimeFamily::Codex), Path::new("/opt/codex/bin/codex"));
     assert_eq!(s.executable(RuntimeFamily::OpenAiCompat), Path::new("/usr/bin/python3"));
     assert_eq!(s.executable(RuntimeFamily::Claude), Path::new("/usr/bin/claude"));
 }
@@ -191,7 +192,7 @@ fn path_validation() {
 
 #[test]
 fn network_off_is_refused_before_anything_else() {
-    let mut s = spec(RuntimeType::Codex);
+    let mut s = spec(RuntimeType::Claude);
     s.network_access = false;
     let err = preflight(&SandboxSettings::default(), &s).unwrap_err();
     assert_eq!(err, Unavailable::NetworkDisabled);
@@ -206,7 +207,10 @@ fn generic_cli_runtimes_are_unsupported() {
         let err = preflight(&SandboxSettings::default(), &spec(runtime)).unwrap_err();
         assert_eq!(err.code(), "unsupported_runtime", "{runtime:?}");
     }
-    for runtime in [RuntimeType::Claude, RuntimeType::Codex, RuntimeType::Gemini, RuntimeType::Antigravity, RuntimeType::Grok] {
+    for runtime in [
+        RuntimeType::Claude,
+        RuntimeType::Grok,
+    ] {
         let result = preflight(&SandboxSettings::default(), &spec(runtime));
         #[cfg(unix)]
         assert!(result.is_ok(), "{runtime:?}");
@@ -259,7 +263,6 @@ fn no_account_message_names_the_credential_kinds() {
     let m = Unavailable::NoAccount { runtime: "claude", accepted: accepted_credentials(RuntimeFamily::Claude, "anthropic") }.message();
     assert!(m.contains("setup-token") && m.contains("API key"), "{m}");
     assert!(accepted_credentials(RuntimeFamily::Codex, "openai").contains("auth.json"));
-    assert!(accepted_credentials(RuntimeFamily::Antigravity, "gemini").contains("Gemini API key"));
     assert!(accepted_credentials(RuntimeFamily::OpenAiCompat, "deepseek").contains("deepseek"));
 }
 
@@ -305,14 +308,14 @@ fn unavailable_fails_closed_and_is_audited() {
 fn escape_hatch_runs_unsandboxed_and_audits_every_time() {
     let home = tempfile::tempdir().unwrap();
     for _ in 0..2 {
-        let outcome = settle(home.path(), &spec(RuntimeType::Codex), WhenUnavailable::RunUnsandboxed,
+        let outcome = settle(home.path(), &spec(RuntimeType::Claude), WhenUnavailable::RunUnsandboxed,
             Err(SandboxError::Unavailable(Unavailable::ImageMissing("img".into()))));
         assert!(matches!(outcome, SandboxDispatch::RunUnsandboxed));
     }
     let audit = audit_lines(home.path());
     assert_eq!(audit.matches("task_sandbox_bypassed").count(), 2, "{audit}");
     // A task failure is never bypassed.
-    let outcome = settle(home.path(), &spec(RuntimeType::Codex), WhenUnavailable::RunUnsandboxed,
+    let outcome = settle(home.path(), &spec(RuntimeType::Claude), WhenUnavailable::RunUnsandboxed,
         Err(SandboxError::Failed(SandboxFailure::failed(failure_code::TIMEOUT, "boom"))));
     assert!(matches!(outcome, SandboxDispatch::Completed(Err(f)) if f.message == "boom" && !f.unavailable));
 }
@@ -378,12 +381,12 @@ fn doctor_verdicts() {
     {
         use duduclaw_core::container_engine::LimitVerdict;
         let base = (Level::Pass, "ok".to_string());
-        assert_eq!(with_limits_line(base.clone(), None, true), base);
-        let (level, text) = with_limits_line(base.clone(), Some(LimitVerdict::Ignored), true);
+        assert_eq!(with_limits_line(base.clone(), None), base);
+        let (level, text) = with_limits_line(base, Some(LimitVerdict::Ignored));
+        // Always a warning, even before anyone enables the sandbox: the
+        // engine itself is broken.
         assert_eq!(level, Level::Warn);
         assert!(text.contains("rootless"), "{text}");
-        let (level, _) = with_limits_line(base, Some(LimitVerdict::Ignored), false);
-        assert_eq!(level, Level::Pass, "informational when nobody uses the sandbox");
     }
     let s = SandboxSettings::default();
     let (level, text) = verdict(&[], Ok(&s), false, false);
@@ -430,4 +433,27 @@ fn script_sandbox_image_shares_the_task_sandbox_key_and_default() {
     // An invalid section fails closed (no silent fallback to the default).
     std::fs::write(home.path().join("config.toml"), "[container.sandbox]\nimage = \"-x\"\n").unwrap();
     assert!(settings::script_sandbox_image(home.path()).is_err());
+}
+
+#[test]
+fn codex_isolation_refusal_preserves_file_and_cannot_bypass() {
+    let task = spec(RuntimeType::Codex);
+    let error = Unavailable::CodexMcpIsolation("Codex MCP refused: /etc/codex/config.toml".into());
+    assert!(error.message().contains("/etc/codex/config.toml"));
+    let home = tempfile::tempdir().unwrap();
+    for policy in [WhenUnavailable::Fail, WhenUnavailable::RunUnsandboxed] {
+        assert!(matches!(settle(home.path(), &task, policy,
+            Err(SandboxError::Unavailable(error.clone()))), SandboxDispatch::Completed(Err(_))));
+    }
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn sandbox_timeout_applies_current_global_ceiling_to_container_and_old_task() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[runtime]\nmax_timeout_secs=600\n").unwrap();
+    assert_eq!(super::effective_sandbox_timeout(home.path(), "anna", 7_200_000), std::time::Duration::from_secs(600));
+    crate::runtime_config::TASK_TIMEOUT_SECS.scope(Some(("anna".into(), 3600)), async {
+        assert_eq!(super::effective_sandbox_timeout(home.path(), "anna", 7_200_000), std::time::Duration::from_secs(600));
+    }).await;
 }

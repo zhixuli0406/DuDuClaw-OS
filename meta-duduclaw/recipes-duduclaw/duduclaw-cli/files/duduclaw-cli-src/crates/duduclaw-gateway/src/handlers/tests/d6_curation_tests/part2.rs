@@ -69,21 +69,29 @@ pub(super) async fn experts_rpcs_deny_non_admin() {
     let home = tempfile::tempdir().unwrap();
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
     let ctx = UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch: 0,
         user_id: "m1".to_string(),
         email: "m1@test.local".to_string(),
         role: UserRole::Manager,
         agent_access: std::collections::HashMap::new(),
         must_change_password: false,
+        team_access: Default::default(),
+        acl_generation: 0,
     };
     for method in [
         "experts.list",
         "experts.install",
         "experts.remove",
         "experts.hooks_apply",
+        "experts.skills_apply",
         "experts.catalog",
         "experts.install_builtin",
         "experts.generate",
         "experts.generate_revise",
+        "experts.generate_status",
+        "experts.generate_cancel",
         "experts.install_draft",
     ] {
         let frame = handler
@@ -122,11 +130,16 @@ pub(super) async fn gallery_list_denies_non_admin() {
     let home = tempfile::tempdir().unwrap();
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
     let ctx = UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch: 0,
         user_id: "m1".to_string(),
         email: "m1@test.local".to_string(),
         role: UserRole::Manager,
         agent_access: std::collections::HashMap::new(),
         must_change_password: false,
+        team_access: Default::default(),
+        acl_generation: 0,
     };
     let frame = handler.handle("gallery.list", json!({}), &ctx).await;
     assert!(
@@ -158,11 +171,16 @@ pub(super) async fn mail_rpcs_deny_a_plain_employee() {
     let home = tempfile::tempdir().unwrap();
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
     let ctx = UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch: 0,
         user_id: "u1".to_string(),
         email: "u1@test.local".to_string(),
         role: UserRole::Employee,
         agent_access: std::collections::HashMap::new(),
         must_change_password: false,
+        team_access: Default::default(),
+        acl_generation: 0,
     };
     for method in [
         "mail.status",
@@ -481,11 +499,13 @@ pub(super) async fn experts_generate_revise_guards() {
             description: "d".into(),
             team_size: 2,
             channels: vec![],
+            research: false,
         },
         rounds: crate::expert_generate::MAX_GENERATE_ROUNDS,
         created_at: crate::expert_admin::now_iso(),
         updated_at: crate::expert_admin::now_iso(),
         last_generation: "{}".into(),
+        notes: vec![],
     };
     crate::expert_generate::write_draft_state(home.path(), &state).unwrap();
     let frame = handler
@@ -552,7 +572,10 @@ pub(super) async fn experts_list_and_remove_round_trip() {
         agents: vec!["sales-lead".into()],
         global_skills: vec![],
         wiki_files: vec![],
+        agent_skills: Vec::new(),
+        agent_ids: Default::default(),
         installed_at: crate::expert_admin::now_iso(),
+        source_format: String::new(),
     };
     crate::expert_admin::write_record(home.path(), &rec).unwrap();
     crate::expert_admin::write_hooks_state(
@@ -626,6 +649,35 @@ pub(super) async fn experts_install_rejects_missing_and_non_zip_sources() {
         )
         .await;
     assert!(!frame_ok(&frame));
+    // A real pack directory outside the upload staging area is refused too:
+    // agent formats are recognised by common file names, so an arbitrary
+    // server path must never be importable over the RPC.
+    let repo = home.path().join("some-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "rules").unwrap();
+    let frame = handler
+        .handle("experts.install", json!({ "path": repo.to_string_lossy() }), &ctx)
+        .await;
+    assert!(!frame_ok(&frame));
+    // A real zip outside the staging area, and a link inside the staging
+    // area pointing at it, are both refused before anything spawns.
+    let outside = home.path().join("pack.zip");
+    std::fs::write(&outside, b"PK\x03\x04").unwrap();
+    let frame = handler
+        .handle("experts.install", json!({ "path": outside.to_string_lossy() }), &ctx)
+        .await;
+    assert!(!frame_ok(&frame));
+    #[cfg(unix)]
+    {
+        let staged = crate::expert_admin::upload_dir(home.path());
+        std::fs::create_dir_all(&staged).unwrap();
+        let link = staged.join("link.zip");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let frame = handler
+            .handle("experts.install", json!({ "path": link.to_string_lossy() }), &ctx)
+            .await;
+        assert!(!frame_ok(&frame), "a staged link to an outside file must be refused");
+    }
 }
 
 #[tokio::test]

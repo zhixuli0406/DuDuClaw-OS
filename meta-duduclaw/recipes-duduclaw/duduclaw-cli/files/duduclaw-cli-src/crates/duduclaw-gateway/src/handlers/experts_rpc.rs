@@ -19,6 +19,7 @@ impl MethodHandler {
             .into_iter()
             .map(|r| {
                 let hooks = crate::expert_admin::read_hooks_state(&self.home_dir, &r.slug);
+                let skills = crate::expert_skills::read_skills_state(&self.home_dir, &r.slug);
                 json!({
                     "slug": r.slug,
                     "kind": r.kind.label(),
@@ -26,47 +27,47 @@ impl MethodHandler {
                     "version": r.version,
                     "description": r.description,
                     "agents": r.agents,
-                    "skills_count": r.global_skills.len(),
+                    "skills_count": r.skills_count(),
                     "wiki_count": r.wiki_files.len(),
                     "installed_at": r.installed_at,
                     // null ⇒ the pack ships no managed hooks.
                     "hooks_status": hooks.as_ref().map(|h| h.status.as_str()),
                     "hooks_files": hooks.map(|h| h.files.len()).unwrap_or(0),
+                    // null ⇒ no imported skill is waiting for approval.
+                    "skills_status": skills.as_ref().map(|s| s.status.as_str()),
+                    "skills_disabled": skills.map(|s| s.skills.len()).unwrap_or(0),
+                    "source_format": r.source_format,
                 })
             })
             .collect();
         WsFrame::ok_response("", json!({ "packs": packs }))
     }
 
-    pub(crate) async fn handle_experts_install(&self, params: Value) -> WsFrame {
-        let Some(path) = params.get("path").and_then(|v| v.as_str()) else {
-            return WsFrame::error_response("", "path parameter is required");
-        };
-        let src = std::path::Path::new(path);
-        if !src.exists() {
-            return WsFrame::error_response("", "安裝來源不存在（請重新上傳）");
-        }
-        let is_zip = src.is_file()
-            && src
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("zip"))
-                .unwrap_or(false);
-        if !src.is_dir() && !is_zip {
-            return WsFrame::error_response("", "安裝來源必須是資料夾或 .zip 檔");
-        }
+    // `experts.install` (upload → plan → install, structured failures)
+    // lives in `experts_import_rpc.rs`.
 
-        // Reuse the full CLI install pipeline via our own binary. Hooks are
-        // NEVER auto-trusted from the dashboard — they land disabled with an
-        // approval request (fail-closed), decided in the approval center.
-        let mut args = vec!["install".into(), src.as_os_str().to_os_string()];
-        match Self::attach_under_args(&params) {
-            Ok(extra) => args.extend(extra),
-            Err(frame) => return frame,
+    /// `experts.skills_apply` — apply the approval-center decision for an
+    /// import's disabled skills (approve → enable; deny / expire → stay off).
+    pub(crate) async fn handle_experts_skills_apply(&self, params: Value) -> WsFrame {
+        let Some(slug) = params.get("slug").and_then(|v| v.as_str()) else {
+            return WsFrame::error_response("", "slug parameter is required");
+        };
+        if !duduclaw_core::is_valid_agent_id(slug) {
+            return WsFrame::error_response("", "slug 不合法");
         }
-        match self.spawn_pack_cli(&args, 300).await {
-            Ok(output) => WsFrame::ok_response("", json!({ "success": true, "output": output })),
-            Err(e) => WsFrame::error_response("", &format!("安裝失敗：{e}")),
+        use crate::expert_skills::SkillsApplyOutcome as O;
+        match crate::expert_skills::apply_skills_decision(&self.home_dir, slug).await {
+            Ok(O::Enabled { count, not_enabled }) => WsFrame::ok_response(
+                "",
+                json!({ "status": "enabled", "count": count, "not_enabled": not_enabled }),
+            ),
+            Ok(O::Disabled) => WsFrame::ok_response("", json!({ "status": "disabled" })),
+            Ok(O::StillPending { approval_id }) => WsFrame::ok_response(
+                "",
+                json!({ "status": "pending_approval", "approval_id": approval_id }),
+            ),
+            Ok(O::DeniedOrExpired { status }) => WsFrame::ok_response("", json!({ "status": status })),
+            Err(e) => WsFrame::error_response("", &e),
         }
     }
 
@@ -103,15 +104,62 @@ impl MethodHandler {
         self.spawn_cli_group("expert", args, timeout_secs).await
     }
 
-    /// Spawn our own binary's `duduclaw pack <args…>` sub-command — the
-    /// install front door (`expert install` was removed in v1.69.0). Same
-    /// home pinning, timeout and output handling as [`Self::spawn_expert_cli`].
-    pub(crate) async fn spawn_pack_cli(
+    /// Built-in packs are trusted artifacts, and installing a generated
+    /// draft is the dashboard operator's confirmation. Both still use the
+    /// full installer: its preview binds all written files and placement to
+    /// the digest checked again during the real install. The CLI retains
+    /// its AI-session refusal on both runs.
+    #[cfg(test)]
+    pub(crate) async fn spawn_confirmed_pack_cli_with_bin(
         &self,
+        bin: &std::path::Path,
         args: &[std::ffi::OsString],
         timeout_secs: u64,
     ) -> Result<String, String> {
-        self.spawn_cli_group("pack", args, timeout_secs).await
+        self.spawn_confirmed_pack_cli_reporting(bin, args, timeout_secs, None).await
+    }
+
+    async fn spawn_confirmed_pack_cli_reporting(
+        &self, bin: &std::path::Path, args: &[std::ffi::OsString], timeout_secs: u64,
+        result_report: Option<&std::path::Path>,
+    ) -> Result<String, String> {
+        let report_path = crate::expert_admin::upload_dir(&self.home_dir)
+            .join(format!("preview-{}.json", uuid::Uuid::new_v4()));
+        let mut preview_args = args.to_vec();
+        preview_args.extend(["--dry-run".into(), "--report-json".into(),
+            report_path.as_os_str().to_os_string()]);
+        let preview = self.spawn_cli_group_with_bin(bin, "pack", &preview_args, timeout_secs).await;
+        let report = std::fs::read(&report_path)
+            .ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+        let _ = std::fs::remove_file(&report_path);
+        preview?;
+        let digest = report.as_ref()
+            .and_then(|r| r["details"]["profile_confirmation"].as_str())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| "無法取得這份專家包的安裝預覽，未安裝".to_string())?;
+        let mut install_args = args.to_vec();
+        install_args.extend(["--confirm-profile".into(), digest.into()]);
+        if let Some(path) = result_report {
+            install_args.extend(["--report-json".into(), path.as_os_str().to_os_string()]);
+        }
+        self.spawn_cli_group_with_bin(bin, "pack", &install_args, timeout_secs).await
+    }
+
+    pub(crate) async fn confirmed_pack_result(
+        &self, bin: &std::path::Path, args: &[std::ffi::OsString], timeout_secs: u64,
+    ) -> Value {
+        let path = crate::expert_admin::upload_dir(&self.home_dir)
+            .join(format!("result-{}.json", uuid::Uuid::new_v4()));
+        let outcome = self.spawn_confirmed_pack_cli_reporting(bin, args, timeout_secs, Some(&path)).await;
+        let report = std::fs::read(&path).ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+        let _ = std::fs::remove_file(&path);
+        match outcome {
+            Ok(output) => json!({"success":true,"output":output,"report":report}),
+            Err(error) => json!({"success":false,"error":error,
+                "error_code":report.as_ref().and_then(|r| r["error"]["code"].as_str()).unwrap_or("import.unknown"),
+                "report":report}),
+        }
     }
 
     async fn spawn_cli_group(
@@ -125,7 +173,9 @@ impl MethodHandler {
     }
 
     /// [`Self::spawn_cli_group`] with the binary given, so tests can observe
-    /// the argv without touching the process-wide `DUDUCLAW_BIN`.
+    /// the argv without touching the process-wide `DUDUCLAW_BIN`. The error
+    /// is plain text: the CLI's own failure message when it gave one (never
+    /// the machine-readable marker line), else the output tail.
     pub(crate) async fn spawn_cli_group_with_bin(
         &self,
         bin: &std::path::Path,
@@ -133,31 +183,9 @@ impl MethodHandler {
         args: &[std::ffi::OsString],
         timeout_secs: u64,
     ) -> Result<String, String> {
-        let fut = tokio::process::Command::new(bin)
-            .arg(group)
-            .args(args)
-            .env("DUDUCLAW_HOME", &self.home_dir)
-            .kill_on_drop(true)
-            .output();
-        let output =
-            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), fut).await {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => return Err(format!("子程序啟動失敗: {e}")),
-                Err(_) => return Err(format!("子程序逾時（{timeout_secs} 秒），已中止")),
-            };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Strip ANSI-free console tail for surfacing (CJK-safe truncation).
-        let tail = |s: &str| duduclaw_core::truncate_chars(s.trim(), 1200);
-        if !output.status.success() {
-            let detail = if stderr.trim().is_empty() {
-                &stdout
-            } else {
-                &stderr
-            };
-            return Err(tail(detail));
-        }
-        Ok(tail(&stdout))
+        self.spawn_cli_group_detailed(bin, group, args, timeout_secs)
+            .await
+            .map_err(|f| f.text)
     }
 
     pub(crate) async fn handle_experts_remove(&self, params: Value) -> WsFrame {
@@ -285,13 +313,12 @@ impl MethodHandler {
             }
             let mut args = vec!["install".into(), pack_dir.into_os_string()];
             args.extend(attach_args);
-            return match self.spawn_pack_cli(&args, 300).await {
-                Ok(output) => WsFrame::ok_response(
-                    "",
-                    json!({ "success": true, "slug": slug, "output": output }),
-                ),
-                Err(e) => WsFrame::error_response("", &format!("安裝失敗：{e}")),
-            };
+            args.extend(self.agent_cap_args().await);
+            // The dashboard adds its own "安裝失敗" prefix: send the reason only.
+            let bin = duduclaw_core::resolve_duduclaw_bin();
+            let mut result = self.confirmed_pack_result(&bin, &args, 300).await;
+            result["slug"] = json!(slug);
+            return WsFrame::ok_response("", result);
         }
 
         // Slug fence FIRST — traversal is rejected before license checks or
@@ -340,255 +367,13 @@ impl MethodHandler {
 
         let mut args = vec!["install".into(), cache_pack.into_os_string()];
         args.extend(attach_args);
-        match self.spawn_pack_cli(&args, 300).await {
-            Ok(output) => WsFrame::ok_response(
-                "",
-                json!({
-                    "success": true,
-                    "slug": eg::builtin_pack_slug(industry),
-                    "output": output,
-                }),
-            ),
-            Err(e) => WsFrame::error_response("", &format!("安裝失敗：{e}")),
-        }
+        args.extend(self.agent_cap_args().await);
+        let bin = duduclaw_core::resolve_duduclaw_bin();
+        let mut result = self.confirmed_pack_result(&bin, &args, 300).await;
+        result["slug"] = json!(eg::builtin_pack_slug(industry));
+        WsFrame::ok_response("", result)
     }
 
-    // ── LLM-guided expert-pack authoring ──────────────────────────────────
-
-    /// One LLM round for pack generation: rotated Claude CLI (zero-tool
-    /// caps) → Direct API fallback — the same call chain as
-    /// `widgets.custom.generate`.
-    pub(crate) async fn run_expert_generation_llm(&self, system: &str, user: &str) -> Result<String, String> {
-        let caps = crate::night_llm::night_capabilities();
-        let model = crate::expert_generate::GENERATE_MODEL;
-        let cli_err = match crate::channel_reply::call_claude_cli_rotated(
-            user,
-            model,
-            system,
-            &self.home_dir,
-            None,
-            None,
-            Some(&caps),
-            None,
-            &[],
-            // System-level utility call, not an agent turn — no account pool.
-            &[],
-            None, // P1/WP-3 effort: resolved from the agent dir in the callee
-        )
-        .await
-        {
-            Ok(text) if !text.trim().is_empty() => return Ok(text),
-            Ok(_) => "empty CLI response".to_string(),
-            Err(e) => duduclaw_core::truncate_chars(&e, 200),
-        };
-
-        let api_key = crate::claude_runner::get_api_key_from_home(&self.home_dir).await;
-        if api_key.is_empty() {
-            return Err(format!("（{cli_err}），且未設定 API key 可作備援"));
-        }
-        match crate::direct_api::call_direct_api(&api_key, model, system, user, &[]).await {
-            Ok(resp) if !resp.text.trim().is_empty() => Ok(resp.text),
-            Ok(_) => Err("模型回傳空內容".into()),
-            Err(e) => Err(duduclaw_core::truncate_chars(&e, 200)),
-        }
-    }
-
-    /// Full generation round for a draft: LLM → parse → materialize →
-    /// validate, with ONE auto-retry that feeds the validation errors back to
-    /// the model. Returns the accepted design JSON (stored as the prior for
-    /// revise rounds). Honest failure: the final validation errors are
-    /// surfaced, never a half-valid draft.
-    pub(crate) async fn generate_expert_draft(
-        &self,
-        draft_id: &str,
-        req: &crate::expert_generate::GenerateRequest,
-        prior_json: Option<&str>,
-        feedback: Option<&str>,
-    ) -> Result<String, String> {
-        use crate::expert_generate as eg;
-        let pack_dir = eg::draft_pack_dir(&self.home_dir, draft_id)?;
-        let example = eg::example_pack_snippet(&self.home_dir);
-        let mut last_errors: Vec<String> = Vec::new();
-
-        for _attempt in 0..2 {
-            let errs = (!last_errors.is_empty()).then_some(last_errors.as_slice());
-            let (system, user) =
-                eg::build_pack_generation_prompt(req, &example, prior_json, feedback, errs);
-            let raw = self.run_expert_generation_llm(&system, &user).await?;
-            let gp = match eg::parse_generated_pack(&raw) {
-                Ok(g) => g,
-                Err(e) => {
-                    last_errors = vec![e];
-                    continue;
-                }
-            };
-            if let Err(e) = eg::materialize_draft(&pack_dir, &gp) {
-                last_errors = vec![e];
-                continue;
-            }
-            let problems = eg::validate_draft_pack(&pack_dir);
-            if problems.is_empty() {
-                // Store the normalized design (round-trips through the
-                // schema) rather than the raw response with its prose risk.
-                return Ok(serde_json::to_string(&gp).unwrap_or(raw));
-            }
-            last_errors = problems;
-        }
-        Err(format!(
-            "草稿未通過驗證（已自動重試 1 次）：{}",
-            duduclaw_core::truncate_chars(&last_errors.join("；"), 600)
-        ))
-    }
-
-    /// `experts.generate` — guided-form → LLM draft under
-    /// `<home>/tmp/expert-drafts/<id>/pack/`. Nothing is installed here; the
-    /// draft previews client-side and `experts.install_draft` runs the full
-    /// security pipeline when the admin accepts.
-    pub(crate) async fn handle_experts_generate(&self, params: Value) -> WsFrame {
-        use crate::expert_generate as eg;
-        // Opportunistic 24 h sweep (same convention as expert-uploads).
-        eg::cleanup_expired_drafts(&self.home_dir);
-
-        let req: eg::GenerateRequest = match serde_json::from_value(params) {
-            Ok(r) => r,
-            Err(_) => {
-                return WsFrame::error_response("", "請描述這個專家包要解決什麼問題");
-            }
-        };
-        if let Err(e) = eg::validate_generate_request(&req) {
-            return WsFrame::error_response("", &e);
-        }
-
-        let draft_id = uuid::Uuid::new_v4().to_string();
-        match self
-            .generate_expert_draft(&draft_id, &req, None, None)
-            .await
-        {
-            Ok(accepted) => {
-                let now = crate::expert_admin::now_iso();
-                let state = eg::DraftState {
-                    draft_id: draft_id.clone(),
-                    request: req,
-                    rounds: 1,
-                    created_at: now.clone(),
-                    updated_at: now,
-                    last_generation: accepted,
-                };
-                if let Err(e) = eg::write_draft_state(&self.home_dir, &state) {
-                    return WsFrame::error_response("", &e);
-                }
-                WsFrame::ok_response(
-                    "",
-                    json!({
-                        "draft_id": state.draft_id,
-                        "rounds": state.rounds,
-                        "rounds_left": state.rounds_left(),
-                        "preview": eg::draft_preview_json(&self.home_dir, &state),
-                    }),
-                )
-            }
-            Err(e) => WsFrame::error_response("", &format!("專家包生成失敗：{e}")),
-        }
-    }
-
-    /// `experts.generate_revise` — regenerate a draft with the admin's
-    /// feedback (prior design replayed as DATA). Capped at
-    /// [`crate::expert_generate::MAX_GENERATE_ROUNDS`] total rounds.
-    pub(crate) async fn handle_experts_generate_revise(&self, params: Value) -> WsFrame {
-        use crate::expert_generate as eg;
-        let draft_id = params
-            .get("draft_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let feedback = params
-            .get("feedback")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if feedback.is_empty() {
-            return WsFrame::error_response("", "請說明想修改哪裡");
-        }
-        if feedback.chars().count() > eg::MAX_DESCRIPTION_CHARS {
-            return WsFrame::error_response(
-                "",
-                &format!("回饋最長 {} 字", eg::MAX_DESCRIPTION_CHARS),
-            );
-        }
-        let mut state = match eg::read_draft_state(&self.home_dir, draft_id) {
-            Ok(s) => s,
-            Err(e) => return WsFrame::error_response("", &e),
-        };
-        if !state.can_revise() {
-            return WsFrame::error_response(
-                "",
-                &format!(
-                    "已達重新生成上限（{} 輪）。請直接安裝或重新開始。",
-                    eg::MAX_GENERATE_ROUNDS
-                ),
-            );
-        }
-
-        let prior = state.last_generation.clone();
-        let req = state.request.clone();
-        match self
-            .generate_expert_draft(&state.draft_id, &req, Some(&prior), Some(feedback))
-            .await
-        {
-            Ok(accepted) => {
-                state.rounds += 1;
-                state.updated_at = crate::expert_admin::now_iso();
-                state.last_generation = accepted;
-                if let Err(e) = eg::write_draft_state(&self.home_dir, &state) {
-                    return WsFrame::error_response("", &e);
-                }
-                WsFrame::ok_response(
-                    "",
-                    json!({
-                        "draft_id": state.draft_id,
-                        "rounds": state.rounds,
-                        "rounds_left": state.rounds_left(),
-                        "preview": eg::draft_preview_json(&self.home_dir, &state),
-                    }),
-                )
-            }
-            Err(e) => WsFrame::error_response("", &format!("重新生成失敗：{e}")),
-        }
-    }
-
-    /// `experts.install_draft` — install a generated draft through the FULL
-    /// CLI security pipeline (LLM output is external content; scanning is
-    /// never skipped). The draft dir is cleaned up on success.
-    pub(crate) async fn handle_experts_install_draft(&self, params: Value) -> WsFrame {
-        use crate::expert_generate as eg;
-        let draft_id = params
-            .get("draft_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let pack_dir = match eg::draft_pack_dir(&self.home_dir, draft_id) {
-            Ok(d) => d,
-            Err(e) => return WsFrame::error_response("", &e),
-        };
-        if !pack_dir.join("expert.toml").is_file() {
-            return WsFrame::error_response("", "找不到這份草稿（可能已過期清除，請重新生成）");
-        }
-        // Defense in depth: the no-hooks rule is re-checked at the install
-        // boundary, not just at generation time.
-        if let Err(e) = eg::ensure_no_hooks(&pack_dir) {
-            return WsFrame::error_response("", &e);
-        }
-        let mut args = vec!["install".into(), pack_dir.into_os_string()];
-        match Self::attach_under_args(&params) {
-            Ok(extra) => args.extend(extra),
-            Err(frame) => return frame,
-        }
-        match self.spawn_pack_cli(&args, 300).await {
-            Ok(output) => {
-                if let Ok(dir) = eg::draft_dir(&self.home_dir, draft_id) {
-                    let _ = tokio::fs::remove_dir_all(&dir).await;
-                }
-                WsFrame::ok_response("", json!({ "success": true, "output": output }))
-            }
-            Err(e) => WsFrame::error_response("", &format!("安裝失敗：{e}")),
-        }
-    }
+    // LLM-guided authoring (experts.generate*, experts.install_draft) lives
+    // in `experts_generate_rpc.rs`.
 }

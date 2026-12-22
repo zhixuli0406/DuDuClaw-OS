@@ -5,14 +5,10 @@
 //! calibrated uncertainty interval.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Bind stored validation reports to the implementation that produced them.
 pub fn calibration_engine_sha256() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_str!("decision_calibration.rs").as_bytes())
-    )
+    crate::source_fingerprints::CALIBRATION_SHA256.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,7 +668,7 @@ mod tests {
                 .points
                 .iter()
                 .map(|point| abs_error(point.predicted_backlog_end, point.actual_backlog_end))
-                .sum()
+                .sum::<u128>()
         );
         assert_eq!(
             result.model_beats_all_baselines,

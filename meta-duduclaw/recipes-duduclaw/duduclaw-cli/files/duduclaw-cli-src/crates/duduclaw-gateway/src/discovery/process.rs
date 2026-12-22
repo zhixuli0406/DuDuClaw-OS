@@ -20,21 +20,6 @@ pub struct ProcessOutput {
     pub wall_secs: f64,
 }
 
-struct GroupGuard(u32);
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = duduclaw_core::platform::kill_process_group(self.0);
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &self.0.to_string(), "/T", "/F"])
-                .output();
-        }
-    }
-}
 
 async fn drain<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -72,7 +57,36 @@ pub async fn run<F>(
     input: &[u8],
     timeout: Duration,
     stdout_cap: usize,
+    on_event: F,
+) -> io::Result<ProcessOutput>
+where
+    F: FnMut(&[u8]) -> bool + Send,
+{
+    run_inner(command, input, timeout, stdout_cap, on_event, false).await
+}
+
+/// Autonomous process handoff; probes and cleanup keep using `run`.
+/// Admit on this task, then release immediately after the child is spawned.
+pub(crate) async fn run_admitted<F>(
+    command: Command,
+    input: &[u8],
+    timeout: Duration,
+    stdout_cap: usize,
+    on_event: F,
+) -> io::Result<ProcessOutput>
+where
+    F: FnMut(&[u8]) -> bool + Send,
+{
+    run_inner(command, input, timeout, stdout_cap, on_event, true).await
+}
+
+async fn run_inner<F>(
+    command: Command,
+    input: &[u8],
+    timeout: Duration,
+    stdout_cap: usize,
     mut on_event: F,
+    admit_start: bool,
 ) -> io::Result<ProcessOutput>
 where
     F: FnMut(&[u8]) -> bool + Send,
@@ -88,12 +102,13 @@ where
         use std::os::unix::process::CommandExt;
         cmd.as_std_mut().process_group(0);
     }
-    let mut child = cmd.spawn()?;
-    let group = GroupGuard(
-        child
-            .id()
-            .ok_or_else(|| io::Error::other("missing child id"))?,
-    );
+    let admission = if admit_start {
+        Some(duduclaw_core::autonomy_handoff::admit_autonomy().await
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?)
+    } else { None };
+    let mut child = duduclaw_core::execution_gate::spawn(&mut cmd,
+        duduclaw_core::execution_gate::ExecutionClass::Discovery).await?;
+    if let Some(admission) = admission { admission.handed_off(); }
     let mut stdin = child
         .stdin
         .take()
@@ -163,13 +178,11 @@ where
         Err(_) => true,
     };
     if timed_out || stopped {
-        drop(group);
         let _ = child.start_kill();
     } else {
         // The CLI may close stdout before it exits. Include its exit in the cap.
         let remaining = timeout.saturating_sub(started.elapsed());
         if tokio::time::timeout(remaining, child.wait()).await.is_err() {
-            drop(group);
             let _ = child.start_kill();
             let status = child.wait().await?;
             let (stderr, _) = finish_stderr(err_task, timeout.saturating_sub(started.elapsed())).await?;
@@ -183,7 +196,7 @@ where
                 wall_secs: started.elapsed().as_secs_f64(),
             });
         }
-        drop(group);
+        let _ = child.start_kill();
     }
     let status = child.wait().await?;
     let remaining = timeout.saturating_sub(started.elapsed());
@@ -270,5 +283,35 @@ mod tests {
             .unwrap();
         assert!(out.timed_out);
         assert!(out.wall_secs < 3.0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod execution_backend_equivalence_tests {
+    use super::*;
+
+    fn command(cwd: &std::path::Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf '%s\\n' \"$PWD\" \"$VALUE\" \"$1\"; cat", "fixture", "繁體中文 $HOME;\nargument"])
+            .env_clear().env("VALUE", "literal value\n下一行").env_remove("SSH_AUTH_SOCK")
+            .current_dir(cwd);
+        command
+    }
+
+    #[tokio::test]
+    async fn discovery_local_builder_and_output_match_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = command(dir.path());
+        let command = tokio::process::Command::from(command);
+        let original = duduclaw_core::execution_gate::command_snapshot(&command);
+        assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(), original);
+        let mut legacy = self::command(dir.path());
+        legacy.stdin(Stdio::null());
+        let expected = legacy.output().unwrap();
+        let actual = run(self::command(dir.path()), b"", Duration::from_secs(5), 4096, |_| true).await.unwrap();
+        assert_eq!(actual.status, expected.status);
+        assert_eq!(actual.stdout.as_bytes(), expected.stdout);
+        assert_eq!(actual.stderr.as_bytes(), expected.stderr);
+        assert!(!actual.timed_out && !actual.output_truncated);
     }
 }

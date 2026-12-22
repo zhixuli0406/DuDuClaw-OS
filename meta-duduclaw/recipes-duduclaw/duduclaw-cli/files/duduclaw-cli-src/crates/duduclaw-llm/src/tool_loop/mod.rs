@@ -23,8 +23,7 @@
 //! 3. Any other stop reason returns the response as-is.
 //! 4. **Guard rails.** At most `max_iters` (default via
 //!    [`DEFAULT_MAX_TOOL_ITERS`]) tool-dispatch rounds run; on exhaustion the
-//!    last response is returned with its stop reason rewritten to
-//!    `StopReason::Other("max_tool_iters")`. A per-call executor error is fed
+//!    typed `LlmError::MaxTurns` error is returned. A per-call executor error is fed
 //!    back as a `ToolResult { is_error: true }` so the model can recover — it
 //!    never aborts the whole loop (fail-soft for tools, fail-closed only on
 //!    provider transport errors, which propagate).
@@ -41,11 +40,11 @@ use crate::ccr::{
     CCR_FIND_TOOL, CCR_RETRIEVE_TOOL, CcrError, CcrRuntime, CcrScope, CcrSourceArtifact,
 };
 use crate::error::LlmError;
+#[cfg(test)]
+use crate::provenance::SourceKind;
 use crate::provenance::{
     ProvenanceConfig, ProvenanceFlag, ProvenancePolicy, evaluate_call, seed_default_ledger,
 };
-#[cfg(test)]
-use crate::provenance::SourceKind;
 use crate::provider::ChatProvider;
 use crate::types::ToolDef;
 use crate::types::{ChatMessage, ChatRequest, ChatResponse, ContentPart, Role, StopReason};
@@ -75,7 +74,10 @@ mod telemetry;
 mod tests;
 
 pub use executor::{PolicyExecutor, ToolExecutor};
-pub use interceptor::{InterceptDecision, ToolInterceptor};
+pub use interceptor::{
+    ClientOperation, InterceptDecision, PreparedClientCall, SecretBearer, ToolCallLease,
+    ToolInterceptor,
+};
 pub use loop_run::run_tool_loop_with_provenance_and_ccr;
 pub use outcome::ToolOutcome;
 pub use telemetry::{
@@ -158,6 +160,24 @@ fn tool_calls_of(resp: &ChatResponse) -> Vec<(String, String, Value)> {
             _ => None,
         })
         .collect()
+}
+
+/// A single completion for untrusted utility input. No executor is accepted:
+/// even a provider that ignores the empty tool surface cannot execute a call.
+/// Do not use an empty-tools `run_tool_loop`: that loop seeds executor defs.
+pub async fn complete_without_tools(
+    provider: &dyn ChatProvider,
+    mut req: ChatRequest,
+) -> Result<ChatResponse, LlmError> {
+    req.tools.clear();
+    req.tool_choice = crate::ToolChoice::None;
+    let response = provider.complete(&req).await?;
+    if response.stop == StopReason::ToolUse
+        || response.parts.iter().any(|part| matches!(part, ContentPart::ToolCall { .. }))
+    {
+        return Err(LlmError::InvalidRequest("utility completion requested a forbidden tool".into()));
+    }
+    Ok(response)
 }
 
 /// Run the provider-agnostic agentic tool-use loop. See the module docs for

@@ -64,6 +64,14 @@ pub fn detect_mime(data: &[u8]) -> String {
 /// Resize an image to fit within MAX_IMAGE_DIM, maintaining aspect ratio.
 /// Returns JPEG bytes at 85% quality.
 pub fn resize_image(data: &[u8], max_dim: u32) -> Result<Vec<u8>, String> {
+    resize_image_with_isolation(data, max_dim, duduclaw_parse_worker::client::required())
+}
+
+fn resize_image_with_isolation(data: &[u8], max_dim: u32, isolation_required: bool) -> Result<Vec<u8>, String> {
+    if isolation_required {
+        return duduclaw_parse_worker::media_adapters::resize_image(data, max_dim)
+            .map_err(|_| "圖片無法在隔離環境中完成轉換。".to_string());
+    }
     let img = image::load_from_memory(data).map_err(|e| format!("Failed to decode image: {e}"))?;
 
     let (w, h) = (img.width(), img.height());
@@ -106,6 +114,7 @@ pub fn prepare_image_for_vision(attachment: &MediaAttachment) -> Result<(String,
     let processed = match resize_image(&attachment.data, MAX_IMAGE_DIM) {
         Ok(resized) => resized,
         Err(e) => {
+            if duduclaw_parse_worker::client::required() { return Err(e); }
             warn!("Image resize failed, using original: {e}");
             attachment.data.clone()
         }
@@ -160,14 +169,32 @@ pub async fn save_attachment_in_base(
     data: &[u8],
     filename: &str,
 ) -> Result<std::path::PathBuf, String> {
-    let path = save_attachment_in_base_untracked(base_dir, data, filename).await?;
-    crate::artifacts::record_saved(
+    let (path, directory) = save_attachment_pinned(base_dir, data, filename).await?;
+    // The 「加入知識庫」 chat command accepts only files saved here (an
+    // inbound adapter), claimed by the message that carries them.
+    if let Err(error) = crate::artifacts::record_saved_bytes(
         base_dir,
         &path,
         filename,
-        data.len() as u64,
+        data,
         &crate::artifacts::SaveContext::uploaded(None),
-    );
+    ) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) { let _ = directory.remove_file(name); }
+        return Err(error);
+    }
+    crate::knowledge::chat_attachments::note_saved_bytes(&path, filename, data);
+    Ok(path)
+}
+
+/// Authenticated WebChat's inbound-only save. The principal task-local is
+/// installed by the socket host, never by a model or attachment filename.
+pub(crate) async fn save_webchat_attachment_in_base(base_dir:&std::path::Path,data:&[u8],filename:&str)->Result<std::path::PathBuf,String> {
+    let (path, directory)=save_attachment_pinned(base_dir,data,filename).await?;
+    if let Err(error) = crate::artifacts::record_saved_bytes(base_dir,&path,filename,data,&crate::artifacts::SaveContext::uploaded(Some("webchat"))) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) { let _ = directory.remove_file(name); }
+        return Err(error);
+    }
+    crate::knowledge::chat_attachments::note_saved_bytes(&path,filename,data);
     Ok(path)
 }
 
@@ -178,10 +205,18 @@ pub async fn save_attachment_in_base_untracked(
     data: &[u8],
     filename: &str,
 ) -> Result<std::path::PathBuf, String> {
+    save_attachment_pinned(base_dir, data, filename).await.map(|(path, _)| path)
+}
+
+async fn save_attachment_pinned(
+    base_dir: &std::path::Path,
+    data: &[u8],
+    filename: &str,
+) -> Result<(std::path::PathBuf, crate::fs_safe::SafeDir), String> {
+    if data.len() as u64 > MAX_FILE_SIZE { return Err("Attachment size limit exceeded".into()); }
     let dir = base_dir.join("attachments");
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| format!("Failed to create attachments dir: {e}"))?;
+    let directory = crate::fs_safe::SafeDir::open_nofollow(&dir, true)
+        .map_err(|e| format!("Failed to open attachments dir: {e}"))?;
 
     // Sanitize filename: keep only safe characters
     let safe_name: String = filename
@@ -194,16 +229,10 @@ pub async fn save_attachment_in_base_untracked(
             }
         })
         .collect();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let unique_name = format!("{ts}_{safe_name}");
+    let safe_name = duduclaw_core::truncate_bytes(&safe_name, 180);
+    let unique_name = format!("{}_{}", uuid::Uuid::new_v4(), safe_name);
     let path = dir.join(&unique_name);
-
-    tokio::fs::write(&path, data)
-        .await
-        .map_err(|e| format!("Failed to write attachment: {e}"))?;
+    create_attachment_new(&directory, &unique_name, data).await?;
 
     // WP2.6 §5: record an extension-based capability-gap signal at this single
     // chokepoint. Best-effort + fire-and-forget — a failure here never affects
@@ -211,7 +240,24 @@ pub async fn save_attachment_in_base_untracked(
     // (`<home>/agents/<id>`); the shared-home fallback carries no agent context.
     record_ext_gap_signal(base_dir, filename);
 
-    Ok(path)
+    Ok((path, directory))
+}
+
+async fn create_attachment_new(directory: &crate::fs_safe::SafeDir, name: &str, data: &[u8]) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let file = directory.open_create_new(name)
+        .map_err(|e| format!("Failed to create attachment: {e}"))?;
+    let mut file = tokio::fs::File::from_std(file);
+    let result = async {
+        file.write_all(data).await.map_err(|e| format!("Failed to write attachment: {e}"))?;
+        file.sync_all().await.map_err(|e| format!("Failed to sync attachment: {e}"))?;
+        Ok(())
+    }.await;
+    if result.is_err() {
+        drop(file);
+        let _ = directory.remove_file(name);
+    }
+    result
 }
 
 /// Derive `(home_dir, agent_id)` from a per-agent attachment base
@@ -254,10 +300,23 @@ pub fn format_attachment_ref(
         MediaType::File => "file",
     };
     let hint = data_file_tool_hint(filename);
+    let filename = attachment_display_name(filename);
     format!(
         "[{emoji} {filename} ({type_label})]({}){hint}",
         path.display()
     )
+}
+
+/// Display labels are plain, single-line text, never Markdown syntax. Use
+/// fullwidth punctuation so legacy references remain parseable without an
+/// ambiguous backslash escape grammar.
+pub(crate) fn attachment_display_name(filename: &str) -> String {
+    filename.chars().map(|c| match c {
+        '[' => '［', ']' => '］', '(' => '（', ')' => '）',
+        '{' => '｛', '}' => '｝', '\\' => '＼',
+        c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => ' ',
+        c => c,
+    }).collect()
 }
 
 /// Extensions whose content must reach the model through an MCP tool, never
@@ -284,20 +343,43 @@ fn data_file_tool_hint(filename: &str) -> &'static str {
     }
 }
 
+/// Whole-request bound for one attachment download (connect, headers, body).
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Connect bound for one attachment download.
+const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Download a file from a URL with an optional auth header.
 ///
-/// URLs are SSRF-validated first — callers pass externally-supplied URLs
-/// (e.g. LINE external content providers), which must never reach internal
-/// hosts or cloud metadata endpoints. Pattern-level check only (the shared
-/// client can't do per-request DNS pinning); fixed API hosts pass unchanged.
+/// Callers pass externally-supplied URLs (e.g. LINE external content
+/// providers), which must never reach internal hosts or cloud metadata
+/// endpoints, so every download:
+///
+/// 1. passes the pattern-level gate [`crate::web_fetch::validate_url`];
+/// 2. resolves the host now through [`crate::web_fetch::resolve_public_addrs`]
+///    (every answer must be public, otherwise the whole answer is refused) and
+///    pins the connection to exactly those addresses, so a DNS rebind between
+///    the check and the dial cannot redirect it;
+/// 3. uses a one-shot client with no redirects and no ambient proxy. A 3xx is
+///    returned as-is and refused by [`check_download_status`]; the auth header
+///    therefore never leaves the origin it was meant for;
+/// 4. reads the body chunk by chunk and aborts as soon as `max_bytes` is
+///    exceeded, whatever `Content-Length` claims.
+///
+/// No channel that calls this is known (in code or comments) to need a
+/// redirect from its media endpoint; if one ever does, it must validate and
+/// re-pin every hop itself rather than loosen this function.
 pub async fn download_url(
-    http: &reqwest::Client,
     url: &str,
     auth_header: Option<(&str, &str)>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    crate::web_fetch::validate_url(url).map_err(|e| format!("URL blocked: {e}"))?;
-    let mut req = http.get(url);
+    let parsed = crate::web_fetch::validate_url(url).map_err(|e| format!("URL blocked: {e}"))?;
+    let client = pinned_download_client(&parsed).await?;
+    let mut req = client
+        .get(parsed.as_str())
+        // Same defence as web_fetch: a GCP metadata server refuses requests
+        // carrying this header value.
+        .header("Metadata-Flavor", "none");
     if let Some((key, value)) = auth_header {
         req = req.header(key, value);
     }
@@ -306,23 +388,100 @@ pub async fn download_url(
         .await
         .map_err(|e| format!("Download failed: {e}"))?;
 
+    download_response(resp, max_bytes).await
+}
+
+/// A one-shot client for `url`: no redirects, no proxy, and (for a host name)
+/// the connection pinned to the public addresses resolved right now. An IP
+/// literal needs no DNS; `validate_url` has already refused internal ones.
+async fn pinned_download_client(url: &reqwest::Url) -> Result<reqwest::Client, String> {
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "URL blocked: no port".to_string())?;
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(DOWNLOAD_TIMEOUT)
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT);
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let addrs = crate::web_fetch::resolve_public_addrs(domain, port)
+                .await
+                .map_err(|e| format!("URL blocked: {e}"))?;
+            builder = builder.resolve_to_addrs(domain, &addrs);
+        }
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => {}
+        None => return Err("URL blocked: missing host".into()),
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Download client unavailable: {e}"))
+}
+
+async fn download_response(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    check_download_status(resp.status())?;
+
+    // Early refusal only; the running total below is the real bound because
+    // a chunked response has no length and a declared one may lie.
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
             return Err(format!("File too large: {len} bytes (max {max_bytes})"));
         }
     }
 
-    let bytes = resp
-        .bytes()
+    let mut body = BoundedBody::new(max_bytes);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Download bytes: {e}"))?;
-    if bytes.len() > max_bytes {
-        return Err(format!(
-            "File too large: {} bytes (max {max_bytes})",
-            bytes.len()
-        ));
+        .map_err(|e| format!("Download bytes: {e}"))?
+    {
+        body.push(&chunk)?;
     }
-    Ok(bytes.to_vec())
+    Ok(body.into_inner())
+}
+
+/// Response-body accumulator with a checked running total. The first chunk
+/// that would take the total past `max_bytes` fails the download before it
+/// is copied, so memory never grows past the cap.
+struct BoundedBody {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedBody {
+    fn new(max_bytes: usize) -> Self {
+        Self { buf: Vec::new(), max_bytes }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), String> {
+        let within_cap = self
+            .buf
+            .len()
+            .checked_add(chunk.len())
+            .is_some_and(|total| total <= self.max_bytes);
+        if !within_cap {
+            return Err(format!("File too large: more than {} bytes", self.max_bytes));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+fn check_download_status(status: reqwest::StatusCode) -> Result<(), String> {
+    if status.is_success() {
+        Ok(())
+    } else {
+        tracing::warn!(status = status.as_u16(), "Attachment download rejected by HTTP status");
+        Err("附件下載失敗，伺服器未回傳成功狀態。".into())
+    }
+}
+
+pub(crate) fn attachment_download_failed(filename: &str) -> String {
+    format!("[附件「{filename}」下載失敗]")
 }
 
 /// Infer media type from MIME string.
@@ -417,6 +576,163 @@ pub fn agent_attachment_base(home_dir: &std::path::Path, agent_id: &str) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_isolation_rejects_malformed_image_and_preserves_legacy() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        assert_eq!(resize_image_with_isolation(b"invalid image", 1, true).unwrap_err(),
+            "圖片無法在隔離環境中完成轉換。");
+        let legacy = resize_image_with_isolation(&bytes, 1, false).unwrap();
+        assert_eq!(detect_mime(&legacy), "image/jpeg");
+    }
+
+    #[tokio::test]
+    async fn download_response_never_returns_provider_error_body_as_attachment() {
+        for code in [302, 403, 404, 429, 500] {
+            let response = reqwest::Response::from(axum::http::Response::builder()
+                .status(code).body("private provider error body").unwrap());
+            let error = download_response(response, 1024).await.unwrap_err();
+            assert!(!error.contains("private provider"));
+            assert!(error.contains("下載失敗"));
+        }
+        let response = reqwest::Response::from(axum::http::Response::builder()
+            .status(200).body("attachment bytes").unwrap());
+        assert_eq!(download_response(response, 1024).await.unwrap(), b"attachment bytes");
+        let response = reqwest::Response::from(axum::http::Response::builder()
+            .status(200).body("too large").unwrap());
+        assert!(download_response(response, 2).await.is_err());
+    }
+
+    #[test]
+    fn bounded_body_refuses_the_chunk_that_crosses_the_cap() {
+        let mut body = BoundedBody::new(8);
+        body.push(b"1234").unwrap();
+        body.push(b"5678").unwrap();
+        // Exactly at the cap is fine; one more byte is not, and the refused
+        // chunk is never copied.
+        assert!(body.push(b"9").is_err());
+        assert_eq!(body.into_inner(), b"12345678");
+        let mut huge = BoundedBody::new(usize::MAX);
+        huge.push(b"x").unwrap();
+        assert!(huge.push(&[]).is_ok());
+    }
+
+    /// One-shot local HTTP fixture: answers every connection with `respond`
+    /// and counts the requests it saw.
+    async fn spawn_fixture<F>(respond: F) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(usize, u16) -> Vec<Vec<u8>> + Send + Sync + 'static,
+    {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let index = seen.fetch_add(1, Ordering::SeqCst);
+                for part in respond(index, local.port()) {
+                    if stream.write_all(&part).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+        (local, requests, server)
+    }
+
+    fn chunked_parts(chunk: usize, count: usize) -> Vec<Vec<u8>> {
+        let mut parts = vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec()];
+        for _ in 0..count {
+            let mut part = format!("{chunk:x}\r\n").into_bytes();
+            part.extend(std::iter::repeat_n(b'a', chunk));
+            part.extend_from_slice(b"\r\n");
+            parts.push(part);
+        }
+        parts.push(b"0\r\n\r\n".to_vec());
+        parts
+    }
+
+    #[tokio::test]
+    async fn download_url_streams_chunked_body_and_aborts_past_the_cap() {
+        let (local, _, server) = spawn_fixture(|_, _| chunked_parts(1024, 256)).await;
+        let host = "m4-chunked.example.net";
+        crate::web_fetch::test_dns::answer_unvetted(host, vec![local]);
+        let url = format!("http://{host}:{}/file", local.port());
+        // 256 KiB announced without Content-Length; the cap is 4 KiB.
+        let error = download_url(&url, None, 4096).await.unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+        // The same stream under a generous cap arrives intact.
+        let bytes = download_url(&url, None, 512 * 1024).await.unwrap();
+        assert_eq!(bytes.len(), 256 * 1024);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_url_never_follows_a_redirect() {
+        let host = "m3-redirect.example.net";
+        let (local, requests, server) = spawn_fixture(move |index, port| {
+            if index == 0 {
+                vec![format!("HTTP/1.1 302 Found\r\nLocation: http://{host}:{port}/followed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()]
+            } else {
+                vec![b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nfollowed".to_vec()]
+            }
+        }).await;
+        crate::web_fetch::test_dns::answer_unvetted(host, vec![local]);
+        let url = format!("http://{host}:{}/start", local.port());
+        let error = download_url(&url, Some(("Authorization", "Bearer secret")), 1024).await.unwrap_err();
+        assert!(error.contains("下載失敗"), "{error}");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1, "the Location was not fetched");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_url_refuses_a_name_that_resolves_to_an_internal_address() {
+        let (local, requests, server) = spawn_fixture(|_, _| {
+            vec![b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret".to_vec()]
+        }).await;
+        for (host, addr) in [
+            ("m3-rebind-loopback.example.net", local),
+            ("m3-rebind-metadata.example.net", "169.254.169.254:80".parse().unwrap()),
+            ("m3-rebind-private.example.net", "10.0.0.5:80".parse().unwrap()),
+        ] {
+            // The screened answer: the public-address check still applies.
+            crate::web_fetch::test_dns::answer(host, vec![addr]);
+            let url = format!("http://{host}:{}/file", local.port());
+            let error = download_url(&url, None, 1024).await.unwrap_err();
+            assert!(error.starts_with("URL blocked"), "{host}: {error}");
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was dialled");
+        // Literal internal addresses stay refused by the pattern gate.
+        assert!(download_url("http://127.0.0.1:1/x", None, 1024).await.is_err());
+        assert!(download_url("http://169.254.169.254/latest", None, 1024).await.is_err());
+        server.abort();
+    }
+
+    #[test]
+    fn download_status_rejects_error_and_redirect_bodies() {
+        for code in [301, 302, 400, 403, 404, 429, 500, 503] {
+            let error = check_download_status(reqwest::StatusCode::from_u16(code).unwrap()).unwrap_err();
+            assert_eq!(error, "附件下載失敗，伺服器未回傳成功狀態。");
+        }
+        for code in [200, 201, 204, 206] {
+            assert!(check_download_status(reqwest::StatusCode::from_u16(code).unwrap()).is_ok());
+        }
+    }
 
     #[test]
     fn test_detect_mime_jpeg() {
@@ -575,4 +891,84 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_webchat_uploads_same_name_have_distinct_uuid_and_content_binding() {
+        use sha2::{Digest, Sha256};
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let base = home.path().join("agents/sales");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(32));
+        let mut jobs = tokio::task::JoinSet::new();
+        for i in 0..32 {
+            let base = base.clone();
+            let barrier = barrier.clone();
+            jobs.spawn(async move {
+                let owner = format!("user-{i}");
+                let data = format!("private-content-{i}");
+                let path = crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.scope(owner.clone(), async {
+                    barrier.wait().await;
+                    save_webchat_attachment_in_base(&base, data.as_bytes(), "same report.txt").await.unwrap()
+                }).await;
+                (owner, data, path)
+            });
+        }
+        let mut saved = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        while let Some(result) = jobs.join_next().await {
+            let (owner, data, path) = result.unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let (id, original) = name.split_once('_').unwrap();
+            assert!(uuid::Uuid::parse_str(id).is_ok());
+            assert_eq!(original, "same_report.txt");
+            assert!(names.insert(name.clone()));
+            assert_eq!(std::fs::read(&path).unwrap(), data.as_bytes());
+            saved.push((owner, data, name));
+        }
+        let index = crate::artifacts::HistoryIndex::load(home.path(), Some("sales"));
+        for (owner, data, name) in saved {
+            let provenance = index.provenance(&name).unwrap();
+            assert_eq!(provenance.owner_user_id.as_deref(), Some(owner.as_str()));
+            assert_eq!(provenance.content_hash.as_deref(), Some(hex::encode(Sha256::digest(data.as_bytes())).as_str()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attachment_upload_refuses_symlinked_parents_without_outside_write() {
+        for part in ["agents", "agents/sales", "agents/sales/attachments"] {
+            let root = crate::fs_safe::private_test_home().unwrap();
+            let home = root.path().canonicalize().unwrap();
+            let outside = crate::fs_safe::private_test_home().unwrap();
+            let planted = home.join(part);
+            std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(outside.path(), planted).unwrap();
+            assert!(save_attachment_in_base_untracked(&home.join("agents/sales"), b"data", "report.txt").await.is_err());
+            assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attachment_create_new_never_overwrites_existing_or_symlink() {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let path = home.path().join("same.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let directory = crate::fs_safe::SafeDir::open_nofollow(home.path(), false).unwrap();
+        assert!(create_attachment_new(&directory, "same.txt", b"replacement").await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let link = home.path().join("link.txt");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(create_attachment_new(&directory, "link.txt", b"replacement").await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    }
+
+}
+
+#[cfg(all(test, not(any(unix, windows))))]
+#[tokio::test]
+async fn attachment_save_fails_closed_without_nofollow_support() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    assert!(save_attachment_in_base_untracked(home.path(), b"private", "file.txt").await.is_err());
+    assert!(!home.path().join("attachments").exists());
 }

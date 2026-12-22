@@ -1,11 +1,54 @@
 use super::*;
 
+/// The protected-mode refusal of MCP `create_agent`, pointing to the
+/// Employee proposal path. `None` outside native Linux protected mode.
+pub(crate) fn protected_create_refusal(protected: bool) -> Option<Value> {
+    protected.then(|| tool_error(crate::mcp_isolation_disposition::PROPOSAL_REQUIRED))
+}
+
+/// v1.81 (S2): may `caller` create a `role = main` employee through MCP?
+/// Only an existing employee whose own `[agent] role` is `main` and whose
+/// effective `can_create_agents` is on (an explicit `false` withdraws it).
+/// System senders and unidentified callers never qualify (fail closed).
+pub(crate) fn caller_is_privileged_main(home_dir: &Path, caller: &str) -> bool {
+    if !is_valid_agent_id(caller) || duduclaw_core::is_system_sender(caller) {
+        return false;
+    }
+    let dir = home_dir.join("agents").join(caller);
+    if !dir.join("agent.toml").is_file() {
+        return false;
+    }
+    let sections = duduclaw_core::agent_toml::load(&dir);
+    let role = sections.agent.as_ref().and_then(|a| a.role.as_deref());
+    duduclaw_core::agent_toml::default_can_create_agents(role)
+        && duduclaw_core::agent_toml::effective_can_create_agents(
+            sections.permissions.can_create_agents,
+            role,
+        )
+}
+
 /// Create a persistent sub-agent directory with agent.toml, SOUL.md, etc.
 pub(crate) async fn handle_create_agent(
     params: &Value,
     home_dir: &Path,
     caller_agent: &str,
 ) -> Value {
+    // Native Linux protected mode (v1.81, SR2): refused before any parsing
+    // or filesystem effect, on every MCP transport (the isolated adapter
+    // also hides and refuses it through `mcp_isolation_disposition`).
+    // SR2 1a-i / SR5 round 3 N3: this check is the durable protected-mode
+    // latch (`duduclaw_core::protected_mode`: the env flag OR the root-owned
+    // mode marker / confirmed employee index), so an employee process started
+    // without the variable still sees protected mode. It remains defence in
+    // depth; the real gate is the isolated adapter's disposition table
+    // (`crate::mcp_isolation_disposition::intentional_refusal`:
+    // `create_agent` => `ProposalRequired`), which refuses the tool for an
+    // employee whatever its environment says. Only where the isolation
+    // architecture is installed (`isolation_active`): a protected
+    // single-binary host keeps v1.80's `create_agent` (main + permission).
+    if let Some(refused) = protected_create_refusal(duduclaw_gateway::runtime_readiness::isolation_active()) {
+        return refused;
+    }
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let display_name = params
         .get("display_name")
@@ -93,31 +136,46 @@ pub(crate) async fn handle_create_agent(
         });
     }
 
-    // Agent-count cap (edition / license quota). The dashboard enforces this
-    // in `tier_limit_message`; without the same gate here, any agent could
-    // `create_agent` its way past the Personal-edition cap or a signed
-    // P-License `max_agents` quota. The MCP server is a separate process, so
-    // the cap is resolved from disk (license + env), not the gateway global.
-    let current_agents = count_existing_agents(home_dir);
-    if let Some(msg) =
-        duduclaw_gateway::license_runtime::agent_cap_message_from_disk(home_dir, current_agents)
-            .await
+    // RM-146: the persona (`soul_md` canonical, `soul` alias), checked and
+    // scanned before anything is written.
+    let soul = match duduclaw_gateway::agent_persona::requested_persona(params, MCP_PERSONA_MAX_CHARS) {
+        Ok(soul) => soul,
+        Err(e) => return tool_error(&format!("Error: {e}")),
+    };
+    if let Some(soul) = &soul
+        && let Err(refused) = duduclaw_gateway::agent_persona::scan_persona(soul)
     {
-        return serde_json::json!({
-            "content": [{"type": "text", "text": format!("Error: {msg}")}],
-            "isError": true
-        });
+        tracing::warn!(caller = %caller_agent, requested = %name, "create_agent refused: persona failed the SOUL.md scan");
+        return tool_error(&format!("Error: {refused}"));
+    }
+    // Bounded (count and length) and sanitised before it reaches the log or
+    // the reply (L4).
+    let ignored = duduclaw_gateway::agent_persona::ignored_fields(params, MCP_CREATE_AGENT_FIELDS);
+    if !ignored.is_empty() {
+        tracing::warn!(caller = %caller_agent, requested = %name, fields = %ignored.summary(), "create_agent: unknown arguments ignored");
     }
 
     let role = params
         .get("role")
         .and_then(|v| v.as_str())
         .unwrap_or("specialist");
+    // v1.81 (S2): a `main` employee is the one role that creates employees by
+    // default, so only the current, privileged main employee may hand that
+    // role out through MCP. Everyone else (any other employee, a system
+    // sender, an unidentified caller) is refused before anything is written.
+    if duduclaw_core::agent_toml::default_can_create_agents(Some(role))
+        && !caller_is_privileged_main(home_dir, caller_agent)
+    {
+        tracing::warn!(caller = %caller_agent, requested = %name, "create_agent: role=main refused");
+        return tool_error(
+            "Error: 只有主要 AI 員工（role = main，且 can_create_agents 開啟）可以透過 create_agent 建立 role = main 的員工。\
+             請改用其他角色，或由管理者在儀表板建立。",
+        );
+    }
     let reports_to = params
         .get("reports_to")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let soul = params.get("soul").and_then(|v| v.as_str()).unwrap_or("");
     let model = params
         .get("model")
         .and_then(|v| v.as_str())
@@ -209,8 +267,11 @@ pub(crate) async fn handle_create_agent(
         warn_threshold_percent = 80
         hard_stop = true
 
+        // v1.81 (S2): an employee created by another employee never
+        // creates employees itself, whatever its role; only the owner can
+        // turn this on (dashboard 「工具與權限」).
         [permissions]
-        can_create_agents = true
+        can_create_agents = false
         can_send_cross_agent = true
         can_modify_own_skills = true
         can_modify_own_soul = false
@@ -230,54 +291,107 @@ pub(crate) async fn handle_create_agent(
     }
     let agent_toml = toml::to_string_pretty(&agent_config).unwrap_or_default();
 
-    // Create directory structure
-    if let Err(e) = tokio::fs::create_dir_all(&agent_dir).await {
-        return serde_json::json!({
-            "content": [{"type": "text", "text": format!("Error creating agent directory: {e}")}],
-            "isError": true
-        });
-    }
-    let _ = tokio::fs::create_dir_all(agent_dir.join("SKILLS")).await;
-    // RFC-26 P6.3: seed the deep-agents default skill set (code-review / refactor
-    // / test-writer / git-workflow). Idempotent; never overwrites operator edits.
-    match duduclaw_agent::builtin_skills::install_builtin_skills(&agent_dir.join("SKILLS")) {
-        Ok(written) if !written.is_empty() => {
-            info!(agent = name, skills = ?written, "seeded built-in skills");
-        }
-        Ok(_) => {}
-        Err(e) => warn!("failed to seed built-in skills for {name}: {e}"),
-    }
+    // Agent-count cap (edition / license quota). Without this gate any agent
+    // could `create_agent` its way past the Personal-edition cap or a signed
+    // P-License `max_agents` quota. The MCP server is a separate process, so
+    // the cap is resolved from disk (license + env), not the gateway global.
+    // RM-149: seats are the shared rule (`duduclaw_core::agent_seats`) —
+    // deleted employees free their seat, archived and unreadable ones keep
+    // it — decided under the cross-process seat admission lock the dashboard
+    // and the pack importer take too, and held until the directory is
+    // published below. Lock order: seat admission, then the org lock, then
+    // the lifecycle barrier.
+    let seat_admission = match mcp_admit_seat(home_dir).await {
+        Ok(admission) => admission,
+        Err(refusal) => return tool_error(&refusal),
+    };
 
-    if let Err(e) = tokio::fs::write(agent_dir.join("agent.toml"), &agent_toml).await {
+    // RM-027 round 4: the global org lock is taken at the START of the
+    // creation — before the admission lease (lock order: the org lock always
+    // comes before the lifecycle barrier) — and held to the publish. The
+    // directory is built in an invisible staging sibling and renamed into
+    // place only after its authority row committed; an authority refusal
+    // (lock, corrupt / newer store, a cycle) fails the whole create. There is
+    // no "warn and fall back to agent.toml": that left the new employee
+    // governed by its own mirror forever.
+    let org = {
+        let home = home_dir.to_path_buf();
+        match tokio::task::spawn_blocking(move || duduclaw_core::org_store::lock_org_mutations(&home)).await {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(e)) => return tool_error(&format!("Error: 暫時無法取得組織資料的寫入鎖，AI 員工沒有建立：{e}")),
+            Err(e) => return tool_error(&format!("Error: 暫時無法取得組織資料的寫入鎖，AI 員工沒有建立：{e}")),
+        }
+    };
+
+    let admission = match admit_background_identity(home_dir, caller_agent, "create_agent").await {
+        Ok(guard) => guard,
+        Err(reason) => return tool_error(&reason),
+    };
+    // These short synchronous writes cannot outlive the admission on cancellation.
+    // Create directory structure (off to the side; dropping `staged` on any
+    // early return removes it).
+    let staged = match duduclaw_core::org_store::StagedAgentDir::create(&org, &agent_dir, name) {
+        Ok(staged) => staged,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return tool_error(&format!("Error: agent '{name}' already exists at {}", agent_dir.display()));
+        }
+        Err(e) => {
+            return serde_json::json!({
+                "content": [{"type": "text", "text": format!("Error creating agent directory: {e}")}],
+                "isError": true
+            });
+        }
+    };
+    let stage_dir = staged.path().to_path_buf();
+    let _ = std::fs::create_dir_all(stage_dir.join("SKILLS"));
+    // Shared defaults are installed once; employee SKILLS stays personal.
+    duduclaw_gateway::builtin_skills_seed_migration::run(home_dir);
+
+    if let Err(e) = std::fs::write(stage_dir.join("agent.toml"), &agent_toml) {
         return serde_json::json!({
             "content": [{"type": "text", "text": format!("Error writing agent.toml: {e}")}],
             "isError": true
         });
     }
 
-    // WP22 T1 — the agent now exists, so record its authoritative placement in
-    // `<home>/org.toml`; `[agent] reports_to` above is a display mirror from
-    // here on. Written *after* the commit, not before: a create that aborts
-    // must not leave an entry behind for the id, or a later hand-created agent
-    // of the same name would silently inherit this (stale) authority. If the
-    // store write itself fails, the agent simply has no record and the
-    // fallback rule keeps its `agent.toml` governing it — `duduclaw doctor`
-    // stays quiet (no record ⇒ no drift) and the next gated edit records it.
-    if let Err(e) = duduclaw_core::org_store::upsert(
-        home_dir,
-        name,
-        duduclaw_core::OrgEntry::new(&reports_to_display, ""),
-    ) {
-        tracing::warn!(agent = %name, error = %e, "org.toml upsert failed on create_agent");
-    }
-
-    // Write SOUL.md if provided
-    if !soul.is_empty() {
-        let _ = tokio::fs::write(agent_dir.join("SOUL.md"), soul).await;
+    // Write SOUL.md if provided. A failed write fails the tool; dropping
+    // `staged` removes the half-built directory (RM-146).
+    if let Some(soul) = &soul {
+        #[cfg(test)]
+        let injected = soul_write_seam::should_fail(name);
+        #[cfg(not(test))]
+        let injected = false;
+        let written = if injected {
+            Err(std::io::Error::other("injected SOUL.md write failure"))
+        } else {
+            std::fs::write(stage_dir.join("SOUL.md"), soul)
+        };
+        if let Err(e) = written {
+            tracing::warn!(agent = %name, error = %e, "create_agent refused: SOUL.md not written");
+            return tool_error(&format!("Error writing SOUL.md: {e}. AI 員工沒有建立。"));
+        }
     }
 
     // Write empty MEMORY.md
-    let _ = tokio::fs::write(agent_dir.join("MEMORY.md"), "").await;
+    let _ = std::fs::write(stage_dir.join("MEMORY.md"), "");
+
+    drop(admission);
+
+    // WP22 T1 / RM-027 round 4 — still inside the org lock: validate and
+    // commit the authoritative placement in `<home>/org.toml`, then publish
+    // the directory. `[agent] reports_to` above is a display mirror. A
+    // refused row removes the staging directory and fails the tool, so a
+    // create that aborts never leaves a directory or a row behind. No await
+    // separates the commit from the publish.
+    if let Err(e) = staged.publish(&org, duduclaw_core::OrgEntry::new(&reports_to_display, "")) {
+        tracing::warn!(agent = %name, error = %e, "create_agent refused: org authority not committed");
+        return tool_error(&format!("Error: AI 員工沒有建立：{e}"));
+    }
+    drop(org);
+    // Recount the published artifact under the same cross-process lock.
+    let cap = duduclaw_gateway::license_runtime::agent_cap_from_disk(home_dir).await;
+    if let Err(error) = seat_admission.recount(cap.max) { return tool_error(&error); }
+    drop(seat_admission);
 
     // Install agent-file-guard PreToolUse hook so the newly-created agent
     // immediately gets protected against out-of-tree Write/Edit.
@@ -326,21 +440,126 @@ pub(crate) async fn handle_create_agent(
         }
     }
 
+    let ignored_note = if ignored.is_empty() {
+        String::new()
+    } else {
+        format!("\nIgnored arguments (no effect): {}", ignored.summary())
+    };
     serde_json::json!({
         "content": [{"type": "text", "text": format!(
             "Agent '{display_name}' ({name}) created successfully.\n\
              Role: {role}\n\
              Reports to: {reports_to_display}\n\
              Model: {model}\n\
-             Directory: {}\n\n\
+             Persona (SOUL.md): {}\n\
+             Directory: {}{ignored_note}\n\n\
              The agent is now available for delegation via send_to_agent or spawn_agent.",
+            if soul.is_some() { "written" } else { "none supplied" },
             agent_dir.display()
         )}]
     })
 }
 
+/// Arguments `create_agent` reads. Anything else is reported back as ignored
+/// (RM-146; not rejected in this version).
+pub(crate) const MCP_CREATE_AGENT_FIELDS: &[&str] = &[
+    "name",
+    "display_name",
+    "role",
+    "reports_to",
+    "soul_md",
+    "soul",
+    "model",
+    "trigger",
+    "icon",
+];
+
+/// Longest persona `create_agent` accepts (characters) — the SOUL.md scan's
+/// own text limit.
+pub(crate) const MCP_PERSONA_MAX_CHARS: usize = 100_000;
+
+/// Refusal when the seat count (or the admission lock) is not available.
+pub(crate) const MCP_SEAT_UNVERIFIABLE: &str =
+    "Error: 目前無法確認已使用的 AI 員工名額，為了安全先不建立。請稍後再試。";
+
+/// RM-149: take the seat admission for one MCP `create_agent` and decide
+/// under it, with the cap resolved from disk. `Ok` = the held admission
+/// (keep it until the new directory is published); `Err` = the refusal text.
+pub(crate) async fn mcp_admit_seat(home_dir: &Path) -> std::result::Result<duduclaw_core::agent_seats::SeatAdmission, String> {
+    let admission = acquire_seat_admission(home_dir).await?;
+    // The cap is resolved inside the lock, like the dashboard does.
+    let cap = duduclaw_gateway::license_runtime::agent_cap_from_disk(home_dir).await;
+    mcp_seat_decision(admission, cap.max, cap.tier.as_deref())
+}
+
+/// The bounded wait for the seat admission lock, polled without holding a
+/// blocking thread (the holder needs those to publish).
+pub(crate) async fn acquire_seat_admission(home_dir: &Path) -> std::result::Result<duduclaw_core::agent_seats::SeatAdmission, String> {
+    match duduclaw_core::agent_seats::SeatAdmission::acquire_async(home_dir).await {
+        Ok(admission) => Ok(admission),
+        Err(e) => {
+            tracing::warn!(error = %e, "create_agent: seat admission lock not acquired; refusing (fail closed)");
+            Err(MCP_SEAT_UNVERIFIABLE.to_string())
+        }
+    }
+}
+
+/// The decision under a held admission. M3: the refusal an AI caller sees
+/// carries only the cap and the number of seats in use — never who holds
+/// them (an employee may not list other people's Personal employees, and
+/// their display names are untrusted text). The holder list is for the
+/// Admin dashboard only.
+pub(crate) fn mcp_seat_decision(
+    admission: duduclaw_core::agent_seats::SeatAdmission,
+    max: usize,
+    tier: Option<&str>,
+) -> std::result::Result<duduclaw_core::agent_seats::SeatAdmission, String> {
+    use duduclaw_core::agent_seats::SeatDecision;
+    match admission.decide(max, 1, None) {
+        SeatDecision::Admitted => Ok(admission),
+        SeatDecision::Unverifiable(e) => {
+            tracing::warn!(error = %e, "create_agent: seat count unreadable; refusing (fail closed)");
+            Err(MCP_SEAT_UNVERIFIABLE.to_string())
+        }
+        SeatDecision::Full { max, current, .. } => Err(mcp_seat_refusal_text(max, current, tier)),
+    }
+}
+
+/// `max` and `current` only (see [`mcp_seat_decision`]).
+pub(crate) fn mcp_seat_refusal_text(max: usize, current: usize, tier: Option<&str>) -> String {
+    format!(
+        "Error: {} 目前已使用 {current} 個名額（上限 {max} 個），沒有建立新的 AI 員工。",
+        duduclaw_gateway::license_runtime::with_agent_seat_note(
+            &duduclaw_gateway::license_runtime::agent_cap_text(max, tier), " ",
+        ),
+    )
+}
+
+/// Test seam: make the SOUL.md write of `create_agent` fail for one name.
+#[cfg(test)]
+pub(crate) mod soul_write_seam {
+    use std::sync::Mutex;
+
+    static FAIL_FOR: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn fail_for(name: &str) {
+        FAIL_FOR.lock().unwrap_or_else(|p| p.into_inner()).push(name.to_string());
+    }
+
+    pub(crate) fn should_fail(name: &str) -> bool {
+        FAIL_FOR.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|n| n == name)
+    }
+}
+
 /// List all registered agents with role, status, and hierarchy.
 pub(crate) async fn handle_list_agents(params: &Value, home_dir: &Path, caller: &str) -> Value {
+    list_agents_filtered(params, home_dir, caller, &std::collections::BTreeSet::new()).await
+}
+
+/// [`handle_list_agents`] without the agents in `hidden` (v1.81 P1b: other
+/// people's Personal employees, `personal_target::list_agents_hiding`).
+pub(crate) async fn list_agents_filtered(params: &Value, home_dir: &Path, caller: &str,
+    hidden: &std::collections::BTreeSet<String>) -> Value {
     // F2: accept both a bool and the string "true" (MCP args often arrive as
     // strings); default false so soft-deleted stay hidden and archived only
     // surface on explicit request.
@@ -359,10 +578,10 @@ pub(crate) async fn handle_list_agents(params: &Value, home_dir: &Path, caller: 
         }
     };
 
-    // WP21 T6 (design doc §2.5): `open` policy and system senders (dashboard /
-    // heartbeat / ...) keep the pre-WP21 unrestricted listing.
-    let rules = duduclaw_core::delegation_rules_from_home(home_dir);
-    let unrestricted = rules.policy == duduclaw_core::DelegationPolicy::Open
+    // Preserve the open/system listing; load role evidence once for overrides.
+    let read = duduclaw_core::delegation_policy::read_delegation_config(home_dir);
+    let roles = super::delegation_roles::LoopbackOwnerRoles::load(home_dir, caller, &read).await;
+    let unrestricted = read.rules.policy == duduclaw_core::DelegationPolicy::Open
         || duduclaw_core::is_system_sender(caller);
 
     let mut candidates: Vec<(String, Value)> = Vec::new();
@@ -437,7 +656,7 @@ pub(crate) async fn handle_list_agents(params: &Value, home_dir: &Path, caller: 
     // keyed by directory name, which is the agent id `org_visible` expects.
     let agents: Vec<Value> = candidates
         .into_iter()
-        .filter(|(name, _)| unrestricted || org_visible(&rules, &org, caller, name))
+        .filter(|(name, _)| !hidden.contains(name) && (unrestricted || org_visible(home_dir, &read, &roles, &org, caller, name)))
         .map(|(_, v)| v)
         .collect();
 
@@ -511,15 +730,13 @@ pub(crate) async fn handle_agent_status(params: &Value, home_dir: &Path, caller:
     // WP21 T6 (design doc §2.5): read-side visibility gate. Same response
     // shape as "not found" (`agent_not_visible_error`) so the tool cannot be
     // used to probe which agent ids exist versus which are merely hidden.
-    // `open` policy, system senders, and the caller looking up itself all
-    // skip the org read entirely.
-    let rules = duduclaw_core::delegation_rules_from_home(home_dir);
-    if rules.policy != duduclaw_core::DelegationPolicy::Open
-        && !duduclaw_core::is_system_sender(caller)
-        && caller != agent_id
-    {
+    // Open policy, system senders and self skip the org read.
+    let read = duduclaw_core::delegation_policy::read_delegation_config(home_dir);
+    if read.rules.policy != duduclaw_core::DelegationPolicy::Open
+        && !duduclaw_core::is_system_sender(caller) && caller != agent_id {
+        let roles = super::delegation_roles::LoopbackOwnerRoles::load(home_dir, caller, &read).await;
         let org = org_snapshot(home_dir, &[caller, agent_id]).await;
-        if !org_visible(&rules, &org, caller, agent_id) {
+        if !org_visible(home_dir, &read, &roles, &org, caller, agent_id) {
             return agent_not_visible_error(agent_id);
         }
     }
@@ -527,6 +744,7 @@ pub(crate) async fn handle_agent_status(params: &Value, home_dir: &Path, caller:
     // Check for SOUL.md, skills, memory
     let has_soul = agent_dir.join("SOUL.md").exists();
     let has_identity = agent_dir.join("IDENTITY.md").exists();
+    let has_instructions = agent_dir.join(duduclaw_core::INSTRUCTIONS_FILE).exists();
     let skill_count = match tokio::fs::read_dir(agent_dir.join("SKILLS")).await {
         Ok(mut entries) => {
             let mut count = 0u32;
@@ -552,6 +770,7 @@ pub(crate) async fn handle_agent_status(params: &Value, home_dir: &Path, caller:
          Files:\n\
          - SOUL.md: {}\n\
          - IDENTITY.md: {}\n\
+         - INSTRUCTIONS.md: {}\n\
          - Skills: {} file(s)\n\
          - Directory: {}\n\
          \n\
@@ -580,6 +799,7 @@ pub(crate) async fn handle_agent_status(params: &Value, home_dir: &Path, caller:
         config.agent.trigger,
         if has_soul { "yes" } else { "no" },
         if has_identity { "yes" } else { "no" },
+        if has_instructions { "yes" } else { "no" },
         skill_count,
         agent_dir.display(),
         config.permissions.can_create_agents,
@@ -648,6 +868,30 @@ mod product_policy_creation_tests {
         })
     }
 
+    /// SR2 finding 1a: MCP `create_agent` is refused in protected mode on
+    /// every transport, with a message naming the proposal path.
+    #[tokio::test]
+    async fn protected_mode_refuses_mcp_create_agent() {
+        use crate::mcp_isolation_disposition::{intentional_refusal, Refusal, PROPOSAL_REQUIRED};
+        // Isolated adapter: hidden and refused by the disposition table.
+        assert_eq!(intentional_refusal("create_agent"), Some(Refusal::ProposalRequired));
+        assert_eq!(Refusal::ProposalRequired.message(), PROPOSAL_REQUIRED);
+        assert!(PROPOSAL_REQUIRED.contains("員工配置提案") && PROPOSAL_REQUIRED.contains("核准"));
+        // Every other transport: refused before any parsing or file effect.
+        let refused = protected_create_refusal(true).expect("refused in protected mode");
+        assert_eq!(refused["isError"], true);
+        assert_eq!(refused["content"][0]["text"], PROPOSAL_REQUIRED);
+        assert!(protected_create_refusal(false).is_none());
+        let home = fixture();
+        let response = handle_create_agent(&params("openai/gpt-4o"), home.path(), "dashboard").await;
+        if duduclaw_gateway::runtime_readiness::isolation_active() {
+            assert_eq!(response["content"][0]["text"], PROPOSAL_REQUIRED, "{response}");
+            assert!(!home.path().join("agents").exists());
+        } else {
+            assert_ne!(response["content"][0]["text"], PROPOSAL_REQUIRED, "{response}");
+        }
+    }
+
     #[tokio::test]
     async fn mcp_create_policy_denial_has_zero_filesystem_side_effects() {
         let home = fixture();
@@ -701,7 +945,8 @@ mod product_policy_creation_tests {
         let valid_params = params("anthropic/claude-sonnet-4-6");
         let (denied, valid) = tokio::join!(
             handle_create_agent(&denied_params, home.path(), "dashboard"),
-            handle_create_agent(&valid_params, home.path(), "dashboard")
+            with_background_caller(RecordActor::Operator("dashboard"),
+                handle_create_agent(&valid_params, home.path(), "dashboard"))
         );
         assert_eq!(denied["isError"], true, "{denied}");
         assert_ne!(valid["isError"], true, "{valid}");

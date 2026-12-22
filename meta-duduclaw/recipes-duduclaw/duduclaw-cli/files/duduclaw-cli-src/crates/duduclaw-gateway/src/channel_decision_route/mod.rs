@@ -189,3 +189,43 @@ pub(crate) fn telegram_decision_principal(
         _ => String::new(),
     }
 }
+
+/// Strict commands never inherit authority from an RM-143 card's UUID.
+pub(crate) async fn refuse_chat_admin_row(
+    home: &std::path::Path, context: &crate::approval::DecisionContext,
+    row: &crate::approval::ApprovalRecord,
+) -> Option<String> {
+    use crate::approval::{chat_admin::press, decision_service::identity};
+    if crate::approval::owner_confirm::press::owns(home, row).await {
+        crate::approval::owner_confirm::audit::channel(home, &context.principal_id,
+            &context.channel, Some(row.id.as_str()), "strict_text").await;
+        // Only a live verified owner may learn that this request has a card.
+        let (owned_home, row, context) = (home.to_path_buf(), row.clone(), context.clone());
+        let owner = tokio::task::spawn_blocking(move || {
+            let proof = crate::approval::owner_confirm::eligible(&owned_home, &row)?;
+            let user = crate::approval::owner_confirm::requester_user(&owned_home, &context, &row.agent_id)?;
+            (user == proof.user_id()).then_some(())
+        }).await.ok().flatten().is_some();
+        return Some(if owner { "這類確認請按卡片上的按鈕。".into() } else { DECISION_REFUSED.into() });
+    }
+
+    if !press::owns(home, row).await { return None; }
+    identity::audit_refusal_reason(home, &row.id, &context.channel, &context.account_id,
+        &context.principal_id, "strict_text").await;
+    Some(press::words(press::language(home).await, "這類審批請按卡片上的按鈕",
+        "Please use the buttons on the approval card.", "この依頼は承認カードのボタンを押してください。"))
+}
+
+pub(crate) async fn refuse_chat_admin_text(
+    home: &std::path::Path, context: &crate::approval::DecisionContext, id: &str,
+) -> Option<String> {
+    let owned_home = home.to_path_buf();
+    let broker = match tokio::task::spawn_blocking(move || crate::approval::ApprovalBroker::open(&owned_home)).await {
+        Ok(Ok(broker)) => broker,
+        _ => return Some(DECISION_REFUSED.into()),
+    };
+    match broker.get(&crate::approval::ApprovalId::from(id.to_owned())).await {
+        Ok(Some(row)) => refuse_chat_admin_row(home, context, &row).await,
+        _ => Some(DECISION_REFUSED.into()),
+    }
+}

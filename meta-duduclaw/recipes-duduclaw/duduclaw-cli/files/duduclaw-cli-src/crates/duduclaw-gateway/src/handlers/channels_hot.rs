@@ -62,10 +62,14 @@ impl MethodHandler {
             None => return WsFrame::error_response("", "Missing 'type' parameter"),
         };
 
+        let _googlechat_bind = if channel_type.split(':').next() == Some("googlechat") {
+            Some(crate::agent_channels::binding_lock().await)
+        } else { None };
+
         // Per-agent channel: format "discord:agent_name", "telegram:agent_name", etc.
         if let Some((platform, agent_name)) = channel_type.split_once(':') {
             let channel_section = match platform {
-                "discord" | "telegram" | "slack" => platform,
+                "discord" | "telegram" | "slack" | "googlechat" => platform,
                 _ => {
                     return WsFrame::error_response(
                         "",
@@ -92,13 +96,21 @@ impl MethodHandler {
 
             // Hot-stop the per-agent bot
             self.hot_stop_channel(channel_type).await;
+            crate::agent_channels::identity::clear(channel_type);
+            if platform == "googlechat" {
+                crate::googlechat_agents::forget(agent_name);
+            }
 
             info!(channel_type, "Per-agent channel removed and stopped");
+            let forget_memories = crate::disconnect_forget::after_disconnect(&self.home_dir,
+                &format!("channel:{platform}:{agent_name}"), channel_type,
+                params.get("forget_memories").and_then(Value::as_bool).unwrap_or(true)).await;
             return WsFrame::ok_response(
                 "",
                 json!({
                     "success": true,
                     "type": channel_type,
+                    "forget_memories": forget_memories,
                 }),
             );
         }
@@ -133,7 +145,7 @@ impl MethodHandler {
                 "whatsapp_app_secret",
             ],
             "feishu" => &["feishu_app_secret", "feishu_verification_token"],
-            "googlechat" => &["googlechat_project_number"],
+            "googlechat" => &["googlechat_project_number", "googlechat_connection", "googlechat_pubsub_subscription"],
             "teams" => &["teams_app_id", "teams_tenant_id"],
             "wecom" => &[
                 "wecom_corp_id",
@@ -146,7 +158,10 @@ impl MethodHandler {
         };
 
         let config_path = self.home_dir.join("config.toml");
-        let mut table = self.read_config_table(&config_path).await;
+        let (mut table, config_snapshot) = match self.read_toml_write_snapshot(&config_path).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => return WsFrame::error_response("", &e),
+        };
 
         // v1.68: remove the keys (plaintext and `_enc`) instead of blanking
         // them. With both gone the readers see "not configured", exactly as
@@ -159,7 +174,7 @@ impl MethodHandler {
         }
 
         // XC.2: atomic write (temp + rename).
-        if let Err(e) = self.atomic_write_toml(&config_path, &table).await {
+        if let Err(e) = self.atomic_write_toml_snapshot(&config_path, &table, config_snapshot).await {
             return WsFrame::error_response("", &e);
         }
 
@@ -183,12 +198,16 @@ impl MethodHandler {
         }
 
         info!(channel_type, restarted = ?restarted_agents, "Channel removed and stopped");
+        let forget_memories = crate::disconnect_forget::after_disconnect(&self.home_dir,
+            &format!("channel:{channel_type}"), channel_type,
+            params.get("forget_memories").and_then(Value::as_bool).unwrap_or(true)).await;
         WsFrame::ok_response(
             "",
             json!({
                 "success": true,
                 "type": channel_type,
                 "restarted_per_agent": restarted_agents,
+                "forget_memories": forget_memories,
             }),
         )
     }
@@ -228,8 +247,9 @@ impl MethodHandler {
             "whatsapp" | "feishu" | "googlechat" | "teams" | "wecom" | "dingtalk" => {
                 // Webhook paths are always mounted (crate::webhook_slots); a
                 // fresh router built from the saved config goes into the slot.
+                let pubsub = channel_type == "googlechat" && crate::googlechat_pubsub::shared_pubsub_configured(&home).await;
                 let router = crate::webhook_slots::start_webhook(channel_type, &home, ctx).await;
-                let started = router.is_some();
+                let started = router.is_some() || pubsub;
                 crate::webhook_slots::global().set(channel_type, router);
                 if started {
                     info!(channel_type, "Webhook channel hot-started");
@@ -301,6 +321,13 @@ impl MethodHandler {
         let mut restarted = Vec::new();
         for ch in channel_types {
             let label = format!("{ch}:{agent_name}");
+            // Telegram restarts only this employee's bot (one poller per bot).
+            if *ch == "telegram" {
+                if self.restart_agent_telegram(agent_name).await {
+                    restarted.push(label);
+                }
+                continue;
+            }
             self.hot_stop_channel(&label).await;
 
             let handles: Vec<(String, tokio::task::JoinHandle<()>)> = match *ch {

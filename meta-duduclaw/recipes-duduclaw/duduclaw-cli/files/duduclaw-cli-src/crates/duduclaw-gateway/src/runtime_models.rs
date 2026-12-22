@@ -22,23 +22,24 @@
 //! timeout (≤5s for `--help`, ≤10s for the HTTP API), and uses
 //! `kill_on_drop(true)` so a hung probe is reaped rather than leaked. The
 //! optional `pty_probe` source (default OFF) is the only path that intentionally
-//! drives an interactive session, and it is fully bounded + killed.
+//! drives an interactive session; capture and teardown waits are bounded, and
+//! stalled teardown disables further PTY probes until process restart.
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
+
+pub(crate) mod codex_catalog;
 
 /// Background refresh cadence: every 12 hours.
 pub const REFRESH_INTERVAL_SECS: u64 = 12 * 3600;
 
 const CACHE_FILE: &str = "runtime_models.json";
 const HELP_TIMEOUT: Duration = Duration::from_secs(5);
-const API_TIMEOUT: Duration = Duration::from_secs(10);
-const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
-const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// One discoverable model, provider-tagged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +49,12 @@ pub struct RuntimeModel {
     /// `claude` / `codex` / `gemini` — matches the UI grouping the old static
     /// list used.
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_level: Option<String>,
 }
 
 /// Where a provider's list came from. Serialized as snake_case so it lands in
@@ -59,6 +66,10 @@ pub enum DiscoverySource {
     LiveApi,
     /// A CLI subcommand that lists models (e.g. `codex models`).
     CliProbe,
+    /// Account-specific Codex catalogue.
+    CliCatalog,
+    /// Offline catalogue bundled with the installed Codex CLI.
+    CliBundled,
     /// Parsed from `<cli> --help` (aliases only — best effort).
     HelpParse,
     /// Driven the interactive REPL `/model` menu (opt-in, default off).
@@ -72,6 +83,8 @@ impl DiscoverySource {
         match self {
             DiscoverySource::LiveApi => "live_api",
             DiscoverySource::CliProbe => "cli_probe",
+            DiscoverySource::CliCatalog => "cli_catalog",
+            DiscoverySource::CliBundled => "cli_bundled",
             DiscoverySource::HelpParse => "help_parse",
             DiscoverySource::PtyProbe => "pty_probe",
             DiscoverySource::Fallback => "fallback",
@@ -92,7 +105,7 @@ pub struct ProviderModels {
 /// The full cache written to `~/.duduclaw/runtime_models.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeModelsCache {
-    /// Keyed by cache key (`claude` / `codex` / `gemini` / `agy`).
+    /// Keyed by cache key (`claude` / `codex` / `grok`).
     pub providers: BTreeMap<String, ProviderModels>,
     pub fetched_at: String,
 }
@@ -104,6 +117,9 @@ fn m(id: &str, label: &str, provider: &str) -> RuntimeModel {
         id: id.into(),
         label: label.into(),
         provider: provider.into(),
+        priority: None,
+        reasoning_levels: Vec::new(),
+        default_reasoning_level: None,
     }
 }
 
@@ -122,23 +138,18 @@ pub fn claude_fallback() -> Vec<RuntimeModel> {
 /// Static `(id, label)` list for a runtime, tagged with the provider label the
 /// UI groups under.
 ///
-/// `provider_label` differs from the catalog id for exactly one entry: `agy`
-/// runs Gemini models and has always been grouped under "gemini" in the UI, so
-/// the label is passed separately rather than assumed equal to the id.
-fn fallback_labelled(id: &str, provider_label: &str) -> Vec<RuntimeModel> {
+/// Static catalog models for one runtime.
+pub(crate) fn fallback_for(id: &str) -> Vec<RuntimeModel> {
     duduclaw_core::runtime_catalog::spec_for(id)
         .map(|spec| {
             spec.fallback_models
                 .iter()
-                .map(|(mid, label)| m(mid, label, provider_label))
+                .map(|(mid, label)| m(mid, label, id))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn fallback_for(id: &str) -> Vec<RuntimeModel> {
-    fallback_labelled(id, id)
-}
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
@@ -179,21 +190,16 @@ pub async fn discover_all(home_dir: &Path) -> RuntimeModelsCache {
         let Some(bin) = duduclaw_core::detect_runtime(spec.id, home_dir) else {
             continue;
         };
-        if spec.id == "antigravity" {
-            // `agy` runs Gemini models — group it under the "gemini" provider
-            // label (matching the UI) but keep a distinct cache key. It also
-            // has its own parser: `agy models` prints display names ("Gemini
-            // 3.5 Flash (Low)") and `--model` accepts exactly those strings, so
-            // lines pass verbatim.
-            providers.insert("agy".to_string(), discover_agy(&bin).await);
-            continue;
-        }
         // Everything else: best-effort `--help`-gated `models` probe, falling
         // back to the catalog's static list (marked `Fallback` in the cache, so
         // the UI can say the list is stale rather than pretending it is live).
         providers.insert(
             spec.id.to_string(),
-            discover_generic(spec.id, &bin, fallback_for(spec.id)).await,
+            if spec.id == "codex" {
+                codex_catalog::discover_codex(home_dir, &bin).await
+            } else {
+                discover_generic(spec.id, &bin, fallback_for(spec.id)).await
+            },
         );
     }
 
@@ -207,7 +213,9 @@ pub async fn discover_all(home_dir: &Path) -> RuntimeModelsCache {
 pub async fn load_cache(home_dir: &Path) -> Option<RuntimeModelsCache> {
     let path = home_dir.join(CACHE_FILE);
     let content = tokio::fs::read_to_string(&path).await.ok()?;
-    serde_json::from_str(&content).ok()
+    let mut cache: RuntimeModelsCache = serde_json::from_str(&content).ok()?;
+    cache.providers.retain(|id, _| duduclaw_core::runtime_catalog::removed_runtime(id).is_none());
+    Some(cache)
 }
 
 /// Persist the cache atomically (temp + rename).
@@ -252,11 +260,13 @@ pub fn spawn_periodic_refresh(home_dir: std::path::PathBuf) {
     tokio::spawn(async move {
         // Startup refresh — populate/refresh the cache once the gateway is up.
         refresh_and_save(&home_dir).await;
+        crate::account_models::refresh_background(&home_dir).await;
         let mut interval = tokio::time::interval(Duration::from_secs(REFRESH_INTERVAL_SECS));
         interval.tick().await; // discard the immediate first tick
         loop {
             interval.tick().await;
             refresh_and_save(&home_dir).await;
+            crate::account_models::refresh_background(&home_dir).await;
         }
     });
 }
@@ -322,8 +332,9 @@ async fn discover_claude(home_dir: &Path) -> ProviderModels {
     }
 }
 
-/// Generic codex/gemini/agy discovery: best-effort CLI probe, else fallback.
-async fn discover_generic(
+/// Generic catalog CLI discovery (excluding Claude):
+/// best-effort CLI probe, else fallback.
+pub(crate) async fn discover_generic(
     provider: &str,
     bin: &str,
     fallback: Vec<RuntimeModel>,
@@ -356,28 +367,6 @@ async fn discover_generic(
     }
 }
 
-/// agy discovery: `agy models` is an official subcommand (antigravity.google
-/// codelab) whose output lines are the exact strings `--model` accepts —
-/// display names with spaces/parens, e.g. `Claude Sonnet 4.6 (Thinking)`.
-/// The generic token parser would reject those as prose, hence this path.
-async fn discover_agy(bin: &str) -> ProviderModels {
-    let fetched_at = now_rfc3339();
-    if let Some(out) = run_probe(bin, &["models"], HELP_TIMEOUT).await {
-        let models = parse_agy_model_lines(&out);
-        if !models.is_empty() {
-            return ProviderModels {
-                models,
-                source: DiscoverySource::CliProbe,
-                fetched_at,
-            };
-        }
-    }
-    ProviderModels {
-        models: fallback_labelled("antigravity", "gemini"),
-        source: DiscoverySource::Fallback,
-        fetched_at,
-    }
-}
 
 // ── Probes ───────────────────────────────────────────────────────────────
 
@@ -403,52 +392,80 @@ async fn pty_probe_enabled(home_dir: &Path) -> bool {
 }
 
 /// Run a CLI probe safely: stdin closed, hard timeout, killed on drop. Returns
-/// combined stdout+stderr on success, `None` on timeout/spawn error.
+/// bounded stdout on success, `None` on timeout/spawn error. Stderr is drained.
 async fn run_probe(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    use tokio::process::Command;
-    let mut cmd = Command::new(program);
+    run_probe_with_env(program, args, &[], timeout, 2 * 1024 * 1024).await
+}
+
+/// Catalogue probes parse stdout only; stderr is drained under the same byte
+/// budget. The bound applies while reading, before an oversized CLI can fill
+/// memory. Dropping the child on any error or timeout kills it.
+pub(crate) async fn run_probe_with_env(
+    program: &str,
+    args: &[&str],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncRead, AsyncReadExt};
+
+    async fn read_bounded(
+        mut reader: impl AsyncRead + Unpin,
+        used: &AtomicUsize,
+        max_bytes: usize,
+        capture: bool,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut output = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 { return Ok(output); }
+            let previous = used.fetch_add(n, Ordering::Relaxed);
+            if n > max_bytes.saturating_sub(previous) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "probe output limit"));
+            }
+            if capture { output.extend_from_slice(&buf[..n]); }
+        }
+    }
+
+    let mut cmd = tokio::process::Command::new(program);
+    duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
+    for (key, value) in extra_env {
+        // No general-purpose environment escape from the CLI allowlist.
+        if !matches!(*key, "CODEX_HOME" | "OPENAI_API_KEY") { return None; }
+        cmd.env(key, value);
+    }
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd.spawn().ok()?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => {
-            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-            s.push_str(&String::from_utf8_lossy(&out.stderr));
-            Some(s)
-        }
-        Ok(Err(_)) => None,
-        Err(_) => {
-            // Timed out — the child future is dropped here; kill_on_drop reaps it.
-            warn!("runtime_models: probe `{program}` timed out after {timeout:?}");
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let used = AtomicUsize::new(0);
+    let result = tokio::time::timeout(timeout, async {
+        tokio::try_join!(
+            read_bounded(stdout, &used, max_bytes, true),
+            read_bounded(stderr, &used, max_bytes, false),
+            child.wait(),
+        )
+    }).await;
+    match result {
+        Ok(Ok((stdout, _, status))) if status.success() => String::from_utf8(stdout).ok(),
+        _ => {
+            // Reap before the private home guard removes files the CLI used.
+            let _ = child.kill().await;
             None
         }
     }
 }
 
 async fn probe_anthropic_api(api_key: &str) -> Option<Vec<RuntimeModel>> {
-    let client = reqwest::Client::builder()
-        .timeout(API_TIMEOUT)
-        .build()
-        .ok()?;
-    let resp = client
-        .get(ANTHROPIC_MODELS_URL)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        debug!(
-            "runtime_models: anthropic /v1/models returned {}",
-            resp.status()
-        );
-        return None;
-    }
-    let json: serde_json::Value = resp.json().await.ok()?;
-    Some(parse_anthropic_models_response(&json))
+    crate::account_models::http::probe("anthropic", api_key).await.ok().map(|models| {
+        models.into_iter().map(|model| m(&model.id, &model.label, "claude")).collect()
+    })
 }
 
 // ── Parsers (pure — unit tested) ─────────────────────────────────────────
@@ -479,7 +496,9 @@ pub fn parse_anthropic_models_response(json: &serde_json::Value) -> Vec<RuntimeM
 /// shows an "e.g." subset (haiku is routinely omitted), so parsing alone
 /// under-reports; `haiku` verified live 2026-07-11 (`claude -p … --model haiku`
 /// → ok). Any alias parsed from help gets the full set supplemented.
-const CLAUDE_MODEL_ALIASES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+/// One list with the family resolver (`runtime_for_model`), which assigns
+/// exactly these bare names to the Claude family.
+const CLAUDE_MODEL_ALIASES: [&str; 4] = duduclaw_core::runtime_catalog::CLAUDE_CLI_MODEL_ALIASES;
 
 /// Extract the `--model` aliases from `claude --help`. The help text lists a few
 /// aliases (e.g. `'fable'`, `'opus'`, `'sonnet'`) and an example full name
@@ -579,35 +598,6 @@ pub fn parse_generic_model_lines(provider: &str, out: &str) -> Vec<RuntimeModel>
     models
 }
 
-/// Parse `agy models` output: one display name per line, taken verbatim as the
-/// model id (that IS what `--model` accepts). A line qualifies when it carries
-/// a digit, starts alphabetic, stays within display-name charset
-/// (`[A-Za-z0-9 .()-]`), and isn't over-long prose. NOTE: agy silently falls
-/// back to its default model on an unrecognized `--model` value (verified live
-/// 2026-07-11 — no error), so passing a stale name degrades quietly.
-pub fn parse_agy_model_lines(out: &str) -> Vec<RuntimeModel> {
-    let clean = strip_ansi_lossy(out);
-    let mut models: Vec<RuntimeModel> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for raw in clean.lines() {
-        let line = raw.trim();
-        if line.len() < 3 || line.len() > 60 {
-            continue;
-        }
-        let ok_chars = line
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '(' | ')' | '-'));
-        let has_digit = line.chars().any(|c| c.is_ascii_digit());
-        let starts_alpha = line.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
-        // Display names are short: "Claude Sonnet 4.6 (Thinking)" = 4 words.
-        let word_count = line.split_whitespace().count();
-        if ok_chars && has_digit && starts_alpha && word_count <= 6 && seen.insert(line.to_string())
-        {
-            models.push(m(line, line, "gemini"));
-        }
-    }
-    models
-}
 
 // ── Merge / dedup (pure — unit tested) ───────────────────────────────────
 
@@ -617,7 +607,11 @@ pub fn parse_agy_model_lines(out: &str) -> Vec<RuntimeModel> {
 pub fn merged_models(cache: &RuntimeModelsCache) -> Vec<serde_json::Value> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for pm in cache.providers.values() {
+    for (runtime, pm) in &cache.providers {
+        // Cache keys identify CLI runtimes; model.provider may still be a valid API provider.
+        if duduclaw_core::runtime_catalog::removed_runtime(runtime).is_some() {
+            continue;
+        }
         for model in &pm.models {
             if !seen.insert(model.id.clone()) {
                 continue;
@@ -627,6 +621,8 @@ pub fn merged_models(cache: &RuntimeModelsCache) -> Vec<serde_json::Value> {
                 "label": model.label,
                 "type": "cloud",
                 "provider": model.provider,
+                "runtime": runtime,
+                "reasoning_levels": model.reasoning_levels,
                 "source": pm.source.as_str(),
                 "fetched_at": pm.fetched_at,
             }));
@@ -677,7 +673,7 @@ fn word_present(haystack: &str, needle: &str) -> bool {
         .any(|w| w == nl)
 }
 
-fn looks_like_model_id(t: &str) -> bool {
+pub(crate) fn looks_like_model_id(t: &str) -> bool {
     // Must contain a digit and a separator, be lowercase-ish, and reasonable
     // length — filters prose words while accepting `gpt-5.5`, `gemini-3.1-pro`.
     if t.len() < 3 || t.len() > 60 {
@@ -766,12 +762,75 @@ fn strip_ansi_lossy(s: &str) -> String {
 
 // ── PTY probe (opt-in, default OFF) ──────────────────────────────────────
 
+const PTY_CAPTURE_LIMIT: usize = 1024 * 1024;
+const PTY_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+static PTY_PROBE_STATE: PtyProbeState = PtyProbeState::new();
+
+struct PtyProbeState {
+    running: AtomicBool,
+    disabled: AtomicBool,
+}
+
+impl PtyProbeState {
+    const fn new() -> Self {
+        Self { running: AtomicBool::new(false), disabled: AtomicBool::new(false) }
+    }
+
+    fn try_acquire(&self) -> Option<PtyProbeGuard<'_>> {
+        self.running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        let guard = PtyProbeGuard(self);
+        // Check after acquiring: the previous holder may just have tripped it.
+        if self.disabled.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(guard)
+        }
+    }
+
+    fn check_teardown(&self, completed: bool, reason: &str) {
+        // Only the active probe trips this flag, before releasing its guard.
+        // Never reset it: restarting the process is required to probe again.
+        if !completed && !self.disabled.swap(true, Ordering::AcqRel) {
+            warn!(%reason, "runtime_models: PTY probes disabled until process restart");
+        }
+    }
+}
+
+struct PtyProbeGuard<'a>(&'a PtyProbeState);
+
+impl Drop for PtyProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct PtyCapture {
+    bytes: Vec<u8>,
+    closed: bool,
+}
+
+impl PtyCapture {
+    fn append(&mut self, bytes: &[u8]) {
+        if !self.closed {
+            let len = bytes.len().min(PTY_CAPTURE_LIMIT.saturating_sub(self.bytes.len()));
+            self.bytes.extend_from_slice(&bytes[..len]);
+        }
+    }
+}
+
 /// Drive an interactive `claude` REPL, send `/model`, capture the menu, kill.
-/// Fully bounded (≤20s) and always kills the child. Returns raw PTY output.
+/// Kills/reaps the child and bounds the final reader wait. Returns raw PTY output.
 async fn probe_claude_pty(home_dir: &Path) -> Option<Vec<RuntimeModel>> {
+    // Shared by RPC, cache-miss and periodic discovery. Do not queue probes.
+    let guard = PTY_PROBE_STATE.try_acquire()?;
     let program =
         duduclaw_core::which_claude().or_else(|| duduclaw_core::which_claude_in_home(home_dir))?;
-    let raw = tokio::task::spawn_blocking(move || pty_capture_model_menu(&program))
+    let raw = tokio::task::spawn_blocking(move || {
+        // Keep single-flight even if the awaiting request is cancelled.
+        let _guard = guard;
+        pty_capture_model_menu(&program)
+    })
         .await
         .ok()??;
     let models = parse_claude_pty_model_menu(&raw);
@@ -784,7 +843,6 @@ async fn probe_claude_pty(home_dir: &Path) -> Option<Vec<RuntimeModel>> {
 
 fn pty_capture_model_menu(program: &str) -> Option<String> {
     use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -799,28 +857,47 @@ fn pty_capture_model_menu(program: &str) -> Option<String> {
             pixel_height: 0,
         })
         .ok()?;
+    let (program, args) = if duduclaw_core::ns_guard::is_active() {
+        match std::env::current_exe().and_then(|exe| {
+            crate::pty_runtime::namespace_guard_invocation(program.into(), vec![], exe)
+        }) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                tracing::warn!(%error, "PTY model probe namespace wrapper failed; refusing unfiltered execution");
+                return None;
+            }
+        }
+    } else {
+        (program.to_string(), vec![])
+    };
     let mut cmd = CommandBuilder::new(program);
+    cmd.args(args);
+    cmd.env_clear();
+    for (key, value) in duduclaw_core::spawn_env::agent_cli_spawn_env_pairs() { cmd.env(key, value); }
     cmd.env("NO_COLOR", "1");
     cmd.env("TERM", "xterm-256color");
 
     let mut child = pair.slave.spawn_command(cmd).ok()?;
     drop(pair.slave);
 
-    let mut reader = pair.master.try_clone_reader().ok()?;
-    let mut writer = pair.master.take_writer().ok()?;
+    let reader = pair.master.try_clone_reader().ok()?;
+    let writer = pair.master.take_writer().ok()?;
+    #[cfg(windows)]
+    let (reader, writer) = duduclaw_execution::conpty::startup_io(reader, writer);
+    let (mut reader, mut writer) = (reader, writer);
 
-    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let done = Arc::new(AtomicBool::new(false));
+    let buf = Arc::new(Mutex::new(PtyCapture::default()));
     let buf_r = buf.clone();
-    let done_r = done.clone();
     let reader_thread = std::thread::spawn(move || {
         let mut tmp = [0u8; 8192];
-        while !done_r.load(Ordering::Relaxed) {
+        // Keep draining through master close: ClosePseudoConsole can block
+        // while conhost flushes its final output.
+        loop {
             match reader.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(mut b) = buf_r.lock() {
-                        b.extend_from_slice(&tmp[..n]);
+                        b.append(&tmp[..n]);
                     }
                 }
                 Err(_) => break,
@@ -828,9 +905,9 @@ fn pty_capture_model_menu(program: &str) -> Option<String> {
         }
     });
 
-    let snapshot = |buf: &Arc<Mutex<Vec<u8>>>| -> String {
+    let snapshot = |buf: &Arc<Mutex<PtyCapture>>| -> String {
         buf.lock()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map(|b| String::from_utf8_lossy(&b.bytes).into_owned())
             .unwrap_or_default()
     };
 
@@ -842,16 +919,13 @@ fn pty_capture_model_menu(program: &str) -> Option<String> {
         let low = snap.to_lowercase();
         if !sent {
             if low.contains("trust") && low.contains("folder") {
-                let _ = writer.write_all(b"\r");
-                let _ = writer.flush();
+                if writer.write_all(b"\r").and_then(|()| writer.flush()).is_err() { break; }
             }
             let ready = low.contains("shortcuts") || low.contains("try \"") || snap.contains('❯');
             if ready || start.elapsed() > Duration::from_secs(9) {
-                let _ = writer.write_all(b"/model");
-                let _ = writer.flush();
+                if writer.write_all(b"/model").and_then(|()| writer.flush()).is_err() { break; }
                 std::thread::sleep(Duration::from_millis(400));
-                let _ = writer.write_all(b"\r");
-                let _ = writer.flush();
+                if writer.write_all(b"\r").and_then(|()| writer.flush()).is_err() { break; }
                 sent = true;
             }
         } else if start.elapsed() > Duration::from_secs(17) {
@@ -862,18 +936,166 @@ fn pty_capture_model_menu(program: &str) -> Option<String> {
         }
     }
 
-    done.store(true, Ordering::Relaxed);
     let _ = child.kill();
     let _ = child.wait();
     drop(writer);
-    let _ = reader_thread.join();
+    // As in local/processes.rs ConsoleOnDrop, close ConPTY after the child
+    // exits, on a fresh thread because ClosePseudoConsole itself can block.
+    // The reader owns only pipe handles and keeps draining until EOF/error.
+    #[cfg(windows)]
+    let close_completion = {
+        let master = pair.master;
+        let (master_tx, master_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        // Transfer ownership only AFTER spawn succeeds: a failed spawn drops
+        // its closure on this thread, which must never close ConPTY inline.
+        match std::thread::Builder::new().spawn(move || {
+            if let Ok(master) = master_rx.recv() {
+                drop(master);
+                let _ = closed_tx.send(());
+            }
+        }) {
+            Ok(_) => match master_tx.send(master) {
+                Ok(()) => Some(closed_rx),
+                Err(error) => {
+                    std::mem::forget(error.0);
+                    PTY_PROBE_STATE.check_teardown(false, "PTY master close handoff failed");
+                    None
+                }
+            },
+            Err(_) => {
+                std::mem::forget(master);
+                PTY_PROBE_STATE.check_teardown(false, "PTY master close thread spawn failed");
+                None
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    drop(pair.master);
+    PTY_PROBE_STATE.check_teardown(
+        join_reader_with_timeout(reader_thread, PTY_TEARDOWN_TIMEOUT),
+        "PTY reader teardown timed out",
+    );
+    #[cfg(windows)]
+    if let Some(completion) = close_completion {
+        PTY_PROBE_STATE.check_teardown(
+            completion.recv_timeout(PTY_TEARDOWN_TIMEOUT).is_ok(),
+            "PTY master close did not report completion within timeout",
+        );
+    }
 
-    Some(snapshot(&buf))
+    // Serialize close with append so a detached reader can only drain/discard
+    // after this point, even if it already read a chunk before we closed.
+    let captured = buf.lock().map(|mut b| {
+        b.closed = true;
+        String::from_utf8_lossy(&b.bytes).into_owned()
+    }).unwrap_or_default();
+    Some(captured)
+}
+
+/// Detach a stuck reader instead of blocking the probe indefinitely.
+fn join_reader_with_timeout(reader: std::thread::JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while !reader.is_finished() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    let _ = reader.join();
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_probe_single_flight_releases_on_drop() {
+        let state = PtyProbeState::new();
+        let first = state.try_acquire().expect("first probe should acquire");
+        assert!(state.try_acquire().is_none());
+        drop(first);
+        assert!(state.try_acquire().is_some());
+    }
+
+    #[test]
+    fn pty_probe_timeout_disables_future_probes() {
+        let state = PtyProbeState::new();
+        let guard = state.try_acquire().unwrap();
+        state.check_teardown(true, "finished reader");
+        assert!(!state.disabled.load(std::sync::atomic::Ordering::Acquire));
+        state.check_teardown(false, "simulated reader timeout");
+        drop(guard);
+        assert!(state.try_acquire().is_none());
+        // A later completion must not reset the breaker.
+        state.check_teardown(true, "late completion");
+        assert!(state.try_acquire().is_none());
+    }
+
+    #[test]
+    fn pty_capture_caps_output_and_discards_after_close() {
+        let mut capture = PtyCapture::default();
+        capture.append(b"prefix");
+        capture.append(&vec![b'x'; PTY_CAPTURE_LIMIT]);
+        assert_eq!(capture.bytes.len(), PTY_CAPTURE_LIMIT);
+        assert!(capture.bytes.starts_with(b"prefix"));
+        capture.append(b"discarded");
+        assert_eq!(capture.bytes.len(), PTY_CAPTURE_LIMIT);
+
+        let mut capture = PtyCapture::default();
+        capture.append(b"before close");
+        capture.closed = true;
+        capture.append(b"discarded after close");
+        assert_eq!(capture.bytes, b"before close");
+    }
+
+    #[test]
+    fn reader_join_detaches_when_reader_stays_blocked() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let reader = std::thread::spawn(move || { let _ = blocked.recv(); });
+            let joined = join_reader_with_timeout(reader, Duration::from_millis(20));
+            let _ = result_tx.send(joined);
+        });
+        // Keep the reader blocked until the caller has returned. An unbounded
+        // join fails this test without hanging the test process forever.
+        assert!(!result_rx.recv_timeout(Duration::from_secs(2)).expect("reader join exceeded its bound"));
+        drop(release);
+        caller.join().unwrap();
+    }
+
+    #[test]
+    fn reader_join_accepts_a_finished_reader() {
+        let reader = std::thread::spawn(|| {});
+        assert!(join_reader_with_timeout(reader, Duration::from_secs(2)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn help_probe_does_not_inherit_messaging_token() {
+        // Run this test in a child with a deliberately secret-bearing ambient
+        // environment; avoid mutating the concurrent test process's environment.
+        const CHILD: &str = "DUDUCLAW_HELP_PROBE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "runtime_models::tests::help_probe_does_not_inherit_messaging_token", "--nocapture"])
+                .env(CHILD, "1")
+                .env("CLAUDE_CODE_MESSAGING_TOKEN", "discovery-fixture-value")
+                .output().await.unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("claude-probe");
+        crate::test_exec::write_executable(&program,
+            "#!/bin/sh\n[ \"$1\" = --help ] || exit 2\n[ -z \"${CLAUDE_CODE_MESSAGING_TOKEN+x}\" ] || exit 3\nprintf 'safe-help-output'\n", 0o755);
+        let output = run_probe(program.to_str().unwrap(), &["--help"], Duration::from_secs(5)).await.unwrap();
+        assert_eq!(output, "safe-help-output");
+    }
 
     #[test]
     fn help_parse_extracts_aliases_and_full_names() {
@@ -976,35 +1198,34 @@ mod tests {
         assert_eq!(ids.iter().filter(|i| **i == "gpt-5.5").count(), 1);
     }
 
-    #[test]
-    fn agy_model_lines_parse_verbatim() {
-        // Real `agy models` output captured live 2026-07-11. These display
-        // names are the exact `--model` values (official codelab example:
-        // `agy --model "Gemini 3.5 Flash (Low)"`), so lines pass verbatim.
-        let out = "Gemini 3.5 Flash (Medium)\nGemini 3.5 Flash (High)\nGemini 3.5 Flash (Low)\nGemini 3.1 Pro (Low)\nGemini 3.1 Pro (High)\nClaude Sonnet 4.6 (Thinking)\nClaude Opus 4.6 (Thinking)\nGPT-OSS 120B (Medium)\n";
-        let models = parse_agy_model_lines(out);
-        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids.len(), 8, "got {ids:?}");
-        assert!(ids.contains(&"Gemini 3.5 Flash (Low)"));
-        assert!(ids.contains(&"Claude Sonnet 4.6 (Thinking)"));
-        assert!(ids.contains(&"GPT-OSS 120B (Medium)"));
-        // id == label (display name IS the id for agy).
-        let flash = models
-            .iter()
-            .find(|m| m.id == "Gemini 3.5 Flash (Low)")
-            .unwrap();
-        assert_eq!(flash.label, flash.id);
-        assert_eq!(flash.provider, "gemini");
-    }
 
-    #[test]
-    fn agy_model_lines_reject_prose_and_noise() {
-        let out = "Available models for your account:\n\nGemini 3.1 Pro (High)\nRun agy --model <name> to pick one of the models listed above today\n2026-07-11\n";
-        let models = parse_agy_model_lines(out);
-        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        // Only the actual model line survives: prose is over 6 words or has
-        // disallowed chars (`<`, `:`), the date line starts with a digit.
-        assert_eq!(ids, vec!["Gemini 3.1 Pro (High)"], "got {ids:?}");
+
+    #[tokio::test]
+    async fn persisted_removed_runtime_cache_is_hidden_without_refresh_or_api_loss() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cache = RuntimeModelsCache::default();
+        for removed in duduclaw_core::runtime_catalog::REMOVED_RUNTIMES {
+            cache.providers.insert(removed.id.into(), ProviderModels {
+                models: vec![m("Gemini 3.5 Flash (Medium)", "Old CLI display name", "gemini")],
+                source: DiscoverySource::CliProbe, fetched_at: "old".into(),
+            });
+        }
+        cache.providers.insert("openai_compat".into(), ProviderModels {
+            models: vec![m("gemini-3.5-flash", "Gemini API", "gemini")],
+            source: DiscoverySource::LiveApi, fetched_at: "current".into(),
+        });
+        save_cache(home.path(), &cache).await.unwrap();
+        let original = std::fs::read(home.path().join(CACHE_FILE)).unwrap();
+        let loaded = load_cache(home.path()).await.unwrap();
+        assert_eq!(loaded.providers.len(), 1);
+        for input in [&cache, &loaded] {
+            let models = merged_models(input);
+            assert_eq!(models.len(), 1, "{models:?}");
+            assert_eq!(models[0]["id"], "gemini-3.5-flash");
+            assert_eq!(models[0]["provider"], "gemini");
+        }
+        assert_eq!(std::fs::read(home.path().join(CACHE_FILE)).unwrap(), original,
+            "filtering stale discovery entries must not rewrite operator files");
     }
 
     #[test]

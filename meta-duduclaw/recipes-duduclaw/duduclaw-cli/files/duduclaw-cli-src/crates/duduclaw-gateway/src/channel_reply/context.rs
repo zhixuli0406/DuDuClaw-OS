@@ -30,6 +30,10 @@ pub struct ReplyContext {
     pub http: reqwest::Client,
     pub session_manager: Arc<SessionManager>,
     pub channel_status: ChannelStatusMap,
+    /// Own-app webhook states are rebuilt per request; ordering and overload
+    /// notices must instead live for the whole gateway reply context.
+    pub(crate) googlechat_queue: crate::conversation_queue::ConversationQueue,
+    pub(crate) googlechat_full_notices: crate::conversation_queue::NoticeThrottle,
     /// Broadcast sender for pushing events (e.g. channel status changes) to WebSocket clients.
     pub event_tx: tokio::sync::broadcast::Sender<String>,
     /// Prediction engine for event-driven evolution.
@@ -48,6 +52,8 @@ pub struct ReplyContext {
     pub sandbox_store: Arc<tokio::sync::Mutex<SandboxStore>>,
     /// Sessions with voice reply mode enabled (toggled by /voice command).
     pub voice_sessions: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Sessions already notified of a voice synthesis failure.
+    pub voice_failure_notices: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     /// Per-channel, per-scope settings (mention_only, whitelist, auto_thread, etc.).
     pub channel_settings: Arc<ChannelSettingsManager>,
     /// User-level access control: allowlist / blocklist / pairing codes.
@@ -127,6 +133,8 @@ impl ReplyContext {
             http,
             session_manager,
             channel_status,
+            googlechat_queue: Default::default(),
+            googlechat_full_notices: Default::default(),
             event_tx,
             prediction_engine: None,
             gvu_loop: None,
@@ -136,6 +144,7 @@ impl ReplyContext {
             gap_accumulator: Arc::new(tokio::sync::Mutex::new(GapAccumulator::new(3, 24))),
             sandbox_store: Arc::new(tokio::sync::Mutex::new(SandboxStore::new())),
             voice_sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+            voice_failure_notices: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             access_control,
             agent_binding,
             channel_settings: Arc::new(channel_settings),

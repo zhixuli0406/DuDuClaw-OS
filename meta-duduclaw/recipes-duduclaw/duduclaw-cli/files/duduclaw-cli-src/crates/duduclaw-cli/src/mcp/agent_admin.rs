@@ -31,11 +31,41 @@ pub(crate) async fn handle_agent_remove(params: &Value, home_dir: &Path, caller:
         });
     }
 
+    let home = home_dir.to_path_buf();
+    let agent = agent_id.to_string();
+    let caller = caller.to_string();
+    // The worker owns the lease through rename even if the MCP call is cancelled.
+    let authority = duduclaw_mcp_boundary::io_authority::capture();
+    match tokio::task::spawn_blocking(move || authority.run(|| remove_agent_locked(&home, &agent, &caller))).await {
+        Ok(value) => value,
+        Err(error) => tool_error(&format!("移除員工工作失敗：{error}")),
+    }
+}
+
+fn remove_agent_locked(home_dir: &Path, agent_id: &str, caller: &str) -> Value {
+    let admission = match duduclaw_core::agent_seats::SeatAdmission::acquire(home_dir) {
+        Ok(guard) => guard,
+        Err(error) => return tool_error(&format!("名額鎖無法取得，未移除 AI：{error}")),
+    };
+    // The removal drops an authority record: the global org lock first,
+    // then the lifecycle barrier (RM-027 round 3 lock order).
+    let org = match duduclaw_core::org_store::lock_org_mutations(home_dir) {
+        Ok(guard) => guard,
+        Err(error) => return tool_error(&format!("org lock unavailable: {error}")),
+    };
+    let _lifecycle = match duduclaw_core::autonomy_gate::exclusive_barrier(home_dir) {
+        Ok(guard) => guard,
+        Err(error) => return tool_error(&error.to_string()),
+    };
+
+    if let Err(error) = duduclaw_mcp_boundary::io_authority::verify_before_io() {
+        return tool_error(&error.to_string());
+    }
     let agent_dir = home_dir.join("agents").join(agent_id);
     let toml_path = agent_dir.join("agent.toml");
 
     // Verify agent exists
-    let content = match tokio::fs::read_to_string(&toml_path).await {
+    let content = match std::fs::read_to_string(&toml_path) {
         Ok(c) => c,
         Err(_) => {
             return serde_json::json!({
@@ -55,26 +85,52 @@ pub(crate) async fn handle_agent_remove(params: &Value, home_dir: &Path, caller:
         });
     }
 
+    // RM-027 round 6: the employee's MCP credential store is a per-agent
+    // file lock taken while the org lock is held — bounded, and taken BEFORE
+    // anything moves, so a stuck writer fails the removal with nothing
+    // changed instead of pinning the org lock (or leaving a trashed employee
+    // whose credentials could not be cleaned up).
+    let store = match duduclaw_security::mcp_secret_store::lock_agent_store_within(
+        home_dir,
+        agent_id,
+        org_locked_file_wait(home_dir),
+    ) {
+        Ok(store) => store,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return org_locked_wait_timeout_error("MCP 憑證儲存", &e.to_string());
+        }
+        Err(e) => return tool_error(&format!("Error: MCP 憑證儲存無法鎖定，AI 員工沒有移除：{e}")),
+    };
+
     // Move to trash instead of hard delete
     let trash_dir = home_dir.join("agents").join("_trash");
-    let _ = tokio::fs::create_dir_all(&trash_dir).await;
+    let _ = std::fs::create_dir_all(&trash_dir);
     let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
     let trash_name = format!("{agent_id}_{timestamp}");
     let trash_path = trash_dir.join(&trash_name);
 
-    if let Err(e) = tokio::fs::rename(&agent_dir, &trash_path).await {
+    if let Err(error) = duduclaw_mcp_boundary::io_authority::verify_before_io() {
+        return tool_error(&error.to_string());
+    }
+    if let Err(e) = std::fs::rename(&agent_dir, &trash_path) {
         return serde_json::json!({
             "content": [{"type": "text", "text": format!("Error moving agent to trash: {e}")}],
             "isError": true
         });
     }
+    if let Err(error) = admission.recount(0) { return tool_error(&error); }
 
     // WP22 T1 — drop the authoritative record only *after* the agent is really
     // gone. This is the one write that must not go store-first: had the trash
     // move failed, an already-cleared entry would leave a still-live agent
     // governed by its own (writable) `agent.toml` mirror again.
-    if let Err(e) = duduclaw_core::org_store::remove(home_dir, agent_id) {
+    if let Err(e) = duduclaw_core::org_store::remove(&org, agent_id) {
         tracing::warn!(agent = %agent_id, error = %e, "org.toml removal failed on agent_remove");
+    }
+
+    if let Err(e) = store.remove() {
+        tracing::warn!(agent = %agent_id, error = %e, "MCP credential cleanup failed after agent removal");
+        return tool_error("Employee removed, but encrypted MCP credential cleanup failed");
     }
 
     duduclaw_security::audit::log_agent_removed(home_dir, caller, agent_id);
@@ -149,7 +205,7 @@ pub(crate) async fn can_modify_own_soul(home_dir: &Path, agent_id: &str) -> bool
 /// and is therefore always denied, matching every other WP21 gate's
 /// fail-closed contract.
 pub(crate) async fn soul_write_denial(home_dir: &Path, agent_id: &str) -> Option<String> {
-    let claimed = std::env::var(duduclaw_core::ENV_AGENT_ID).unwrap_or_default();
+    let claimed = crate::mcp_isolation_identity::var(duduclaw_core::ENV_AGENT_ID).unwrap_or_default();
     let claimed = claimed.trim();
     if claimed.is_empty() {
         // Operator / dashboard convention — unrestricted.
@@ -262,65 +318,48 @@ pub(crate) async fn handle_agent_update_soul(params: &Value, home_dir: &Path) ->
         });
     }
 
-    let soul_path = agent_dir.join("SOUL.md");
 
-    // Read old content for SHA-256 fingerprint comparison
-    let old_content = tokio::fs::read_to_string(&soul_path)
-        .await
-        .unwrap_or_default();
+    // Through the gateway's profile file writer: the same cross-process
+    // lock as a dashboard save, a version in `agent_file_history/`, the
+    // `agent_file_changed` audit row and the SOUL baseline update (inside the
+    // lock). The baseline must follow: otherwise every integrity check would
+    // flag this legitimate update as tampering.
+    let new_text = soul_content.to_string();
+    let write = duduclaw_gateway::agent_files::external::write_file(
+        home_dir,
+        agent_id,
+        duduclaw_gateway::agent_files::external::ExternalFile::Soul,
+        "mcp",
+        "mcp",
+        duduclaw_gateway::agent_files::external::ExternalBaseline::Accept,
+        move |_| Ok(new_text),
+    )
+    .map(|o| o.before);
+    let old_content = match write {
+        Ok(c) => c,
+        Err(e) => {
+            duduclaw_security::audit::append_tool_call(
+                home_dir,
+                agent_id,
+                "agent_update_soul",
+                &format!("FAILED: write: {e}"),
+                false,
+            );
+            return serde_json::json!({
+                "content": [{"type": "text", "text": format!("Error writing SOUL.md: {e}")}],
+                "isError": true
+            });
+        }
+    };
     let old_hash = {
         let digest = <sha2::Sha256 as sha2::Digest>::digest(old_content.as_bytes());
         format!("{:x}", digest)
     };
 
-    // Atomic write: temp file + rename
-    let tmp_path = soul_path.with_extension("md.tmp");
-    if let Err(e) = tokio::fs::write(&tmp_path, soul_content).await {
-        duduclaw_security::audit::append_tool_call(
-            home_dir,
-            agent_id,
-            "agent_update_soul",
-            &format!("FAILED: write tmp: {e}"),
-            false,
-        );
-        return serde_json::json!({
-            "content": [{"type": "text", "text": format!("Error writing SOUL.md: {e}")}],
-            "isError": true
-        });
-    }
-    if let Err(e) = tokio::fs::rename(&tmp_path, &soul_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        duduclaw_security::audit::append_tool_call(
-            home_dir,
-            agent_id,
-            "agent_update_soul",
-            &format!("FAILED: rename: {e}"),
-            false,
-        );
-        return serde_json::json!({
-            "content": [{"type": "text", "text": format!("Error committing SOUL.md: {e}")}],
-            "isError": true
-        });
-    }
-
     let new_hash = {
         let digest = <sha2::Sha256 as sha2::Digest>::digest(soul_content.as_bytes());
         format!("{:x}", digest)
     };
-
-    // Refresh the soul_guard integrity hash. Without this, the next
-    // `check_soul_integrity` call (and the new heartbeat check added in
-    // 2026-05-20) would flag every legitimate `agent_update_soul` call as
-    // tampering. Failure here is logged but does not fail the tool call —
-    // the SOUL.md was already updated and the heartbeat drift warning is
-    // a recoverable signal, not a security violation we can roll back.
-    if let Err(e) = duduclaw_security::soul_guard::accept_soul_change(agent_id, &agent_dir) {
-        tracing::warn!(
-            agent = %agent_id,
-            "Failed to refresh soul_guard hash after agent_update_soul: {e} — \
-             next integrity check will flag drift until manually re-accepted"
-        );
-    }
 
     duduclaw_security::audit::append_tool_call(
         home_dir,

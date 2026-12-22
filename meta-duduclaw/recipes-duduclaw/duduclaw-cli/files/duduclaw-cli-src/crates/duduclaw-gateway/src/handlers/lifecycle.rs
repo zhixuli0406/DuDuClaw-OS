@@ -35,11 +35,13 @@ impl MethodHandler {
         }).await.cloned()
     }
     pub async fn new(home_dir: PathBuf) -> Self {
+        crate::mfa::reload_policy(&home_dir);
         Self::with_extension(home_dir, Arc::new(crate::extension::NullExtension)).await
     }
 
     /// Create a new handler with a custom extension (used by Pro binary).
     pub async fn with_extension(home_dir: PathBuf, extension: Arc<dyn GatewayExtension>) -> Self {
+        let extension = crate::extension::register(extension);
         let agents_dir = home_dir.join("agents");
         // v1.68: one-time reset of scaffold-noise `false` permission flags
         // (they are enforced from now on); runs before the registry scan so
@@ -83,7 +85,7 @@ impl MethodHandler {
             }
         }
         let home_dir_for_registry = home_dir.clone();
-        Self {
+        let handler = Self {
             workflow_store: tokio::sync::OnceCell::new(),
             workflow_service: tokio::sync::OnceCell::new(),
             registry: Arc::new(RwLock::new(registry)),
@@ -96,8 +98,15 @@ impl MethodHandler {
             pending_update: RwLock::new(None),
             user_db: RwLock::new(None),
             jwt_config: RwLock::new(None),
+            license_runtime: crate::license_runtime::global().cloned(),
             extension,
             edition_override: RwLock::new(None),
+            #[cfg(test)]
+            edition_fixture_runtime: RwLock::new(None),
+            #[cfg(test)]
+            agent_cap_fixture: RwLock::new(None),
+            #[cfg(test)]
+            cost_telemetry_fixture: std::sync::OnceLock::new(),
             cli_auth_sessions: RwLock::new(std::collections::HashMap::new()),
             setup_token_session: RwLock::new(None),
             cron_store: RwLock::new(None),
@@ -105,6 +114,7 @@ impl MethodHandler {
             mcp_oauth_pending: RwLock::new(std::collections::HashMap::new()),
             task_store: RwLock::new(None),
             autopilot_store: RwLock::new(None),
+            autopilot_breakers: RwLock::new(None),
             event_tx: RwLock::new(None),
             autopilot_event_tx: RwLock::new(None),
             redaction_manager: RwLock::new(None),
@@ -122,7 +132,10 @@ impl MethodHandler {
             forward_model: RwLock::new(None),
             tick_hub: RwLock::new(None),
             tick_runtime: tokio::sync::Mutex::new(None),
-        }
+            live_ctx_cache: Arc::new(live_context::LiveContextCache::default()),
+        };
+        handler.recover_team_creations().await;
+        handler
     }
 
     /// Inject the explicit edition form-factor override (called once after
@@ -131,25 +144,63 @@ impl MethodHandler {
         *self.edition_override.write().await = edition;
     }
 
-    /// Resolve the active product form-factor ([`EditionProfile`]) at request
-    /// time using the documented precedence: `DUDUCLAW_EDITION` env >
-    /// explicit override > license tier > `Personal`. This is the value the
-    /// dashboard reads to decide whether to show enterprise management
-    /// surfaces. It never gates a core feature.
-    ///
-    /// [`EditionProfile`]: duduclaw_core::EditionProfile
+    /// Supply a signed, verified fixture license without changing the process-global runtime.
+    #[cfg(test)]
+    pub(crate) async fn set_test_edition(&self, edition: Option<duduclaw_core::EditionProfile>) {
+        if edition == Some(duduclaw_core::EditionProfile::Enterprise) {
+            use duduclaw_license::{License, LicenseTier, PublicKeyRegistry};
+            use ed25519_dalek::Signer;
+            let home = tempfile::tempdir().unwrap();
+            let key = {
+                let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+                ed25519_dalek::SigningKey::from_bytes(&seed)
+            };
+            let registry = PublicKeyRegistry::new().with_key("edition-fixture", key.verifying_key().to_bytes().to_vec());
+            let tier = if crate::license_runtime::is_self_host_deployment() { LicenseTier::Oem } else { LicenseTier::Business };
+            let mut license = License::new("sub_edition_fixture", "fixture", tier,
+                duduclaw_license::generate_fingerprint(), chrono::Duration::days(1), "edition-fixture");
+            license.nfr = true;
+            license.signature = key.sign(&license.canonical_payload().unwrap()).to_bytes().to_vec();
+            duduclaw_license::storage::save_to(&license, &home.path().join("license.json")).unwrap();
+            let runtime = crate::license_runtime::LicenseRuntime::bootstrap(home.path().into(), registry).await;
+            assert_eq!(runtime.current_tier().await, tier);
+            *self.edition_fixture_runtime.write().await = Some(runtime);
+        }
+        self.set_edition_override(edition).await;
+    }
+
+    /// Resolve the edition for UI and management RPC gates through the shared
+    /// resolver. The verified license always caps both env and explicit overrides.
+    /// Protected Linux TEAM also latches the isolation requirement; other
+    /// installations do not gain an execution gate here.
     pub(crate) async fn resolve_edition_profile(&self) -> duduclaw_core::EditionProfile {
-        let tier_key = match crate::license_runtime::global() {
+        let runtime = crate::license_runtime::global().cloned();
+        #[cfg(test)]
+        let runtime = self.edition_fixture_runtime.read().await.clone().or(runtime);
+        let tier_key = match runtime {
             Some(runtime) => Some(runtime.snapshot().await.tier.as_toml_key().to_string()),
             None => None,
         };
         let env = std::env::var("DUDUCLAW_EDITION").ok();
         let override_ed = *self.edition_override.read().await;
-        duduclaw_core::EditionProfile::resolve(
+        let edition = duduclaw_core::EditionProfile::resolve(
             env.as_deref(),
             override_ed.map(|e| e.as_str()),
             tier_key.as_deref(),
-        )
+        );
+        // License activation and the background watcher can promote a running
+        // Personal gateway to TEAM after boot. Never clear an existing latch.
+        crate::isolation_readiness::initialize(!edition.is_personal());
+        // Team grants follow the edition (`team_edition.rs`); the channel
+        // and WebChat paths read what was last resolved here.
+        crate::team_edition::record(&self.home_dir, edition);
+        if let Some(db) = self.user_db.read().await.as_ref() {
+            if let Err(e) = crate::team_oversight::observe_window(&self.home_dir, db, "edition_watcher") {
+                warn!(error=%e, "team history activation sync failed; reads remain fenced");
+            }
+        }
+        edition
     }
 
     /// Lazily open (once) the shared [`AuditEventIndex`] and return it.
@@ -174,6 +225,10 @@ impl MethodHandler {
                 Ok::<_, String>(Arc::new(idx))
             })
             .await?;
+        // Root policy rows are re-derived before every consumer, even when
+        // the general JSONL index remains background-synced. A failed rebuild
+        // must not let a consumer serve stale service-owned root cache rows.
+        crate::protected_policy_audit::drain(&self.home_dir, idx).await?;
         Ok(idx.clone())
     }
 
@@ -213,8 +268,13 @@ impl MethodHandler {
                 crate::redaction_sources::gc_config_for(m),
             )
         });
-        crate::redaction_sources::set_current(manager.clone());
-        *self.redaction_manager.write().await = manager;
+        {
+            let mut live_manager = self.redaction_manager.write().await;
+            let poison = self.redaction_poison.read().await;
+            crate::redaction_sources::set_current(&self.home_dir, crate::redaction_sources::RedactionState::from_status(
+                manager.clone(), poison.is_some()));
+            *live_manager = manager;
+        }
         *self.redaction_gc.lock().await = gc;
     }
 
@@ -225,7 +285,11 @@ impl MethodHandler {
 
     /// Enter (or clear) the redaction poison state. `None` clears it.
     pub async fn set_redaction_poison(&self, poison: Option<RedactionPoison>) {
-        *self.redaction_poison.write().await = poison;
+        let manager = self.redaction_manager.read().await;
+        let mut live_poison = self.redaction_poison.write().await;
+        crate::redaction_sources::set_current(&self.home_dir, crate::redaction_sources::RedactionState::from_status(
+            manager.clone(), poison.is_some()));
+        *live_poison = poison;
     }
 
     /// Read the current redaction poison state, if any.
@@ -241,6 +305,10 @@ impl MethodHandler {
     /// Inject the SQLite-backed task board store (called once after gateway start).
     pub async fn set_task_store(&self, store: Arc<TaskStore>) {
         *self.task_store.write().await = Some(store);
+    }
+
+    pub(crate) async fn set_autopilot_breakers(&self, reader: crate::autopilot_engine::BreakerReader) {
+        *self.autopilot_breakers.write().await = Some(reader);
     }
 
     /// Inject the SQLite-backed autopilot rule store (called once after gateway start).
@@ -281,6 +349,7 @@ impl MethodHandler {
 
     /// Inject the event broadcast sender for task/activity real-time events.
     pub async fn set_event_tx(&self, tx: tokio::sync::broadcast::Sender<String>) {
+        crate::dashboard_feedback::register_live_sender(&self.home_dir, tx.clone());
         *self.event_tx.write().await = Some(tx);
     }
 
@@ -675,11 +744,23 @@ impl MethodHandler {
     pub async fn set_user_db(&self, db: Arc<UserDb>, jwt: Arc<JwtConfig>) {
         *self.user_db.write().await = Some(db);
         *self.jwt_config.write().await = Some(jwt);
+        self.resolve_edition_profile().await;
+    }
+
+    /// Clone the configured store without carrying its guard into blocking work.
+    pub(crate) async fn user_db(&self) -> Option<Arc<UserDb>> {
+        self.user_db.read().await.clone()
+    }
+
+    /// Clone the shared database before moving synchronous work off the async runtime.
+    pub(crate) async fn signin_onboarding_db(&self) -> Option<Arc<UserDb>> {
+        self.user_db.read().await.clone()
     }
 
     /// Inject the reply context for hot-starting channels. Called once after
     /// ReplyContext is constructed in server.rs.
     pub async fn set_reply_ctx(&self, ctx: Arc<crate::channel_reply::ReplyContext>) {
+        crate::google_authorization_requests::resume::start(ctx.clone());
         *self.reply_ctx.write().await = Some(ctx);
     }
 

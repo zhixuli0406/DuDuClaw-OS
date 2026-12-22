@@ -74,6 +74,8 @@ pub const ENTERPRISE_ONLY_ERROR_CODE: &str = "enterprise_edition_required";
 /// - `license.*` — 授權管理 is `personalHidden` in the UI, but `license.activate`
 ///   is the authorized license installation path. Blocking it in Personal
 ///   would make Enterprise unreachable (edition is derived from license tier).
+///   `license.sync` (RM-175, Admin only) is the same upgrade path: it fetches
+///   the vendor's current signed license.
 /// - `delegation.get` / `delegation.set` — §1.6 marks 委派權限 ✅ Personal:
 ///   it governs which *agent* may hand work to which agent, not which person.
 /// - `billing.usage` — one RPC serves both the Personal 預算與超支 view (✅) and
@@ -84,10 +86,31 @@ pub const ENTERPRISE_ONLY_ERROR_CODE: &str = "enterprise_edition_required";
 ///   cards are hidden by conditional rendering, not by RPC.
 /// - `topology.*` (組織架構) — D6 turned it into progressive disclosure
 ///   (`requiresData`), visible in **both** editions once ≥3 agents exist.
+/// - `org.*` (RM-027 組織圖編輯：調整 reports_to / 部門) — the org chart is
+///   cross-*agent*; a Personal owner (always the Admin) re-parents their own
+///   employees with `org.apply_change`. Role floors live in `dashboard_scope`.
 pub(crate) fn is_enterprise_only_method(method: &str) -> bool {
+    if method == "users.manager_change_preview" { return true; }
+    // Account-rights metadata follows schema scanning in both editions.
+    // dispatch_system separately requires Admin for both RPCs.
+    if matches!(method, "odoo.schema_scan" | "odoo.permission_options") { return false; }
+    if method.split('.').take(2).eq(["me", "google"])
+        || method.split('.').take(2).eq(["me", "tools"])
+        || method == "agents.primary_owner_set" { return true; }
+    if matches!(method, "agents.main_access.get" | "agents.main_access.set") { return true; }
+    if matches!(method, "org.chart" | "org.chart_settings.get" | "org.chart_settings.set") { return true; }
+    if matches!(method, "templates.self_create.get" | "templates.self_create.set_settings"
+        | "templates.self_create.preview" | "templates.self_create.open" | "templates.self_create.close"
+        | "me.self_create.status" | "me.self_create.templates" | "me.self_create.create"
+        | "me.self_create.list" | "me.self_create.delete") {
+        return true;
+    }
+    // Existing MFA recovery must remain available after an edition downgrade.
+    // dispatch_org still requires a current Admin for these exact methods.
+    if matches!(method, "users.mfa_reset" | "users.mfa_enrollment_code") { return false; }
     // ── Self-service carve-outs inside an otherwise Enterprise family ──────
     // Checked first so the family rule below cannot swallow them.
-    if matches!(method, "users.me" | "users.change_password" | "users.change_email") {
+    if matches!(method, "users.me" | "users.change_password" | "users.change_email" | "users.set_primary_agent") {
         return false;
     }
 
@@ -103,6 +126,7 @@ pub(crate) fn is_enterprise_only_method(method: &str) -> bool {
         | "distributor"
         // 身分解析 — 把不同通道上的「人」對到同一身分
         | "identity"
+        | "compliance"
     ) {
         return true;
     }
@@ -115,6 +139,34 @@ pub(crate) fn is_enterprise_only_method(method: &str) -> bool {
         // 可靠性報告 — SRE 式機隊指標（`audit.unified_log` / `audit.evolution_query`
         // 為個人版開放的日誌與演化查詢，不在此列）
         | "audit.reliability_summary"
+        // 隔離連線帳號 — 受保護模式只出貨於 Linux 團隊版（`isolation.recording_*`
+        // 為主機控制，不在此列）
+        | "isolation.connector_list" | "isolation.connector_step_up"
+        | "isolation.connector_provision" | "isolation.connector_revoke"
+        | "isolation.connector_import_legacy"
+        // 受保護員工配置提案與個人專屬員工申請（同上，Linux 團隊版）
+        | "isolation.employee_list" | "isolation.employee_propose" | "isolation.employee_tombstone"
+        | "isolation.employee_purge_requests"
+        // v1.81 F5 UI-RPC (protected mode only): tombstone preview and the
+        // Google tenant-source settings.
+        | "isolation.employee_tombstone_preview" | "google.delegation.tenant_settings_set"
+        // SR4 item 1: delegate-subject attestation (protected mode only).
+        | "google.delegation.attest_subject" | "google.delegation.revoke_attestation"
+        | "me.isolation.request_personal_employee" | "me.isolation.list_personal_employee_requests"
+        | "me.isolation.list_personal_delegations" | "me.isolation.decide_personal_delegation"
+        // F6d 已註銷員工的還原、核准、重新授權與主機資源釋放
+        | "me.isolation.list_restorable" | "me.isolation.restore_challenge"
+        | "me.isolation.request_restore" | "me.isolation.cancel_restore"
+        | "isolation.employee_restore_decide" | "isolation.employee_restore_cancel"
+        | "isolation.employee_restore_regrant" | "isolation.employee_retire_propose"
+        // F6g 由新員工接手（申請）
+        | "me.isolation.request_adoption" | "isolation.shared_adoption_request"
+        // F6fa2 管理員代未設定兩步驟驗證的主人申請還原／接手
+        | "isolation.employee_restore_request_for_owner" | "isolation.adoption_request_for_owner"
+        // F6k 共用員工還原（申請與選項）
+        | "isolation.shared_restore_request" | "isolation.shared_restore_options"
+        // F6i 清除隔離區（滿 90 天直接清除；未滿 90 天申請提前清除）
+        | "isolation.quarantine_purge"
     )
 }
 
@@ -232,13 +284,15 @@ pub(crate) fn setup_token_error_frame(
     code: crate::setup_token_wizard::SetupTokenErrorCode,
     message: &str,
 ) -> WsFrame {
+    let protected_missing = code.as_str() == "not_installed" && crate::runtime_readiness::is_protected_linux();
+    let protected_message = protected_missing.then(|| crate::runtime_readiness::protected_runtime_guidance("claude"));
     WsFrame::Response {
         id: String::new(),
         ok: false,
         payload: None,
         error: Some(json!({
-            "code": code.as_str(),
-            "message": message,
+            "code": if protected_missing { "protected_runtime_missing" } else { code.as_str() },
+            "message": protected_message.as_deref().unwrap_or(message),
         })),
     }
 }
@@ -417,5 +471,27 @@ pub(crate) fn power_local_result_frame(result: crate::device_ops::OpResult) -> W
             }
         }
         other => device_op_result_frame(other),
+    }
+}
+
+/// RM-214 authentication administration stays in core dispatch. Unknown
+/// operations within these exact namespaces are Admin-only and then denied.
+pub(super) fn google_signin_minimum_role(method: &str) -> Option<UserRole> {
+    match method {
+        "me.google_signin.status" | "me.google_signin.link_start" | "me.google_signin.link_complete"
+        | "me.google_signin.unlink" | "me.google_signin.reauth_start" | "me.google_signin.reauth_complete" => Some(UserRole::Employee),
+        "google.signin.get" | "google.signin.set"
+        | "users.signin_requests.list" | "users.signin_requests.approve" | "users.signin_requests.reject"
+        | "users.google_signin.attest" | "users.google_signin.unlink"
+        | "users.signin_onboarding.retry_avatar" => Some(UserRole::Admin),
+        _ => {
+            let mut parts = method.split('.');
+            match (parts.next(), parts.next()) {
+                (Some("me"), Some("google_signin"))
+                | (Some("google"), Some("signin"))
+                | (Some("users"), Some("signin_requests" | "google_signin" | "signin_onboarding")) => Some(UserRole::Admin),
+                _ => None,
+            }
+        }
     }
 }

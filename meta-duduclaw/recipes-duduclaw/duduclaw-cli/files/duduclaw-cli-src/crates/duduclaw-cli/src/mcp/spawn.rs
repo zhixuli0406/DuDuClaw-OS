@@ -2,7 +2,7 @@ use super::*;
 
 /// Spawn a persistent sub-agent task in the background.
 pub(crate) async fn handle_spawn_agent(params: &Value, home_dir: &Path, caller: &str) -> Value {
-    spawn_agent_with_ctx(params, home_dir, caller, DelegationContext::from_env()).await
+    spawn_agent_with_ctx(params, home_dir, caller, DelegationContext::from_env(home_dir, caller)).await
 }
 
 /// Core spawn_agent with injectable delegation context.
@@ -11,6 +11,21 @@ pub(crate) async fn spawn_agent_with_ctx(
     home_dir: &Path,
     caller: &str,
     ctx: DelegationContext,
+) -> Value {
+    spawn_agent_with_ctx_and_upstream(
+        params, home_dir, caller, ctx,
+        (crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_TURN_ID).ok(),
+         crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_SESSION_ID).ok()),
+    ).await
+}
+
+/// Inject the host upstream identity without process-global environment mutation.
+pub(crate) async fn spawn_agent_with_ctx_and_upstream(
+    params: &Value,
+    home_dir: &Path,
+    caller: &str,
+    ctx: DelegationContext,
+    upstream: (Option<String>, Option<String>),
 ) -> Value {
     let agent_id = params
         .get("agent_id")
@@ -23,12 +38,14 @@ pub(crate) async fn spawn_agent_with_ctx(
         .unwrap_or("");
 
     if agent_id.is_empty() || task.is_empty() {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": "Error: agent_id and task are required"}],
             "isError": true
         });
     }
     if !is_valid_agent_id(agent_id) {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": "Error: agent_id must be lowercase alphanumeric with hyphens"}],
             "isError": true
@@ -38,6 +55,7 @@ pub(crate) async fn spawn_agent_with_ctx(
     // Verify agent exists
     let agent_dir = home_dir.join("agents").join(agent_id);
     if !agent_dir.join("agent.toml").exists() {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": format!("Error: agent '{agent_id}' not found")}],
             "isError": true
@@ -52,6 +70,7 @@ pub(crate) async fn spawn_agent_with_ctx(
         && !status.is_operational()
     {
         let status_str = format!("{status:?}").to_lowercase();
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": format!(
                 "Error: agent '{agent_id}' is not operational (status: {status_str}); \
@@ -63,6 +82,7 @@ pub(crate) async fn spawn_agent_with_ctx(
 
     // ── WP21 C2: department × hierarchy delegation gate ────────
     if let Err(reason) = check_delegation_allowed(home_dir, caller, agent_id, "spawn_agent").await {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": format!("Error: {reason}")}],
             "isError": true
@@ -74,6 +94,7 @@ pub(crate) async fn spawn_agent_with_ctx(
     let outgoing_depth = incoming_depth.saturating_add(1);
 
     if outgoing_depth >= duduclaw_core::MAX_DELEGATION_DEPTH {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
         return serde_json::json!({
             "content": [{"type": "text", "text": format!(
                 "Error: delegation depth limit ({}) would be exceeded. \
@@ -82,6 +103,16 @@ pub(crate) async fn spawn_agent_with_ctx(
             )}],
             "isError": true
         });
+    }
+
+    // H13: protected mode — the signed capability and the live host resolver
+    // decide per call, before any queue side effect: exact schema, own live
+    // record task, target allowed by the delegation policy AND the isolation
+    // bindings. The gates above keep their messages; `persist_spawn_authority`
+    // below still files the owner approval card for a Personal source.
+    if crate::mcp_isolation::current().is_some() && authorize_isolated_spawn("spawn_agent", params).await.is_err() {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
+        return tool_error(ISOLATED_SPAWN_REFUSAL);
     }
 
     let origin = ctx.origin.as_deref().unwrap_or(caller);
@@ -93,6 +124,7 @@ pub(crate) async fn spawn_agent_with_ctx(
     };
 
     let task_id = uuid::Uuid::new_v4().to_string();
+    super::delegation_roles::record_initiator(home_dir, "message", caller, agent_id, &task_id).await;
 
     // Write a structured task entry to bus_queue.jsonl with spawn metadata
     let queue_path = home_dir.join("bus_queue.jsonl");
@@ -110,10 +142,16 @@ pub(crate) async fn spawn_agent_with_ctx(
         "sender_agent": caller,
     });
     let mut entry = entry;
+    stamp_spawn_upstream(&mut entry, home_dir, caller, &task_id, upstream);
     // A run in the explore lane hands read-only work on: the dispatcher
     // reads this like `message_queue.lane`.
-    if let Some(lane) = duduclaw_core::ProcessLane::current().delegation_stamp() {
+    if let Some(lane) = crate::mcp_isolation::process_lane().delegation_stamp() {
         entry["lane"] = serde_json::json!(lane);
+    }
+    // The person this run works for (host env only); the dispatcher scopes
+    // it onto the spawned employee's run.
+    if let Some(principal) = host_on_behalf_of(home_dir, caller) {
+        entry["on_behalf_of"] = serde_json::json!(principal);
     }
 
     // RFC-22 Decision 2-C (Phase 3 W1): on bus_queue write failure, surface
@@ -124,10 +162,19 @@ pub(crate) async fn spawn_agent_with_ctx(
     // fallback.  Concrete error → caller can inform the user / stop early.
     // Use std::result::Result explicitly — the crate-level `Result<T>` alias
     // is single-arg (DuDuClawError default), incompatible with our String error.
+    let admission = match admit_background_identity(home_dir, caller, "spawn_agent").await {
+        Ok(guard) => guard,
+        Err(reason) => return tool_error(&reason),
+    };
+    if let Err(reason) = persist_spawn_authority(home_dir, caller, &entry).await {
+        return tool_error(&reason);
+    }
     let queued: std::result::Result<(), String> = tokio::task::spawn_blocking({
         let path = queue_path.clone();
         let entry_str = entry.to_string();
         move || -> std::result::Result<(), String> {
+            // The blocking writer owns the lease even if its caller is cancelled.
+            let _admission = admission;
             use std::io::Write;
             // Project convention #3 (2026-07 MED): hold the cross-process
             // advisory lock — the dispatcher REWRITES bus_queue.jsonl and a
@@ -194,18 +241,13 @@ pub(crate) async fn spawn_agent_with_ctx(
 /// See `duduclaw_gateway::ephemeral` for the scaffold/GC design (AOrchestra,
 /// arXiv:2602.03786).
 pub(crate) async fn handle_spawn_ephemeral(params: &Value, home_dir: &Path, caller: &str) -> Value {
-    // The capability envelope is the ACTUAL caller's — in delegated contexts
-    // that is the delegation sender (same trusted env source the audit trail
-    // uses), never a spoofable tool param.
-    let actual_caller = std::env::var(duduclaw_core::ENV_DELEGATION_SENDER)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| caller.to_string());
+    // `caller` is the dispatcher's verified record actor. Even a signed
+    // audit sender never widens this worker's capability/placement envelope.
     spawn_ephemeral_with_ctx(
         params,
         home_dir,
-        &actual_caller,
-        DelegationContext::from_env(),
+        caller,
+        DelegationContext::from_env(home_dir, caller),
     )
     .await
 }
@@ -216,6 +258,21 @@ pub(crate) async fn spawn_ephemeral_with_ctx(
     home_dir: &Path,
     caller: &str,
     ctx: DelegationContext,
+) -> Value {
+    spawn_ephemeral_with_ctx_and_upstream(
+        params, home_dir, caller, ctx,
+        (crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_TURN_ID).ok(),
+         crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_SESSION_ID).ok()),
+    ).await
+}
+
+/// Inject the host upstream identity without process-global environment mutation.
+pub(crate) async fn spawn_ephemeral_with_ctx_and_upstream(
+    params: &Value,
+    home_dir: &Path,
+    caller: &str,
+    ctx: DelegationContext,
+    upstream: (Option<String>, Option<String>),
 ) -> Value {
     let instruction = params
         .get("instruction")
@@ -285,8 +342,14 @@ pub(crate) async fn spawn_ephemeral_with_ctx(
             "isError": true
         });
     }
+    // H13 (D-H3, D8): protected mode never scaffolds a new agent; the child is
+    // a pending job under this run's own employee identity.
+    if crate::mcp_isolation::current().is_some() {
+        return spawn_ephemeral_isolated(params, home_dir, caller, instruction, context, tier).await;
+    }
     let origin = ctx.origin.as_deref().unwrap_or(caller).to_string();
 
+    let task_id = uuid::Uuid::new_v4().to_string();
     // ── Scaffold (fail-closed capability subsetting inside) ─────────────
     let spec = duduclaw_gateway::ephemeral::EphemeralSpawnSpec {
         parent: parent.clone(),
@@ -304,10 +367,29 @@ pub(crate) async fn spawn_ephemeral_with_ctx(
     // REQUEST, not of when it happens to be admitted.
     let incoming_hop_for_admission_queue = incoming_hop_depth();
     let home = home_dir.to_path_buf();
-    let scaffolded =
-        tokio::task::spawn_blocking(move || duduclaw_gateway::ephemeral::scaffold(&home, &spec))
-            .await
-            .unwrap_or_else(|join_err| Err(format!("spawn_blocking panicked: {join_err}")));
+    // RM-027 round 4: the scaffold holds the global org lock from its start
+    // to its publish. Lock order is the org lock first, then the lifecycle
+    // barrier — so take it here, before the admission held across the
+    // scaffold, and hand it in.
+    let org = {
+        let home = home.clone();
+        match tokio::task::spawn_blocking(move || duduclaw_core::org_store::lock_org_mutations(&home)).await {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(e)) => return tool_error(&format!("Error: 暫時無法取得組織資料的寫入鎖，沒有建立臨時助手：{e}")),
+            Err(e) => return tool_error(&format!("Error: 暫時無法取得組織資料的寫入鎖，沒有建立臨時助手：{e}")),
+        }
+    };
+    let admission = match admit_background_identity(home_dir, caller, "spawn_ephemeral").await {
+        Ok(guard) => guard,
+        Err(reason) => return tool_error(&reason),
+    };
+    let scaffolded = tokio::task::spawn_blocking(move || {
+        let _admission = admission;
+        let org = org;
+        duduclaw_gateway::ephemeral::scaffold_under_org_lock(&home, &spec, &org)
+    })
+    .await
+    .unwrap_or_else(|join_err| Err(format!("spawn_blocking panicked: {join_err}")));
 
     let scaffolded = match scaffolded {
         Ok(s) => s,
@@ -331,10 +413,8 @@ pub(crate) async fn spawn_ephemeral_with_ctx(
             // already read), absent for dispatch kinds that don't carry one
             // (cron/heartbeat/goal-loop) — those queued tickets are simply
             // never touched by turn-based invalidation, only by TTL.
-            let owner_key = std::env::var(duduclaw_core::ENV_TRUST_TURN_ID)
-                .ok()
-                .filter(|s| !s.is_empty());
-            let payload = serde_json::json!({
+            let owner_key = upstream.0.clone().filter(|s| !s.is_empty());
+            let mut payload = serde_json::json!({
                 "parent": spec_for_admission_queue.parent,
                 "instruction": spec_for_admission_queue.instruction,
                 "tools": spec_for_admission_queue.tools,
@@ -344,12 +424,24 @@ pub(crate) async fn spawn_ephemeral_with_ctx(
                 "outgoing_depth": outgoing_depth,
                 "incoming_hop": incoming_hop_for_admission_queue,
             });
-            return match duduclaw_core::spawn_admission::enqueue(
+            stamp_spawn_upstream(&mut payload, home_dir, caller, &task_id, upstream);
+            if let Some(principal) = host_on_behalf_of(home_dir, caller) {
+                payload["on_behalf_of"] = serde_json::json!(principal);
+            }
+            if let Some(lane) = crate::mcp_isolation::process_lane().delegation_stamp() {
+                payload["lane"] = serde_json::json!(lane);
+            }
+            let _admission = match admit_background_identity(home_dir, caller, "spawn_ephemeral").await {
+                Ok(guard) => guard,
+                Err(reason) => return tool_error(&reason),
+            };
+            return match duduclaw_core::spawn_admission::enqueue_checked(
                 home_dir,
                 duduclaw_gateway::ephemeral::EPHEMERAL_ADMISSION_CLASS,
                 &admission_cfg,
                 owner_key.as_deref(),
                 payload,
+                || duduclaw_gateway::ephemeral::check_parent_autonomy(home_dir, caller),
             ) {
                 Ok(duduclaw_core::spawn_admission::EnqueueOutcome::Queued {
                     ticket_id,
@@ -421,7 +513,6 @@ pub(crate) async fn spawn_ephemeral_with_ctx(
     };
 
     // ── Enqueue on the bus — identical shape to spawn_agent ─────────────
-    let task_id = uuid::Uuid::new_v4().to_string();
     let queue_path = home_dir.join("bus_queue.jsonl");
     let entry = serde_json::json!({
         "type": "agent_message",
@@ -437,13 +528,29 @@ pub(crate) async fn spawn_ephemeral_with_ctx(
         "sender_agent": parent,
     });
     let mut entry = entry;
-    if let Some(lane) = duduclaw_core::ProcessLane::current().delegation_stamp() {
+    stamp_spawn_upstream(&mut entry, home_dir, caller, &task_id, upstream);
+    if let Some(principal) = host_on_behalf_of(home_dir, caller) {
+        entry["on_behalf_of"] = serde_json::json!(principal);
+    }
+    if let Some(lane) = crate::mcp_isolation::process_lane().delegation_stamp() {
         entry["lane"] = serde_json::json!(lane);
+    }
+    let admission = match admit_background_identity(home_dir, caller, "spawn_ephemeral").await {
+        Ok(guard) => guard,
+        Err(reason) => return tool_error(&reason),
+    };
+    if let Err(reason) = persist_spawn_authority(home_dir, caller, &entry).await {
+        // This scaffold was created by this call and has not been enqueued.
+        // Confirmation/provisioning belongs to the operator, never this tool.
+        let _ = std::fs::remove_dir_all(&scaffolded.dir);
+        return tool_error(&reason);
     }
     let queued: std::result::Result<(), String> = tokio::task::spawn_blocking({
         let path = queue_path.clone();
         let entry_str = entry.to_string();
         move || -> std::result::Result<(), String> {
+            // The blocking writer owns the lease even if its caller is cancelled.
+            let _admission = admission;
             use std::io::Write;
             // Project convention #3 (2026-07 MED): same advisory lock as the
             // spawn_agent enqueue — the dispatcher rewrites this file.
@@ -503,5 +610,168 @@ pub(crate) async fn spawn_ephemeral_with_ctx(
                 "isError": true
             })
         }
+    }
+}
+
+/// Shown for every protected spawn refusal (no oracle on which check failed).
+const ISOLATED_SPAWN_REFUSAL: &str = "無法確認這次操作的資源授權，已拒絕執行。";
+
+/// Protected mode: authorize this spawn call against the verified capability
+/// through the gateway resolver (H13 selectors), then recheck the run is live.
+async fn authorize_isolated_spawn(name: &str, params: &Value)
+    -> std::result::Result<duduclaw_mcp_boundary::tool_policy::AuthorizedToolCall, duduclaw_mcp_boundary::VerificationError> {
+    use duduclaw_mcp_boundary::{VerificationError, authority, tool_policy};
+    let call = crate::mcp_isolation::current().ok_or(VerificationError::Invalid)?;
+    let resolver = call.record_resolver.clone().ok_or(VerificationError::Unavailable)?;
+    let authorized = tool_policy::authorize_async(&call.context, name, params, resolver).await?;
+    let live = authorized.context().clone();
+    authority::verify_blocking(move || live.verify_live(authority::now_seconds()?)).await?;
+    Ok(authorized)
+}
+
+/// H13 protected `spawn_ephemeral` (D-H3, D8): no scaffold, no new agent. The
+/// child is filed as a pending job under the calling run's own employee id,
+/// incarnation and binding, with the tools it requested that this run also
+/// holds (`tool_policy::ephemeral_tools`). It never runs while this run holds
+/// the employee's capability, so the caller must not wait for it.
+async fn spawn_ephemeral_isolated(params: &Value, home_dir: &Path, caller: &str,
+    instruction: &str, context: &str, tier: &str) -> Value {
+    let Ok(authorized) = authorize_isolated_spawn("spawn_ephemeral", params).await else {
+        return tool_error(ISOLATED_SPAWN_REFUSAL);
+    };
+    let Ok(tools) = duduclaw_mcp_boundary::tool_policy::ephemeral_tools(authorized.context(), params) else {
+        return tool_error(ISOLATED_SPAWN_REFUSAL);
+    };
+    let request = duduclaw_gateway::isolation_ephemeral::EphemeralRequest {
+        instruction: instruction.to_owned(), context: context.to_owned(), tier: tier.to_owned(), tools };
+    match duduclaw_gateway::isolation_ephemeral::queue_for_parent(home_dir, caller, authorized.context(), request).await {
+        Ok(job) => serde_json::json!({
+            "content": [{"type": "text", "text": format!(
+                "臨時助手的工作已受理並排入等待。\n工作編號：{}\n\
+                 它會以你的員工身分執行，只能使用你這次執行也有的工具：{}。\n\
+                 它要等你目前這次執行結束後才會開始，所以請不要在這次對話中等待它的回覆，\
+                 也不要代替它編造結果。",
+                job.id, job.tools.join("、"))}]
+        }),
+        Err(_) => tool_error(ISOLATED_SPAWN_REFUSAL),
+    }
+}
+
+/// Persist authority before publishing the exact host-built bus message. A
+/// failed append may leave an unused receipt, never an executable queue entry.
+async fn persist_spawn_authority(home: &Path, caller: &str, entry: &Value)
+    -> std::result::Result<(), String> {
+    if !duduclaw_core::execution_gate::isolation_required() { return Ok(()); }
+    let call = crate::mcp_isolation::current()
+        .ok_or_else(|| "無法確認這次委派的原始執行授權。".to_string())?;
+    if call.home.as_path() != home || call.agent != caller {
+        return Err("這次委派的原始執行身分不一致。".into());
+    }
+    let (id, target, material) = spawn_authority_material(caller, entry)?;
+    duduclaw_gateway::isolation_background::record_bus_delegation(home, caller,
+        &call.context, &target, &id, &material).await
+        // A Personal source waits for its owner's approval card (SR2).
+        .map_err(|error| error.user_message().unwrap_or("這次委派的授權已失效，或目標員工尚未完成隔離確認。").into())
+}
+
+/// Keep this shape identical to the legacy dispatcher's BusMessage projection.
+/// It receives only the entry constructed above, never the tool's raw params.
+fn spawn_authority_material(caller: &str, entry: &Value)
+    -> std::result::Result<(String, String, Value), String> {
+    let invalid = || "無法確認這次委派的工作內容。".to_string();
+    let required = |key| entry.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
+        .ok_or_else(invalid);
+    if entry.get("type").and_then(Value::as_str) != Some("agent_message")
+        || required("sender_agent")? != caller || entry.get("spawned").and_then(Value::as_bool) != Some(true) {
+        return Err(invalid());
+    }
+    let id = required("message_id")?;
+    let target = required("agent_id")?;
+    if !duduclaw_core::is_valid_agent_id(target) { return Err(invalid()); }
+    let depth = entry.get("delegation_depth").and_then(Value::as_u64)
+        .and_then(|depth| u8::try_from(depth).ok()).ok_or_else(invalid)?;
+    let hop = entry.get("hop_depth").and_then(Value::as_u64)
+        .and_then(|depth| u8::try_from(depth).ok()).ok_or_else(invalid)?;
+    let unknown = match entry.get("upstream_unknown") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(invalid)?,
+    };
+    let optional = |key| -> std::result::Result<Option<&str>, String> {
+        match entry.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value)),
+            _ => Err(invalid()),
+        }
+    };
+    let material = duduclaw_gateway::isolation_background::material::delegation(
+        caller, target, required("payload")?, optional("turn_id")?, optional("session_id")?,
+        optional("lane")?, depth, optional("origin_agent")?, None, Some(caller),
+        unknown, hop, true, optional("on_behalf_of")?);
+    Ok((id.into(), target.into(), material))
+}
+
+/// Bus lineage is host-owned and all-or-nothing, matching send_to_agent.
+fn stamp_spawn_upstream(
+    entry: &mut Value,
+    home: &Path,
+    caller: &str,
+    message_id: &str,
+    upstream: (Option<String>, Option<String>),
+) {
+    entry["spawned"] = serde_json::json!(true);
+    let (turn, session, missing) =
+        duduclaw_gateway::memory_provenance::complete_upstream_pair(upstream.0, upstream.1);
+    if let (Some(turn), Some(session)) = (turn, session) {
+        entry["turn_id"] = serde_json::json!(turn);
+        entry["session_id"] = serde_json::json!(session);
+    }
+    if let Some(missing) = missing {
+        entry["upstream_unknown"] = serde_json::json!(true);
+        duduclaw_gateway::memory_provenance::audit_upstream_identity(
+            home,
+            duduclaw_gateway::memory_provenance::AUDIT_UPSTREAM_DROPPED,
+            caller,
+            message_id,
+            missing,
+        );
+    }
+}
+
+#[cfg(test)]
+mod isolation_authority_tests {
+    use super::*;
+
+    fn entry() -> Value {
+        serde_json::json!({"type":"agent_message", "message_id":"message", "agent_id":"bob",
+            "payload":"work", "sender_agent":"alice", "origin_agent":"alice",
+            "delegation_depth":1, "hop_depth":2, "spawned":true, "turn_id":"turn",
+            "session_id":"session", "lane":"explore", "on_behalf_of":"user:owner"})
+    }
+
+    #[test]
+    fn isolated_spawn_material_matches_dispatcher_projection() {
+        let (id, target, actual) = spawn_authority_material("alice", &entry()).unwrap();
+        assert_eq!(id, "message");
+        assert_eq!(target, "bob");
+        let expected = duduclaw_gateway::isolation_background::material::delegation(
+            "alice", "bob", "work", Some("turn"), Some("session"), Some("explore"), 1,
+            Some("alice"), None, Some("alice"), false, 2, true, Some("user:owner"));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn isolated_spawn_material_refuses_missing_identity_and_malformed_metadata() {
+        let original = entry();
+        for (field, bad) in [("sender_agent", serde_json::json!("mallory")),
+            ("agent_id", serde_json::json!("../bob")), ("spawned", serde_json::json!(false)),
+            ("delegation_depth", serde_json::json!(256)), ("hop_depth", serde_json::json!(-1)),
+            ("upstream_unknown", serde_json::json!("false")), ("turn_id", serde_json::json!(3))] {
+            let mut value = original.clone();
+            value[field] = bad;
+            assert!(spawn_authority_material("alice", &value).is_err(), "{field}");
+        }
+        let mut value = original;
+        value.as_object_mut().unwrap().remove("message_id");
+        assert!(spawn_authority_material("alice", &value).is_err());
     }
 }

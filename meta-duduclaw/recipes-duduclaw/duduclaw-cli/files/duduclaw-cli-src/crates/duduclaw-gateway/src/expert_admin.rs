@@ -30,6 +30,9 @@ pub enum PackKind {
     Native,
     ClaudePlugin,
     Skill,
+    /// Another platform's agent definition (豆包, OpenClaw, Hermes, Dify,
+    /// AGENTS.md family, Claude/Copilot subagents).
+    AgentImport,
 }
 
 impl PackKind {
@@ -38,6 +41,7 @@ impl PackKind {
             PackKind::Native => "expert.toml",
             PackKind::ClaudePlugin => "claude-plugin",
             PackKind::Skill => "agent-skill",
+            PackKind::AgentImport => "agent-import",
         }
     }
 }
@@ -67,8 +71,29 @@ pub struct InstallRecord {
     /// install (removed on uninstall).
     #[serde(default)]
     pub wiki_files: Vec<String>,
+    /// Per-employee skills this install placed, as `<agent id>/<skill>`
+    /// (under `<home>/agents/<id>/SKILLS/`). Counted in list UIs and removed
+    /// on uninstall. Empty for records written before this field existed.
+    #[serde(default)]
+    pub agent_skills: Vec<String>,
+    /// In-pack agent name → the agent id it was installed as (differs when
+    /// the whole team was renamed to avoid an existing id).
+    #[serde(default)]
+    pub agent_ids: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub installed_at: String,
+    /// Source format code of an agent import (`doubao`, `openclaw`, …);
+    /// empty for every other pack kind.
+    #[serde(default)]
+    pub source_format: String,
+}
+
+impl InstallRecord {
+    /// Skills this install placed: global skills plus every per-employee
+    /// skill (`<id>/<skill>`). Shown as the pack's skill count.
+    pub fn skills_count(&self) -> usize {
+        self.global_skills.len() + self.agent_skills.len()
+    }
 }
 
 /// `<home>/experts`
@@ -344,6 +369,23 @@ pub struct RemoveItem {
 ///
 /// The exact semantics of `duduclaw expert remove <slug>`.
 pub async fn remove_pack(home: &Path, slug: &str) -> Result<Vec<RemoveItem>, String> {
+    let admission = duduclaw_core::agent_seats::SeatAdmission::acquire_async(home).await
+        .map_err(|error| error.to_string())?;
+    let home = home.to_path_buf();
+    let slug = slug.to_string();
+    // The blocking worker owns the lease even if the request is cancelled.
+    tokio::task::spawn_blocking(move || {
+        let _barrier = duduclaw_core::autonomy_gate::exclusive_barrier(&home)
+            .map_err(|error| error.to_string())?;
+        let result = remove_pack_locked(&home, &slug);
+        admission.recount(0)?;
+        result
+    })
+    .await
+    .map_err(|error| format!("移除專家包工作失敗：{error}"))?
+}
+
+fn remove_pack_locked(home: &Path, slug: &str) -> Result<Vec<RemoveItem>, String> {
     let Some(rec) = read_record(home, slug) else {
         return Err(format!(
             "找不到已安裝的專家包 '{slug}'（用 `duduclaw expert list` 查看）"
@@ -365,7 +407,7 @@ pub async fn remove_pack(home: &Path, slug: &str) -> Result<Vec<RemoveItem>, Str
         }
         let dir = home.join("agents").join(agent);
         if dir.exists() {
-            match tokio::fs::remove_dir_all(&dir).await {
+            match std::fs::remove_dir_all(&dir) {
                 Ok(()) => items.push(RemoveItem {
                     status: "removed",
                     kind: "agent",
@@ -389,6 +431,30 @@ pub async fn remove_pack(home: &Path, slug: &str) -> Result<Vec<RemoveItem>, Str
         }
     }
 
+    // Per-employee skills. Normally gone with their agent directory above;
+    // this covers an agent dir that survived (e.g. a failed removal).
+    for entry in &rec.agent_skills {
+        let Some((agent, skill)) = entry.split_once('/') else { continue };
+        if !duduclaw_core::is_valid_agent_id(agent)
+            || !duduclaw_agent::skill_loader::is_safe_skill_name(skill)
+        {
+            continue;
+        }
+        let dir = home.join("agents").join(agent).join("SKILLS").join(skill);
+        if dir.is_dir() {
+            let status = match std::fs::remove_dir_all(&dir) {
+                Ok(()) => "removed",
+                Err(_) => "skipped",
+            };
+            items.push(RemoveItem {
+                status,
+                kind: "skill",
+                name: entry.clone(),
+                detail: String::new(),
+            });
+        }
+    }
+
     // Pack-owned global skills.
     for skill in &rec.global_skills {
         if !duduclaw_agent::skill_loader::is_safe_skill_name(skill) {
@@ -402,7 +468,7 @@ pub async fn remove_pack(home: &Path, slug: &str) -> Result<Vec<RemoveItem>, Str
         }
         let dir = home.join("skills").join(skill);
         if dir.exists() {
-            match tokio::fs::remove_dir_all(&dir).await {
+            match std::fs::remove_dir_all(&dir) {
                 Ok(()) => items.push(RemoveItem {
                     status: "removed",
                     kind: "skill",
@@ -483,6 +549,20 @@ pub async fn remove_pack(home: &Path, slug: &str) -> Result<Vec<RemoveItem>, Str
         }
     }
 
+    // An agent import keeps its original under `<home>/imported/<slug>/`.
+    if rec.kind == PackKind::AgentImport && duduclaw_core::is_valid_agent_id(slug) {
+        let archive = home.join("imported").join(slug);
+        if archive.exists() {
+            let removed = std::fs::remove_dir_all(&archive).is_ok();
+            items.push(RemoveItem {
+                status: if removed { "removed" } else { "skipped" },
+                kind: "archive",
+                name: format!("imported/{slug}"),
+                detail: if removed { String::new() } else { "刪除失敗".into() },
+            });
+        }
+    }
+
     // The record dir itself.
     let rec_dir = experts_dir(home).join(slug);
     let _ = std::fs::remove_dir_all(&rec_dir);
@@ -500,9 +580,23 @@ pub fn upload_dir(home: &Path) -> PathBuf {
     home.join("tmp").join("expert-uploads")
 }
 
+/// Upload extensions the importer accepts: a zip, or a single-file agent
+/// definition (subagent / instructions `.md`, Dify `.yml` / `.yaml`).
+pub const UPLOAD_EXTENSIONS: &[&str] = &["zip", "md", "yml", "yaml"];
+
+/// The accepted extension of `name` (lowercase), if any.
+pub fn upload_extension(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    UPLOAD_EXTENSIONS
+        .iter()
+        .copied()
+        .find(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
 /// Sanitize a client-supplied filename into a safe basename: strips any
 /// directory components (zip-slip via `../evil.zip` or absolute paths),
-/// keeps only `[A-Za-z0-9._-]`, and guarantees a non-empty `.zip` name.
+/// keeps only `[A-Za-z0-9._-]`, and guarantees a non-empty name with an
+/// accepted extension (`.zip` when the client's is not one).
 pub fn sanitize_upload_name(raw: &str) -> String {
     // Take the last path component under BOTH separator conventions —
     // a Windows client may send `C:\dir\pack.zip`.
@@ -523,9 +617,10 @@ pub fn sanitize_upload_name(raw: &str) -> String {
         })
         .collect();
     let cleaned = cleaned.trim_matches('.').to_string();
-    if cleaned.is_empty() || cleaned == ".zip" {
+    let bare_ext = UPLOAD_EXTENSIONS.iter().any(|e| cleaned.eq_ignore_ascii_case(&format!(".{e}")));
+    if cleaned.is_empty() || bare_ext {
         "pack.zip".to_string()
-    } else if cleaned.to_ascii_lowercase().ends_with(".zip") {
+    } else if upload_extension(&cleaned).is_some() {
         cleaned
     } else {
         format!("{cleaned}.zip")
@@ -554,7 +649,10 @@ mod tests {
             agents: vec![],
             global_skills: vec![],
             wiki_files: vec![],
+            agent_skills: Vec::new(),
+            agent_ids: Default::default(),
             installed_at: now_iso(),
+            source_format: String::new(),
         }
     }
 
@@ -648,6 +746,72 @@ mod tests {
         );
         // Record dir gone ⇒ list is empty.
         assert!(list_records(h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_pack_waits_for_inflight_admission() {
+        #[derive(Clone)]
+        struct Timeline {
+            start: std::time::Instant,
+            events: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, std::time::Duration)>>>,
+        }
+        impl Timeline {
+            fn mark(&self, step: &'static str) {
+                self.events.lock().unwrap().push((step, self.start.elapsed()));
+            }
+        }
+        struct PrintOnFailure(Timeline);
+        impl Drop for PrintOnFailure {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    eprintln!("admission test timeline: {:?}", self.0.events.lock().unwrap());
+                }
+            }
+        }
+        let timeline = Timeline {
+            start: std::time::Instant::now(),
+            events: Default::default(),
+        };
+        let _diagnostics = PrintOnFailure(timeline.clone());
+        let home = tempfile::tempdir().unwrap();
+        let agent_dir = home.path().join("agents/pack-agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("agent.toml"), "[agent]\nstatus = 'active'\n").unwrap();
+        let mut rec = record("demo");
+        rec.agents = vec!["pack-agent".into()];
+        write_record(home.path(), &rec).unwrap();
+        let held = duduclaw_core::autonomy_gate::admit(
+            home.path(), "pack-agent", duduclaw_core::autonomy_gate::AutonomyPath::Background,
+        ).await.unwrap();
+        timeline.mark("holder acquired");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        timeline.mark("spawn holder");
+        let holder_timeline = timeline.clone();
+        // The holder must not depend on the blocking pool the removal is waiting in.
+        let holder = tokio::spawn(async move {
+            holder_timeline.mark("holder task started");
+            released.await.unwrap();
+            drop(held);
+            holder_timeline.mark("release done");
+        });
+        let removing_home = home.path().to_path_buf();
+        let removing_timeline = timeline.clone();
+        let mut removing = tokio::spawn(async move {
+            removing_timeline.mark("removal start");
+            let result = remove_pack(&removing_home, "demo").await;
+            removing_timeline.mark("removal done");
+            result
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), &mut removing).await.is_err());
+        assert!(agent_dir.join("agent.toml").is_file());
+        assert!(read_record(home.path(), "demo").is_some());
+        timeline.mark("release signal");
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        let items = tokio::time::timeout(std::time::Duration::from_secs(5), removing)
+            .await.unwrap().unwrap().unwrap();
+        assert!(items.iter().any(|item| item.kind == "agent" && item.status == "removed"));
+        assert!(!agent_dir.exists());
     }
 
     #[tokio::test]
@@ -796,6 +960,11 @@ mod tests {
         assert_eq!(sanitize_upload_name(""), "pack.zip");
         assert_eq!(sanitize_upload_name("...."), "pack.zip");
         assert_eq!(sanitize_upload_name("含中文 名.zip"), "_____.zip");
+        // Single-file agent definitions keep their extension.
+        assert_eq!(sanitize_upload_name("reviewer.agent.md"), "reviewer.agent.md");
+        assert_eq!(sanitize_upload_name("客服.yml"), "__.yml");
+        assert_eq!(sanitize_upload_name("evil.sh"), "evil.sh.zip");
+        assert_eq!(sanitize_upload_name(".md"), "md.zip");
         // No separators can survive.
         for bad in ["a/../b.zip", "a\\b\\c.zip", "../x"] {
             let out = sanitize_upload_name(bad);

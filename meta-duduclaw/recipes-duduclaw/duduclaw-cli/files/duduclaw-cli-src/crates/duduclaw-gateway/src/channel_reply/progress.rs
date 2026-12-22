@@ -39,6 +39,42 @@ pub enum ProgressEvent {
     /// when the reply has shown nothing for `[channel_reply]
     /// interim_status_secs` ([`super::interim`]).
     Interim { text: String },
+    /// The employee is thinking ([`crate::thinking`]). Already passed through
+    /// the turn's thinking gate: text, if any, is masked and truncated, and
+    /// is only present for a viewer allowed to see it (a dashboard WebChat
+    /// user, or a messaging-app sender allowed to read summaries).
+    /// **Never channel text** — renders as an empty string and every text
+    /// channel drops it via [`ProgressEvent::is_channel_text`]; the interim
+    /// watcher uses it only to say "thinking" instead of "processing", and a
+    /// channel's thinking presenter (`thinking::channel_presenter`) renders
+    /// it in its own status message or footer.
+    Thinking(crate::thinking::ThinkingEvent),
+    /// Between-tool text, already masked, contract-checked and truncated by the sink.
+    /// Dashboard-only; never forwarded as channel text.
+    Narration(NarrationEvent),
+    /// Ephemeral answer text accepted by the answer gate; never channel text.
+    AnswerDelta(AnswerDeltaEvent),
+    /// Discard the current streamed prefix and wait for the final answer.
+    AnswerReset { reason: &'static str },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerDeltaEvent {
+    pub block: usize,
+    pub epoch: u64,
+    pub text: String,
+    pub ts_ms: u64,
+}
+
+/// One gated, dashboard-only explanation between tool calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrationEvent {
+    pub truncated: bool,
+    pub id: String,
+    pub text: Option<String>,
+    pub withheld: bool,
+    pub source: &'static str,
+    pub ts_ms: u64,
 }
 
 /// Phase of a tool step in the agentic task tree.
@@ -71,16 +107,14 @@ impl StepPhase {
 pub struct StepEvent {
     pub phase: StepPhase,
     pub tool: String,
-    /// CJK-safe args summary (≤120 chars). `None` for `End` phase.
+    /// Selected argument text, bounded at the producer; the outbound sink
+    /// masks/checks it before capping to 120 chars. `None` for `End` phase.
     pub summary: Option<String>,
     /// Nesting depth (outstanding tool calls when this step started).
     pub depth: usize,
     /// Wall-clock timestamp, unix epoch milliseconds.
     pub ts_ms: u64,
 }
-
-/// Max chars for a step's args summary (CJK-safe, per project convention 1).
-pub(super) const STEP_SUMMARY_CHAR_CAP: usize = 120;
 
 /// Current wall-clock time in unix epoch milliseconds (saturating on error).
 pub(super) fn now_unix_ms() -> u64 {
@@ -192,14 +226,20 @@ pub(super) fn matched_custom_slug<'a>(invoked: &str, approved: &'a HashSet<Strin
     approved.get(invoked).map(String::as_str)
 }
 
-/// Build a CJK-safe (≤120 char) one-line summary of a `tool_use` block's args
-/// for the dashboard step tree.
+/// Bound retained raw arguments without splitting credentials or hiding a
+/// forbidden suffix from the outbound gate. Oversized summaries are withheld.
+pub(crate) const STEP_SUMMARY_MAX_BYTES: usize = 4 * 1024;
+
+pub(crate) fn bounded_step_summary(text: &str) -> Option<String> {
+    (text.len() <= STEP_SUMMARY_MAX_BYTES).then(|| text.to_string())
+}
+
+/// Select a bounded argument summary for the dashboard outbound gate.
 ///
 /// Prefers the most informative field (path / command / query / prompt …);
 /// falls back to a compact comma-joined key list. Uses
-/// [`duduclaw_core::truncate_chars`] — never raw byte slicing (project
-/// convention 1: `&s[..n]` panics mid-char on CJK/emoji input).
-pub(super) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> {
+/// the full value or none: masking/checks must precede display truncation.
+pub(crate) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> {
     let input = block.get("input")?;
     for key in &[
         "file_path",
@@ -214,7 +254,7 @@ pub(super) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> 
         if let Some(val) = input.get(key).and_then(|v| v.as_str()) {
             let val = val.trim();
             if !val.is_empty() {
-                return Some(duduclaw_core::truncate_chars(val, STEP_SUMMARY_CHAR_CAP));
+                return bounded_step_summary(val);
             }
         }
     }
@@ -223,15 +263,18 @@ pub(super) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> 
     if obj.is_empty() {
         return None;
     }
-    let joined = obj
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(duduclaw_core::truncate_chars(
-        &joined,
-        STEP_SUMMARY_CHAR_CAP,
-    ))
+    let mut joined = String::new();
+    for key in obj.keys() {
+        let separator = if joined.is_empty() { "" } else { ", " };
+        if joined.len().saturating_add(separator.len()).saturating_add(key.len())
+            > STEP_SUMMARY_MAX_BYTES
+        {
+            return None;
+        }
+        joined.push_str(separator);
+        joined.push_str(key);
+    }
+    Some(joined)
 }
 
 /// Stateful converter from parsed stream-json events to ordered [`StepEvent`]s
@@ -380,6 +423,15 @@ pub(crate) fn parse_todo_write_input(input: &serde_json::Value) -> Option<Vec<To
 }
 
 impl ProgressEvent {
+    /// Channel callbacks must not expose tool inputs or task descriptions to visitors.
+    pub(super) fn for_sender(self, internal: bool) -> Self {
+        if internal { return self; }
+        match self {
+            Self::ToolUse { .. } | Self::TodoUpdate { .. } => Self::Keepalive,
+            event => event,
+        }
+    }
+
     /// Format as a user-facing progress message.
     pub fn to_display(&self) -> String {
         match self {
@@ -407,6 +459,22 @@ impl ProgressEvent {
             // Dashboard-only metadata — same contract as `Step`.
             Self::ModelInfo { .. } => String::new(),
             Self::Interim { text } => text.clone(),
+            // Dashboard-only — same contract as `Step`.
+            Self::Thinking(_) | Self::Narration(_) | Self::AnswerDelta(_) | Self::AnswerReset { .. } => String::new(),
+        }
+    }
+
+    /// Whether a text channel (Telegram, LINE, Slack, …) may render this
+    /// event as a message. An allowlist on purpose: a new variant must be
+    /// classified here (the match has no `_` arm), so a dashboard-only event
+    /// can never reach an external customer by default.
+    pub fn is_channel_text(&self) -> bool {
+        match self {
+            Self::Keepalive | Self::ToolUse { .. } | Self::TodoUpdate { .. } | Self::Interim { .. } => {
+                true
+            }
+            Self::Step(_) | Self::ModelInfo { .. } | Self::Thinking(_) | Self::Narration(_)
+                | Self::AnswerDelta(_) | Self::AnswerReset { .. } => false,
         }
     }
 }
@@ -443,7 +511,7 @@ pub(crate) fn render_todo_list(todos: &[TodoItem]) -> String {
     if total > TODO_RENDER_CAP {
         out.push_str(&format!("\n… 及其他 {} 項", total - TODO_RENDER_CAP));
     }
-    out
+    duduclaw_core::truncate_chars(&out, 500)
 }
 
 /// Callback type for sending progress events to the channel.
@@ -452,3 +520,15 @@ pub(crate) fn render_todo_list(todos: &[TodoItem]) -> String {
 /// Implementations should be lightweight (just enqueue a message send).
 pub type ProgressCallback = Box<dyn Fn(ProgressEvent) + Send + Sync>;
 
+
+#[cfg(test)]
+mod audience_tests {
+    use super::*;
+    #[test]
+    fn external_progress_has_no_tool_name_or_input() {
+        let event = || ProgressEvent::ToolUse { tool: "Bash".into(), detail: Some("/home/private query".into()) };
+        assert_eq!(event().for_sender(false).to_display(), "⏳ 仍在處理中…");
+        assert_eq!(event().for_sender(true).to_display(), event().to_display());
+        assert_eq!(ProgressEvent::TodoUpdate { todos: vec![] }.for_sender(false).to_display(), "⏳ 仍在處理中…");
+    }
+}

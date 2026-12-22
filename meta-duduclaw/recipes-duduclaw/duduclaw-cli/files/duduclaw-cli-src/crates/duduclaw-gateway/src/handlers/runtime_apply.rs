@@ -21,8 +21,7 @@ use super::*;
 /// mirror of the registry backends — the list and the registry can no longer
 /// disagree, and a new runtime is accepted the moment its catalog entry lands.
 /// Canonical ids only (no aliases): what gets written into `agent.toml` should
-/// be the canonical value, so `agy` is rejected here even though
-/// `RuntimeType::parse` accepts it when reading.
+/// be the canonical value; aliases are not written by this endpoint.
 pub(crate) fn is_valid_runtime_provider(v: &str) -> bool {
     duduclaw_core::types::RuntimeType::from_id(v).is_some()
 }
@@ -50,10 +49,16 @@ pub(crate) async fn detect_claude_oauth(claude_bin: Option<&str>) -> (bool, Opti
     let Some(bin) = claude_bin else {
         return (false, None);
     };
+    let mut cmd = duduclaw_core::platform::async_command_for(bin);
+    duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") { cmd.env("CLAUDE_CONFIG_DIR", dir); }
+    // This host-login probe intentionally accepts the configured setup token.
+    if let Ok(token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
+        if !token.trim().is_empty() { cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token); }
+    }
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(8),
-        tokio::process::Command::new(bin)
-            .args(["auth", "status"])
+        cmd.args(["auth", "status"])
             .output(),
     )
     .await;
@@ -162,6 +167,18 @@ pub(crate) fn apply_runtime_to_table_reporting(
     table: &mut toml::Table,
     params: &Value,
 ) -> Result<RuntimeApplyOutcome, String> {
+    apply_runtime_with_timeout_ceiling(table, params, crate::runtime_config::MAX_TIMEOUT_SECS)
+}
+
+pub(crate) fn apply_runtime_with_timeout_ceiling(
+    table: &mut toml::Table, params: &Value, max_timeout_secs: u64,
+) -> Result<RuntimeApplyOutcome, String> {
+    apply_runtime_with_limits(table, params, max_timeout_secs, 200)
+}
+
+pub(crate) fn apply_runtime_with_limits(
+    table: &mut toml::Table, params: &Value, max_timeout_secs: u64, max_turns_limit: u64,
+) -> Result<RuntimeApplyOutcome, String> {
     let mut changes: Vec<String> = Vec::new();
     let mut deprecated: Vec<DeprecatedRuntimeWrite> = Vec::new();
 
@@ -169,6 +186,48 @@ pub(crate) fn apply_runtime_to_table_reporting(
         Some(r) => r,
         None => return Ok(RuntimeApplyOutcome::default()),
     };
+
+    for field in ["provider", "fallback", "utility_provider"] {
+        if let Some(removed) = rt.get(field).and_then(Value::as_str)
+            .and_then(duduclaw_core::runtime_catalog::removed_runtime) {
+            return Err(removed.refusal(&format!("agent.toml [runtime] {field}")));
+        }
+    }
+
+    // Validate before touching the proposal. The config commit path preserves
+    // formatting and publishes nothing if this closure returns an error.
+    let max_turns = rt.get("max_turns");
+    if let Some(value) = max_turns.filter(|v| !v.is_null()) {
+        if !value.as_u64().is_some_and(|n| (1..=max_turns_limit).contains(&n)) {
+            return Err(format!("max_turns must be an integer between 1 and {max_turns_limit}"));
+        }
+    }
+    let idle_timeout_secs = rt.get("idle_timeout_secs");
+    if let Some(value) = idle_timeout_secs.filter(|v| !v.is_null()) {
+        crate::runtime_config::validate_idle_timeout(value.as_i64().ok_or("idle_timeout_secs must be integer seconds")?, max_timeout_secs)?;
+    }
+    let timeout_secs = rt.get("timeout_secs");
+    if let Some(value) = timeout_secs.filter(|v| !v.is_null()) {
+        if !value.as_u64().is_some_and(|secs| (30..=max_timeout_secs).contains(&secs)) {
+            return Err(format!("單次執行時間上限必須是 30–{max_timeout_secs} 秒的整數（全域上限）"));
+        }
+    }
+    // RM-205: the service an employee's background work may use when its own
+    // engine has no utility profile. `""`/`null` clears it ("不使用其他服務").
+    let utility_provider = rt.get("utility_provider");
+    if let Some(value) = utility_provider.filter(|v| !v.is_null()) {
+        let v = value.as_str().ok_or("runtime.utility_provider must be a string")?.trim();
+        if !v.is_empty() {
+            let supported = duduclaw_core::types::RuntimeType::from_id(v)
+                .is_some_and(crate::runtime_config::utility_profile_supported);
+            if !supported {
+                return Err(format!(
+                    "Invalid runtime.utility_provider '{v}'. Valid: {}",
+                    crate::runtime_config::utility_capable_providers_display()
+                ));
+            }
+        }
+    }
 
     let section = table
         .entry("runtime")
@@ -222,6 +281,48 @@ pub(crate) fn apply_runtime_to_table_reporting(
             if introduces(previous, v) {
                 deprecated.extend(DeprecatedRuntimeWrite::for_value("fallback", v));
             }
+        }
+    }
+    if let Some(value) = rt.get("fallbacks") {
+        let values = value.as_array().ok_or("runtime.fallbacks must be an array of strings")?;
+        let values = values.iter().map(|v| v.as_str().map(|v| toml::Value::String(v.into()))
+            .ok_or("runtime.fallbacks must be an array of strings")).collect::<Result<Vec<_>, _>>()?;
+        section.insert("fallbacks".into(), toml::Value::Array(values));
+        changes.push("runtime.fallbacks updated".into());
+    }
+    if let Some(value) = utility_provider {
+        match value.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+            None => {
+                if section.remove("utility_provider").is_some() {
+                    changes.push("runtime.utility_provider cleared".to_string());
+                }
+            }
+            Some(v) => {
+                section.insert("utility_provider".into(), toml::Value::String(v.into()));
+                changes.push(format!("runtime.utility_provider = \"{v}\""));
+            }
+        }
+    }
+    if let Some(value) = max_turns {
+        if value.is_null() {
+            section.remove("max_turns");
+            changes.push("runtime.max_turns cleared".into());
+        } else if let Some(turns) = value.as_i64() {
+            section.insert("max_turns".into(), toml::Value::Integer(turns));
+            changes.push(format!("runtime.max_turns = {turns}"));
+        }
+    }
+    if let Some(value) = idle_timeout_secs {
+        if value.is_null() { section.remove("idle_timeout_secs"); changes.push("runtime.idle_timeout_secs cleared".into()); }
+        else if let Some(secs) = value.as_i64() { section.insert("idle_timeout_secs".into(), toml::Value::Integer(secs)); changes.push(format!("runtime.idle_timeout_secs = {secs}")); }
+    }
+    if let Some(value) = timeout_secs {
+        if value.is_null() {
+            section.remove("timeout_secs");
+            changes.push("runtime.timeout_secs cleared".to_string());
+        } else if let Some(secs) = value.as_i64() {
+            section.insert("timeout_secs".into(), toml::Value::Integer(secs));
+            changes.push(format!("runtime.timeout_secs = {secs}"));
         }
     }
     Ok(RuntimeApplyOutcome { changes, deprecated })
@@ -371,3 +472,62 @@ pub(crate) fn apply_evolution_advanced_to_table(
 }
 
 
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_timeout_rejects_invalid_updates_without_mutation() {
+        for value in [serde_json::json!(29), serde_json::json!(3601), serde_json::json!(300.5),
+            serde_json::json!("300"), serde_json::json!(true)] {
+            let mut table = toml::Table::new();
+            let result = apply_runtime_to_table(&mut table, &serde_json::json!({"runtime": {"timeout_secs": value}}));
+            assert!(result.unwrap_err().contains("30–3600"));
+            assert!(table.is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_timeout_can_be_written_and_cleared() {
+        let mut table = toml::Table::new();
+        for secs in [30, 300, 3600] {
+            apply_runtime_to_table(&mut table, &serde_json::json!({"runtime": {"timeout_secs": secs}})).unwrap();
+            assert_eq!(table["runtime"]["timeout_secs"].as_integer(), Some(secs));
+        }
+        apply_runtime_to_table(&mut table, &serde_json::json!({"runtime": {"timeout_secs": null}})).unwrap();
+        assert!(table["runtime"].get("timeout_secs").is_none());
+    }
+
+    #[test]
+    fn employee_save_obeys_configured_timeout_ceiling() {
+        let mut table = toml::Table::new();
+        assert!(apply_runtime_with_timeout_ceiling(&mut table, &serde_json::json!({"runtime":{"timeout_secs":601}}), 600)
+            .unwrap_err().contains("600"));
+        assert!(table.is_empty());
+        apply_runtime_with_timeout_ceiling(&mut table, &serde_json::json!({"runtime":{"timeout_secs":12000}}), 14400).unwrap();
+        assert_eq!(table["runtime"]["timeout_secs"].as_integer(), Some(12000));
+    }
+
+}
+
+#[cfg(test)]
+mod idle_limit_tests {
+    use super::*;
+    #[test]
+    fn employee_idle_write_and_clear_validate_before_mutation() {
+        let mut table = toml::Table::new();
+        for seconds in [0, 60, 600] {
+            let out = apply_runtime_with_timeout_ceiling(&mut table, &serde_json::json!({"runtime":{"idle_timeout_secs":seconds}}), 600).unwrap();
+            assert_eq!(table["runtime"]["idle_timeout_secs"].as_integer(), Some(seconds));
+            assert!(out.changes.iter().any(|c| c.contains("idle_timeout_secs")));
+        }
+        for value in [serde_json::json!(59), serde_json::json!(601), serde_json::json!(-1), serde_json::json!("60")] {
+            let before = table.clone();
+            assert!(apply_runtime_with_timeout_ceiling(&mut table, &serde_json::json!({"runtime":{"idle_timeout_secs":value}}), 600).is_err());
+            assert_eq!(table, before);
+        }
+        apply_runtime_with_timeout_ceiling(&mut table, &serde_json::json!({"runtime":{"idle_timeout_secs":null}}), 600).unwrap();
+        assert!(table["runtime"].get("idle_timeout_secs").is_none());
+    }
+}

@@ -17,6 +17,26 @@ use crate::error::{RedactionError, Result};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEvent {
+    /// Metadata only: never store payloads, canary values or object keys.
+    ModelBoundCheck {
+        agent_id: String, session_id: Option<String>, source: String,
+        tool: Option<String>, sha256: String, bytes: usize, tokens: usize,
+        residual: usize, canary: usize,
+    },
+    CanaryLeak {
+        agent_id: String, session_id: Option<String>, source: String,
+        tool: Option<String>, canary_index: usize, path: String,
+        action: crate::model_bound::ModelBoundAction,
+    },
+    UnredactedToolResult {
+        agent_id: String, session_id: Option<String>, tool: Option<String>,
+    },
+    CanariesChanged { by: String, count: usize },
+    CanaryAcknowledged { by: String, incident_id: String },
+    /// Authorized policy transition, recorded before config publication.
+    ConsistencyChanged { by: String, before: Value, after: Value },
+    /// Organization scope without valid consent was narrowed to employee.
+    ConsistencyScopeUnacknowledged,
     /// A token was created from a redacted span.
     Redact {
         agent_id: String,
@@ -25,6 +45,7 @@ pub enum AuditEvent {
         source_detail: Option<String>,
         rule_id: String,
         category: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
         /// RFC-6901 pointer of the node a structured (field) rule tokenised.
         /// `None` for text-pattern hits — and absent from the wire form, so
@@ -48,6 +69,7 @@ pub enum AuditEvent {
         agent_id: String,
         caller: String,
         target: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
     },
     /// A token was found in the vault but the caller's scope was
@@ -56,6 +78,7 @@ pub enum AuditEvent {
         agent_id: String,
         caller: String,
         target: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
         required_scope: String,
     },
@@ -65,6 +88,7 @@ pub enum AuditEvent {
         agent_id: String,
         caller: String,
         target: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
     },
     /// A tool call was blocked because the tool isn't on the egress
@@ -80,6 +104,16 @@ pub enum AuditEvent {
         agent_id: String,
         tool: String,
         tokens_restored: usize,
+    },
+    /// Query restoration of a value supplied by this conversation's user.
+    UserSuppliedRestore {
+        agent_id: String,
+        session_id: String,
+        tool: String,
+        category: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
+        token: String,
+        form: crate::config::RestoreForm,
     },
     /// Vault GC tick.
     VaultGc {
@@ -100,14 +134,50 @@ fn default_engine() -> String {
     "rule".to_string()
 }
 
+/// Audit handles are SHA-256 digests, never replayable vault keys.
+fn serialize_token_digest<S: serde::Serializer>(token: &str, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    serializer.serialize_str(&hex)
+}
+
+/// Sanitize legacy rows and incidental string fields without consulting the vault.
+pub(crate) fn mask_record(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = crate::token::mask_tokens_for_display(text),
+        Value::Array(items) => items.iter_mut().for_each(mask_record),
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (key, mut value) in old {
+                mask_record(&mut value);
+                map.insert(crate::token::mask_tokens_for_display(&key), value);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl AuditEvent {
     /// Wrap with a timestamp and serialise to a single JSON object value.
     pub fn to_record(&self) -> Value {
         let ts = Utc::now().to_rfc3339();
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Value::Object(ref mut map) = v {
+            let raw_token = match self {
+                Self::Redact { token, .. } | Self::RestoreOk { token, .. }
+                | Self::RestoreDenied { token, .. } | Self::RestoreMiss { token, .. }
+                | Self::UserSuppliedRestore { token, .. } => Some(token),
+                _ => None,
+            };
+            if let Some(raw) = raw_token {
+                if let Some(token) = crate::token::Token::parse(raw) {
+                    map.insert("category".into(), Value::String(token.category().to_owned()));
+                }
+                map.insert("count".into(), Value::from(1));
+            }
             map.insert("ts".into(), Value::String(ts));
         }
+        mask_record(&mut v);
         v
     }
 }
@@ -115,10 +185,16 @@ impl AuditEvent {
 /// Implementor of the audit sink.
 pub trait AuditSink: Send + Sync {
     fn emit(&self, event: AuditEvent);
+
+    /// Required audit: sinks without acknowledgment fail closed. File-backed
+    /// managers require durable writes; isolated diagnostics retain records in memory.
+    fn emit_required(&self, _event: AuditEvent) -> Result<()> {
+        Err(RedactionError::vault("required audit sink unavailable"))
+    }
 }
 
 /// JSONL file sink. Each call appends one line; the file is opened in
-/// append mode each time so the OS handles concurrent writes safely.
+/// append mode under a stable cross-process sidecar lock shared with readers.
 /// (Volume is low — at most a handful of events per request.)
 pub struct JsonlAuditSink {
     path: PathBuf,
@@ -151,32 +227,40 @@ impl JsonlAuditSink {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Rotate if needed.
-        if let Ok(meta) = std::fs::metadata(&self.path)
-            && meta.len() >= self.rotation_bytes
-        {
-            let rotated = self.path.with_extension(format!(
-                "{}.1",
-                self.path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("jsonl"),
-            ));
-            let _ = std::fs::rename(&self.path, &rotated);
-        }
+        duduclaw_core::with_file_lock(&self.path, || {
+            // Rotate if needed.
+            if let Ok(meta) = std::fs::metadata(&self.path)
+                && meta.len() >= self.rotation_bytes
+            {
+                let rotated = self.path.with_extension(format!(
+                    "{}.1",
+                    self.path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("jsonl"),
+                ));
+                std::fs::rename(&self.path, &rotated)?;
+            }
 
-        let mut f: File = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        f.write_all(line.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_data()?;
+            let mut f: File = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            f.write_all(line.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_data()?;
+            Ok(())
+        })?;
         Ok(())
     }
 }
 
 impl AuditSink for JsonlAuditSink {
+    fn emit_required(&self, event: AuditEvent) -> Result<()> {
+        let record = event.to_record();
+        self.append_line(&serde_json::to_string(&record)?)
+    }
+
     fn emit(&self, event: AuditEvent) {
         let record = event.to_record();
         let line = match serde_json::to_string(&record) {
@@ -206,6 +290,29 @@ impl AuditSink for JsonlAuditSink {
     }
 }
 
+/// Ephemeral audit for the path-free diagnostic manager only. Not exported or
+/// selectable through config: file-backed managers must use durable audit.
+#[derive(Default)]
+pub(crate) struct InMemoryAuditSink {
+    records: Mutex<Vec<Value>>,
+}
+
+impl AuditSink for InMemoryAuditSink {
+    fn emit(&self, event: AuditEvent) {
+        // Best-effort events have no acknowledgment; never forward diagnostic
+        // records to tracing, whose subscribers may write to disk.
+        let _ = self.emit_required(event);
+    }
+
+    fn emit_required(&self, event: AuditEvent) -> Result<()> {
+        let record = event.to_record();
+        let mut records = self.records.lock()
+            .map_err(|_| RedactionError::vault("in-memory audit sink unavailable"))?;
+        records.push(record);
+        Ok(())
+    }
+}
+
 /// No-op sink used in tests.
 #[derive(Debug, Default)]
 pub struct NullAuditSink;
@@ -218,6 +325,84 @@ impl AuditSink for NullAuditSink {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn in_memory_manager_audit_retains_required_and_best_effort_records() {
+        let sink = InMemoryAuditSink::default();
+        let token = "<REDACT:EMAIL:abcdef01abcdef01abcdef01abcdef01>";
+        sink.emit(AuditEvent::VaultGc { expired_marked: 1, purged: 0 });
+        sink.emit_required(AuditEvent::RestoreOk {
+            agent_id: "alice".into(), caller: "owner".into(),
+            target: "user_channel".into(), token: token.into(),
+        }).unwrap();
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["event"], "vault_gc");
+        assert_eq!(records[1]["event"], "restore_ok");
+        assert!(records[1]["ts"].is_string());
+        assert_eq!(records[1]["token_digest"].as_str().unwrap().len(), 64);
+        assert!(!serde_json::to_string(&*records).unwrap().contains(token));
+        assert!(InMemoryAuditSink::default().records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn in_memory_manager_audit_fails_closed_when_poisoned() {
+        let sink = InMemoryAuditSink::default();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = sink.records.lock().unwrap();
+            panic!("poison diagnostic audit");
+        });
+        assert!(sink.emit_required(AuditEvent::VaultGc {
+            expired_marked: 0, purged: 0,
+        }).is_err());
+    }
+
+    #[test]
+    fn jsonl_cross_process_writer_child() {
+        let Some(path) = std::env::var_os("DUDUCLAW_REDACTION_LOCK_TEST") else { return; };
+        let sink = JsonlAuditSink::new(path.into()).with_rotation(600_000);
+        println!("READY");
+        std::io::stdout().flush().unwrap();
+        let line = serde_json::json!({"event":"test", "payload":"x".repeat(12_000)}).to_string();
+        for _ in 0..20 { sink.append_line(&line).unwrap(); }
+    }
+
+    #[test]
+    fn jsonl_cross_process_rotation_and_whole_lines_share_family_lock() {
+        use std::io::BufRead;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("audit.jsonl");
+        let mut children = Vec::new();
+        duduclaw_core::with_file_lock(&path, || {
+            for _ in 0..4 {
+                let mut child = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "audit::tests::jsonl_cross_process_writer_child", "--nocapture"])
+                    .env("DUDUCLAW_REDACTION_LOCK_TEST", &path)
+                    .stdout(std::process::Stdio::piped()).spawn()?;
+                let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+                let mut line = String::new();
+                loop {
+                    assert_ne!(output.read_line(&mut line)?, 0);
+                    if line.trim() == "READY" { break; }
+                    line.clear();
+                }
+                children.push((child, output));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!path.exists(), "writers must wait for the family snapshot lock");
+            Ok(())
+        }).unwrap();
+        for (mut child, _output) in children { assert!(child.wait().unwrap().success()); }
+        let mut count = 0;
+        for file in [&path, &path.with_extension("jsonl.1")] {
+            for line in std::fs::read_to_string(file).unwrap().lines() {
+                let value: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(value["payload"].as_str().unwrap().len(), 12_000);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 80);
+    }
 
     #[test]
     fn jsonl_appends_lines_with_ts() {
@@ -375,6 +560,33 @@ mod tests {
                 assert!(model_revision.is_none());
             }
             other => panic!("expected Redact, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod token_privacy_tests {
+    use super::*;
+    #[test]
+    fn both_audit_write_paths_store_digest_category_and_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let sink = JsonlAuditSink::new(path.clone());
+        let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+        let event = AuditEvent::RestoreOk { agent_id: "a".into(), caller: "owner:a".into(), target: "history".into(), token: token.into() };
+        assert!(!serde_json::to_string(&event).unwrap().contains("<REDACT:"));
+        sink.emit_required(event.clone()).unwrap();
+        sink.emit(event);
+        let body = std::fs::read_to_string(path).unwrap();
+        assert!(!body.contains("<REDACT:"));
+        assert!(!body.contains("0123456789abcdef"));
+        for line in body.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["category"], "EMAIL");
+            assert_eq!(row["count"], 1);
+            assert_eq!(row["token_digest"].as_str().unwrap().len(), 64);
+            assert!(row.get("token").is_none());
+            let _: AuditEvent = serde_json::from_value(row).unwrap();
         }
     }
 }

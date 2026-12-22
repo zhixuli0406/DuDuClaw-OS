@@ -34,6 +34,7 @@ fn seed_fixture_run(home: &Path, binding: &ExecutionBinding) {
         request_id: binding.run_id.clone(),
     };
     let run = WorkflowRun {
+        on_behalf_of: None,
         run_id: binding.run_id.clone(),
         trigger_key: trigger.key("bound-case", 1).unwrap(),
         trigger,
@@ -94,6 +95,7 @@ fn binding(home: &Path, payload: &Value, handler: &str) -> ExecutionBinding {
 }
 fn unseeded_binding(home: &Path, payload: &Value, handler: &str) -> ExecutionBinding {
     ExecutionBinding {
+        conversation_audience: Default::default(),
         schema_version: 1,
         run_id: uuid::Uuid::new_v4().to_string(),
         run_origin_kind: "workflow".into(),
@@ -568,5 +570,112 @@ async fn corrupt_non_null_binding_never_downgrades_to_legacy_authority() {
 mod store_identity_cases;
 mod preset_policy_cases;
 mod resume_cases;
+mod chat_admin_cases;
 mod f1b_cases;
 mod stop_case;
+
+// Written for F1; not run (the review task prohibits builds/tests).
+#[tokio::test]
+async fn operation_sink_refuses_secret_payload_and_masks_receipt() {
+    let home = fixture();
+    let payload = json!({"send":"one"});
+    let bound = binding(home.path(), &payload, "workflow_v1");
+    let b = ApprovalBroker::open(home.path()).unwrap();
+    let id = b.request_bound(RequestKind::Approval, "alice", "send", payload, bound.clone())
+        .await.unwrap();
+    let operation = b.prepare_operation(&id, "send", Some("provider-key-1")).await.unwrap();
+    b.decide_bound(&id, &context(), true).await.unwrap();
+    let claim = b.claim_operation(&operation, &bound, "runner-1", 30).await.unwrap();
+    b.begin_execution(&claim, &bound).await.unwrap();
+    b.settle_operation(&claim, OperationState::Succeeded,
+        Some(json!({"nested":{"password":"fixture-receipt"}})), None).await.unwrap();
+    let stored = b.inspect_operation(&operation).await.unwrap().unwrap();
+    assert!(!stored.receipt.unwrap().to_string().contains("fixture-receipt"));
+
+    let payload = json!({"send":"two"});
+    let bound = binding(home.path(), &payload, "workflow_v1");
+    let id = b.request_bound(RequestKind::Approval, "alice", "send", payload, bound)
+        .await.unwrap();
+    b.store.conn.lock().await.execute("UPDATE approvals SET payload=?1 WHERE id=?2",
+        params![json!({"nested":{"password": format!("sk-{}", "x".repeat(40))}}).to_string(), id.as_str()])
+        .unwrap();
+    assert_eq!(b.prepare_operation(&id, "send", None).await.unwrap_err(),
+        "credentials are not accepted in approval payloads");
+}
+
+// Written for F1; not run (the review task prohibits builds/tests).
+#[tokio::test]
+async fn bound_question_refuses_credential_answer_without_consuming_request() {
+    let home = fixture();
+    let payload = json!({"question":"What should happen?"});
+    let bound = binding(home.path(), &payload, "workflow_v1");
+    let b = ApprovalBroker::open(home.path()).unwrap();
+    let id = b.request_bound(RequestKind::Question, "alice", "question", payload, bound)
+        .await.unwrap();
+    assert_eq!(b.answer_question(&id, &context(), json!(format!("password: sk-{}", "x".repeat(40))))
+        .await.unwrap_err(), "credentials are not accepted in approval payloads");
+    let rec = b.get(&id).await.unwrap().unwrap();
+    assert_eq!(rec.status, ApprovalStatus::Pending);
+    assert!(rec.answer.is_none());
+}
+
+#[tokio::test]
+async fn bound_requests_emit_redacted_created_and_decided_events() {
+    let home = fixture();
+    let broker = ApprovalBroker::open(home.path()).unwrap();
+    let payload = json!({"secret": "tool arguments"});
+    let id = broker.request_bound(
+        RequestKind::Approval, "alice", "private summary", payload.clone(),
+        binding(home.path(), &payload, "live_only_v1"),
+    ).await.unwrap();
+    let rec = broker.get(&id).await.unwrap().unwrap();
+    EXPECTED_DECISION_DIGEST.scope(
+        Some((id.to_string(), "0".repeat(64))),
+        broker.decide_bound(&id, &context(), true),
+    ).await.unwrap_err();
+    assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Pending);
+    EXPECTED_DECISION_DIGEST.scope(
+        Some((id.to_string(), decision_digest(&rec))),
+        broker.decide_bound(&id, &context(), true),
+    ).await.unwrap();
+    let bus = crate::events_store::EventBusStore::open(home.path()).unwrap();
+    let rows = bus.fetch_since(0, 100).await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.event.as_str()).collect::<Vec<_>>(),
+        vec!["approval.created", "approval.decided"]);
+    assert!(rows.iter().all(|r| !r.payload.contains("secret") && !r.payload.contains("private")));
+}
+
+#[tokio::test]
+async fn bound_decide_requires_complete_origin_and_live_detail() {
+    for case in ["missing", "session_null", "turn_null", "cancelled", "unscoped", "live"] {
+        let home = fixture();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        let payload = json!({"tool":"test"});
+        let id = crate::approval::scope_turn("session", "turn", broker.request_bound(
+            RequestKind::Approval, "alice", "test", payload.clone(),
+            binding(home.path(), &payload, "workflow_v1"),
+        )).await.unwrap();
+        {
+            let conn = broker.store.conn.lock().await;
+            match case {
+                "missing" => { conn.execute("DELETE FROM approval_turn_origins WHERE approval_id=?1", [id.as_str()]).unwrap(); }
+                "session_null" => { conn.execute("UPDATE approvals SET origin_session_id=NULL WHERE id=?1", [id.as_str()]).unwrap(); }
+                "turn_null" => { conn.execute("UPDATE approvals SET origin_turn_id=NULL WHERE id=?1", [id.as_str()]).unwrap(); }
+                "unscoped" => {
+                    conn.execute("UPDATE approvals SET origin_session_id=NULL,origin_turn_id=NULL WHERE id=?1", [id.as_str()]).unwrap();
+                    conn.execute("DELETE FROM approval_turn_origins WHERE approval_id=?1", [id.as_str()]).unwrap();
+                }
+                _ => {
+                    conn.execute("INSERT INTO cancelled_approval_turns(session_id,turn_id,cancelled_at) VALUES ('session','turn',datetime('now'))", []).unwrap();
+                    if case == "live" {
+                        conn.execute("INSERT INTO approval_turn_origins VALUES (?1,'session','live')", [id.as_str()]).unwrap();
+                    }
+                }
+            }
+        }
+        let allowed = matches!(case, "unscoped" | "live");
+        assert_eq!(broker.decide_bound(&id, &context(), true).await.is_ok(), allowed, "{case}");
+        assert_eq!(broker.get(&id).await.unwrap().unwrap().status,
+            if allowed { ApprovalStatus::Approved } else { ApprovalStatus::Pending }, "{case}");
+    }
+}

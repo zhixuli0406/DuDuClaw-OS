@@ -39,11 +39,14 @@ struct PendingNotice {
     contract_changed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_changed_at: Option<String>,
+    /// SOUL / IDENTITY / INSTRUCTIONS changed through the dashboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_changed_at: Option<String>,
 }
 
 impl PendingNotice {
     fn is_empty(&self) -> bool {
-        self.contract_changed_at.is_none() && self.model_changed_at.is_none()
+        self.contract_changed_at.is_none() && self.model_changed_at.is_none() && self.profile_changed_at.is_none()
     }
 }
 
@@ -76,27 +79,27 @@ fn save_state(home_dir: &Path, state: &NoticeState) -> std::io::Result<()> {
 /// succeeded by the time this runs; worst case is a missed FYI line, not a
 /// blocked config change.
 pub fn mark_contract_changed(home_dir: &Path, agent_id: &str) {
-    mark_changed(home_dir, agent_id, true, false);
+    mark(home_dir, agent_id, |e, now| e.contract_changed_at = Some(now));
 }
 
 /// Mark that `agent_id`'s `[model] preferred` just changed. Same best-effort
 /// posture as [`mark_contract_changed`].
 pub fn mark_model_changed(home_dir: &Path, agent_id: &str) {
-    mark_changed(home_dir, agent_id, false, true);
+    mark(home_dir, agent_id, |e, now| e.model_changed_at = Some(now));
 }
 
-fn mark_changed(home_dir: &Path, agent_id: &str, contract: bool, model: bool) {
+/// Mark that `agent_id`'s SOUL / IDENTITY / INSTRUCTIONS just changed (the
+/// dashboard's profile file editor). Same best-effort posture.
+pub fn mark_profile_changed(home_dir: &Path, agent_id: &str) {
+    mark(home_dir, agent_id, |e, now| e.profile_changed_at = Some(now));
+}
+
+fn mark(home_dir: &Path, agent_id: &str, set: impl FnOnce(&mut PendingNotice, String)) {
     let path = state_path(home_dir);
     let now = chrono::Utc::now().to_rfc3339();
     let _ = duduclaw_core::with_file_lock(&path, || {
         let mut state = load_state(home_dir);
-        let entry = state.agents.entry(agent_id.to_string()).or_default();
-        if contract {
-            entry.contract_changed_at = Some(now.clone());
-        }
-        if model {
-            entry.model_changed_at = Some(now.clone());
-        }
+        set(state.agents.entry(agent_id.to_string()).or_default(), now);
         save_state(home_dir, &state)
     });
 }
@@ -111,17 +114,21 @@ pub fn take_pending_notice_suffix(home_dir: &Path, agent_id: &str) -> Option<Str
     let path = state_path(home_dir);
     duduclaw_core::with_file_lock(&path, || {
         let mut state = load_state(home_dir);
+        let company = duduclaw_core::company_timezone::read(home_dir);
         let mut lines = Vec::new();
         let mut now_empty = false;
         if let Some(entry) = state.agents.get_mut(agent_id) {
             if let Some(ts) = entry.contract_changed_at.take() {
                 lines.push(format!(
                     "（行為規則已於 {} 更新）",
-                    format_local_mm_dd_hhmm(&ts)
+                    format_local_mm_dd_hhmm(&company, &ts)
                 ));
             }
             if entry.model_changed_at.take().is_some() {
                 lines.push("（已切換至新模型）".to_string());
+            }
+            if let Some(ts) = entry.profile_changed_at.take() {
+                lines.push(format!("（設定已於 {} 更新）", format_local_mm_dd_hhmm(&company, &ts)));
             }
             now_empty = entry.is_empty();
         }
@@ -138,15 +145,13 @@ pub fn take_pending_notice_suffix(home_dir: &Path, agent_id: &str) -> Option<Str
     .flatten()
 }
 
-/// Render an RFC3339 instant as a person-readable local `MM-DD HH:mm` clock.
+/// Render an RFC3339 instant as a company-zone `MM-DD HH:mm` clock with a zone label.
 /// Falls back to a vague "近期" (recently) on a malformed timestamp rather
 /// than surfacing raw ISO 8601 to the end user.
-fn format_local_mm_dd_hhmm(rfc3339: &str) -> String {
+fn format_local_mm_dd_hhmm(company: &duduclaw_core::company_timezone::CompanyZone, rfc3339: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(rfc3339)
         .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%m-%d %H:%M")
-                .to_string()
+            duduclaw_core::company_timezone::format_local(company, dt.with_timezone(&chrono::Utc), "%m-%d %H:%M")
         })
         .unwrap_or_else(|_| "近期".to_string())
 }
@@ -199,6 +204,15 @@ mod tests {
     }
 
     #[test]
+    fn profile_change_is_read_once_then_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        mark_profile_changed(dir.path(), "agent-1");
+        let first = take_pending_notice_suffix(dir.path(), "agent-1").unwrap();
+        assert!(first.contains("設定已於") && first.contains("更新"), "{first}");
+        assert_eq!(take_pending_notice_suffix(dir.path(), "agent-1"), None);
+    }
+
+    #[test]
     fn different_agents_do_not_leak_into_each_other() {
         let dir = tempfile::tempdir().unwrap();
         mark_contract_changed(dir.path(), "agent-1");
@@ -217,14 +231,15 @@ mod tests {
 
     #[test]
     fn malformed_timestamp_degrades_to_placeholder() {
-        assert_eq!(format_local_mm_dd_hhmm("not-a-timestamp"), "近期");
+        assert_eq!(format_local_mm_dd_hhmm(&duduclaw_core::company_timezone::read(tempfile::tempdir().unwrap().path()), "not-a-timestamp"), "近期");
     }
 
     #[test]
-    fn well_formed_timestamp_renders_mm_dd_hh_mm() {
-        let rendered = format_local_mm_dd_hhmm("2026-08-11T03:04:05Z");
-        // Exactly "MM-DD HH:mm" shape (11 chars: 2+1+2+1+2+1+2).
-        assert_eq!(rendered.len(), 11);
-        assert!(rendered.contains('-') && rendered.contains(':'));
+    fn well_formed_timestamp_renders_company_zone() {
+        let home = tempfile::tempdir().unwrap();
+        let ts = "2026-11-27T01:30:00Z";
+        assert_eq!(format_local_mm_dd_hhmm(&duduclaw_core::company_timezone::read(home.path()), ts), "11-27 01:30 UTC");
+        std::fs::write(home.path().join("config.toml"), "[general]\ncompany_timezone = 'Asia/Taipei'").unwrap();
+        assert_eq!(format_local_mm_dd_hhmm(&duduclaw_core::company_timezone::read(home.path()), ts), "11-27 09:30 CST");
     }
 }

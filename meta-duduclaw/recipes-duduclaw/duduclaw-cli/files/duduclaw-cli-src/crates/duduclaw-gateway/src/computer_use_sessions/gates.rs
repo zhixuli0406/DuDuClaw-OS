@@ -11,7 +11,7 @@
 //! - `approval_required_tools`, `irreversible_tools` and
 //!   `maybe_irreversible_tools` — a human decision through the
 //!   [`ApprovalBroker`] (no LLM judge here: a maybe-irreversible computer
-//!   tool is always asked about). The MCP-side approval gate skips the eight
+//!   tool is always asked about). The MCP-side approval gate skips the nine
 //!   `computer_*` tools so nobody is asked twice;
 //! - `[capabilities] action_rules` (2026-10) — the same resolution the MCP
 //!   gate uses ([`duduclaw_core::ActionRules::resolve`] over
@@ -41,6 +41,8 @@ pub const TOOL_SCREENSHOT: &str = "computer_screenshot";
 pub const TOOL_CLICK: &str = "computer_click";
 /// `computer_type`.
 pub const TOOL_TYPE: &str = "computer_type";
+/// A separate policy operation; never aliases `computer_type`.
+pub const TOOL_LOGIN: &str = "computer_login";
 /// `computer_key`.
 pub const TOOL_KEY: &str = "computer_key";
 /// `computer_scroll`.
@@ -82,7 +84,7 @@ async fn audit_denial(home: &Path, agent_id: &str, tool: &'static str, class: &'
 }
 
 /// `denied_tools` / `allowed_tools` and `scoped_tools` for `tool`.
-pub(super) async fn tool_gates(home: &Path, agent_id: &str, tool: &'static str) -> Result<(), OpError> {
+pub(crate) async fn tool_gates(home: &Path, agent_id: &str, tool: &'static str) -> Result<(), OpError> {
     use duduclaw_core::tool_catalog::{ToolListVerdict, tool_list_verdict};
 
     let dir = agent_dir(home, agent_id);
@@ -139,12 +141,41 @@ fn action_rule_verdict(dir: &Path, tool: &str) -> Option<duduclaw_core::ActionVe
 
 /// Whether `tool` is in any of the employee's approval lists, or an action
 /// rule asks (or blocks) it.
-pub(super) fn approval_required(home: &Path, agent_id: &str, tool: &str) -> bool {
+pub(crate) fn approval_required(home: &Path, agent_id: &str, tool: &str) -> bool {
     let dir = agent_dir(home, agent_id);
     crate::approval::tool_requires_approval(&dir, tool)
         || crate::approval::tool_is_irreversible(&dir, tool)
         || crate::approval::tool_is_maybe_irreversible(&dir, tool)
         || action_rule_verdict(&dir, tool).is_some_and(|v| v >= duduclaw_core::ActionVerdict::Ask)
+}
+
+/// Route callers share the gateway ledger, including calls that bypass MCP.
+#[cfg(test)]
+pub(super) fn egress_check(home: &Path, agent: &str, tool: &str, turn: Option<&str>) -> Result<Option<serde_json::Value>, OpError> {
+    egress_check_with_call(home, agent, tool, turn, &uuid::Uuid::new_v4().to_string())
+}
+
+pub(crate) fn egress_check_with_call(home: &Path, agent: &str, tool: &str, turn: Option<&str>, call_id: &str) -> Result<Option<serde_json::Value>, OpError> {
+    use duduclaw_core::egress_guard::{effective_mode_checked, Mode};
+    if !matches!(tool, TOOL_NAVIGATE | TOOL_TYPE | TOOL_LOGIN | "meeting_transcribe") { return Ok(None); }
+    let mode = effective_mode_checked(home, Some(&agent_dir(home, agent))).map_err(forbidden)?;
+    if mode == Mode::Off { return Ok(None); }
+    let taint = crate::egress_guard::query_turn(agent, turn);
+    if !taint.tainted { return Ok(None); }
+    match mode {
+        Mode::Off => Ok(None),
+        Mode::Shadow => {
+            let kind = if taint.sources.iter().any(|s| s == "turn_state_unavailable") { "would_refuse_ledger_unavailable" } else { "would_ask" };
+            if crate::egress_shadow::record(home, agent, tool, kind, &taint.sources, call_id, crate::egress_shadow::Transport::Mcp) {
+                duduclaw_security::audit::append_tool_call_with_extras(home, agent, tool,
+                    "egress_guard: would ask before sending private data", true,
+                    &[("egress_guard", json!(kind)), ("call_id", json!(call_id)), ("sources", json!(taint.sources))]);
+            }
+            Ok(None)
+        }
+        Mode::Ask => Ok(Some(json!({"reason": "egress_guard", "sources": taint.sources}))),
+        Mode::Block => Err(forbidden(format!("外送防護已阻擋工具「{tool}」：本回合已讀取私人資料（來源：{}）。", taint.sources.join("、")))),
+    }
 }
 
 fn approval_denied(message: String) -> OpError {
@@ -158,7 +189,7 @@ fn approval_denied(message: String) -> OpError {
 /// person's approval (`ask`, or no verdict under `enforce` — fail closed),
 /// `Err` refuses (`block` under `enforce`). Only argument keys reach the
 /// reviewer. One `tool_calls.jsonl` row per review.
-pub(super) async fn action_review(
+pub(crate) async fn action_review(
     home: &Path,
     agent_id: &str,
     tool: &'static str,
@@ -214,12 +245,13 @@ pub(super) async fn action_review(
 /// employee, tool and `args` (a gateway-built snapshot of the operation:
 /// hashes for typed text and URLs, never the raw text); on approval the
 /// binding is checked against the call and consumed once before it runs.
-pub(super) async fn obtain_approval(
+pub(crate) async fn obtain_approval(
     home: &Path,
     agent_id: &str,
     tool: &'static str,
     detail: &str,
     args: &serde_json::Value,
+    egress: Option<&serde_json::Value>,
     ttl_secs: i64,
     poll: Duration,
 ) -> Result<(), OpError> {
@@ -239,11 +271,21 @@ pub(super) async fn obtain_approval(
         "AI 員工 {agent_id} 要使用電腦操作工具「{tool}」{detail}；此工具列在審批清單中，需經管理員核可後才能執行。\n\n{}",
         grant.card_text()
     );
-    let payload = json!({
+    let mut payload = json!({
         "tool": tool,
         "via": "computer_use_route",
         ACTION_GRANT_KEY: grant.to_json(),
     });
+    let matches = duduclaw_core::agent_toml::load_action_rules(&agent_dir(home, agent_id))
+        .approval_matches_for_call(tool, duduclaw_core::effect_of(tool), args);
+    if !matches.is_empty() {
+        payload["action_rule_matches"] = json!(matches);
+        payload["reason"] = json!("action_rule");
+    }
+    if let Some(egress) = egress {
+        payload["egress_guard"] = egress.clone();
+        payload["arguments"] = args.clone();
+    }
     let id = match broker.request(agent_id, "mcp_call", &summary, payload, ttl_secs).await {
         Ok(id) => id,
         Err(e) => {
@@ -282,5 +324,72 @@ pub(super) async fn obtain_approval(
                 "等待審核決定時發生錯誤，工具「{tool}」的呼叫已拒絕。"
             )))
         }
+    }
+}
+
+
+#[cfg(test)]
+mod egress_tests {
+    use super::*;
+
+    #[test]
+    fn route_egress_reads_the_gateway_ledger_and_strict_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let agent = "computer-egress-test";
+        let dir = home.join("agents").join(agent);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "").unwrap();
+        std::fs::write(home.join("config.toml"), "[security]\negress_guard='ask'").unwrap();
+        let metadata = egress_check(home, agent, TOOL_NAVIGATE, None).unwrap().unwrap();
+        assert_eq!(metadata["reason"], "egress_guard");
+        assert_eq!(metadata["sources"], json!(["turn_state_unavailable"]));
+        assert!(egress_check(home, agent, TOOL_CLICK, None).unwrap().is_none());
+        let turn = uuid::Uuid::new_v4().to_string();
+        crate::egress_guard::register_turn(agent, &turn);
+        assert!(egress_check(home, agent, TOOL_TYPE, Some(&turn)).unwrap().is_none());
+        std::fs::write(home.join("config.toml"), "[security]\negress_guard='block'").unwrap();
+        assert!(egress_check(home, agent, TOOL_TYPE, None).unwrap_err().message.contains("turn_state_unavailable"));
+        std::fs::write(home.join("config.toml"), "[security]\negress_guard='off'").unwrap();
+        assert!(egress_check(home, agent, TOOL_TYPE, None).unwrap().is_none());
+    }
+    #[tokio::test]
+    async fn execution_turn_keeps_computer_egress_separate_from_provenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let agent = "computer-egress-execution";
+        let dir = home.join("agents").join(agent);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "").unwrap();
+        std::fs::write(home.join("config.toml"), "[security]\negress_guard='block'").unwrap();
+        duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("persisted-upstream".into()),
+            crate::runtime_turn::scope(agent, async {
+                let turn = crate::runtime_turn::current().unwrap();
+                assert!(egress_check(home, agent, TOOL_TYPE, Some(&turn)).unwrap().is_none());
+                assert!(egress_check(home, agent, TOOL_TYPE, Some("persisted-upstream")).is_err());
+                crate::egress_guard::mark_turn(agent, Some(&turn), "memory_search");
+                assert!(egress_check(home, agent, TOOL_TYPE, Some(&turn)).is_err());
+            }),
+        ).await;
+    }
+
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+
+    #[test]
+    fn computer_precheck_and_recheck_count_one_call() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='shadow'\n").unwrap();
+        let agent = format!("shadow-{}",uuid::Uuid::new_v4());
+        crate::egress_guard::register_turn(&agent,"turn");
+        crate::egress_guard::mark_turn(&agent,Some("turn"),"memory_search");
+        let call = uuid::Uuid::new_v4().to_string();
+        for _ in 0..2 { egress_check_with_call(home.path(),&agent,TOOL_NAVIGATE,Some("turn"),&call).unwrap(); }
+        let report = crate::egress_shadow::report(home.path(),7).unwrap();
+        assert_eq!((report.total,report.ticket_total),(1,1));
+        assert_eq!(std::fs::read_to_string(home.path().join("tool_calls.jsonl")).unwrap().lines().count(),1);
     }
 }

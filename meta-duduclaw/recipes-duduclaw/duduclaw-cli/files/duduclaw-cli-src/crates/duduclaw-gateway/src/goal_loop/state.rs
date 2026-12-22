@@ -28,7 +28,7 @@ use crate::task_store::{TaskIterationRow, TaskRow};
 // programmatically every round; the middle two round-trip through the
 // agent's own reply via a fixed self-report marker
 // (`<state_update>{JSON}</state_update>`, see [`parse_state_update`]) so
-// ANY CLI runtime (Claude / Codex / Gemini / Antigravity / openai-compat)
+// ANY CLI runtime (Claude / Codex / Gemini / Grok / openai-compat)
 // can participate — the protocol is plain text embedded in the prompt and
 // the completion text, not a Claude-specific structured-output feature.
 //
@@ -482,25 +482,25 @@ pub fn build_state_block(
 
 /// Closed classification of why a goal task is parked `needs_human`.
 ///
-/// Six variants, one per family of trigger that actually exists in the
-/// codebase today (see the table in the module tests). Deliberately smaller
-/// than grok-build's eight states: `user_paused` has no DuDuClaw trigger (a
-/// human takeover keeps the task in `needs_human` via `claim_needs_human`
-/// without re-escalating it, and `takeover::is_target_paused` freezes a task
-/// *without* parking it), so inventing the state would mean shipping a chip
-/// nothing can ever set.
+/// Unknown tokens (including tokens from newer binaries) remain paused and
+/// decode to `Unknown`; adding a reason never makes an old reader resume work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseReason {
+    MaxTurns,
+    TimeoutTotal,
+    TimeoutNoProgress,
     /// The loop ran but the state stopped changing — A2 oscillation
-    /// (identical `state_hash` two rounds running).
+    /// (identical `state_hash` two rounds running), or an in-round tool streak.
     NoProgress,
     /// A hard cap fired: iteration cap, judge retry budget, the global
-    /// wall clock, or a per-goal `deadline_at`.
+    /// wall clock, per-goal `deadline_at`, or measured goal-tree cost ceiling.
     BudgetExhausted,
     /// Something outside the agent blocks the goal and a person must act —
     /// the two-stage evaluator's `Blocked` verdict, or an upstream
     /// dependency that terminally failed.
     BlockedNeedsDecision,
+    /// Model authorization requires an administrator/model selection change.
+    ModelTierExceeded,
     /// The platform itself failed, not the work — e.g. the acceptance judge
     /// was unreachable (fail-safe park, never an auto-accept).
     Infra,
@@ -508,6 +508,10 @@ pub enum PauseReason {
     /// `[goal_loop] resume_on_restart = "pause"` parked it for
     /// re-confirmation instead of silently resuming.
     Restart,
+    /// An operator paused autonomous work; the current turn has finished.
+    OperatorPaused,
+    /// The employee asked a question; only a human answer may resume it.
+    AwaitingReply,
     /// Not classified: rows written before this column existed, or any
     /// stored value this build does not recognise. Reads as "needs a human
     /// to look" — the safe direction.
@@ -519,11 +523,17 @@ impl PauseReason {
     /// SQLite and shipped over the dashboard RPC as a key.
     pub fn as_str(self) -> &'static str {
         match self {
+            PauseReason::MaxTurns => "max_turns",
+            PauseReason::TimeoutTotal => "timeout_total",
+            PauseReason::TimeoutNoProgress => "timeout_no_progress",
             PauseReason::NoProgress => "no_progress",
             PauseReason::BudgetExhausted => "budget_exhausted",
             PauseReason::BlockedNeedsDecision => "blocked_needs_decision",
+            PauseReason::ModelTierExceeded => "model_tier_exceeded",
             PauseReason::Infra => "infra",
             PauseReason::Restart => "restart",
+            PauseReason::OperatorPaused => "operator_paused",
+            PauseReason::AwaitingReply => "awaiting_reply",
             PauseReason::Unknown => "unknown",
         }
     }
@@ -534,13 +544,25 @@ impl PauseReason {
     /// [`PauseReason::Unknown`].
     pub fn from_stored(stored: Option<&str>) -> Self {
         match stored.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "max_turns" => PauseReason::MaxTurns,
+            "timeout_total" => PauseReason::TimeoutTotal,
+            "timeout_no_progress" => PauseReason::TimeoutNoProgress,
             "no_progress" => PauseReason::NoProgress,
             "budget_exhausted" => PauseReason::BudgetExhausted,
             "blocked_needs_decision" => PauseReason::BlockedNeedsDecision,
+            "model_tier_exceeded" => PauseReason::ModelTierExceeded,
             "infra" => PauseReason::Infra,
             "restart" => PauseReason::Restart,
+            "operator_paused" => PauseReason::OperatorPaused,
+            "awaiting_reply" => PauseReason::AwaitingReply,
             _ => PauseReason::Unknown,
         }
+    }
+
+    /// Unknown future reasons must retain human control, just like operator pauses.
+    pub fn observer_may_autoclose(self) -> bool {
+        matches!(self, Self::NoProgress | Self::BudgetExhausted
+            | Self::BlockedNeedsDecision | Self::Infra | Self::Restart)
     }
 
     /// One short zh-TW phrase for channel notices — end-user vocabulary, no
@@ -549,13 +571,32 @@ impl PauseReason {
     /// [`Self::as_str`] instead of reusing this.
     pub fn label_zh(self) -> &'static str {
         match self {
+            PauseReason::MaxTurns => "這一輪的步數用完了",
+            PauseReason::TimeoutTotal => "已達執行時限",
+            PauseReason::TimeoutNoProgress => "長時間沒有進展",
             PauseReason::NoProgress => "卡住沒進展",
-            PauseReason::BudgetExhausted => "次數或時限用盡",
+            PauseReason::BudgetExhausted => "費用、次數或時限用盡",
             PauseReason::BlockedNeedsDecision => "等你決策",
+            PauseReason::ModelTierExceeded => "模型超過可用等級",
             PauseReason::Infra => "系統問題",
             PauseReason::Restart => "系統重啟後暫停",
+            PauseReason::OperatorPaused => "操作人員已暫停",
+            PauseReason::AwaitingReply => "等你回答",
             PauseReason::Unknown => "需要人工確認",
         }
+    }
+}
+
+impl serde::Serialize for PauseReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PauseReason {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let token = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(Self::from_stored(Some(&token)))
     }
 }
 

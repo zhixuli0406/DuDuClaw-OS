@@ -1,5 +1,107 @@
 use super::*;
 
+/// Text becomes narration only when a later main-thread tool call confirms
+/// it was interim prose. Thinking summaries keep their existing producer:
+/// newer models mix progress updates and reasoning without a reliable marker.
+#[derive(Default)]
+pub(super) struct ClaudeNarration {
+    pending: String,
+}
+
+impl ClaudeNarration {
+    pub(super) fn steps(
+        &mut self,
+        event: &serde_json::Value,
+        tracker: &mut StepTracker,
+    ) -> Vec<(Option<String>, StepEvent)> {
+        let subagent = event.get("parent_tool_use_id").is_some_and(|v| !v.is_null());
+        let mut before_tools = Vec::new();
+        if !subagent {
+            match event.get("type").and_then(|v| v.as_str()) {
+                Some("system") if event.get("subtype").and_then(|v| v.as_str()) == Some("init") => {
+                    // CLI-owned initialization inventory, never assistant tool names.
+                    let tools = event.get("tools").and_then(|v| v.as_array())
+                        .filter(|tools| tools.iter().all(|tool| tool.is_string()));
+                    crate::thinking::set_step_tools(tools.into_iter().flatten().filter_map(|v| v.as_str()));
+                }
+                Some("assistant") => {
+                    if let Some(content) = event.pointer("/message/content").and_then(|v| v.as_array()) {
+                        for block in content {
+                            match block.get("type").and_then(|v| v.as_str()) {
+                                Some("text") => {
+                                    if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                                        let text = duduclaw_core::think_tags::strip_reasoning_prefix(text);
+                                        if !text.trim().is_empty() {
+                                            if !self.pending.is_empty() { self.pending.push_str("\n\n"); }
+                                            self.pending.push_str(&text);
+                                        }
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    let text = std::mem::take(&mut self.pending);
+                                    before_tools.push((!text.is_empty()).then_some(text));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Some("result") => self.pending.clear(),
+                _ => {}
+            }
+        }
+        let mut before_tools = before_tools.into_iter();
+        tracker.ingest(event).into_iter().map(|step| {
+            let text = if step.phase == StepPhase::Start {
+                before_tools.next().flatten()
+            } else { None };
+            (text, step)
+        }).collect()
+    }
+}
+
+// Task-scoped fault injection: use a real executable and fail its native spawn.
+// No process-global environment changes and no shortcut around the spawn gates.
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(super) static TEST_NATIVE_SPAWN_ERROR: i32;
+}
+
+/// Whether the current task is a channel reply turn: the guarded reply
+/// builder scopes `CHANNEL_REPLY_USER_ID` over the whole turn and the inner
+/// pipeline scopes `CHANNEL_REPLY_AGENT_ID` over its model call. Task-locals
+/// do not cross `tokio::spawn`, so this is only an additional refusal at the
+/// spawn choke points; the decisive signal is the caller's `SpawnPurpose`.
+pub(crate) fn in_channel_reply_turn() -> bool {
+    crate::claude_runner::CHANNEL_REPLY_AGENT_ID.try_with(|_| ()).is_ok()
+        || crate::claude_runner::CHANNEL_REPLY_USER_ID.try_with(|_| ()).is_ok()
+}
+
+/// Refusal for a channel reply model call without an employee directory
+/// (no instructions, no MCP config, no file-guard hook, gateway cwd). It
+/// carries the spawn-gate prefix, so account rotation, runtime failover and
+/// the reply fallbacks stop instead of trying the same call elsewhere.
+pub(crate) fn no_employee_spawn_refusal() -> String {
+    duduclaw_agent::mcp_spawn_gate::spawn_gate_error(
+        "尚未設定負責回覆的 AI 員工，本次沒有執行模型。請管理員完成設定。",
+    )
+}
+
+/// Is a Claude CLI spawn without an employee directory refused for this
+/// stated purpose? An employee turn always is; utility work only runs with
+/// an explicit tool allowlist (`None` capabilities mean the full surface).
+pub(crate) fn directory_less_spawn_refused(
+    purpose: crate::runtime_dispatch::SpawnPurpose,
+    capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
+) -> bool {
+    match purpose {
+        crate::runtime_dispatch::SpawnPurpose::EmployeeTurn => true,
+        crate::runtime_dispatch::SpawnPurpose::Utility => {
+            !capabilities.is_some_and(|caps| !caps.allowed_tools().is_empty())
+        }
+    }
+}
+
 /// Core primitive: spawn the `claude` CLI subprocess with a streaming JSON reader.
 ///
 /// `env_vars` allows the caller to inject per-account credentials
@@ -23,23 +125,92 @@ pub(super) async fn spawn_claude_cli_with_env(
     claude_session_id: Option<&str>,
     // P1/WP-3: per-call reasoning effort. `None` ⇒ no `--effort` flag.
     effort: Option<duduclaw_core::effort::Effort>,
+    // Why this CLI runs, stated by the caller (never inferred).
+    purpose: crate::runtime_dispatch::SpawnPurpose,
 ) -> Result<String, String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    // Preserve legacy callers; only a scoped foreground snapshot supplies
+    // effort here when the ambient/no-account path has no explicit override.
+    let effort = effort.or_else(|| crate::runtime_dispatch::chat_turn_config(work_dir)
+        .and_then(|_| crate::runtime_dispatch::chat_effort_for(work_dir, duduclaw_core::types::RuntimeType::Claude)));
+
+    // The CLI runs with full tools and `--dangerously-skip-permissions`, so
+    // without an employee directory it would have no instructions, MCP
+    // config, file-guard hook or cwd. An employee turn is refused outright;
+    // only agent-less utility work (custom widget / expert-pack generation,
+    // night passes) may run, and only with an explicit tool allowlist. The
+    // channel-turn task-local is a second, independent refusal.
+    if work_dir.is_none()
+        && (directory_less_spawn_refused(purpose, capabilities) || in_channel_reply_turn())
+    {
+        warn!(?purpose, "Claude CLI spawn without an employee directory — refused");
+        return Err(no_employee_spawn_refusal());
+    }
+
+    let tier_agent = work_dir.and_then(|dir| dir.file_name()).and_then(|id| id.to_str());
+    let _owner_ask_turn = tier_agent.and_then(crate::turn_context::register_current_turn);
+    let owner_ask_prompt = crate::prompt_identity::with_owner_ask_for_cli(
+        system_prompt, home_dir, tier_agent.unwrap_or(""), capabilities,
+    ).await;
+    let system_prompt = owner_ask_prompt.as_str();
+    let tier_permit = crate::model_tier::require(home_dir, tier_agent, model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
+    let protected = duduclaw_core::execution_gate::isolation_required();
+    if protected {
+        if !env_vars.is_empty() || claude_session_id.is_some() || effort.is_some() {
+            return Err(crate::claude_runner::protected_claude_options_refusal());
+        }
+        work_dir.ok_or_else(crate::claude_runner::protected_claude_options_refusal)?;
+    }
+
     // Find claude binary
-    let claude_path =
-        duduclaw_core::which_claude().ok_or_else(|| "claude CLI not found in PATH".to_string())?;
+    let claude_path = if protected { "root-selected-claude".to_string() } else {
+        #[cfg(all(test, unix))]
+        let path = TEST_NATIVE_SPAWN_ERROR.try_with(|_| "/bin/sh".to_owned()).ok();
+        #[cfg(not(all(test, unix)))]
+        let path: Option<String> = None;
+        path.or_else(duduclaw_core::which_claude)
+            .ok_or_else(|| "claude CLI not found in PATH".to_string())?
+    };
 
     // API key is optional — OAuth users authenticate via OS keychain.
     // Only set ANTHROPIC_API_KEY env var if we have one (as backup/override).
     // Skipped when the caller provides explicit env_vars (rotator path).
-    let api_key = if env_vars.is_empty() {
+    let api_key = if !protected && env_vars.is_empty() {
         get_api_key(home_dir).await
     } else {
         None
     };
 
+    // Protected mode: the root-owned plan always enforces `--max-turns 50`, so
+    // the prompt sentence and the max-turn classification state that value.
+    let max_turns = if protected { 50 } else {
+        let resolved = duduclaw_core::turn_limits::max_turns(home_dir, work_dir);
+        if purpose == crate::runtime_dispatch::SpawnPurpose::EmployeeTurn
+            && crate::runtime_dispatch::allows_employee_step_budget() { resolved } else { resolved.min(50) }
+    };
+    let budget_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, max_turns);
+    let system_prompt = budget_prompt.as_str();
+    // Each attempt rebuilds the same gated command and keeps the credentials.
+    // Compatibility retries only remove rejected display options before JSON output.
+    let mut thinking_display_retried = false;
+    let mut partial_messages_retried = false;
+    loop {
+    // The initial attempt owns epoch zero; P1 advances only on retries.
+    if thinking_display_retried || partial_messages_retried {
+        crate::thinking::attempt_started("claude_cli_compatibility");
+    }
     let mut cmd = duduclaw_core::platform::async_command_for(&claude_path);
+    #[cfg(all(test, unix))]
+    if let Ok(errno) = TEST_NATIVE_SPAWN_ERROR.try_with(|errno| *errno) {
+        // SAFETY: the child hook only constructs an errno; it does not allocate or lock.
+        unsafe { cmd.pre_exec(move || Err(std::io::Error::from_raw_os_error(errno))); }
+    }
+    let hook_args = if protected { Vec::new() } else {
+        crate::agent_hook_installer::claude_hook_args(home_dir, work_dir, false)?
+    };
 
     // WP-8B (credentials doctrine P3, 2026-08): stop the child from
     // inheriting the gateway's full environment — that used to leak every
@@ -55,7 +226,9 @@ pub(super) async fn spawn_claude_cli_with_env(
     // `false` ⇒ byte-identical to the call above. Every spawn that actually
     // carries one of those names is audit-logged (names only, never
     // values).
-    let git_env_granted = duduclaw_core::apply_agent_cli_env_allowlist_for(&mut cmd, capabilities);
+    let git_env_granted = if protected { Vec::new() } else {
+        duduclaw_core::apply_agent_cli_env_allowlist_for(&mut cmd, capabilities)
+    };
     if !git_env_granted.is_empty() {
         let agent_id = work_dir
             .and_then(|d| d.file_name())
@@ -91,8 +264,6 @@ pub(super) async fn spawn_claude_cli_with_env(
         // `--system-prompt-file` is set (2026-08-16). Removed.
         "-p",
         user_message,
-        "--model",
-        model,
         "--output-format",
         "stream-json",
         "--verbose",
@@ -100,8 +271,31 @@ pub(super) async fn spawn_claude_cli_with_env(
         "--dangerously-skip-permissions",
         // Allow enough agentic turns for complex tasks.
         "--max-turns",
-        "50",
+        &max_turns.to_string(),
     ]);
+    // An unset model (`[model] utility = ""`, a failover with no model) must
+    // leave the choice to the CLI. `--model ""` was sent verbatim before
+    // 2026-10-22; in that day's logs only those calls failed with
+    // `assistant error: unknown` (correlation, not yet reproduced).
+    if !model.trim().is_empty() {
+        cmd.args(["--model", model]);
+    }
+    // Request partial messages for either live summaries or streamed answers.
+    let thinking_policy = crate::thinking::policy();
+    crate::thinking::claude_stream::warm_version_cache(&thinking_policy, &claude_path).await;
+    let mut thinking_args = crate::thinking::claude_stream::extra_args(&thinking_policy, &claude_path);
+    if thinking_display_retried {
+        thinking_args.retain(|arg| !matches!(*arg, "--thinking-display" | "summarized"));
+    }
+    if partial_messages_retried {
+        thinking_args.retain(|arg| *arg != crate::thinking::claude_stream::PARTIAL_MESSAGES_FLAG);
+    }
+    // Protected mode executes a root-owned plan, not this command's argv.
+    let requested_thinking_display = !protected
+        && thinking_args.contains(&crate::thinking::claude_stream::THINKING_DISPLAY_FLAG);
+    let requested_partial_messages = !protected
+        && thinking_args.contains(&crate::thinking::claude_stream::PARTIAL_MESSAGES_FLAG);
+    cmd.args(thinking_args);
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
     // verified on Claude Code 2.1.258 (`--help`); it is per-invocation only and
@@ -134,7 +328,8 @@ pub(super) async fn spawn_claude_cli_with_env(
         } else if !allowed.is_empty() {
             cmd.args(["--allowedTools", &allowed.join(",")]);
         }
-        let denied = caps.disallowed_tools();
+        let mut denied = caps.disallowed_tools();
+        denied.push("AskUserQuestion".into());
         if !denied.is_empty() {
             let denied_csv = denied.join(",");
             cmd.args(["--disallowedTools", &denied_csv]);
@@ -166,8 +361,8 @@ pub(super) async fn spawn_claude_cli_with_env(
         // from --mcp-config, orthogonal to setting sources). Default ON; env
         // kill-switch DUDUCLAW_MINIMAL_CONTEXT / per-agent [runtime]
         // minimal_context = false opts out.
-        if duduclaw_core::agent_toml::resolve_minimal_context(work_dir) {
-            cmd.args(["--setting-sources", "project,local"]);
+        if resolve_minimal_context(work_dir) {
+            if hook_args.is_empty() { cmd.args(["--setting-sources", "project,local"]); }
             if explore_lane.is_none() {
                 let tools =
                     caps.minimal_builtin_tools(&duduclaw_core::types::CURATED_BUILTIN_TOOLS);
@@ -186,7 +381,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     let _mcp_proxy_guard: Option<tempfile::TempPath>;
     // Set working directory to agent dir so Claude can access agent config
     // (.claude/, CLAUDE.md, .mcp.json) and project files (docs/, etc.)
-    if let Some(dir) = work_dir {
+    if let Some(dir) = work_dir.filter(|_| !protected) {
         // `.mcp.json` platform fix: regenerate the DuDuClaw entry before the
         // CLI starts every server the file lists; a file that cannot be
         // confirmed refuses this spawn (fail closed, audited).
@@ -210,47 +405,27 @@ pub(super) async fn spawn_claude_cli_with_env(
         // <agent_dir>/.claude/settings.json before spawning. This blocks
         // the sub-agent from using raw Write/Edit to create agent-structure
         // files (agent.toml/SOUL.md/…) outside <home>/agents/<name>/.
-        // Best-effort — logs warning on failure but does not abort spawn.
+        // Ask/block require installation; shadow warns and continues.
         let bin = crate::agent_hook_installer::resolve_duduclaw_bin();
-        if let Err(e) = crate::agent_hook_installer::ensure_agent_hook_settings(dir, &bin).await {
-            warn!(
-                agent_dir = %dir.display(),
-                error = %e,
-                "Failed to install agent-file-guard hook — spawn continuing without enforcement"
-            );
-        }
+        crate::agent_hook_installer::ensure_spawn_hook_settings(home_dir, dir, &bin).await?;
         cmd.current_dir(dir);
 
-        // --bare disables .mcp.json auto-discovery, so explicitly specify it.
-        // --strict-mcp-config ensures no ambient global MCP leaks into agent context.
-        let mcp_json = dir.join(".mcp.json");
-        if mcp_json.exists() {
-            // RFC-23 §13.6: external MCP servers are launched by the Claude
-            // CLI, so their tool results never pass DuDuClaw's MCP choke
-            // point. With redaction active, hand the CLI a rewritten config
-            // that routes each of them through `duduclaw mcp-proxy` instead.
-            // `None` (redaction off / nothing to proxy) ⇒ byte-identical.
-            // In the explore lane third-party servers are proxied too, so
-            // they list and run only read tools (`crate::explore_lane`).
-            // A gate that is needed but cannot be built refuses the spawn
-            // (2026-10-08 close-out) instead of handing the CLI the ungated
-            // file.
-            _mcp_proxy_guard = crate::redaction_proxy::maybe_proxy_mcp_config_in_lane(
-                home_dir,
-                &mcp_json,
-                crate::explore_lane::in_explore(),
-            )?;
-            match _mcp_proxy_guard.as_ref() {
-                Some(proxied) => cmd.args(["--mcp-config", &proxied.to_string_lossy()]),
-                None => cmd.args(["--mcp-config", &mcp_json.to_string_lossy()]),
-            };
-            cmd.arg("--strict-mcp-config");
-        } else {
-            _mcp_proxy_guard = None;
-        }
+        // Use the same frozen, per-child signed context as dispatcher spawns.
+        // Channel/dashboard roots have no DELEGATION_ENV and start at depth 0.
+        _mcp_proxy_guard = match crate::claude_runner::signed_mcp_config_cli_args(
+            home_dir, Some(dir), Some(dir), None,
+        )? {
+            Some((args, guard)) => {
+                cmd.args(&args);
+                guard
+            }
+            None => None,
+        };
     } else {
         _mcp_proxy_guard = None;
     }
+    let mcp_names = crate::mcp_start::frozen_names(_mcp_proxy_guard.as_deref());
+    cmd.args(&hook_args);
     if let Some(ref key) = api_key {
         cmd.env("ANTHROPIC_API_KEY", key);
     }
@@ -258,13 +433,12 @@ pub(super) async fn spawn_claude_cli_with_env(
     // Apply rotator-provided env vars (overrides any ambient/api_key values).
     // Empty-string values mean "remove this env var" — used by AccountRotator
     // to force OAuth paths to not leak a stale ANTHROPIC_API_KEY.
-    for (key, value) in env_vars {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
-        }
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env_vars);
+    // RM-166: the employee's own identity pair for the agent-file-guard hook
+    // (hooks inherit this CLI's env, which the allowlist above cleared). Set
+    // last so nothing above can replace it; `work_dir` is the directory whose
+    // hook was installed above, i.e. the employee this reply runs for.
+    crate::agent_hook_installer::apply_hook_identity_env(&mut cmd, work_dir);
 
     // Pass system prompt via temp file to avoid exposure in /proc/PID/cmdline (BE-C1)
     // CACHE_SPLIT_MARKER is a Direct-API-only layering hint — strip it here.
@@ -276,7 +450,7 @@ pub(super) async fn spawn_claude_cli_with_env(
         std::borrow::Cow::Borrowed(system_prompt)
     };
     let system_prompt = system_prompt_cli.as_ref();
-    let _prompt_guard: Option<tempfile::TempPath> = if !system_prompt.is_empty() {
+    let _prompt_guard: Option<tempfile::TempPath> = if !protected && !system_prompt.is_empty() {
         match tempfile::NamedTempFile::new() {
             Ok(mut f) => {
                 use std::io::Write;
@@ -300,6 +474,11 @@ pub(super) async fn spawn_claude_cli_with_env(
     if let Ok(channel) = crate::claude_runner::REPLY_CHANNEL.try_with(|ch| ch.clone()) {
         cmd.env(duduclaw_core::ENV_REPLY_CHANNEL, &channel);
     }
+    if let Some(sender) = crate::claude_runner::reply_sender() {
+        cmd.env(duduclaw_core::ENV_REPLY_SENDER, &sender);
+    }
+    // RM-124: the WebChat conversation this turn answers (webchat turns only).
+    crate::scheduled_webchat::inject_env(&mut cmd);
 
     // v1.10: Inject wiki RL trust feedback context so the MCP server can
     // forward turn_id / session_id into BusMessage when enqueueing
@@ -313,7 +492,18 @@ pub(super) async fn spawn_claude_cli_with_env(
     {
         cmd.env(duduclaw_core::ENV_TRUST_SESSION_ID, &session_id);
     }
+    cmd.env_remove(duduclaw_core::egress_guard::ENV_TURN_ALIAS);
+    if let Some(turn) = crate::runtime_turn::current() {
+        cmd.env(duduclaw_core::egress_guard::ENV_TURN_ALIAS, turn);
+    }
     crate::memory_provenance::inject_turn_user_message_env(&mut cmd);
+    // The person this turn is for (never an inherited gateway value).
+    crate::on_behalf_of::inject_env(&mut cmd);
+    // This path also serves background fallback into ClaudeRuntime.
+    // The installed hook's identity comes from the verified agent directory.
+    let _principal_context = work_dir.and_then(|dir| dir.file_name()).and_then(|id| id.to_str())
+        .and_then(|agent| crate::on_behalf_of::context::register(home_dir, agent));
+    crate::on_behalf_of::context::inject(&mut cmd, _principal_context.as_ref());
     // Record `(agent, turn) → reply channel` for as long as this CLI runs, so
     // the computer-use route can ask a human in THIS chat (and only here)
     // about a high-risk action of this employee. Dropped when this function
@@ -323,6 +513,25 @@ pub(super) async fn spawn_claude_cli_with_env(
         .ok()
         .filter(|id| !id.is_empty())
         .and_then(|agent| crate::computer_use_sessions::turns::register_current_turn(&agent));
+    // Knowledge-base tool calls of this turn learn who it is for (the
+    // person the reply pipeline resolved), for as long as this CLI runs.
+    let _knowledge_turn = crate::claude_runner::CHANNEL_REPLY_AGENT_ID
+        .try_with(|id| id.clone())
+        .ok()
+        .filter(|id| !id.is_empty())
+        .and_then(|agent| crate::knowledge::turn_requesters::register_current_turn(&agent));
+
+    let _run_identity = if protected { None } else {
+        // This directory is the gateway-resolved employee config, not a tool cwd.
+        let agent = crate::claude_runner::CHANNEL_REPLY_AGENT_ID.try_with(Clone::clone).ok()
+            .filter(|id| !id.is_empty())
+            .or_else(|| work_dir.and_then(|dir| dir.file_name()).and_then(|id| id.to_str()).map(str::to_owned))
+            .unwrap_or_else(|| "system".into());
+        let guard = crate::run_identity::issue(home_dir, &agent, "claude",
+            crate::runtime_config::claude_timeout_secs(home_dir, work_dir))?;
+        guard.apply(&mut cmd);
+        Some(guard)
+    };
 
     // Prevent "nested session" error when gateway was launched from a Claude Code session
     cmd.env_remove("CLAUDECODE");
@@ -330,20 +539,54 @@ pub(super) async fn spawn_claude_cli_with_env(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("claude CLI spawn error: {e}"))?;
-    let stdout = child.stdout.take().ok_or("failed to capture stdout")?;
+    // Own process group: an aborted or timed-out turn kills the CLI AND the
+    // processes it started (MCP servers, tool subprocesses), not just the CLI.
+    if protected {
+        crate::on_behalf_of::access::check_final_main_spawn(home_dir, work_dir, Some(&cmd)).await?;
+    }
+    #[cfg(all(test, unix))]
+    if let Ok(capture) = cli_env_thinking_tests::COMMAND_CAPTURE.try_with(Arc::clone) {
+        *capture.lock().unwrap() = Some(cmd);
+        return Err("channel command captured before backend execution".into());
+    }
+    #[cfg(target_os = "linux")]
+    let mut prompt_writer = None;
+    // Linux protected mode ignores cmd and uses the root-owned spawn plan.
+    // This version does not request thinking summaries through that plan.
+    let mut child = if protected {
+        #[cfg(target_os = "linux")]
+        {
+            let (child, writer) = crate::isolation_mcp::runtime::spawn_claude(
+                work_dir.ok_or_else(crate::claude_runner::protected_claude_options_refusal)?,
+                user_message, system_prompt, model).await?;
+            prompt_writer = Some(writer);
+            child
+        }
+        #[cfg(not(target_os = "linux"))]
+        { return Err(crate::claude_runner::protected_claude_options_refusal()); }
+    } else {
+        let admission = crate::autonomous_runtime::admit_current().await?;
+        crate::on_behalf_of::access::check_final_main_spawn(home_dir, work_dir, Some(&cmd)).await?;
+        let child = duduclaw_core::execution_gate::with_runtime(
+        duduclaw_core::execution_gate::RuntimeKind::Claude,
+        crate::process_group::spawn_model_bound(&mut cmd, crate::process_group::execution_class(
+            duduclaw_core::execution_gate::ExecutionClass::EmployeeMain), _run_identity.as_ref().map(|lease| lease.spawn_binding())),
+    ).await
+        .map_err(|e| crate::process_group::backend_error(e, "claude CLI spawn error"))?;
+        crate::autonomous_runtime::mark_handoff();
+        drop(admission);
+        child
+    };
+    let stdout = child.child().stdout.take().ok_or("failed to capture stdout")?;
     let mut reader = BufReader::new(stdout).lines();
 
     // Drain stderr concurrently and keep the last ~2 KiB for error diagnostics.
     // Without draining, claude CLI may block if stderr pipe fills up (>64 KiB).
-    let stderr_pipe = child.stderr.take();
+    let stderr_pipe = child.child().stderr.take();
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    if let Some(pipe) = stderr_pipe {
+    let stderr_task = if let Some(pipe) = stderr_pipe {
         let buf = stderr_buf.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut reader = tokio::io::BufReader::new(pipe);
             let mut chunk = [0u8; 4096];
@@ -355,13 +598,13 @@ pub(super) async fn spawn_claude_cli_with_env(
                     guard.push_str(&String::from_utf8_lossy(&chunk[..n]));
                     // Keep only the last 2 KiB — we only need tail for diagnostics.
                     if guard.len() > 2048 {
-                        let cut = guard.len() - 2048;
-                        *guard = guard[cut..].to_string();
+                        let skip = guard.chars().count().saturating_sub(512);
+                        *guard = guard.chars().skip(skip).collect();
                     }
                 }
             }
-        });
-    }
+        }))
+    } else { None };
 
     // Optional raw-stream logging for deep debugging. Enable with
     // `DUDUCLAW_STREAM_DEBUG=1` in the gateway process environment — every
@@ -376,11 +619,15 @@ pub(super) async fn spawn_claude_cli_with_env(
         None
     };
 
-    // Split accumulators: `result` is authoritative when present, but a
-    // stream that ends without one still has the assistant text.
-    // `assistant_text` appends (a reply is a sequence of text blocks across
-    // one or more `assistant` events); the terminal `result` event replaces.
+    // The result is authoritative. Without it, retain only the last text
+    // segment of the last assistant event, never intermediate narration.
+    // Public visitors require a proper final result; a partial narration is
+    // never a safe fallback, even if it is the last assistant segment.
+    let public_fallback = duduclaw_memory::feedback::CURRENT_SESSION_ID
+        .try_with(|sid| sid.as_deref().is_some_and(super::assembly::public_session))
+        .unwrap_or(false);
     let mut assistant_text = String::new();
+    let mut partial_assistant_text = String::new();
     let mut result_text = String::new();
     // RFC-22 P1-7: capture token usage from `result` event so cost_telemetry
     // can be recorded for channel-path replies (previously: 0 entries for
@@ -411,6 +658,11 @@ pub(super) async fn spawn_claude_cli_with_env(
     // start/end step events for the dashboard's agentic task tree. Runs
     // alongside the existing ToolUse/TodoUpdate progress emission below.
     let mut step_tracker = StepTracker::new();
+    let mut narration = ClaudeNarration::default();
+    crate::thinking::set_step_tools(std::iter::empty());
+    // Thinking display: thinking blocks, `thinking_tokens` estimates and the
+    // partial `stream_event` lines (see `crate::thinking::claude_stream`).
+    let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
 
     // Task C (O-4 Guide-path result cards): only a `system_operator`-capable
     // agent's turn pays for this — everyone else's stream loop takes the
@@ -475,10 +727,14 @@ pub(super) async fn spawn_claude_cli_with_env(
     keepalive.reset(); // don't fire immediately
 
     // Hard max timeout — absolute safety net
-    let hard_deadline = tokio::time::sleep(std::time::Duration::from_secs(HARD_MAX_TIMEOUT_SECS));
+    let mut terminal_received = false;
+    let mut idle = crate::work_outcome::IdleWatch::new(crate::runtime_config::idle_timeout_secs(home_dir, work_dir));
+    let hard_max_timeout_secs = crate::runtime_config::claude_timeout_secs(home_dir, work_dir);
+    let hard_deadline = tokio::time::sleep(std::time::Duration::from_secs(hard_max_timeout_secs));
     tokio::pin!(hard_deadline);
 
     loop {
+        if terminal_received { break; }
         tokio::select! {
             // Priority 1: read stream-json events from CLI stdout
             line_result = reader.next_line() => {
@@ -487,11 +743,12 @@ pub(super) async fn spawn_claude_cli_with_env(
                     Ok(None) => break,
                     // Read error
                     Err(e) => {
-                        let _ = child.kill().await;
+                        child.kill_and_reap().await;
                         return Err(format!("claude CLI read error: {e}"));
                     }
                     // Got a line — parse stream-json event
                     Ok(Some(line)) => {
+                        let line = duduclaw_core::run_credential::redact(&line).into_owned();
                         // Reset keepalive timer on every received line
                         keepalive.reset();
 
@@ -500,17 +757,33 @@ pub(super) async fn spawn_claude_cli_with_env(
                         }
 
                         lines_seen += 1;
+                        let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+                        if let Some(event) = parsed.as_ref() {
+                            if line.len() <= crate::mcp_start::MAX_INIT_BYTES {
+                                crate::mcp_start::observe_init(home_dir, &step_agent_id, &mcp_names, event);
+                            }
+                        }
+
                         // Keep only a truncated tail for diagnostics (full line
                         // can contain the user's prompt — we don't want it on disk).
                         // `rate_limit_event` frames are excluded: embedding one in a
                         // failure diagnostic made `is_rate_limit_error` classify a
                         // healthy account as rate-limited ("rateLimitType" ⊃
                         // "ratelimit" — TODO-rate-limit-warning-misread-as-failure).
+                        // Thinking text never goes into diagnostics: partial
+                        // `stream_event` lines are skipped and thinking blocks of
+                        // an `assistant` line are reduced to their type.
                         if !crate::rate_limit_watch::line_is_rate_limit_frame(&line) {
-                            last_raw_line = line.chars().take(400).collect();
+                            if let Some(kept) = crate::thinking::claude_stream::diagnostic_line(
+                                &line,
+                                parsed.as_ref(),
+                            ) {
+                                last_raw_line = kept.chars().take(400).collect();
+                            }
                         }
 
-                        // Optional raw-stream debug log.
+                        // Optional raw-stream debug log (`thinking_delta` lines
+                        // are written as a marker, never their text).
                         if let Some(ref p) = stream_debug_path {
                             if let Ok(mut f) = std::fs::OpenOptions::new()
                                 .create(true)
@@ -518,12 +791,27 @@ pub(super) async fn spawn_claude_cli_with_env(
                                 .open(p)
                             {
                                 use std::io::Write;
-                                let _ = writeln!(f, "{line}");
+                                let logged = crate::thinking::claude_stream::debug_log_line(
+                                    &line,
+                                    parsed.as_ref(),
+                                );
+                                let _ = writeln!(f, "{logged}");
                             }
                         }
 
-                        if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if let Some(event) = parsed {
+                            idle.observe(&event);
                             events_parsed += 1;
+
+                            // Thinking display: a partial `stream_event` line is
+                            // handled there and never reaches foresight, the step
+                            // tracker, the operator collector or the final answer.
+                            // Text deltas enter the separate answer-stream gate.
+                            if thinking.observe(&event)
+                                == crate::thinking::claude_stream::Flow::Consumed
+                            {
+                                continue;
+                            }
 
                             // R2: feed the foresight scorer the raw event (it
                             // extracts tool_use / tool_result / TodoWrite itself)
@@ -552,29 +840,9 @@ pub(super) async fn spawn_claude_cli_with_env(
                             // stream and the ToolUse/TodoUpdate emission untouched.
                             // R1: the same step stream feeds the trajectory guard
                             // (runs even when no on_progress callback is attached).
-                            for step in step_tracker.ingest(&event) {
-                                // G12: persist the Start boundary (tool name +
-                                // the same CJK-capped args summary the live
-                                // step tree shows). End boundaries add no
-                                // transcript value and are not persisted.
-                                // TodoWrite is persisted separately as a richer
-                                // `todo_update` event (board snapshot) — skip it
-                                // here so the transcript doesn't show two cards
-                                // (a bare tool_step + the board) for one call.
-                                if step.phase == StepPhase::Start && step.tool != "TodoWrite" {
-                                    if let (Some(store), Some(key)) =
-                                        (step_store.as_deref(), step_session_key.as_deref())
-                                    {
-                                        step_seq += 1;
-                                        store.append_best_effort(
-                                            &step_agent_id,
-                                            key,
-                                            crate::run_steps::KIND_TOOL_STEP,
-                                            &step.tool,
-                                            step.summary.as_deref().unwrap_or(""),
-                                            step_seq,
-                                        );
-                                    }
+                            for (text, step) in narration.steps(&event, &mut step_tracker) {
+                                if let Some(text) = text {
+                                    crate::thinking::emit_narration(&text, "claude_cli");
                                 }
                                 let obs = crate::trajectory_guard::ToolStep::from(&step);
                                 for sig in traj_guard.observe_step(&obs) {
@@ -597,9 +865,12 @@ pub(super) async fn spawn_claude_cli_with_env(
                                         }
                                     }
                                 }
-                                if let Some(cb) = on_progress {
-                                    cb(ProgressEvent::Step(step));
-                                }
+                                // Gate before either persistence or delivery;
+                                // runs.get must replay exactly the live metadata.
+                                crate::thinking::emit_step_and_persist(
+                                    step, step_store.as_deref(), step_session_key.as_deref(),
+                                    &step_agent_id, &mut step_seq, on_progress,
+                                );
                             }
 
                             // L5 §14: count real invocations of approved custom
@@ -654,35 +925,14 @@ pub(super) async fn spawn_claude_cli_with_env(
                                         .get("subtype")
                                         .and_then(|s| s.as_str())
                                         .map(String::from);
-                                    let is_error = event
-                                        .get("is_error")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false);
-                                    if is_error {
-                                        let err_text = event
-                                            .get("result")
-                                            .and_then(|r| r.as_str())
-                                            .unwrap_or("Unknown stream-json error");
-                                        let _ = child.kill().await;
-                                        // Include captured stderr tail in the error so we can
-                                        // diagnose cases where Claude CLI sets is_error=true
-                                        // without a meaningful `result` text (e.g. --resume
-                                        // failures, internal CLI errors). Without this the
-                                        // error just says "Unknown stream-json error".
-                                        let stderr_tail = stderr_buf
-                                            .lock()
-                                            .ok()
-                                            .map(|g| g.trim().to_string())
-                                            .filter(|s| !s.is_empty())
-                                            .map(|s| {
-                                                let snippet = duduclaw_core::truncate_bytes(&s, 500);
-                                                format!(" | stderr: {snippet}")
-                                            })
-                                            .unwrap_or_default();
-                                        return Err(format!(
-                                            "claude CLI stream error: {err_text}{stderr_tail}"
-                                        ));
+                                    if let Some(error) = crate::work_outcome::result_error(
+                                        &event, max_turns,
+                                        if result_text.is_empty() { &partial_assistant_text } else { &result_text },
+                                    ) {
+                                        crate::process_group::finish_terminal(&mut child, hard_deadline.deadline(), true).await;
+                                        return Err(error);
                                     }
+                                    terminal_received = true;
                                     if let Some(text) = event.get("result").and_then(|r| r.as_str()) {
                                         // Only overwrite with the result event's text if it's
                                         // non-empty. When Claude uses tools, the final `result`
@@ -764,7 +1014,7 @@ pub(super) async fn spawn_claude_cli_with_env(
                                     // newer claude-code versions emit alongside the
                                     // synthetic assistant message on auth failure.
                                     if let Some(err) = event.get("error").and_then(|e| e.as_str()) {
-                                        let _ = child.kill().await;
+                                        child.kill_and_reap().await;
                                         return Err(format!(
                                             "claude CLI assistant error: {err}"
                                         ));
@@ -780,10 +1030,14 @@ pub(super) async fn spawn_claude_cli_with_env(
                                     // Surface the model the CLI ACTUALLY used —
                                     // may differ from the requested `--model`
                                     // (tier substitution, alias resolution).
+                                    // FIX: the CLI-reported name passes the one
+                                    // validation choke point; an invalid one is
+                                    // replaced by the requested `model`.
                                     if let Some(m) = event
                                         .pointer("/message/model")
                                         .and_then(|v| v.as_str())
-                                        .filter(|m| crate::runtime_dispatch::is_observed_claude_model(m))
+                                        .filter(|m| *m != "<synthetic>")
+                                        .map(|m| crate::runtime_dispatch::accepted_reported_model(m, model))
                                     {
                                         if reported_model.as_deref() != Some(m) {
                                             reported_model = Some(m.to_string());
@@ -798,76 +1052,35 @@ pub(super) async fn spawn_claude_cli_with_env(
                                         .pointer("/message/content")
                                         .and_then(|c| c.as_array())
                                     {
+                                        assistant_text = duduclaw_core::think_tags::last_assistant_text(content);
+                                        if !assistant_text.trim().is_empty() {
+                                            if !partial_assistant_text.is_empty() { partial_assistant_text.push_str("\n\n"); }
+                                            partial_assistant_text.push_str(&assistant_text);
+                                        }
                                         for block in content {
                                             let block_type = block.get("type").and_then(|t| t.as_str());
                                             match block_type {
                                                 Some("text") => {
                                                     text_blocks += 1;
-                                                    if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                                                        // Append, never replace: overwriting kept
-                                                        // only the LAST fragment of a long reply,
-                                                        // which reached the user as a few
-                                                        // characters with a two-digit token count.
-                                                        assistant_text.push_str(text);
-                                                    }
                                                 }
-                                                Some("thinking") => {
+                                                Some("thinking" | "redacted_thinking" | "reasoning") => {
                                                     thinking_blocks += 1;
                                                 }
                                                 Some("tool_use") => {
                                                     tool_use_blocks += 1;
-                                                    // G12: persist TodoWrite boards as todo_update
-                                                    // snapshots (independent of on_progress, so
-                                                    // callback-less spawns are covered too). The
-                                                    // preview is the SAME already-rendered board
-                                                    // the channels display — no raw args.
-                                                    if let (Some(store), Some(key)) =
-                                                        (step_store.as_deref(), step_session_key.as_deref())
-                                                    {
-                                                        if block.get("name").and_then(|n| n.as_str())
-                                                            == Some("TodoWrite")
-                                                        {
-                                                            if let Some(todos) = block
-                                                                .get("input")
-                                                                .and_then(parse_todo_write_input)
-                                                            {
-                                                                let done = todos
-                                                                    .iter()
-                                                                    .filter(|t| t.status == "completed")
-                                                                    .count();
-                                                                step_seq += 1;
-                                                                store.append_best_effort(
-                                                                    &step_agent_id,
-                                                                    key,
-                                                                    crate::run_steps::KIND_TODO_UPDATE,
-                                                                    &format!("{done}/{}", todos.len()),
-                                                                    &render_todo_list(&todos),
-                                                                    step_seq,
-                                                                );
-                                                            }
+                                                    let tool = block.get("name")
+                                                        .and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
+                                                    if tool == "TodoWrite" {
+                                                        if let Some(todos) = block.get("input").and_then(parse_todo_write_input) {
+                                                            crate::thinking::emit_todos_and_persist(
+                                                                todos, step_store.as_deref(), step_session_key.as_deref(),
+                                                                &step_agent_id, &mut step_seq, on_progress,
+                                                            );
+                                                            last_tool_reported = Some(tool);
+                                                            continue;
                                                         }
                                                     }
-                                                    // Extract tool name and detail for progress
-                                                    if let Some(cb) = on_progress {
-                                                        let tool = block.get("name")
-                                                            .and_then(|n| n.as_str())
-                                                            .unwrap_or("unknown")
-                                                            .to_string();
-
-                                                        // TodoWrite carries the agent's live task
-                                                        // list — surface it as a progress board
-                                                        // instead of a generic "using tool" line.
-                                                        if tool == "TodoWrite" {
-                                                            if let Some(todos) = block
-                                                                .get("input")
-                                                                .and_then(parse_todo_write_input)
-                                                            {
-                                                                cb(ProgressEvent::TodoUpdate { todos });
-                                                                last_tool_reported = Some(tool);
-                                                                continue;
-                                                            }
-                                                        }
-
+                                                    if on_progress.is_some() {
                                                         let detail = extract_tool_detail(block);
 
                                                         // Suppress duplicate: same tool consecutively
@@ -875,10 +1088,7 @@ pub(super) async fn spawn_claude_cli_with_env(
                                                             .as_ref()
                                                             .is_some_and(|prev| *prev == tool && detail.is_none());
                                                         if !dominated {
-                                                            cb(ProgressEvent::ToolUse {
-                                                                tool: tool.clone(),
-                                                                detail,
-                                                            });
+                                                            crate::thinking::emit_tool_progress(tool.clone(), detail, on_progress);
                                                             last_tool_reported = Some(tool);
                                                         }
                                                     }
@@ -908,38 +1118,71 @@ pub(super) async fn spawn_claude_cli_with_env(
             }
 
             // Priority 3: hard max timeout — kill truly hung processes
+            _ = idle.expired() => {
+                child.kill_and_reap().await;
+                return Err(idle.outcome(if result_text.is_empty() { partial_assistant_text.clone() } else { result_text.clone() }).encode());
+            }
             _ = &mut hard_deadline => {
-                warn!(
-                    "claude CLI hard timeout ({HARD_MAX_TIMEOUT_SECS}s) — killing process"
-                );
-                let _ = child.kill().await;
-                if result_text.is_empty() && !assistant_text.is_empty() {
-                    // No authoritative `result` text (tool-use turn, or the CLI
-                    // omitted it) — the accumulated assistant prose IS the reply.
-                    result_text = std::mem::take(&mut assistant_text);
-                }
-                if result_text.is_empty() {
-                    return Err(format!(
-                        "claude CLI hard timeout ({HARD_MAX_TIMEOUT_SECS}s, no output)"
-                    ));
-                }
-                warn!(
-                    "claude CLI hard timeout — returning partial result ({} chars)",
-                    result_text.len()
-                );
-                break;
+                child.kill_and_reap().await;
+                return Err(crate::work_outcome::WorkOutcome::TimeoutTotal {
+                    seconds: hard_max_timeout_secs,
+                    partial: if result_text.is_empty() { partial_assistant_text.clone() } else { result_text.clone() },
+                }.encode());
             }
         }
     }
 
+    // Close a thinking block the stream left open.
+    thinking.finish();
+
     // Wait for process to exit
-    let status = child.wait().await.map_err(|e| format!("wait error: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if !terminal_received {
+        if let Some(writer) = prompt_writer.as_mut() { writer.finish().await?; }
+    }
+    let status = if terminal_received {
+        crate::process_group::finish_terminal(&mut child, hard_deadline.deadline(), false).await
+    } else {
+        Some(child.child().wait().await.map_err(|e| format!("wait error: {e}"))?)
+    };
+    if !terminal_received { child.disarm(); }
+
+    // Reap stderr before matching: a fast option rejection can close stdout
+    // before the concurrent stderr reader has observed the diagnostic.
+    if let Some(mut task) = stderr_task {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    if requested_thinking_display && !thinking_display_retried && events_parsed == 0
+        && status.as_ref().is_some_and(|s| !s.success())
+        && stderr_buf.lock().ok().is_some_and(|tail| {
+            crate::thinking::claude_stream::unknown_thinking_display_option(&tail)
+        })
+    {
+        crate::thinking::claude_stream::mark_thinking_display_unsupported(&claude_path);
+        thinking_display_retried = true;
+        // Keep this compatibility failure inside the spawn call: the account
+        // rotator must never see it or cool down an otherwise healthy account.
+        continue;
+    }
+    if requested_partial_messages && !partial_messages_retried && events_parsed == 0
+        && status.as_ref().is_some_and(|s| !s.success())
+        && stderr_buf.lock().ok().is_some_and(|tail| {
+            crate::thinking::claude_stream::unknown_partial_messages_option(&tail)
+        })
+    {
+        partial_messages_retried = true;
+        // Old CLIs retain full assistant/result messages and final-answer delivery.
+        continue;
+    }
 
     // Snapshot stderr tail for error diagnostics.
     let stderr_tail: String = stderr_buf
         .lock()
         .ok()
-        .map(|g| g.chars().take(400).collect::<String>())
+        .map(|g| duduclaw_core::run_credential::redact(&g).chars().take(400).collect::<String>())
         .unwrap_or_default();
 
     // Compose the diagnostic summary that all error sites below embed.
@@ -954,7 +1197,7 @@ pub(super) async fn spawn_claude_cli_with_env(
          result_events={result_events} \
          result_subtype={:?} stop_reason={:?} \
          last_line={:?} stderr_tail={:?}",
-        status.code().unwrap_or(-1),
+        status.as_ref().and_then(|s| s.code()).unwrap_or(-1),
         last_result_subtype,
         last_stop_reason,
         last_raw_line,
@@ -967,25 +1210,17 @@ pub(super) async fn spawn_claude_cli_with_env(
     // a real result event with `is_error: true` and exit code 1. The
     // stream-json error check above should have caught those before we
     // reach here, but the exit-code gate is a defensive backstop.
-    if !status.success() {
+    if !terminal_received && !status.as_ref().is_some_and(|s| s.success()) {
         return Err(format!(
             "claude CLI exit {} ({diag})",
-            status.code().unwrap_or(-1)
+            status.as_ref().and_then(|s| s.code()).unwrap_or(-1)
         ));
     }
 
-    // Normal completion: with no authoritative `result` text (tool-use turns,
-    // or a CLI that omits the event), the accumulated assistant prose IS the
-    // reply. Folding it in here is what stops a long answer from arriving as
-    // its last fragment.
-    let mut result_text = result_text;
-    if result_text.is_empty() && !assistant_text.is_empty() {
-        result_text = std::mem::take(&mut assistant_text);
-    }
-    let result_text = result_text.trim().to_string();
-    if result_text.is_empty() {
-        return Err(format!("Empty response from claude CLI ({diag})"));
-    }
+    // Missing final result: use the last segment only for non-public sessions.
+    let result_text = duduclaw_core::think_tags::final_reply_text(
+        &result_text, &assistant_text, !public_fallback,
+    );
 
     // OTel GenAI: post-hoc usage recording onto the active `invoke_agent`
     // span (fields declared Empty at the instrumented entry — see
@@ -1051,5 +1286,37 @@ pub(super) async fn spawn_claude_cli_with_env(
         crate::runtime::extend_native_tool_events(operator_native_events);
     }
 
-    Ok(result_text)
+    // Record the consumed tokens before assembly decides whether to retry.
+    // For WebChat/public turns an empty success reaches that single owner
+    // through rotation, which also accounts for this attempt's cost.
+    if result_text.is_empty() && !super::assembly::current_session_retries_empty() {
+        return Err(format!("Empty response from claude CLI ({diag})"));
+    }
+    return Ok(result_text);
+    }
+    }).await
+}
+
+#[cfg(all(test, unix))]
+#[path = "cli_env_thinking_tests.rs"]
+mod cli_env_thinking_tests;
+
+fn resolve_minimal_context(work_dir: Option<&Path>) -> bool {
+    let env = std::env::var(duduclaw_core::agent_toml::ENV_MINIMAL_CONTEXT).ok();
+    minimal_context_with_override(work_dir, env.as_deref())
+}
+
+pub(super) fn minimal_context_with_override(work_dir: Option<&Path>, env: Option<&str>) -> bool {
+    if let Some(turn) = crate::runtime_dispatch::chat_turn_config(work_dir) {
+        if let Some(value) = env {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "no" | "off" => return false,
+                "1" | "true" | "yes" | "on" => return true,
+                _ => {}
+            }
+        }
+        return turn.sections.runtime.minimal_context.unwrap_or(true);
+    }
+    // Background/no-snapshot callers keep the legacy env + disk semantics.
+    duduclaw_core::agent_toml::resolve_minimal_context(work_dir)
 }

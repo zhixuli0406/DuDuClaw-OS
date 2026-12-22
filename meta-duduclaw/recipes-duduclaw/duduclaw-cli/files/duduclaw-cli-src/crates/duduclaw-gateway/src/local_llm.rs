@@ -190,6 +190,7 @@ impl ChatProvider for LocalChatProvider {
     }
 
     async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
+        crate::isolation_readiness::check_execution().map_err(LlmError::InvalidRequest)?;
         match &self.inner {
             Inner::Compat(p) => p.complete(req).await,
             Inner::Engine(engine) => {
@@ -230,6 +231,7 @@ impl ChatProvider for LocalChatProvider {
         &self,
         req: &ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
+        crate::isolation_readiness::check_execution().map_err(LlmError::InvalidRequest)?;
         match &self.inner {
             // Real SSE for HTTP endpoints.
             Inner::Compat(p) => p.stream(req).await,
@@ -439,6 +441,7 @@ pub(crate) async fn try_local_tool_loop(
     }
     req.messages.push(ChatMessage::user(prompt));
     req.tools = tools;
+    crate::prompt_identity::add_owner_ask_to_request(&mut req, &duduclaw_core::duduclaw_home()).await;
 
     // P1-4: enforce the agent's static PolicyKernel policy on this local
     // tool-loop path (complete mediation, I3). Empty policy → the kernel

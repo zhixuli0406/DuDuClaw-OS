@@ -119,6 +119,15 @@ pub fn attempt_env_overlay(
     out
 }
 
+fn apply_attempt_env(
+    cmd: &mut Command, account_env: &std::collections::HashMap<String, String>, private_tmp: &Path,
+) {
+    duduclaw_core::spawn_env::apply_claude_account_env_std(cmd, account_env);
+    for (key, value) in attempt_env_overlay(account_env, private_tmp) {
+        match value { Some(value) => { cmd.env(key, value); }, None => { cmd.env_remove(key); } }
+    }
+}
+
 /// What the stream-json output of one call reported.
 #[derive(Debug, Clone, Default)]
 pub struct StreamSummary {
@@ -474,7 +483,7 @@ impl AttemptRunner for ClaudeAttemptRunner {
         let model = match req.model.as_ref() {
             Some(model) if !model.trim().is_empty() => model.clone(),
             _ => {
-                let config = std::fs::read_to_string(self.home_dir.join("agents").join(&req.agent_id).join("agent.toml"))
+                let config = std::fs::read_to_string(crate::budget::agent_dir_for_id(&self.home_dir, &req.agent_id).join("agent.toml"))
                     .map_err(|e| AttemptInfraError::Spawn(e.to_string()))?;
                 config.parse::<toml::Table>().ok()
                     .and_then(|v| v.get("model")?.get("preferred")?.as_str().map(str::to_owned))
@@ -488,6 +497,9 @@ impl AttemptRunner for ClaudeAttemptRunner {
         let mut incurred = NodeCost { usd_source: CostSource::Reported, ..Default::default() };
         let mut last = String::new();
         for retry in 0..=2u32 {
+            let agent_dir = crate::budget::agent_dir_for_id(&self.home_dir, &req.agent_id);
+            crate::budget::gate_before_spawn(&self.home_dir, Some(&agent_dir), &req.agent_id, "discovery_native")
+                .await.map_err(|e| AttemptInfraError::Spawn(e.to_string()))?;
             if retry > 0 { seed.restore(&node)?; }
             read_guards.iter().try_for_each(super::workspace::IntegrityGuard::verify).map_err(|e| AttemptInfraError::Spawn(e.to_string()))?;
             let account = rotator.select_with_pool(&req.account_pool).await.ok_or(AttemptInfraError::NoAccount)?;
@@ -516,9 +528,7 @@ impl AttemptRunner for ClaudeAttemptRunner {
             cmd.args(build_claude_argv(&model, req.max_turns, &empty)).arg("--settings").arg(&settings).current_dir(&node)
                 .env_clear().envs(duduclaw_core::spawn_env::agent_cli_spawn_env_pairs());
             for path in &read_workspaces { cmd.arg("--add-dir").arg(path); }
-            for (key, value) in attempt_env_overlay(&account.env_vars, &private_path) {
-                match value { Some(v) => { cmd.env(key, v); }, None => { cmd.env_remove(key); } }
-            }
+            apply_attempt_env(&mut cmd, &account.env_vars, &private_path);
             // Explicitly erase ambient vendor configuration; only the selected
             // account's credentials are injected above.
             cmd.env_remove("PYTHONPATH").env_remove("LD_PRELOAD").env_remove("DYLD_INSERT_LIBRARIES");
@@ -546,6 +556,7 @@ impl AttemptRunner for ClaudeAttemptRunner {
                     pids: 256, allow_unconfined: false, operator_identity: false })
                     .map_err(|_| AttemptInfraError::IsolationUnavailable)?
             };
+            duduclaw_core::ns_guard::guard_command_std(&mut cmd);
             let _lease_guard = acquire_attempt_slot(&self.home_dir, self.max_concurrency, budget, seed_deadline).await?;
             let cfg = duduclaw_core::dispatch_guard::DispatchGuardConfig::from_home(&self.home_dir);
             if let duduclaw_core::dispatch_guard::DispatchGuardDecision::Trip { reason, .. } =
@@ -627,7 +638,9 @@ impl AttemptRunner for ClaudeAttemptRunner {
                 if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
                     crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(crate::runtime::GoalRoundAttribution {
                         episode_id: req.run_id.clone(), round: req.cell_id.strip_prefix('r').and_then(|v|v.split('-').next()).and_then(|v|v.parse().ok())
-                    }, telemetry.record(&req.agent_id, crate::cost_telemetry::RequestType::Dispatch,
+                    }, telemetry.record_account(crate::cost_telemetry::AccountAttribution::managed(
+                        &account.id, &account.provider, &account.auth_method, "claude"),
+                        &req.agent_id, crate::cost_telemetry::RequestType::Dispatch,
                         summary.model.as_deref().unwrap_or(""), usage)).await;
                 }
             }
@@ -696,8 +709,14 @@ impl AttemptRunnerFactory {
     pub async fn for_run(home_dir: PathBuf, config: &DiscoveryConfig,
         budget: SharedBudget, operator_identity: bool) -> Result<Self, AttemptInfraError> {
         if config.account_pool.is_empty() && !(operator_identity && config.attempt.allow_shared_account_pool) { return Err(AttemptInfraError::NoAccount); }
+        // Missing runtime policy must not enable default host credentials.
+        let content = tokio::fs::read_to_string(home_dir.join("config.toml")).await
+            .map_err(|_| AttemptInfraError::Spawn("account configuration unavailable".into()))?;
+        let table: toml::Table = content.parse()
+            .map_err(|_| AttemptInfraError::Spawn("invalid account configuration".into()))?;
         let rotator = AccountRotator::new(RotationStrategy::RoundRobin, 120);
-        rotator.load_from_config(&home_dir).await.map_err(AttemptInfraError::Spawn)?;
+        rotator.load_from_config_table(&home_dir, &table).await.map_err(AttemptInfraError::Spawn)?;
+        crate::cost_telemetry::seed_account_spend(&rotator, &home_dir).await;
         Ok(Self { home_dir, attempt: config.attempt.clone(), quota:super::attempt_container::QuotaLimits {max_run_bytes:config.max_run_bytes,max_total_bytes:config.max_total_bytes}, allow_unconfined: config.allow_unconfined, operator_identity,
             budget: Some(budget), account_rotator: Some(Arc::new(rotator)),
             extra_read_paths: config.attempt_extra_read_paths.clone(), max_concurrency: 4 })
@@ -708,6 +727,7 @@ impl AttemptRunnerFactory {
     pub fn check_runtime_capability(attempt:&AttemptSettings,runtime:&str)
         ->Result<super::attempt_adapter::RuntimeFamily,AttemptInfraError> {
         let family=super::attempt_adapter::RuntimeFamily::parse(runtime)?;
+        attempt.ensure_active_runtime_configuration().map_err(AttemptInfraError::RuntimeUnsupported)?;
         if attempt.strict_usd {return Err(AttemptInfraError::StrictUsdUnsupported(runtime.into()));}
         match attempt.sandbox {
             AttemptSandbox::Native=>return Err(AttemptInfraError::IsolationUnavailable),
@@ -721,12 +741,6 @@ impl AttemptRunnerFactory {
                 if !attempt.runtimes.contains_key(family.name()) {return Err(AttemptInfraError::IsolationUnavailable);}
             }
             _=>{},
-        }
-        // R1 (2026-10): a configured `gemini` attempt runtime still runs;
-        // warn once per process where it is resolved (create/catalog/run),
-        // not in `RuntimeFamily::parse`, which write paths share.
-        if let Some(rt)=duduclaw_core::types::RuntimeType::from_id(family.name()) {
-            crate::runtime_config::warn_once_if_deprecated_runtime(rt,crate::runtime_config::DeprecatedRuntimeSource::DiscoveryAttempt);
         }
         Ok(family)
     }
@@ -760,6 +774,8 @@ struct ContainerAttemptRunner {
 #[async_trait]
 impl AttemptRunner for ContainerAttemptRunner {
     async fn run_attempt(&self,req:&AttemptRequest)->Result<AttemptOutcome,AttemptInfraError> {
+        // Recheck even a directly constructed runner before any workspace/budget side effect.
+        super::attempt_adapter::RuntimeFamily::parse(self.family.name())?;
         let factory=&self.factory;
         let budget=factory.budget.as_ref().ok_or(AttemptInfraError::BudgetExhausted)?;
         if budget.is_cancelled() || budget.remaining_wall().is_zero() {return Err(AttemptInfraError::BudgetExhausted);}
@@ -780,19 +796,27 @@ impl AttemptRunner for ContainerAttemptRunner {
         let mut rejected=std::collections::BTreeSet::new();
         let mut next=None;
         for retry in 0..=2 {
+            let agent_dir = crate::budget::agent_dir_for_id(&factory.home_dir, &req.agent_id);
+            crate::budget::gate_before_spawn(&factory.home_dir, Some(&agent_dir), &req.agent_id, "discovery_container")
+                .await.map_err(|e| AttemptInfraError::Spawn(e.to_string()))?;
             if retry>0 {seed.restore(&node)?;}
             read_guards.iter().try_for_each(super::workspace::IntegrityGuard::verify).map_err(|e|AttemptInfraError::Spawn(e.to_string()))?;
             let timeout=req.timeout.min(budget.remaining_wall());
             let (account,env)=match next.take() { Some(found)=>found, None=>self.usable_account(rotator,req,&rejected).await? };
-            let argv=self.family.argv(model,req.max_turns,&node);
-            let files=super::attempt_adapter::runtime_files(self.family,&node,req.max_turns,&req.prompt);
+            let argv=self.family.argv(model,req.max_turns,&node)?;
+            let files=super::attempt_adapter::runtime_files(self.family,&req.prompt);
+            let mut image=self.image.clone();
+            let argv=if self.family==super::attempt_adapter::RuntimeFamily::Codex {
+                let (executable, checked)=super::attempt_adapter::codex_container_command(&image.executable,argv);
+                image.executable=executable; checked
+            } else { argv };
             // The attempt runs model-driven code under --memory / --pids-limit:
             // on a rootless engine those must be shown to take effect first.
             if let Err(verdict)=crate::task_sandbox::container::resource_limits(&self.image.image).await {
                 tracing::warn!(reason=verdict.code(),"discovery attempt refused: container resource limits not enforced");
                 return Err(AttemptInfraError::IsolationUnavailable);
             }
-            let prepared=super::attempt_container::prepare_with_files(&factory.home_dir,req,&factory.attempt,factory.quota,&self.image,&argv,&env,&files,timeout)?;
+            let prepared=super::attempt_container::prepare_with_files(&factory.home_dir,req,&factory.attempt,factory.quota,&image,&argv,&env,&files,timeout)?;
             drop(env);
             let _lease=acquire_attempt_slot(&factory.home_dir,factory.max_concurrency,budget,seed_deadline).await?;
             let guard=duduclaw_core::dispatch_guard::DispatchGuardConfig::from_home(&factory.home_dir);
@@ -827,8 +851,7 @@ impl AttemptRunner for ContainerAttemptRunner {
                 match verdict {
                     super::attempt_guard::GuardVerdict::ToolViolation{tool}=>{stop=Some(StopCause::ToolViolation(tool));return false;}
                     super::attempt_guard::GuardVerdict::StepLimit=>{
-                        // agy: every generation's usage is in the stream. Codex
-                        // reports usage only per turn, so its total stays unknown.
+                        // Codex reports usage only per turn, so its total stays unknown.
                         transcript.push_str(&adapter.synthetic_result().to_string());transcript.push('\n');
                         stop=Some(StopCause::StepLimit);return false;
                     }
@@ -843,11 +866,6 @@ impl AttemptRunner for ContainerAttemptRunner {
                 keep
             });
             let result=tokio::select! { result=execution=>result, _=budget.cancelled()=>Err(AttemptInfraError::BudgetExhausted) };
-            // A natural end (or the wall clock) with a forbidden tool whose
-            // hook denial was never confirmed is a violation.
-            if stop.is_none() && result.is_ok() {
-                if let super::attempt_guard::GuardVerdict::ToolViolation{tool}=stream_guard.finish() { stop=Some(StopCause::ToolViolation(tool)); }
-            }
             let summary=parse_stream(&transcript);let cost=call_cost_for(family,summary.model.as_deref().unwrap_or(model),&summary);
             budget.finish_accounted_call(call,cost.usd,cost.source);accumulate_cost(&mut incurred,cost);
             seed.guard.verify().map_err(|e|AttemptInfraError::Spawn(e.to_string()))?;
@@ -858,7 +876,9 @@ impl AttemptRunner for ContainerAttemptRunner {
                 if let Some(telemetry)=crate::cost_telemetry::get_telemetry() {
                     crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(crate::runtime::GoalRoundAttribution {
                         episode_id:req.run_id.clone(),round:req.cell_id.strip_prefix('r').and_then(|v|v.split('-').next()).and_then(|v|v.parse().ok())
-                    },telemetry.record(&req.agent_id,crate::cost_telemetry::RequestType::Dispatch,summary.model.as_deref().unwrap_or(""),usage)).await;
+                    },telemetry.record_account(crate::cost_telemetry::AccountAttribution::managed(
+                        &account.id, &account.provider, &account.auth_method, family.name()),
+                        &req.agent_id,crate::cost_telemetry::RequestType::Dispatch,summary.model.as_deref().unwrap_or(""),usage)).await;
                 }
             }
             if let Err(AttemptInfraError::CleanupFailed(reason))=&result {return Err(AttemptInfraError::CleanupFailed(reason.clone()));}
@@ -875,6 +895,10 @@ impl AttemptRunner for ContainerAttemptRunner {
             match result {
                 Ok(output)=>{
                     incurred.wall_secs+=output.wall_secs;
+                    if family==super::attempt_adapter::RuntimeFamily::Codex && output.status.code()==Some(78)
+                        && output.stderr.contains("Codex MCP configuration refused:") {
+                        return Err(AttemptInfraError::RuntimeUnsupported(output.stderr.trim().into()));
+                    }
                     // The trusted PID 1 refused its own setup: retrying replays the same input.
                     if output.status.code()==Some(SUPERVISOR_SETUP_FAILED) && transcript.is_empty() && unparsable==0 {
                         return Err(AttemptInfraError::Spawn("attempt supervisor setup failed".into()));
@@ -920,7 +944,10 @@ impl ContainerAttemptRunner {
         } else {None};
         let mut seen=std::collections::BTreeSet::new();
         for _ in 0..MAX_ACCOUNT_SELECTIONS {
-            let Some(account)=rotator.select_for_provider_with_pool(provider,&req.account_pool).await else {break};
+            // Exclude accounts already walked, or an unusable first pick comes
+            // back every time and ends the walk (2026-10-22 rotation fix).
+            let tried:Vec<String>=seen.iter().cloned().collect();
+            let Some(account)=rotator.select_for_provider_with_pool_excluding(provider,&req.account_pool,&tried).await else {break};
             if !seen.insert(account.id.clone()) {break;}
             if !req.account_pool.is_empty() {
                 let label=rotator.status().await.into_iter().find(|a|a.id==account.id).map(|a|a.label);

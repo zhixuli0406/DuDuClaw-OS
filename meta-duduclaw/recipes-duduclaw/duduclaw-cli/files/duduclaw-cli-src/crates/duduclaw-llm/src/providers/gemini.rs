@@ -125,6 +125,8 @@ pub(crate) fn build_request_body(req: &ChatRequest) -> Value {
                             parts.push(p);
                         }
                     }
+                    // Anthropic-only ciphertext: meaningless to Gemini.
+                    ContentPart::RedactedReasoning { .. } => {}
                 }
             }
             // Orphaned signature (no following functionCall): attach to a
@@ -515,14 +517,13 @@ impl ChatProvider for GeminiProvider {
     async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
         let (_, bare_model) = split_model_id(&req.model);
         let body = build_request_body(req);
-        let response = http_client()
+        let admission = duduclaw_core::autonomy_handoff::admit().await
+            .map_err(LlmError::InvalidRequest)?;
+        let response = super::send_model_request(http_client()
             .post(self.generate_url(bare_model))
             .header("x-goog-api-key", &self.auth.api_key)
             .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| classify_transport(&e))?;
+            .json(&body), admission).await?;
 
         let status = response.status();
         if !status.is_success() {
@@ -543,14 +544,13 @@ impl ChatProvider for GeminiProvider {
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
         let (_, bare_model) = split_model_id(&req.model);
         let body = build_request_body(req);
-        let response = http_client()
+        let admission = duduclaw_core::autonomy_handoff::admit().await
+            .map_err(LlmError::InvalidRequest)?;
+        let response = super::send_model_request(http_client()
             .post(self.stream_url(bare_model))
             .header("x-goog-api-key", &self.auth.api_key)
             .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| classify_transport(&e))?;
+            .json(&body), admission).await?;
 
         let status = response.status();
         if !status.is_success() {

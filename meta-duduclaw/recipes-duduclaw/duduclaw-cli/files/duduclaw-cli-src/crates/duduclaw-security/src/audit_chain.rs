@@ -19,10 +19,9 @@
 //! sequence). [`append_chained_line`] therefore holds the SAME advisory lock
 //! (`duduclaw_core::platform::flock_exclusive`) the audit writers already
 //! took for corruption-avoidance, but widens its scope to cover the
-//! read-then-write critical section, not just the write. A flock failure is
-//! warned, not fatal — matching the pre-existing convention in this
-//! module's callers (best-effort concurrency safety, not a hard guarantee;
-//! see `duduclaw_security::audit`'s own doc comments on the same trade-off).
+//! read-then-write critical section, not just the write. Lock failures abort
+//! the append. Rotating tool-log writers additionally hold the stable sidecar
+//! lock shared with snapshot readers, covering rotation and append together.
 //!
 //! ## Rotation boundary semantics (documented choice — task requirement)
 //!
@@ -56,7 +55,9 @@
 //! ## Backward compatibility with pre-chaining rows
 //!
 //! Rows written before this module shipped have no `_prev_hash` field at
-//! all. [`verify_chain`] treats such a row as unchecked (nothing to verify
+//! all. Only a prefix of valid legacy objects is allowed. A legacy or malformed
+//! row after chaining starts fails verification. [`verify_chain`] treats a
+//! legacy prefix row as unchecked (nothing to verify
 //! about IT), but its raw on-disk bytes still participate as the "previous
 //! line" that the NEXT chained row's `_prev_hash` is verified against — so a
 //! file that mixes legacy rows followed by newly-chained rows verifies
@@ -78,6 +79,8 @@ use std::path::Path;
 use ring::digest;
 #[cfg(unix)]
 use tracing::warn;
+
+pub(crate) const SECURITY_AUDIT_FILE_MODE: u32 = 0o600;
 
 /// Sentinel `_prev_hash` for the first record in a chain — a brand-new file,
 /// or the first record after a rotation boundary (see module docs). 64
@@ -130,11 +133,24 @@ pub fn last_line_hash(path: &Path) -> io::Result<String> {
 /// `unix_create_mode`: when `Some(mode)`, the file is created with that mode
 /// (Unix only, mirrors the `tool_calls.jsonl` 0600 discipline) and tightened
 /// to it on every append if an existing file's permissions drifted wider.
-/// `None` leaves file creation at the process umask — unchanged from the
-/// historical `security_audit.jsonl` behavior.
+/// `None` leaves file creation at the process umask without tightening.
 ///
 /// See the module doc for the concurrency contract (lock spans read+write).
 pub fn append_chained_line(
+    path: &Path,
+    record: serde_json::Map<String, serde_json::Value>,
+    unix_create_mode: Option<u32>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    { append_chained_line_locked(path, record, unix_create_mode) }
+    #[cfg(not(unix))]
+    { duduclaw_core::with_file_lock(path, || append_chained_line_locked(path, record, unix_create_mode)) }
+}
+
+// Rotating callers hold the stable family sidecar lock, including rotation.
+// Non-rotating Unix callers retain the data-file lock protocol; some already
+// hold a sidecar themselves, so do not reacquire it here.
+pub(crate) fn append_chained_line_locked(
     path: &Path,
     record: serde_json::Map<String, serde_json::Value>,
     unix_create_mode: Option<u32>,
@@ -156,12 +172,8 @@ pub fn append_chained_line(
 
     #[cfg(unix)]
     {
-        // Widen the lock to cover the read-tail step below too — see module
-        // doc "Concurrency" section. Warn-not-fail matches the pre-existing
-        // convention in `duduclaw_security::audit`'s writers.
-        if let Err(e) = duduclaw_core::platform::flock_exclusive(&file) {
-            warn!("flock failed on {}: {e}", path.display());
-        }
+        // Retain compatibility with data-file readers as well as the sidecar.
+        duduclaw_core::platform::flock_exclusive(&file)?;
         if let Some(mode) = unix_create_mode {
             tighten_permissions(&file, mode, path);
         }
@@ -180,8 +192,154 @@ pub fn append_chained_line(
         // instead — the same cross-process primitive `bus_queue.jsonl` uses.
         // (`unix_create_mode` is, as named, unix-only; NTFS ACLs apply here.)
         let _ = unix_create_mode;
-        duduclaw_core::with_file_lock(path, || chain_and_write(path, &file, record))
+        chain_and_write(path, &file, record)
     }
+}
+
+/// [`append_chained_line`] (no create-mode tightening) with a **hard upper
+/// bound** on the writer-lock wait, for callers that must not wait
+/// unboundedly on a busy log. Same lock protocol: on Unix the data-file
+/// `flock`, taken with `duduclaw_core::fs_lock::lock_handle_within`; elsewhere
+/// the sidecar lock via `with_file_lock_timeout`. A lock not acquired within
+/// `lock_wait` is an [`io::ErrorKind::TimedOut`] error and nothing is written.
+/// Every failure is returned.
+pub fn append_chained_line_within(
+    path: &Path,
+    record: serde_json::Map<String, serde_json::Value>,
+    lock_wait: std::time::Duration,
+) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let guard = duduclaw_core::fs_lock::lock_handle_within(file, lock_wait)?;
+        chain_and_write(path, guard.file(), record)
+    }
+    #[cfg(not(unix))]
+    {
+        duduclaw_core::with_file_lock_timeout(path, lock_wait, || {
+            let file = OpenOptions::new().create(true).append(true).open(path)?;
+            chain_and_write(path, &file, record)
+        })
+    }
+}
+
+/// A fail-closed writer for access-control audit events. The sidecar lock
+/// serializes Windows writers; on Unix the data-file flock also serializes
+/// with the existing best-effort writer. Neither lock failure is ignored.
+/// Sync the appended event before its caller can release protected content.
+pub fn append_chained_line_strict(
+    path: &Path,
+    record: serde_json::Map<String, serde_json::Value>,
+) -> io::Result<()> {
+    strict_append(path, record, None).map(|_| ())
+}
+
+/// Predicate over one parsed line of a chained log.
+pub type LineMatch<'a> = &'a dyn Fn(&serde_json::Value) -> bool;
+
+/// [`append_chained_line_strict`] at most once: when a line that starts at
+/// or after byte `since` already satisfies `present`, nothing is written and
+/// `Ok(false)` is returned; otherwise the record is appended and synced
+/// (`Ok(true)`). The check and the append are one critical section under
+/// the same locks every writer of the file takes, so no concurrent writer
+/// can slip a matching line in between.
+///
+/// For a caller that durably stored `since` (from [`chained_len`]) before
+/// its first append attempt: only the lines appended after that point are
+/// read, never the whole log. A log shorter than `since` was replaced, and
+/// is then checked from its start.
+pub fn append_chained_line_strict_once(
+    path: &Path,
+    record: serde_json::Map<String, serde_json::Value>,
+    since: u64,
+    present: LineMatch<'_>,
+) -> io::Result<bool> {
+    strict_append(path, record, Some((since, present)))
+}
+
+/// Length in bytes of the chained log at `path`, 0 when it does not exist.
+/// The log is append-only, so every line appended after this call starts at
+/// or after the returned offset. A non-file in its place is an error.
+pub fn chained_len(path: &Path) -> io::Result<u64> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "audit log path is not a file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a line starting at or after byte `since` satisfies `present`.
+/// Must run under the writer lock. Lines are parsed from raw bytes (an
+/// offset may fall inside a multi-byte character of a line before it).
+fn present_since(path: &Path, since: u64, present: LineMatch<'_>) -> io::Result<bool> {
+    use std::io::Seek;
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    file.seek(io::SeekFrom::Start(if len < since { 0 } else { since }))?;
+    for line in BufReader::new(file).split(b'\n') {
+        let line = line?;
+        if serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|value| present(&value)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn strict_append(
+    path: &Path,
+    record: serde_json::Map<String, serde_json::Value>,
+    once: Option<(u64, LineMatch<'_>)>,
+) -> io::Result<bool> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    duduclaw_core::with_file_lock(path, || {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(SECURITY_AUDIT_FILE_MODE);
+        }
+        let file = opts.open(path)?;
+        #[cfg(unix)]
+        {
+            duduclaw_core::platform::flock_exclusive(&file)?;
+            // Permission failures are warned, but must not discard the event.
+            tighten_permissions(&file, SECURITY_AUDIT_FILE_MODE, path);
+        }
+        if let Some((since, present)) = once
+            && present_since(path, since, present)?
+        {
+            // The previous append may have failed during sync, after writing
+            // the line. A deduplicated acknowledgement must be durable too.
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                fs::File::open(parent)?.sync_all()?;
+            }
+            return Ok(false);
+        }
+        chain_and_write(path, &file, record)?;
+        file.sync_all()?;
+        // File fsync alone does not persist a newly created directory
+        // entry. Do this on every append to avoid an exists/create race.
+        #[cfg(unix)]
+        {
+            let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(true)
+    })
 }
 
 /// The critical section: read the current tail hash, chain the record to it,
@@ -237,46 +395,56 @@ impl ChainVerifyResult {
 
 /// Verify the hash-chain integrity of a JSONL audit file.
 ///
-/// Missing file ⇒ trivially `Intact { lines_checked: 0 }`. A line without a
-/// `_prev_hash` field (legacy row, or a line that isn't even valid JSON) is
-/// not itself checked, but its raw bytes still participate as the "previous
-/// line" a later chained row's `_prev_hash` is verified against — see module
-/// docs. This is what makes a corruption that breaks a line's own JSON
-/// syntax still detectable: the corruption changes that line's raw bytes,
-/// so the NEXT chained line's `_prev_hash` claim (computed against the
-/// pre-corruption bytes) no longer matches.
+/// Missing file ⇒ trivially `Intact { lines_checked: 0 }`. Valid JSON objects
+/// without `_prev_hash` are permitted only as a legacy prefix. Once chaining
+/// starts, every row must carry a matching string hash. Malformed
+/// JSON, non-object rows and malformed hash fields always fail closed.
+/// Rotation starts a new segment; this verifies only the current file, not
+/// archived segments, tail completeness, or authenticity against an anchor.
 pub fn verify_chain(path: &Path) -> io::Result<ChainVerifyResult> {
     if !path.exists() {
         return Ok(ChainVerifyResult::Intact { lines_checked: 0 });
     }
     let content = fs::read_to_string(path)?;
+    Ok(verify_chain_content(&content))
+}
 
+/// Verify exactly the snapshot that a caller will consume, without reopening a path.
+/// Preserves the legacy-prefix and rotation-segment rules of `verify_chain`.
+pub fn verify_chain_content(content: &str) -> ChainVerifyResult {
     let mut prev_raw: Option<String> = None;
     let mut checked = 0usize;
 
     for (line_index, line) in content.lines().enumerate() {
         let line_number = line_index + 1;
         if line.trim().is_empty() {
+            if checked > 0 { return ChainVerifyResult::Broken { line_number }; }
             continue;
         }
 
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            if let Some(claimed) = v.get("_prev_hash").and_then(|x| x.as_str()) {
+        let value = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(serde_json::Value::Object(value)) => value,
+            _ => return ChainVerifyResult::Broken { line_number },
+        };
+        match value.get("_prev_hash") {
+            Some(serde_json::Value::String(claimed)) => {
                 let expected = match &prev_raw {
                     None => genesis_hash(),
                     Some(p) => sha256_hex(p.as_bytes()),
                 };
-                if claimed != expected {
-                    return Ok(ChainVerifyResult::Broken { line_number });
+                if claimed != &expected {
+                    return ChainVerifyResult::Broken { line_number };
                 }
                 checked += 1;
             }
+            None if checked == 0 => (),
+            _ => return ChainVerifyResult::Broken { line_number },
         }
 
         prev_raw = Some(line.to_string());
     }
 
-    Ok(ChainVerifyResult::Intact { lines_checked: checked })
+    ChainVerifyResult::Intact { lines_checked: checked }
 }
 
 #[cfg(test)]
@@ -305,6 +473,85 @@ mod tests {
             m.insert((*k).to_string(), serde_json::Value::String((*v).to_string()));
         }
         m
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_existing_sidecar_caller_does_not_relock_sidecar() {
+        // credential_ledger already owns this sidecar before calling the
+        // non-rotating security writer. Preserve its data-file lock protocol.
+        let home = fresh_home();
+        let path = home.join("security_audit.jsonl");
+        duduclaw_core::with_file_lock(&path, || {
+            append_chained_line(&path, obj(&[("event", "credential_ledger")]), None)
+        }).unwrap();
+        assert!(verify_chain(&path).unwrap().is_intact());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_append_times_out_on_a_held_writer_lock() {
+        let home = fresh_home();
+        let path = home.join("security_audit.jsonl");
+        append_chained_line(&path, obj(&[("event", "one")]), None).unwrap();
+        // Another writer holds the data-file lock the best-effort writer takes.
+        let holder = OpenOptions::new().append(true).open(&path).unwrap();
+        duduclaw_core::platform::flock_exclusive(&holder).unwrap();
+        let started = std::time::Instant::now();
+        let err = append_chained_line_within(&path, obj(&[("event", "two")]), std::time::Duration::from_millis(150))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        drop(holder);
+        append_chained_line_within(&path, obj(&[("event", "two")]), std::time::Duration::from_millis(150)).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.lines().count(), 2);
+        assert!(verify_chain(&path).unwrap().is_intact());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn snapshot_verifier_uses_captured_bytes_after_path_changes() {
+        let home = fresh_home();
+        let path = home.join("test.jsonl");
+        append_chained_line(&path, obj(&[("event", "one")]), None).unwrap();
+        append_chained_line(&path, obj(&[("event", "two")]), None).unwrap();
+        let snapshot = std::fs::read_to_string(&path).unwrap();
+        assert!(verify_chain_content(&snapshot).is_intact());
+        std::fs::write(&path, snapshot.replacen("one", "bad", 1)).unwrap();
+        assert!(!verify_chain(&path).unwrap().is_intact());
+        assert!(verify_chain_content(&snapshot).is_intact());
+        std::fs::remove_file(&path).unwrap();
+        assert!(verify_chain_content(&snapshot).is_intact());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn strict_once_appends_only_when_no_match_follows_the_stored_offset() {
+        let home = fresh_home();
+        let path = home.join("test.jsonl");
+        assert_eq!(chained_len(&path).unwrap(), 0);
+        append_chained_line_strict(&path, obj(&[("id", "old")])).unwrap();
+        let since = chained_len(&path).unwrap();
+        fn is(id: &'static str) -> impl Fn(&serde_json::Value) -> bool {
+            move |line| line["id"] == id
+        }
+        // First delivery writes; a replay from the same offset does not.
+        assert!(append_chained_line_strict_once(&path, obj(&[("id", "a")]), since, &is("a")).unwrap());
+        append_chained_line_strict(&path, obj(&[("id", "other")])).unwrap();
+        assert!(!append_chained_line_strict_once(&path, obj(&[("id", "a")]), since, &is("a")).unwrap());
+        // A match before the offset is not looked at (only the tail is read).
+        let tail = chained_len(&path).unwrap();
+        assert!(append_chained_line_strict_once(&path, obj(&[("id", "a")]), tail, &is("a")).unwrap());
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.lines().filter(|l| l.contains("\"a\"")).count(), 2);
+        assert!(verify_chain(&path).unwrap().is_intact());
+        // An offset past the end (replaced log) checks the whole file.
+        assert!(!append_chained_line_strict_once(&path, obj(&[("id", "old")]), u64::MAX, &is("old")).unwrap());
+        // A directory in place of the log has no position.
+        assert!(chained_len(&home).is_err());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -458,6 +705,38 @@ mod tests {
         let lines: Vec<&str> = body.lines().collect();
         let first_chained: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(first_chained["_prev_hash"], sha256_hex(lines[1].as_bytes()));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // F6 regression tests; not run (owner forbids builds).
+    #[test]
+    fn chained_tail_rejects_legacy_malformed_and_non_string_hash_rows() {
+        let home = fresh_home();
+        let path = home.join("test.jsonl");
+        append_chained_line(&path, obj(&[("event", "chained")]), None).unwrap();
+        let prefix = std::fs::read_to_string(&path).unwrap();
+        for tail in ["", " ", r#"{"event":"unchained"}"#, "{broken", "null", "[]", r#"{"_prev_hash":null}"#, r#"{"_prev_hash":1}"#, r#"{"_prev_hash":"short"}"#] {
+            std::fs::write(&path, format!("{prefix}{tail}\n")).unwrap();
+            assert_eq!(verify_chain(&path).unwrap(), ChainVerifyResult::Broken { line_number: 2 });
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn legacy_prefix_must_be_valid_objects_and_cannot_recur() {
+        let home = fresh_home();
+        let path = home.join("test.jsonl");
+        for legacy in ["{broken", "null", "[]", r#"{"_prev_hash":false}"#] {
+            std::fs::write(&path, format!("{legacy}\n")).unwrap();
+            assert_eq!(verify_chain(&path).unwrap(), ChainVerifyResult::Broken { line_number: 1 });
+        }
+        std::fs::write(&path, "{\"event\":\"legacy\"}\n").unwrap();
+        append_chained_line(&path, obj(&[("event", "chained")]), None).unwrap();
+        let mut content = std::fs::read_to_string(&path).unwrap();
+        content.push_str("{\"event\":\"late legacy\"}\n");
+        std::fs::write(&path, content).unwrap();
+        append_chained_line(&path, obj(&[("event", "later chained")]), None).unwrap();
+        assert_eq!(verify_chain(&path).unwrap(), ChainVerifyResult::Broken { line_number: 3 });
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -1,0 +1,1 @@
+function e(e){if(!e||typeof e!=`object`)return;let t=e;return typeof t.data?.code==`string`?t.data.code:typeof t.code==`string`?t.code:void 0}function t(e){if(typeof e==`string`)return e;if(e&&typeof e==`object`&&`message`in e&&typeof e.message==`string`)return e.message}export{t as n,e as t};

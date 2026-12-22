@@ -1,3 +1,5 @@
+// ExecutionBackend async futures need a deeper Send proof than the default recursion limit.
+#![recursion_limit = "512"]
 #![allow(clippy::empty_line_after_doc_comments)]
 #![allow(clippy::format_in_format_args)]
 #![allow(clippy::ptr_arg)]
@@ -9,7 +11,16 @@ use duduclaw_agent::AgentRunner;
 use duduclaw_core::error::DuDuClawError;
 use duduclaw_core::types::CheckStatus;
 use removed_spelling::RemovedSpelling;
+
+const AGENT_INTERACTIVE_REMOVAL_VERSION: &str = "v1.81.0";
+fn agent_interactive_notice() -> String {
+    format!(
+        "The interactive agent session bypasses the gateway and is deprecated; it will be removed in {AGENT_INTERACTIVE_REMOVAL_VERSION}. Use `duduclaw tui` instead."
+    )
+}
+
 mod acp;
+mod onboard_config;
 mod causal_cmd; // Explicit synthetic causal curation fixture
 mod causal_observational_demo; // Binary-treatment observational fixture requiring human review
 mod ccr_cmd; // Local CCR scope invalidation
@@ -20,6 +31,8 @@ mod ccr_run_cmd; // Controlled four-arm CCR execution over recorded source bytes
 // `duduclaw compat windows-vm app`, no platform install does. Behind the
 // `app-compat` feature so the platform binary carries neither the subcommands
 // nor their deps; the OS recipe builds with `--features app-compat`.
+mod identity_cmd;
+mod credentials_cmd; // B2c: `duduclaw credentials status|authorize` — protected key in the OS keychain
 #[cfg(feature = "app-compat")]
 mod compat_cmd; // CP-1/A3: `duduclaw compat` — compat.d declarative runner registry CLI surface
 #[cfg(feature = "app-compat")]
@@ -27,18 +40,35 @@ mod compat_windows_vm; // CP-2/B3: `duduclaw compat windows-vm` — self-package
 mod data_migrate; // H3g: `duduclaw migrate data` — /data forward-only settings migrator CLI front door
 mod decision_cmd; // Local, read-only support-decision replay
 mod docs_cmd; // Stripe-style `duduclaw docs [<topic>]` (E12) — GitHub doc links, browser hand-off
+mod egress_hook;
 mod eval; // Harness-level agent behavior eval / regression suite (`duduclaw eval`)
 mod eval_scaffold; // WP2.1: free-tier eval draft bootstrap (`duduclaw eval-scaffold`)
+mod knowledge_eval_cmd; // `duduclaw knowledge eval` — retrieval Recall@k on a throw-away knowledge.db
+mod knowledge_extract_cmd; // hidden `duduclaw knowledge-extract` — the document-extraction child
 pub mod expert; // WP2.1/WP2.2: expert-pack install/pack/list/remove/export
 pub mod license; // M1: license activate/status/refresh/export/import/deactivate
 mod mcp;
+pub(crate) mod mcp_args; // type-tolerant MCP tool argument readers (native JSON or stringified)
+pub(crate) mod mcp_protocol; // MCP revisions: legacy `initialize` era + modern 2026-07-28 per-request era
 pub mod mcp_alias; // T5 O3/O4/O13: merged-entry parameter parsing (wiki scope / task kind / skill source)
 // T5 O14: `mcp_auth_strategy` (a never-constructed Strategy-Pattern
 // abstraction) was folded into `mcp_auth::strategy` on 2026-09-29.
 pub mod mcp_auth;
+pub(crate) mod mcp_auth_audit; // v1.82: bounded MCP auth-failure audit (hourly chain records + capped detail file)
 pub mod mcp_capability; // W22-P0 ADR-002: inject_capability_headers + negotiate_capabilities
 pub mod mcp_db; // §13.7 WP-D: read-only SQL data-source MCP tools
 pub mod mcp_dispatch; // W20-P1 Phase 2A: transport-agnostic dispatcher
+mod mcp_isolation_identity;
+mod mcp_isolation_a_routes;
+mod mcp_isolation_inference;
+pub mod mcp_isolation; // Native Linux connection-bound adapter, sharing the existing gates.
+pub mod mcp_isolation_execution;
+pub mod mcp_isolation_disposition;
+pub mod mcp_isolation_resources;
+pub mod mcp_isolation_connector_odoo;
+pub mod mcp_isolation_connector_channel;
+pub mod mcp_isolation_connector_factory;
+pub mod mcp_isolation_boot;
 pub mod mcp_files; // §14.2 WP-F2: local data-file MCP tools (file/csv/xlsx read)
 pub mod mcp_fork; // RFC-26 P3: Live Run Forking tool surface
 pub mod mcp_fork_exec; // RFC-26 P4: real branch execution + background driver
@@ -52,9 +82,11 @@ pub mod mcp_oauth_server; // WP3.1-T2: OAuth 2.1 issuance for remote MCP clients
 pub(crate) mod mcp_os_ops; // O-0: device.*/system.* → agent-facing os_* MCP tool bridge
 pub mod mcp_planner; // RFC-26 P6.1: clarify-first Plan Mode
 pub mod mcp_proxy; // §13.6 WP-P: redacting stdio JSON-RPC proxy for external MCP servers
+pub mod mcp_proxy_spawn_env; // per-spawn upstream env for `mcp-proxy --spawn-scoped` (Grok)
 pub mod mcp_rate_limit;
 pub mod mcp_recording; // WP3.3 R1/R3: browser + desktop recording capture
 pub(crate) mod mcp_recording_distill; // WP3.3 R2: HAR redaction/parsing + skill_from_recording
+pub(crate) mod mcp_skill_jobs; // H12d: protected skill_from_recording input (job store + brokered /work)
 pub mod mcp_redact;
 pub mod mcp_redaction; // RFC-23 redaction pipeline integration
 pub mod mcp_refresh; // v1.16.0: refresh-token credential type
@@ -71,20 +103,32 @@ mod playbook_export; // WP2.2/B4 batch: gene JSON export CLI (`duduclaw export p
 mod playbook_migrate; // WP1.4: SOUL.md → playbook migration drafts (`duduclaw playbook migrate-soul`)
 mod portability; // Personal-edition data portability: export/import ~/.duduclaw
 mod premium_templates; // Licensed industry templates (commercial/templates-premium), gated by premium_templates feature
+#[cfg(test)]
+mod profile_edit_test_hook;
 mod preset_cmd; // WP-6F: `duduclaw preset` — agent preset ("職務組合") CLI surface
+mod isolation_policy_init;
 mod ptc;
 pub mod redaction_verify; // WP2: `duduclaw redaction verify` evidence report
 mod secaudit; // Code security audit MVP: intake + OSS scanner orchestration (`duduclaw secaudit`)
 mod service;
 pub mod weekly_report; // Per-agent weekly usage report
 mod knobs_survival;
-mod computer_workspaces_cmd; // P2-C: `duduclaw ops computer-workspaces` (operator-only)
+mod computer_profiles_cmd;
+mod publishers_cmd;
+mod computer_workspaces_cmd; // P2-C: `duduclaw computer-workspaces` (operator-only)
 mod responsibility_cmd; // P2-A: `duduclaw responsibility …` (operator)
 mod memory_namespace_cmd; // v1.68.0: `duduclaw memory migrate-namespace` (operator-only)
-mod channel_ingress_cmd; // F2: `duduclaw ops channel-ingress` (operator-only, dashboard-approved changes)
+mod tui_cmd;
+mod meeting_cmd;
+mod channel_ingress_cmd; // F2: `duduclaw channel-ingress` (operator-only, dashboard-approved changes)
 mod memory_forget_cmd; // P2-B: `duduclaw memory forget-source` (operator-only)
 mod ai_session_guard; // P2-B: shared "inside an AI employee turn?" check
+mod googlechat_cmd;
+mod agent_export_cmd;
+mod agent_control_cmd; // Operator-only pause/resume/freeze/unfreeze
 mod mcp_init_cmd; // standalone MCP profile: `duduclaw mcp init`
+mod egress_leases_cmd;
+mod doctor_egress_leases;
 mod doctor_mcp_servers; // N5: doctor row for MCP servers DuDuClaw did not write
 #[cfg(test)]
 mod namespace_unification_tests;
@@ -151,8 +195,12 @@ pub(crate) mod test_support {
 fn detect_claude_auth() -> (bool, Option<String>) {
     // Strategy 1: Try `claude auth status --json` command
     if let Some(claude) = duduclaw_core::which_claude() {
-        let output = duduclaw_core::platform::command_for(&claude)
-            .args(["auth", "status", "--json"])
+        let mut cmd = duduclaw_core::platform::command_for(&claude);
+        duduclaw_core::spawn_env::apply_agent_cli_env_allowlist_std(&mut cmd);
+        for key in ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"] {
+            if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
+        }
+        let output = cmd.args(["auth", "status", "--json"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output();
@@ -410,6 +458,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Verify the gateway-issued identity of the current run.
+    Identity {
+        #[command(subcommand)]
+        command: identity_cmd::IdentityCommands,
+    },
+    /// 設定通訊頻道（需要執行中的閘道與管理員登入）
+    Channels {
+        #[command(subcommand)]
+        command: googlechat_cmd::ChannelsCommands,
+    },
+    /// 會議錄音與影片逐字稿
+    Meeting {
+        #[command(subcommand)]
+        command: meeting_cmd::MeetingCommands,
+    },
+    /// Inspect or recover egress leases while the gateway is stopped.
+    EgressLeases {
+        #[command(subcommand)]
+        command: egress_leases_cmd::EgressLeasesCommands,
+    },
+    /// 開啟終端控制室，查看待處理事項與員工狀態，並處理決策
+    Tui {
+        #[command(subcommand)]
+        command: Option<tui_cmd::TuiCommands>,
+    },
     /// Initialize DuDuClaw environment and configuration
     Onboard {
         /// Skip interactive prompts and use defaults
@@ -424,7 +497,7 @@ enum Commands {
         yes: bool,
     },
 
-    /// Manage agents (or start interactive session with no subcommand)
+    /// Manage agents (bare interactive session is deprecated; use `duduclaw tui`)
     Agent {
         #[command(subcommand)]
         command: Option<AgentCommands>,
@@ -459,6 +532,13 @@ enum Commands {
     // `causal-*` leaves.
     #[command(flatten)]
     Causal(CausalCommands),
+
+    /// 主機帳號救援
+    #[command(name = "ops")]
+    MfaOps {
+        #[command(subcommand)]
+        command: users_mfa_cmd::MfaOpsCommands,
+    },
 
     // Operator maintenance leaves (doctor .. restore).
     #[command(flatten)]
@@ -1722,6 +1802,13 @@ enum OpsCommands {
         command: computer_workspaces_cmd::ComputerWorkspaceCommands,
     },
 
+    /// (operator) Read-only saved browser login-state metadata.
+    #[command(hide = true, name = "computer-profiles")]
+    ComputerProfiles {
+        #[command(subcommand)]
+        command: computer_profiles_cmd::ComputerProfileCommands,
+    },
+
     /// Manage AI 員工職務組合 (agent presets) — named, versioned configuration
     /// bundles an agent can reference (`~/.duduclaw/presets/`). See
     /// `commercial/docs/specs/DESIGN-agent-presets-2026-08.md`.
@@ -1862,7 +1949,50 @@ enum OpsCommands {
 }
 
 #[derive(Subcommand)]
+enum KnowledgeCommands {
+    /// Measure retrieval quality (Recall@1/5/10, MRR@10) on your own
+    /// documents and a JSONL question file, in a throw-away database.
+    Eval {
+        /// Folder of documents to ingest (pdf, docx, xlsx, xls, pptx, csv, txt, md).
+        #[arg(long)]
+        docs: PathBuf,
+        /// JSONL questions: {"id","question","type","answerable","gold":[{"source","page"|"sheet"+"row"|"slide","contains"}]}.
+        #[arg(long)]
+        questions: PathBuf,
+        /// Embedding model: `none` (keyword only) or `local:<catalog id>`
+        /// (`local:multilingual-e5-small`, `local:qwen3-embedding-0.6b`),
+        /// installed under the DuDuClaw home or `--model-home`.
+        #[arg(long, default_value = "none")]
+        model: String,
+        /// Comma-separated modes: `keyword`, `vector`, `hybrid`.
+        #[arg(long, default_value = "keyword")]
+        modes: String,
+        /// k for the pass/fail threshold (1, 5 or 10).
+        #[arg(long, default_value_t = 5)]
+        k: usize,
+        /// Exit 1 when Recall@k is below this value.
+        #[arg(long)]
+        min_recall: Option<f64>,
+        /// Write the full JSON report here.
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Keep the evaluation database in this (empty) folder instead of a temp dir.
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// Home whose `models/embedding/` holds the `local:` model (default: the DuDuClaw home).
+        #[arg(long)]
+        model_home: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ToolingCommands {
+    /// Internal PTY trampoline: install the namespace filter before exec.
+    #[command(hide = true, name = "ns-guard-exec")]
+    NsGuardExec {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1.., required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Operator-only experimental exploration runner.
     #[command(hide = true)]
     Discover {
@@ -1886,6 +2016,11 @@ enum ToolingCommands {
         /// `<server>.<tool>` for rule matching.
         #[arg(long)]
         server: String,
+        /// The entry lives in a persistent CLI config (Grok):
+        /// start the upstream only when `DUDUCLAW_MCP_PROXY_ENV_DIR` holds
+        /// this server's file for the current spawn, otherwise start nothing.
+        #[arg(long)]
+        spawn_scoped: bool,
         /// The upstream command and its arguments, after `--`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
         upstream: Vec<String>,
@@ -1906,6 +2041,23 @@ enum ToolingCommands {
         #[arg(long)]
         server: String,
     },
+
+    /// (internal) Document-extraction child of the knowledge-base ingest
+    /// worker: reads one file, prints its text segments as one JSON line.
+    /// Spawned by the gateway under a timeout and OS limits. Hidden.
+    #[command(hide = true, name = "knowledge-extract")]
+    KnowledgeExtract {
+        #[arg(long)]
+        format: String,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value_t = duduclaw_knowledge::limits::DEFAULT_MAX_SOURCE_CHARS)]
+        max_chars: usize,
+    },
+
+    /// Document knowledge base tools.
+    #[command(subcommand)]
+    Knowledge(KnowledgeCommands),
 
     /// (internal) Desktop recording worker loop — spawned detached by the
     /// `desktop_record_start` MCP tool (WP3.3 R3). Hidden from help.
@@ -2075,7 +2227,7 @@ enum ToolingCommands {
         cluster_by: String,
 
         /// P2 — which runtime backend runs every case (`claude` | `codex` |
-        /// `gemini` | `antigravity` | `grok` | `openai_compat` | any other
+        /// `grok` | `openai_compat` | any other
         /// catalog runtime id). Omit for `claude`, which takes the same direct
         /// CLI path every pre-P2 run took. Non-Claude runtimes go through the
         /// gateway's runtime abstraction and their transcript is synthesized
@@ -2343,9 +2495,11 @@ enum MaintenanceCommands {
     /// polls until you approve in the browser, then stores the seat credential
     /// (AES-256-GCM encrypted) into `config.toml [[accounts]]`. The seat then
     /// rotates like any account and can be re-exported via `duduclaw proxy`.
+    /// It prints the subscription-risk notice first and stops unless
+    /// `--accept-subscription-risk` is given (v1.74.0).
     ///
     /// Example:
-    ///     duduclaw auth device --provider copilot
+    ///     duduclaw auth device --provider copilot --accept-subscription-risk
     #[command(subcommand)]
     Auth(AuthCommands),
 
@@ -2394,7 +2548,7 @@ enum MaintenanceCommands {
     ///   GET  /healthz             — health check
     ///
     /// Authentication: Bearer token via `Authorization: Bearer <api_key>` header.
-    /// API keys are stored in ~/.duduclaw/mcp_keys.toml.
+    /// Dashboard-issued API keys are stored hashed in ~/.duduclaw/mcp_keys.db.
     ///
     /// Example:
     ///     duduclaw http-server --bind 127.0.0.1:8765
@@ -2402,6 +2556,18 @@ enum MaintenanceCommands {
         /// Address to bind (host:port)
         #[arg(long, default_value = "127.0.0.1:8765")]
         bind: String,
+
+        /// Canonical public HTTPS origin used by MCP/OAuth discovery and audiences
+        #[arg(long)]
+        public_origin: Option<String>,
+
+        /// Trusted reverse proxy IP (repeat for each hop); proxy must sanitize/append XFF
+        #[arg(long = "trusted-proxy")]
+        trusted_proxies: Vec<std::net::IpAddr>,
+
+        /// UNSAFE: permit plaintext HTTP on non-loopback networks
+        #[arg(long)]
+        allow_insecure_lan: bool,
 
         /// Disable SSE endpoints (only POST /mcp/v1/call and GET /healthz)
         #[arg(long)]
@@ -2459,12 +2625,17 @@ enum MaintenanceCommands {
     ///     duduclaw license fingerprint
     ///     duduclaw license activate ./my-license.json
     ///     duduclaw license status
+    ///     duduclaw license --home-check strict activate ./my-license.json
     ///     duduclaw license refresh
     ///     duduclaw license export --base64 > license.b64
     ///     duduclaw license import ./transferred.json
     ///     duduclaw license deactivate
-    #[command(subcommand)]
-    License(license::LicenseCommands),
+    License {
+        #[arg(long, value_parser = ["warn", "strict"], default_value = "warn")]
+        home_check: String,
+        #[command(subcommand)]
+        command: license::LicenseCommands,
+    },
 
     /// Packs — ready-made bundles of AI employees: a whole team, a single
     /// industry persona, or one job preset. This is the main entry point;
@@ -2479,6 +2650,12 @@ enum MaintenanceCommands {
     Pack {
         #[command(subcommand)]
         command: pack_cmd::PackCommands,
+    },
+
+    /// Manage pinned publisher keys. Changes require dashboard Admin approval.
+    Publishers {
+        #[command(subcommand)]
+        command: publishers_cmd::PublisherCommands,
     },
 
     /// Manage expert packs: portable bundles of a team (agents + hierarchy),
@@ -2526,6 +2703,16 @@ enum MaintenanceCommands {
     Knobs {
         #[command(subcommand)]
         command: KnobsCommands,
+    },
+
+    /// Where person-identity credentials are protected (OS keychain or file).
+    ///
+    /// Examples:
+    ///     duduclaw credentials status
+    ///     duduclaw credentials authorize    # macOS, after an upgrade
+    Credentials {
+        #[command(subcommand)]
+        command: credentials_cmd::CredentialsCommands,
     },
 
     /// Print version information
@@ -2579,6 +2766,13 @@ enum MaintenanceCommands {
 
 #[derive(Subcommand)]
 enum HookCommands {
+    /// Guard built-in web tools and literal Bash network commands.
+    EgressGuard {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        home: PathBuf,
+    },
     /// Guard Write/Edit/MultiEdit against creating agent-structure files
     /// outside the canonical `<home>/agents/<name>/` tree.
     ///
@@ -2595,7 +2789,9 @@ enum HookCommands {
         /// fix: it is trusted over the env var (see `resolve_hook_caller`)
         /// because it lives inside `.claude/settings.json`, which is itself
         /// a frozen `ProtectedSurface::HookSettings` file the agent cannot
-        /// rewrite to claim a different id.
+        /// rewrite to claim a different id. (RM-166: the gateway's Claude
+        /// spawns now also carry the employee's own identity env, so strict
+        /// mode can verify this claim; the flag still names the claimant.)
         #[arg(long)]
         agent: Option<String>,
         /// The DuDuClaw home this agent belongs to, baked into the installed
@@ -2671,10 +2867,10 @@ enum AgentCommands {
         trigger: Option<String>,
 
         /// AI runtime provider for this agent: `claude` (default), `codex`,
-        /// `gemini`, `antigravity`, or `openai_compat`. Written to
+        /// `grok`, or `openai_compat`. Written to
         /// `agent.toml [runtime] provider` and used to scaffold the
-        /// provider's context file (AGENTS.md for codex, GEMINI.md for
-        /// gemini; CLAUDE.md is always written for compatibility).
+        /// provider's context file (AGENTS.md for codex; CLAUDE.md is always
+        /// written for compatibility).
         #[arg(long)]
         runtime: Option<String>,
 
@@ -2687,6 +2883,17 @@ enum AgentCommands {
         /// `duduclaw preset bind`.
         #[arg(long)]
         preset: Option<String>,
+    },
+
+    /// Export a portable profile (operator terminal only).
+    Export {
+        agent: String,
+        #[arg(long, default_value = "duduclaw")]
+        format: String,
+        #[arg(long)]
+        out: std::path::PathBuf,
+        #[arg(long)]
+        include_user: bool,
     },
 
     /// Inspect agent details
@@ -2724,7 +2931,8 @@ enum AgentCommands {
         agent: String,
     },
 
-    /// Start interactive session with a specific agent
+    /// Start interactive session with a specific agent (deprecated; use `duduclaw tui`)
+    #[command(hide = true)]
     Run {
         /// Agent name
         name: String,
@@ -2937,6 +3145,38 @@ mod os_drive_help_never_executes_tests {
         );
     }
 
+    #[test]
+    fn ns_guard_exec_preserves_trailing_command_arguments() {
+        run_on_big_stack(|| {
+            let cli = Cli::try_parse_from([
+                "duduclaw", "ns-guard-exec", "--", "some cli", "--help", "-x", "", "two words",
+            ]).unwrap();
+            match cli.command {
+                Commands::Tooling(ToolingCommands::NsGuardExec { command }) => {
+                    let expected: Vec<std::ffi::OsString> = ["some cli", "--help", "-x", "", "two words"]
+                        .into_iter().map(Into::into).collect();
+                    assert_eq!(command, expected);
+                }
+                _ => panic!("expected namespace wrapper"),
+            }
+            assert!(Cli::try_parse_from(["duduclaw", "ns-guard-exec", "--"]).is_err());
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                let raw = std::ffi::OsString::from_vec(vec![b'/', 0xff]);
+                let argv: Vec<std::ffi::OsString> = vec!["duduclaw".into(), "ns-guard-exec".into(),
+                    "--".into(), raw.clone(), "--flag".into()];
+                let cli = Cli::try_parse_from(argv).unwrap();
+                match cli.command {
+                    Commands::Tooling(ToolingCommands::NsGuardExec { command }) => {
+                        assert_eq!(command, vec![raw, "--flag".into()]);
+                    }
+                    _ => panic!("expected namespace wrapper"),
+                }
+            }
+        });
+    }
+
     // NOTE: every test in this module reaches `Cli::try_parse_from` (directly
     // or via `assert_help_short_circuits`), so every test body is routed
     // through `run_on_big_stack` — see its definition for why.
@@ -3019,6 +3259,57 @@ mod os_drive_help_never_executes_tests {
             );
         };
         assert_eq!(timezone, "--help");
+    }
+}
+
+#[cfg(test)]
+mod agent_interactive_deprecation_tests {
+    use super::*;
+    use clap::CommandFactory;
+    use crate::test_support::run_on_big_stack;
+
+    #[test]
+    fn interactive_forms_remain_parsed_and_notice_recommends_tui() {
+        run_on_big_stack(|| {
+            for args in [
+                vec!["duduclaw", "agent"],
+                vec!["duduclaw", "agent", "run", "x"],
+            ] {
+                let cli = Cli::try_parse_from(args).unwrap();
+                match cli.command {
+                    Commands::Agent { command: None }
+                    | Commands::Agent { command: Some(AgentCommands::Run { .. }) } => {}
+                    _ => panic!("expected the interactive agent path"),
+                }
+            }
+
+            let notice = agent_interactive_notice();
+            assert!(notice.contains("duduclaw tui"));
+            assert!(notice.contains("v1.81.0"));
+
+            let cli = Cli::try_parse_from(["duduclaw", "agent", "list"]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Commands::Agent { command: Some(AgentCommands::List { .. }) }
+            ));
+        });
+    }
+
+    #[test]
+    fn agent_help_hides_only_run() {
+        run_on_big_stack(|| {
+            let mut root = Cli::command();
+            let agent = root.find_subcommand_mut("agent").expect("agent command");
+            let visible: Vec<_> = agent
+                .get_subcommands()
+                .filter(|command| !command.is_hide_set())
+                .map(|command| command.get_name().to_owned())
+                .collect();
+            assert!(visible.contains(&"list".to_owned()));
+            assert!(visible.contains(&"create".to_owned()));
+            assert!(!visible.contains(&"run".to_owned()));
+            assert!(agent.get_subcommands().any(|command| command.get_name() == "run"));
+        });
     }
 }
 
@@ -3384,8 +3675,66 @@ mod compat_feature_gate_tests {
 
 #[derive(Subcommand)]
 enum ServiceCommands {
+    #[command(hide = true)]
+    BootstrapContinue {
+        #[arg(long, required = true)]
+        protected_linux: bool,
+        #[arg(long)]
+        mode: String,
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        dns_upstream: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        host_public_address: Vec<std::net::IpAddr>,
+        #[arg(long)]
+        enable_now: bool,
+    },
+    /// Check protected Linux installation and isolation readiness without starting services
+    Readiness {
+        #[arg(long, required = true)]
+        protected_linux: bool,
+    },
+    /// Read or change root-managed native Linux protection policies
+    ProtectedLinux {
+        #[command(subcommand)]
+        command: service::protected_linux::policy::ProtectedLinuxCommand,
+    },
     /// Install DuDuClaw as a system service
-    Install,
+    Install {
+        /// Install the root-protected native Linux system service (requires sudo)
+        #[arg(long)]
+        protected_linux: bool,
+        /// Acknowledge that this executable was verified before running sudo
+        #[arg(long, requires = "protected_linux")]
+        i_verified_this_binary: bool,
+        /// Enable and start the protected system service
+        #[arg(long, requires = "protected_linux")]
+        enable_now: bool,
+        /// Copy an existing .duduclaw data directory into the service account
+        #[arg(long, requires = "protected_linux")]
+        migrate_from: Option<std::path::PathBuf>,
+        /// Preserve the existing destination as a backup and replace it
+        #[arg(long, requires = "migrate_from")]
+        force_migrate: bool,
+        /// Keep installation successful even if a configured AI CLI is missing
+        #[arg(long, requires = "protected_linux")]
+        allow_missing_runtime: bool,
+    },
+
+    /// Upgrade the root-managed protected Linux service to an official release
+    Upgrade {
+        #[arg(long, required = true)]
+        protected_linux: bool,
+        /// Official release version (X.Y.Z). Defaults to the latest release on
+        /// single-binary (v1.80-style) installs; required when the separate
+        /// update service manages the install
+        #[arg(long)]
+        version: Option<String>,
+        /// Keep upgrade successful even if a configured AI CLI is missing
+        #[arg(long, requires = "protected_linux")]
+        allow_missing_runtime: bool,
+    },
 
     /// Start the background service
     Start,
@@ -3393,8 +3742,19 @@ enum ServiceCommands {
     /// Stop the background service
     Stop,
 
+    /// Restart the background service
+    Restart {
+        /// Internal one-shot launchd update helper
+        #[arg(long, hide = true)]
+        from_updater: Option<String>,
+    },
+
     /// Show service status
     Status,
+
+    /// macOS: move this install into the signed `DuDuClaw Gateway.app`
+    /// (verified like an update), then point the CLI path and LaunchAgent at it
+    MigrateBundle,
 
     /// Show service logs
     Logs {
@@ -3404,7 +3764,11 @@ enum ServiceCommands {
     },
 
     /// Uninstall the system service
-    Uninstall,
+    Uninstall {
+        /// Remove the native Linux system service, retaining data and root key
+        #[arg(long)]
+        protected_linux: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3437,6 +3801,9 @@ enum RedactionCommands {
         /// Redaction profile to load (default: whatever config.toml enables, else `general`).
         #[arg(long)]
         profile: Option<String>,
+        /// Preserve deployed source settings and the master redaction switch.
+        #[arg(long)]
+        as_deployed: bool,
         /// Agent id whose per-agent key + rules apply (default: default agent).
         #[arg(long)]
         agent: Option<String>,
@@ -3476,6 +3843,9 @@ enum MigrateCommands {
         /// Actually write the imported data (default is a dry-run plan).
         #[arg(long)]
         apply: bool,
+        /// Confirmation digest from the profile preview.
+        #[arg(long)]
+        confirm_profile: Option<String>,
         /// On a name clash with an existing agent, import under a
         /// `-imported` suffix instead of skipping.
         #[arg(long)]
@@ -3667,7 +4037,7 @@ enum McpCommands {
         replace: bool,
     },
 
-    /// Issue a new refresh token for an MCP client.
+    /// Issue a stdio-only refresh token for an MCP client (not http-server).
     ///
     /// The raw token is printed to stdout once — capture it immediately and
     /// paste into the client config. Only its SHA-256 hash is persisted in
@@ -3783,6 +4153,11 @@ enum AuthCommands {
         /// also settable via `config.toml [auth.<provider>] client_id`).
         #[arg(long)]
         client_id: Option<String>,
+        /// Required acknowledgement (v1.74.0): this login stores a
+        /// subscription seat credential. Without it the command prints the
+        /// risk notice and stops.
+        #[arg(long)]
+        accept_subscription_risk: bool,
     },
 }
 
@@ -3861,7 +4236,91 @@ pub fn entry_point_blocking() {
 }
 
 pub async fn entry_point() {
+    #[cfg(duduclaw_test_root)]
+    {
+        if std::env::args_os().skip(1).eq([std::ffi::OsString::from("print-license-issuer")]) {
+            let Some(key) = duduclaw_gateway::license_runtime::test_license_build_identity() else {
+                eprintln!("TEST issuer was not compiled into this build");
+                std::process::exit(1);
+            };
+            println!("TEST-LICENSE {key}");
+            return;
+        }
+        if duduclaw_updated::linux::bootstrap_verify::require_disposable_test_host().is_err() {
+            eprintln!("TEST build requires its disposable-host declaration");
+            std::process::exit(1);
+        }
+    }
     let cli = Cli::parse();
+    // Import must precede even CLI logging/OTLP and redaction initialization.
+    // An explicit import environment never falls through to another command.
+    let import_requested = std::env::var_os(duduclaw_gateway::migration_startup::IMPORT_ONLY_ENV).is_some();
+    if import_requested && (!matches!(&cli.command, Commands::Run { .. }) || cli.force_disable_redaction) {
+        eprintln!("Error: migration import startup refused");
+        std::process::exit(1);
+    }
+    if matches!(&cli.command, Commands::Run { .. }) {
+        match duduclaw_gateway::migration_startup::maybe_run(&duduclaw_home()).await {
+            Ok(true) => return,
+            Ok(false) => {},
+            Err(_) => {
+                eprintln!("Error: migration import startup refused");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Commands::Tooling(ToolingCommands::NsGuardExec { command }) = &cli.command {
+        // Must run before logging, banners or any other stdout initialization.
+        #[cfg(unix)]
+        {
+            if let Err(error) = duduclaw_core::ns_guard::install_current_process_forced() {
+                eprintln!("Error: namespace guard installation failed; refusing execution: {error}");
+                std::process::exit(1);
+            }
+            let mut cmd = tokio::process::Command::new(&command[0]);
+            cmd.args(&command[1..]);
+            match duduclaw_core::execution_gate::status(&mut cmd, duduclaw_core::execution_gate::ExecutionClass::EmployeeTool).await {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(error) => eprintln!("Error: namespace guard execution failed: {error}"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = command;
+            eprintln!("Error: ns-guard-exec requires Unix; refusing execution");
+        }
+        std::process::exit(1);
+    }
+    if matches!(&cli.command, Commands::Tooling(
+        ToolingCommands::McpServer | ToolingCommands::McpProxy { .. }
+        | ToolingCommands::McpRemoteBridge { .. }
+    )) {
+        // Codex starts MCP outside bubblewrap. TSYNC covers the already-running
+        // Tokio workers as well as this thread; every later child inherits it.
+        if let Err(error) = duduclaw_core::ns_guard::install_current_process() {
+            eprintln!("Error: MCP container namespace guard failed; refusing to start: {error}");
+            std::process::exit(1);
+        }
+    }
+    // The extraction child: no logger, no TLS, no home directory — it runs
+    // with an empty environment under an OS sandbox that denies writes.
+    if let Commands::Tooling(ToolingCommands::KnowledgeExtract { format, input, max_chars }) = &cli.command {
+        knowledge_extract_cmd::run(format, input, *max_chars);
+    }
+    if matches!(&cli.command, Commands::Tooling(ToolingCommands::McpProxy { .. })) {
+        // An unverified proxy must not create gateway log/override files.
+        // Its only diagnostic peer is its own stderr and JSON-RPC stdio.
+        if let Some(mode) = cli.redact.as_deref() {
+            // Same per-process redaction flag as the normal CLI entry path.
+            unsafe { std::env::set_var("DUDUCLAW_REDACT_CLI_FLAG", mode); }
+        }
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        if run(cli).await.is_err() {
+            // Startup refusals have already reported their closed reason code.
+            std::process::exit(1);
+        }
+        return;
+    }
     if is_read_only_survival_command(&cli.command) {
         // Analysis must reach neither persistent logging/OTLP initialization
         // nor the persistent redaction override path before dispatch.
@@ -3883,8 +4342,24 @@ pub async fn entry_point() {
         }
         return;
     }
+    if is_tui_command(&cli.command) || matches!(&cli.command, Commands::Channels { .. } | Commands::Identity { .. }) {
+        // The TUI owns the terminal. Never initialize a subscriber, log file,
+        // log facade bridge or OTLP here, regardless of RUST_LOG. In particular
+        // tungstenite TRACE payloads include the connect-frame JWT. Channel
+        // imports also carry service-account keys over this same client.
+        if cli.force_disable_redaction {
+            eprintln!("控制室與頻道設定不支援 --force-disable-redaction");
+            std::process::exit(2);
+        }
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        if let Err(error) = duduclaw_tui::without_tracing(run(cli)).await {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Install ring as the default rustls CryptoProvider (required for TLS WebSocket connections).
-    // Must be called before any TLS connection is attempted (Discord, edge-tts, etc.).
+    // Must be called before any TLS connection is attempted (Discord, Azure Speech, etc.).
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Build a layered subscriber: fmt (terminal) + file appender + BroadcastLayer (WebSocket).
@@ -3903,12 +4378,16 @@ pub async fn entry_point() {
     // failed: Broken pipe" and the agent lost its entire tool surface over a
     // diagnostics convenience. Use the fallible builder and degrade to
     // stderr-only logging instead.
-    let log_dir = duduclaw_home().join("logs");
-    let _ = std::fs::create_dir_all(&log_dir);
-    let file_writer = match tracing_appender::rolling::Builder::new()
+    let home = duduclaw_home();
+    let log_dir = home.join("logs");
+    let file_writer = match duduclaw_core::config::create_home_dir(&home)
+        .and_then(|_| std::fs::create_dir_all(&log_dir))
+        .map_err(|e| e.to_string())
+        .and_then(|_| tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix("gateway.log")
-        .build(&log_dir)
+        .max_log_files(duduclaw_gateway::log::FILE_LOG_MAX_FILES)
+        .build(&log_dir).map_err(|e| e.to_string()))
     {
         Ok(appender) => {
             let (non_blocking, guard) = tracing_appender::non_blocking(appender);
@@ -4033,6 +4512,10 @@ pub async fn entry_point() {
     }
 }
 
+fn is_tui_command(command: &Commands) -> bool {
+    matches!(command, Commands::Tui { .. })
+}
+
 fn is_read_only_survival_command(command: &Commands) -> bool {
     matches!(command, Commands::Maintenance(MaintenanceCommands::Knobs {
         command: KnobsCommands::Survival { .. },
@@ -4041,6 +4524,10 @@ fn is_read_only_survival_command(command: &Commands) -> bool {
 
 async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
     match cli.command {
+        Commands::Identity { command } => identity_cmd::run(&duduclaw_home(), command).await,
+        Commands::Channels { command } => googlechat_cmd::run(&duduclaw_home(), command).await,
+        Commands::Meeting { command } => meeting_cmd::run(&duduclaw_home(), command).await,
+        Commands::Tui { command } => tui_cmd::run(&duduclaw_home(), command).await,
         Commands::Onboard { yes } => cmd_onboard(yes).await,
         Commands::Run { yes } => cmd_run_server(yes).await,
         Commands::Agent { command } => match command {
@@ -4067,6 +4554,9 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
                     preset,
                 )
                 .await
+            }
+            Some(AgentCommands::Export { agent, format, out, include_user }) => {
+                agent_export_cmd::run(&duduclaw_home(), &agent, &format, &out, include_user)
             }
             Some(AgentCommands::Inspect { agent }) => cmd_agent_inspect(&agent).await,
             Some(AgentCommands::Pause { agent }) => cmd_agent_set_status(&agent, "paused").await,
@@ -4730,24 +5220,28 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
             tenant,
             acl,
             replay_hash,
-        }) => decision_cmd::load_outcome_model_screen(decision_cmd::LoadOutcomeModelScreenOptions {
-            db,
-            causal_db,
-            tenant,
-            acl,
-            replay_hash,
-        }),
-        Commands::DecisionOutcome(DecisionOutcomeCommands::DecisionOutcomeModelScreenRequestReview {
-            home,
-            db,
-            causal_db,
-            tenant,
-            acl,
-            replay_hash,
-            agent,
-            summary,
-            ttl_seconds,
         }) => {
+            decision_cmd::load_outcome_model_screen(decision_cmd::LoadOutcomeModelScreenOptions {
+                db,
+                causal_db,
+                tenant,
+                acl,
+                replay_hash,
+            })
+        }
+        Commands::DecisionOutcome(
+            DecisionOutcomeCommands::DecisionOutcomeModelScreenRequestReview {
+                home,
+                db,
+                causal_db,
+                tenant,
+                acl,
+                replay_hash,
+                agent,
+                summary,
+                ttl_seconds,
+            },
+        ) => {
             decision_cmd::outcome_model_screen_request_review(
                 decision_cmd::OutcomeModelScreenRequestReviewOptions {
                     home,
@@ -5141,6 +5635,8 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
             acl,
             artifact,
         }) => causal_cmd::clear_revocation_fence(&db, &tenant, &acl, &artifact),
+        Commands::EgressLeases { command } => egress_leases_cmd::run(&duduclaw_home(), command),
+        Commands::MfaOps { command: users_mfa_cmd::MfaOpsCommands::Users { command } } => users_mfa_cmd::run(&duduclaw_home(), command),
         Commands::Ops(OpsCommands::Doctor { fix_residue }) => cmd_doctor(fix_residue).await,
         Commands::Ops(OpsCommands::Responsibility { command }) => {
             responsibility_cmd::run(&duduclaw_home(), command).await
@@ -5153,6 +5649,9 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         }
         Commands::Ops(OpsCommands::ComputerWorkspaces { command }) => {
             computer_workspaces_cmd::run(&duduclaw_home(), command).await
+        }
+        Commands::Ops(OpsCommands::ComputerProfiles { command }) => {
+            computer_profiles_cmd::run(&duduclaw_home(), command)
         }
         Commands::Ops(OpsCommands::Org { command }) => match command {
             OrgCommands::Show => cmd_org_show(),
@@ -5202,19 +5701,44 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
             },
         },
         Commands::Ops(OpsCommands::Service { command }) => match command {
-            ServiceCommands::Install => {
-                service::handle_service(service::ServiceAction::Install).await
+            ServiceCommands::BootstrapContinue { protected_linux: _, mode, generation, dns_upstream,
+                host_public_address, enable_now } => service::protected_linux::bootstrap_continue(
+                    &mode, &generation, duduclaw_updated::bootstrap_cli::Forwarded {
+                        dns_upstream, host_public_addresses: host_public_address, enable_now,
+                    }),
+            ServiceCommands::Readiness { protected_linux: _ } => service::protected_linux::readiness(),
+            ServiceCommands::ProtectedLinux { command } => {
+                service::protected_linux::policy::handle(command)
+            }
+            ServiceCommands::Install { protected_linux, enable_now, migrate_from, force_migrate, i_verified_this_binary, allow_missing_runtime } => {
+                if protected_linux {
+                    service::protected_linux::install(service::protected_linux::InstallOptions {
+                        enable_now, migrate_from, force_migrate, i_verified_this_binary, allow_missing_runtime,
+                    })
+                } else {
+                    service::handle_service(service::ServiceAction::Install).await
+                }
+            }
+            ServiceCommands::Upgrade { protected_linux: _, version, allow_missing_runtime } => {
+                service::protected_linux::upgrade(version.as_deref(), allow_missing_runtime).await
             }
             ServiceCommands::Start => service::handle_service(service::ServiceAction::Start).await,
             ServiceCommands::Stop => service::handle_service(service::ServiceAction::Stop).await,
+            ServiceCommands::Restart { from_updater } => {
+                service::handle_service(service::ServiceAction::Restart { from_updater }).await
+            },
             ServiceCommands::Status => {
                 service::handle_service(service::ServiceAction::Status).await
+            }
+            ServiceCommands::MigrateBundle => {
+                service::handle_service(service::ServiceAction::MigrateBundle).await
             }
             ServiceCommands::Logs { lines } => {
                 service::handle_service(service::ServiceAction::Logs { lines }).await
             }
-            ServiceCommands::Uninstall => {
-                service::handle_service(service::ServiceAction::Uninstall).await
+            ServiceCommands::Uninstall { protected_linux } => {
+                if protected_linux { service::protected_linux::uninstall() }
+                else { service::handle_service(service::ServiceAction::Uninstall).await }
             }
         },
         // T5/O10: `duduclaw migrate [schema|from|data]`. Bare `migrate` keeps
@@ -5230,7 +5754,8 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
                 json,
                 agent,
                 no_redact,
-            }) => migrate_from::run(&platform, source, apply, rename, json, agent, no_redact).await,
+                confirm_profile,
+            }) => migrate_from::run(&platform, source, apply, rename, json, agent, no_redact, confirm_profile).await,
             Some(MigrateCommands::Data {
                 pending,
                 check,
@@ -5277,13 +5802,14 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         Commands::Ops(OpsCommands::Audit(_)) => RemovedSpelling::Audit.exit(),
         Commands::Ops(OpsCommands::Redaction { command }) => match command {
             RedactionCommands::Verify {
+                as_deployed,
                 file,
                 profile,
                 agent,
                 out,
                 tool,
                 args,
-            } => redaction_verify::run(file, profile, agent, out, tool, args).await,
+            } => redaction_verify::run(file, profile, agent, out, tool, args, as_deployed).await,
         },
         Commands::Ops(OpsCommands::Session { command }) => match command {
             SessionCommands::Replay { id, tools } => cmd_session_replay(id, tools).await,
@@ -5302,11 +5828,46 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         Commands::Ops(OpsCommands::Redteam { agent, out }) => cmd_redteam(agent, out).await,
         Commands::Ops(OpsCommands::Security) => cmd_security_posture().await,
         Commands::Ops(OpsCommands::Import { file, force }) => cmd_import_data(file, force).await,
+        Commands::Tooling(ToolingCommands::NsGuardExec { .. }) => {
+            unreachable!("namespace guard exec is dispatched before initialization")
+        }
         Commands::Tooling(ToolingCommands::McpServer) => cmd_mcp_server().await,
+        Commands::Tooling(ToolingCommands::KnowledgeExtract { format, input, max_chars }) => {
+            knowledge_extract_cmd::run(&format, &input, max_chars)
+        }
+        Commands::Tooling(ToolingCommands::Knowledge(KnowledgeCommands::Eval {
+            docs,
+            questions,
+            model,
+            modes,
+            k,
+            min_recall,
+            report,
+            work_dir,
+            model_home,
+        })) => {
+            let code = knowledge_eval_cmd::run(knowledge_eval_cmd::EvalArgs {
+                docs,
+                questions,
+                model,
+                modes,
+                k,
+                min_recall,
+                report,
+                work_dir,
+                model_home: model_home.unwrap_or_else(duduclaw_home),
+            })
+            .await?;
+            std::process::exit(code);
+        }
         Commands::Tooling(ToolingCommands::Discover { command }) => {
             discover_cli::execute(command, &duduclaw_home(), agent_session_identity().as_deref()).await
         }
-        Commands::Tooling(ToolingCommands::McpProxy { server, upstream }) => {
+        Commands::Tooling(ToolingCommands::McpProxy {
+            server,
+            spawn_scoped,
+            upstream,
+        }) => {
             // stdout is the JSON-RPC channel (CLI-H7) — tracing already goes
             // to stderr from `entry_point`, same as `mcp-server`.
             let home = duduclaw_home();
@@ -5315,26 +5876,26 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
                     "mcp-proxy: missing upstream command after `--`".to_string(),
                 )
             })?;
-            let code = mcp_proxy::run_mcp_proxy(&home, &server, cmd, args).await?;
+            let code =
+                mcp_proxy::run_mcp_proxy_scoped(&home, &server, cmd, args, spawn_scoped).await?;
             std::process::exit(code);
         }
         Commands::Tooling(ToolingCommands::McpRemoteBridge { agent, server }) => {
             // stdout is the JSON-RPC channel; tracing goes to stderr.
-            // A process started for one employee must not borrow another
-            // employee's connection.
-            if let Some(own) = std::env::var_os("DUDUCLAW_AGENT_ID")
-                && !own.is_empty()
-                && own.to_str() != Some(agent.as_str())
-            {
-                eprintln!("mcp-remote-bridge: refusing --agent {agent}: this process runs as a different employee");
-                std::process::exit(2);
-            }
             let home = duduclaw_home();
+            let token = match duduclaw_core::identity_token::verified_bridge_env_token(&home, &agent) {
+                Ok(token) => token,
+                Err(message) => {
+                    eprintln!("mcp-remote-bridge: {message}");
+                    std::process::exit(2);
+                }
+            };
             let stdin = tokio::io::BufReader::new(tokio::io::stdin());
             let code = duduclaw_gateway::remote_mcp::bridge::run_bridge(
                 &home,
                 &agent,
                 &server,
+                &token,
                 stdin,
                 tokio::io::stdout(),
             )
@@ -5513,7 +6074,8 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         Commands::Maintenance(MaintenanceCommands::Auth(AuthCommands::Device {
             provider,
             client_id,
-        })) => auth_device::run(&provider, client_id, &duduclaw_home()).await,
+            accept_subscription_risk,
+        })) => auth_device::run(&provider, client_id, accept_subscription_risk, &duduclaw_home()).await,
         Commands::Maintenance(MaintenanceCommands::Evolution(ev_cmd)) => cmd_evolution(ev_cmd, &duduclaw_home()).await,
         Commands::Maintenance(MaintenanceCommands::Os(os_cmd)) => cmd_os(os_cmd, &duduclaw_home()).await,
         Commands::Maintenance(MaintenanceCommands::Lifecycle(lc_cmd)) => cmd_lifecycle(lc_cmd, &duduclaw_home()).await,
@@ -5527,23 +6089,29 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
             Some(AcpCommands::Server) => acp::server::run_acp_server(&duduclaw_home()).await,
         },
         Commands::Maintenance(MaintenanceCommands::HttpServer {
-            bind,
+            bind, public_origin, trusted_proxies, allow_insecure_lan,
             no_sse,
             timeout_secs,
-        }) => cmd_http_server(&bind, no_sse, timeout_secs).await,
+        }) => cmd_http_server(&bind, public_origin, trusted_proxies, allow_insecure_lan, no_sse, timeout_secs).await,
         Commands::Maintenance(MaintenanceCommands::Proxy {
             bind,
             key,
             default_provider,
         }) => proxy::run(&bind, key, default_provider).await,
+        Commands::Maintenance(MaintenanceCommands::Hook(HookCommands::EgressGuard { agent, home })) => {
+            std::process::exit(egress_hook::run(&home, &agent).await);
+        }
         Commands::Maintenance(MaintenanceCommands::Hook(HookCommands::AgentFileGuard { agent, home })) => {
             cmd_hook_agent_file_guard(agent.as_deref(), home.as_deref()).await
         }
         Commands::Maintenance(MaintenanceCommands::Hook(HookCommands::DataFileGuard)) => {
             cmd_hook_data_file_guard().await
         }
-        Commands::Maintenance(MaintenanceCommands::License(license_cmd)) => license::run(license_cmd).await,
+        Commands::Maintenance(MaintenanceCommands::License { home_check, command }) => {
+            license::run_with_home_check(command, home_check == "strict").await
+        },
         Commands::Maintenance(MaintenanceCommands::Pack { command }) => pack_cmd::run(command).await,
+        Commands::Maintenance(MaintenanceCommands::Publishers { command }) => publishers_cmd::run(&duduclaw_home(), command).await,
         Commands::Maintenance(MaintenanceCommands::Expert { command }) => expert::run(command).await,
         Commands::Maintenance(MaintenanceCommands::WeeklyReport {
             days,
@@ -5564,6 +6132,9 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
             days, agent, output, format,
         } }) => {
             knobs_survival::run(&duduclaw_home(), days, agent.as_deref(), output.as_deref(), &format).await
+        }
+        Commands::Maintenance(MaintenanceCommands::Credentials { command }) => {
+            credentials_cmd::run(&duduclaw_home(), command)
         }
         Commands::Maintenance(MaintenanceCommands::Version) => {
             println!("duduclaw {}", duduclaw_gateway::updater::current_version());
@@ -6069,33 +6640,24 @@ async fn cmd_hook_agent_file_guard(
     agent_id_arg: Option<&str>,
     home_arg: Option<&std::path::Path>,
 ) -> duduclaw_core::error::Result<()> {
-    use std::io::Read;
-
-    let mut buf = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-        // Fail open on I/O error — we'd rather not break the agent over a
-        // transient read problem. Log to stderr for diagnostics.
-        eprintln!("duduclaw hook agent-file-guard: stdin read error: {e}");
-        return Ok(());
-    }
-
-    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(&buf) else {
-        // Malformed envelope: fail open, log for diagnostics.
-        eprintln!("duduclaw hook agent-file-guard: invalid JSON envelope (ignoring)");
-        return Ok(());
+    let envelope = match read_agent_file_guard_envelope(std::io::stdin().lock()) {
+        Ok(envelope) => envelope,
+        Err(reason) => {
+            eprintln!("duduclaw hook agent-file-guard: denied: {reason}");
+            std::process::exit(2);
+        }
     };
 
     // Claude Code PreToolUse envelope shapes:
-    //   Write / Edit / MultiEdit → tool_input.file_path
-    //   Bash                     → tool_input.command
+    //   Write / Edit / MultiEdit / Read → tool_input.file_path
+    //   NotebookEdit                    → tool_input.notebook_path
+    //   Bash / PowerShell               → tool_input.command
+    //   Grep / Glob                     → tool_input.path / pattern
     let tool_name = envelope
         .get("tool_name")
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    if !matches!(tool_name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash") {
-        return Ok(());
-    }
     let cwd = envelope
         .get("cwd")
         .and_then(|v| v.as_str())
@@ -6122,10 +6684,16 @@ async fn cmd_hook_agent_file_guard(
     let caller = resolve_hook_caller(&home, agent_id_arg);
 
     let Some(decision) = agent_file_guard_decision(tool_name, &envelope, &home, &caller) else {
-        return Ok(());
+        eprintln!("duduclaw hook agent-file-guard: denied: no decision for tool {tool_name:?}");
+        std::process::exit(2);
     };
 
     if let Some(msg) = decision.block_message() {
+        // RM-166: record identity refusals (claimed id + tool only) so the
+        // dashboard can warn that an AI employee cannot write its folder.
+        if let duduclaw_core::GuardDecision::BlockedUntrustedCaller { caller, .. } = &decision {
+            duduclaw_security::audit::log_hook_untrusted_caller(&home, caller, tool_name);
+        }
         eprintln!("{msg}");
         // Exit 2 — Claude Code interprets this as a block and surfaces
         // stderr back to the agent so the model learns to retry with
@@ -6134,6 +6702,80 @@ async fn cmd_hook_agent_file_guard(
     }
 
     Ok(())
+}
+
+fn agent_file_guard_manages(tool: &str) -> bool {
+    matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "PowerShell" | "Grep" | "Glob")
+}
+
+fn validate_agent_file_guard_target(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
+    if tool.trim().is_empty() { return Err("missing or invalid tool_name".into()); }
+    if !agent_file_guard_manages(tool) {
+        return Err(format!("unsupported tool_name {tool:?}; agent-file-guard denies unenumerated tools"));
+    }
+    let input = envelope.get("tool_input").and_then(|v| v.as_object())
+        .ok_or_else(|| "missing or invalid tool_input object".to_string())?;
+    let required: &[&str] = match tool {
+        "Read" | "Write" | "Edit" | "MultiEdit" => &["file_path"],
+        "NotebookEdit" => &["notebook_path"],
+        "Bash" | "PowerShell" => &["command"],
+        "Grep" | "Glob" => &["pattern"],
+        _ => &[],
+    };
+    for field in required {
+        let value = input.get(*field).and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{tool}: missing or invalid {field}"))?;
+        if matches!(*field, "file_path" | "notebook_path" | "command") && value.trim().is_empty() {
+            return Err(format!("{tool}: empty {field}"));
+        }
+    }
+    if matches!(tool, "Grep" | "Glob") && input.get("path").is_some_and(|v| {
+        v.as_str().is_none_or(|s| s.trim().is_empty())
+    }) {
+        return Err(format!("{tool}: invalid path"));
+    }
+    if envelope.get("cwd").is_some_and(|v| {
+        v.as_str().is_none_or(|s| !std::path::Path::new(s).is_absolute())
+    }) {
+        return Err("invalid cwd".into());
+    }
+    Ok(())
+}
+
+fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
+    validate_agent_file_guard_target(tool, envelope)?;
+    let input = &envelope["tool_input"];
+    let required: &[&str] = match tool {
+        "Write" => &["content"],
+        "Edit" => &["old_string", "new_string"],
+        "NotebookEdit" => &["new_source"],
+        _ => &[],
+    };
+    for field in required {
+        if !input.get(*field).is_some_and(|v| v.is_string()) {
+            return Err(format!("{tool}: missing or invalid {field}"));
+        }
+    }
+    if tool == "MultiEdit" && !input.get("edits").and_then(|v| v.as_array()).is_some_and(|edits| {
+        !edits.is_empty() && edits.iter().all(|edit| {
+            edit.get("old_string").is_some_and(|v| v.is_string())
+                && edit.get("new_string").is_some_and(|v| v.is_string())
+        })
+    }) {
+        return Err("MultiEdit: missing or invalid edits".into());
+    }
+    Ok(())
+}
+
+fn read_agent_file_guard_envelope(mut reader: impl std::io::Read) -> Result<serde_json::Value, String> {
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf).map_err(|e| format!("stdin read error: {e}"))?;
+    let envelope: serde_json::Value = serde_json::from_str(&buf)
+        .map_err(|e| format!("invalid JSON envelope: {e}"))?;
+    let tool = envelope.get("tool_name").and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty()).ok_or_else(|| "missing or invalid tool_name".to_string())?;
+    validate_agent_file_guard_input(tool, &envelope)?;
+    Ok(envelope)
 }
 
 /// G1 — the DuDuClaw home this hook guards.
@@ -6175,9 +6817,8 @@ fn is_hook_command(command: &Commands) -> bool {
 }
 
 /// The decision half of [`cmd_hook_agent_file_guard`], free of stdin and
-/// `process::exit` so every stage can be tested per tool. `None` means the
-/// hook has nothing to judge (unrelated tool, missing `file_path` /
-/// `command`) and lets the call through, exactly as before the extraction.
+/// `process::exit` so every stage can be tested per tool. Unknown tools and
+/// invalid managed input are refusals, never absent decisions.
 fn agent_file_guard_decision(
     tool_name: &str,
     envelope: &serde_json::Value,
@@ -6185,6 +6826,13 @@ fn agent_file_guard_decision(
     caller: &duduclaw_core::HookCaller,
 ) -> Option<duduclaw_core::GuardDecision> {
     use std::path::PathBuf;
+    // Resolve the target before payload checks so path locks retain their
+    // specific refusal even when a write's content is missing or malformed.
+    if let Err(reason) = validate_agent_file_guard_target(tool_name, envelope) {
+        return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+            attempted_path: PathBuf::new(), reason,
+        });
+    }
     let home = home.to_path_buf();
     // Claude Code puts the session's working directory in every hook
     // envelope; relative paths are resolved against it (G1 round 2).
@@ -6194,15 +6842,71 @@ fn agent_file_guard_decision(
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
     let decision = match tool_name {
+        "Read" | "Grep" | "Glob" => {
+            let raw = if tool_name == "Read" {
+                envelope.pointer("/tool_input/file_path").and_then(|v| v.as_str())
+            } else {
+                Some(envelope.pointer("/tool_input/path").and_then(|v| v.as_str()).unwrap_or("."))
+            };
+            let Some(raw) = raw else {
+                return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                    attempted_path: PathBuf::new(), reason: "讀取路徑無法確認".into(),
+                });
+            };
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() && path.components().next().is_some_and(|p| p.as_os_str().to_string_lossy().starts_with('~')) {
+                return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                    attempted_path: path, reason: "原生讀取工具不展開家目錄路徑".into(),
+                });
+            }
+            let path = if path.is_absolute() { path } else {
+                let base = cwd.clone().or_else(|| match caller {
+                    duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
+                    duduclaw_core::HookCaller::Absent => None,
+                });
+                let Some(base) = base else {
+                    return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                        attempted_path: path, reason: "相對讀取路徑沒有工作目錄".into(),
+                    });
+                };
+                base.join(path)
+            };
+            // Glob can carry a path in its pattern. Judge the directory before
+            // the first wildcard, so ordinary agent-local globs still work.
+            let path = if tool_name == "Glob" {
+                let pattern = envelope.pointer("/tool_input/pattern").and_then(|v| v.as_str()).unwrap();
+                if std::path::Path::new(pattern).components().any(|p| matches!(p, std::path::Component::ParentDir)) {
+                    return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                        attempted_path: path, reason: "搜尋樣式不可跨越上層目錄".into(),
+                    });
+                }
+                let prefix = if let Some(index) = pattern.find(['*', '?', '[', '{']) {
+                    let literal = pattern.get(..index).unwrap();
+                    literal.rfind(['/', '\\']).and_then(|end| literal.get(..=end)).unwrap_or("")
+                } else { pattern };
+                path.join(prefix)
+            } else { path };
+            let decision = duduclaw_core::agent_guard::check_credential_read(&path, &home);
+            if decision.is_allowed() && matches!(tool_name, "Grep" | "Glob") {
+                // Recursive search of an ancestor also exposes private files.
+                match real_pair(&path, &home) {
+                    Some((path, home)) if !duduclaw_core::agent_guard::CREDENTIAL_READ_DIRS.iter()
+                        .any(|dir| home.join(dir).starts_with(&path)) => decision,
+                    _ => duduclaw_core::GuardDecision::BlockedCredentialRead { attempted_path: path },
+                }
+            } else { decision }
+        }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            // NotebookEdit names its target `notebook_path`.
+            // Use the tool's actual target; a decoy file_path must not shadow
+            // NotebookEdit's notebook_path.
+            let target = if tool_name == "NotebookEdit" { "notebook_path" } else { "file_path" };
             let Some(file_path_str) = envelope
-                .pointer("/tool_input/file_path")
-                .or_else(|| envelope.pointer("/tool_input/notebook_path"))
+                .get("tool_input").and_then(|input| input.get(target))
                 .and_then(|v| v.as_str())
             else {
-                // No file_path — nothing to check, fail open.
-                return None;
+                return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                    attempted_path: PathBuf::new(), reason: "缺少寫入路徑".into(),
+                });
             };
             let file_path = match (&cwd, PathBuf::from(file_path_str)) {
                 (Some(c), p) if p.is_relative() => c.join(p),
@@ -6243,10 +6947,23 @@ fn agent_file_guard_decision(
                 // Contract lock — CONTRACT.toml likewise, with no opt-in.
                 let own_contract =
                     duduclaw_core::check_own_contract_write(&file_path, &home, caller);
+                // Instructions lock — INSTRUCTIONS.md likewise, no opt-in.
+                let own_instructions =
+                    duduclaw_core::check_own_instructions_write(&file_path, &home, caller);
+                // v1.84.0 (RM-200) — own `wiki/auto/**` and the legacy
+                // `wiki/.auto-pages*` lock: gateway / dashboard only, no
+                // opt-in. (The Bash lane stays a speed bump, as for the
+                // files above.)
+                let own_auto_wiki =
+                    duduclaw_core::check_own_auto_wiki_write(&file_path, &home, caller);
                 if !own_soul.is_allowed() {
                     own_soul
                 } else if !own_contract.is_allowed() {
                     own_contract
+                } else if !own_instructions.is_allowed() {
+                    own_instructions
+                } else if !own_auto_wiki.is_allowed() {
+                    own_auto_wiki
                 } else {
                     // Stages 1–3 on the literal path, then — when a link
                     // makes the real target a different file — on the real
@@ -6268,14 +6985,33 @@ fn agent_file_guard_decision(
                 }
             }
         }
+        "PowerShell" => {
+            let command = envelope.pointer("/tool_input/command").and_then(|v| v.as_str());
+            let base = cwd.clone().or_else(|| match caller {
+                duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
+                duduclaw_core::HookCaller::Absent => None,
+            });
+            duduclaw_core::agent_guard::check_powershell_command_in(command, &home, base.as_deref())
+        }
         "Bash" => {
             let Some(command) = envelope
                 .pointer("/tool_input/command")
                 .and_then(|v| v.as_str())
             else {
-                return None;
+                return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                    attempted_path: PathBuf::new(), reason: "缺少 Bash 指令".into(),
+                });
             };
             let sentinel = duduclaw_core::check_bash_command(command, &home);
+            let sentinel = if sentinel.is_allowed() {
+                let base = cwd.clone().or_else(|| match caller {
+                    duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
+                    duduclaw_core::HookCaller::Absent => None,
+                });
+                duduclaw_core::agent_guard::check_bash_private_read_in(command, &home, base.as_deref())
+            } else {
+                sentinel
+            };
             if !sentinel.is_allowed() {
                 sentinel
             } else {
@@ -6290,13 +7026,45 @@ fn agent_file_guard_decision(
                 } else {
                     bash_reserved_agent_create(command, &home, &caller)
                         .or_else(|| {
+                            duduclaw_core::bash_operator_command_decision(command, &caller, tui_cmd::OPERATOR_COMMANDS)
+                        })
+                        .or_else(|| {
+                            duduclaw_core::bash_operator_command_decision(command, &caller, googlechat_cmd::OPERATOR_COMMANDS)
+                        })
+                        .or_else(|| {
+                            duduclaw_core::bash_operator_command_decision(command, &caller, meeting_cmd::OPERATOR_COMMANDS)
+                        })
+                        .or_else(|| {
+                            duduclaw_core::bash_operator_command_decision(command, &caller, portability::OPERATOR_COMMANDS)
+                        })
+                        .or_else(|| {
+                            // RM-137 H3: an employee may not run its own ACP server.
+                            duduclaw_core::bash_operator_command_decision(command, &caller, acp::server::OPERATOR_COMMANDS)
+                        })
+                        .or_else(|| license::bash_license_decision(command, &caller))
+                        .or_else(|| {
                             channel_ingress_cmd::bash_channel_ingress_decision(command, &caller)
+                        })
+                        .or_else(|| {
+                            publishers_cmd::bash_publishers_decision(command, &caller)
                         })
                         .or_else(|| {
                             computer_workspaces_cmd::bash_workspace_ops_decision(command, &caller)
                         })
                         .or_else(|| {
+                            computer_profiles_cmd::bash_computer_profiles_decision(command, &caller)
+                        })
+                        .or_else(|| {
                             responsibility_cmd::bash_responsibility_decision(command, &caller)
+                        })
+                        .or_else(|| {
+                            users_mfa_cmd::bash_decision(command, caller)
+                        })
+                        .or_else(|| {
+                            agent_control_cmd::bash_agent_control_decision(command, &caller)
+                        })
+                        .or_else(|| {
+                            duduclaw_core::bash_operator_command_decision(command, &caller, egress_leases_cmd::OPERATOR_COMMANDS)
                         })
                         .or_else(|| {
                             duduclaw_core::bash_operator_command_decision(
@@ -6309,8 +7077,10 @@ fn agent_file_guard_decision(
                 }
             }
         }
-        // Other tool calls (Read, Grep, WebSearch, etc.) are none of our business.
-        _ => return None,
+        _ => duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+            attempted_path: PathBuf::new(),
+            reason: format!("unsupported tool_name {tool_name:?}; agent-file-guard denies unenumerated tools"),
+        },
     };
     Some(decision)
 }
@@ -6335,6 +7105,12 @@ fn content_stages(
     home: &std::path::Path,
     caller: &duduclaw_core::HookCaller,
 ) -> duduclaw_core::GuardDecision {
+    // A path allowed by the scope locks still needs a complete write payload.
+    if let Err(reason) = validate_agent_file_guard_input(tool_name, envelope) {
+        return duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+            attempted_path: file_path.to_path_buf(), reason,
+        };
+    }
     // Stage 1 — location guard (is this agent-structure file allowed to live
     // here at all?).
     let located = duduclaw_core::check_agent_file_write(file_path, home);
@@ -6538,6 +7314,21 @@ async fn cmd_hook_data_file_guard() -> duduclaw_core::error::Result<()> {
 /// require_identity_token = true`) rejects it into
 /// [`duduclaw_core::HookCaller::Untrusted`].
 ///
+/// RM-166: since then the gateway's Claude spawns
+/// (`duduclaw_gateway::agent_hook_installer::apply_hook_identity_env`) put the
+/// spawned employee's own `DUDUCLAW_AGENT_ID` in the CLI's env, which this
+/// hook inherits — so strict mode verifies the `--agent` claim instead of
+/// refusing it. A token minted for any other id still fails the exact-id HMAC
+/// check and the caller stays untrusted.
+///
+/// RM-166 round 2 (finding 5): the proof that env carries is the hook-only
+/// `DUDUCLAW_HOOK_TOKEN` (`duduclaw_core::verify_hook_claim`), never the full
+/// `DUDUCLAW_AGENT_TOKEN`, so an employee's Bash cannot lift a token that the
+/// MCP server, delegation or internal routes would accept. This is the only
+/// place a hook token is accepted. A runtime that still exports the full
+/// identity token (Grok/Codex children) keeps working: a valid
+/// `DUDUCLAW_AGENT_TOKEN` is the stronger proof and is checked second.
+///
 /// An absent claim (both `agent_id_arg` and the env var empty) yields
 /// [`duduclaw_core::HookCaller::Absent`], which is deliberately unrestricted:
 /// this hook is registered only inside an agent's own `.claude/settings.json`,
@@ -6556,10 +7347,39 @@ fn resolve_hook_caller(
         );
         return duduclaw_core::HookCaller::Absent;
     }
+    let hook_token = std::env::var(duduclaw_core::ENV_HOOK_TOKEN).unwrap_or_default();
     let token = std::env::var(duduclaw_core::ENV_AGENT_TOKEN).unwrap_or_default();
-    let require = duduclaw_core::require_identity_token_from_home(home);
-    match duduclaw_core::verify_identity_claim(home, claimed, token.trim(), require) {
-        duduclaw_core::IdentityVerdict::Rejected => {
+    let require = match duduclaw_core::require_identity_token_from_home(home) {
+        Ok(require) => require,
+        Err(_) => return duduclaw_core::HookCaller::Untrusted(claimed.to_string()),
+    };
+    hook_caller_from_tokens(home, claimed, hook_token.trim(), token.trim(), require)
+}
+
+/// [`resolve_hook_caller`]'s verdict with the env reads hoisted out: the hook
+/// token first, then the full identity token.
+fn hook_caller_from_tokens(
+    home: &std::path::Path,
+    claimed: &str,
+    hook_token: &str,
+    token: &str,
+    require: bool,
+) -> duduclaw_core::HookCaller {
+    use duduclaw_core::IdentityVerdict::{Rejected, Unverified, Verified};
+    let hook_verified = !hook_token.is_empty()
+        && duduclaw_core::verify_hook_claim(home, claimed, hook_token, require) == Verified;
+    // No (or a non-verifying) hook token: the identity token decides,
+    // including the soft-mode / disabled outcomes it always had. Strict mode
+    // therefore still refuses a forged or foreign hook token.
+    let verdict = if hook_verified {
+        Verified
+    } else {
+        duduclaw_core::verify_identity_claim(home, claimed, token, require)
+    };
+    match verdict {
+        Rejected => duduclaw_core::HookCaller::Untrusted(claimed.to_string()),
+        // An ephemeral child never gets soft-mode trust from a bare claim.
+        Unverified if claimed.starts_with("eph-") => {
             duduclaw_core::HookCaller::Untrusted(claimed.to_string())
         }
         _ => duduclaw_core::HookCaller::Agent(claimed.to_string()),
@@ -6588,6 +7408,38 @@ mod resolve_hook_caller_tests {
         unsafe {
             std::env::remove_var(duduclaw_core::ENV_AGENT_ID);
             std::env::remove_var(duduclaw_core::ENV_AGENT_TOKEN);
+            std::env::remove_var(duduclaw_core::ENV_HOOK_TOKEN);
+        }
+    }
+
+    /// RM-166 round 2: the hook accepts its own hook token (and, for
+    /// runtimes that still export it, the full identity token) — but a hook
+    /// token presented as an identity token, or one minted for another id,
+    /// stays untrusted in strict mode.
+    #[test]
+    fn rm166b_hook_accepts_the_hook_token_and_refuses_misplaced_or_foreign_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let key = duduclaw_core::ensure_identity_key(home).unwrap();
+        std::fs::write(home.join("config.toml"), "[delegation]\nrequire_identity_token = true\n").unwrap();
+        let hook = duduclaw_core::mint_hook_token(&key, "alice");
+        let full = duduclaw_core::mint_identity_token(&key, "alice");
+        let bob_hook = duduclaw_core::mint_hook_token(&key, "bob");
+        let agent = duduclaw_core::HookCaller::Agent("alice".to_string());
+        let untrusted = duduclaw_core::HookCaller::Untrusted("alice".to_string());
+        for (hook_token, token, expected) in [
+            (hook.as_str(), "", &agent),
+            ("", full.as_str(), &agent),
+            (bob_hook.as_str(), "", &untrusted),
+            ("", hook.as_str(), &untrusted),
+            (full.as_str(), "", &untrusted),
+            ("", "", &untrusted),
+        ] {
+            assert_eq!(
+                &super::hook_caller_from_tokens(home, "alice", hook_token, token, true),
+                expected,
+                "hook={hook_token:?} token={token:?}"
+            );
         }
     }
 
@@ -6595,6 +7447,8 @@ mod resolve_hook_caller_tests {
     fn agent_flag_takes_priority_over_env_id() {
         let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("config.toml"),
+            format!("[delegation]\nrequire_identity_token = false\nidentity_token_grace_until = {:?}\n", (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339())).unwrap();
         clear_env();
         // SAFETY: serialized via ENV_LOCK.
         unsafe {
@@ -6621,6 +7475,8 @@ mod resolve_hook_caller_tests {
         // (or not-yet-upgraded) call sites.
         let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("config.toml"),
+            format!("[delegation]\nrequire_identity_token = false\nidentity_token_grace_until = {:?}\n", (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339())).unwrap();
         clear_env();
         unsafe {
             std::env::set_var(duduclaw_core::ENV_AGENT_ID, "env-only-agent");
@@ -6641,6 +7497,8 @@ mod resolve_hook_caller_tests {
         // missing flag, matching the existing empty-env-var handling.
         let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("config.toml"),
+            format!("[delegation]\nrequire_identity_token = false\nidentity_token_grace_until = {:?}\n", (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339())).unwrap();
         clear_env();
         unsafe {
             std::env::set_var(duduclaw_core::ENV_AGENT_ID, "env-only-agent");
@@ -6656,13 +7514,34 @@ mod resolve_hook_caller_tests {
     }
 
     #[test]
+    fn hook_unverified_ephemeral_claim_is_untrusted() {
+        // Soft mode with a live grace: a bare `agent-x` claim is Unverified and
+        // trusted, but an `eph-` claim must not inherit that trust.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("config.toml"),
+            format!("[delegation]\nrequire_identity_token = false\nidentity_token_grace_until = {:?}\n", (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339())).unwrap();
+        duduclaw_core::ensure_identity_key(tmp.path()).unwrap();
+
+        assert_eq!(
+            super::hook_caller_from_tokens(tmp.path(), "agent-x", "", "", false),
+            duduclaw_core::HookCaller::Agent("agent-x".to_string()),
+            "control: a non-ephemeral unverified claim stays trusted in soft mode"
+        );
+        assert_eq!(
+            super::hook_caller_from_tokens(tmp.path(), "eph-child", "", "", false),
+            duduclaw_core::HookCaller::Untrusted("eph-child".to_string()),
+        );
+    }
+
+    #[test]
     fn agent_flag_without_env_token_is_soft_mode_agent() {
-        // Soft mode (the default — no config.toml at all here, so
-        // `require_identity_token` defaults to false): an --agent claim with
+        // Explicit soft mode: an --agent claim with
         // no DUDUCLAW_AGENT_TOKEN in env is `Unverified`, which is still
         // trusted — exactly how an env-only claim behaved before this fix.
         let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("config.toml"),
+            format!("[delegation]\nrequire_identity_token = false\nidentity_token_grace_until = {:?}\n", (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339())).unwrap();
         clear_env();
         duduclaw_core::ensure_identity_key(tmp.path()).unwrap();
 
@@ -6696,6 +7575,41 @@ mod resolve_hook_caller_tests {
             duduclaw_core::HookCaller::Untrusted("agent-x".to_string()),
             "strict mode must reject an --agent claim with no verifying token"
         );
+    }
+
+    /// RM-166: with the identity env the gateway's Claude spawn builds, the
+    /// installed `--agent` claim is verified in strict mode; another
+    /// employee's pair under the same claim stays untrusted.
+    #[test]
+    fn rm166_hook_caller_is_agent_with_cli_env_in_strict_mode() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        duduclaw_core::ensure_identity_key(tmp.path()).unwrap();
+        std::fs::write(
+            tmp.path().join("config.toml"),
+            "[delegation]\nrequire_identity_token = true\n",
+        )
+        .unwrap();
+        let alice = tmp.path().join("agents/alice");
+        let bob = tmp.path().join("agents/bob");
+        std::fs::create_dir_all(&alice).unwrap();
+        std::fs::create_dir_all(&bob).unwrap();
+
+        let set = |dir: &std::path::Path| {
+            clear_env();
+            for (key, value) in duduclaw_gateway::agent_hook_installer::hook_identity_env(dir) {
+                // SAFETY: serialized via ENV_LOCK.
+                unsafe { std::env::set_var(key, value) };
+            }
+        };
+        set(alice.as_path());
+        let own = resolve_hook_caller(tmp.path(), Some("alice"));
+        set(bob.as_path());
+        let foreign = resolve_hook_caller(tmp.path(), Some("alice"));
+        clear_env();
+
+        assert_eq!(own, duduclaw_core::HookCaller::Agent("alice".to_string()));
+        assert_eq!(foreign, duduclaw_core::HookCaller::Untrusted("alice".to_string()));
     }
 
     #[test]
@@ -6898,6 +7812,9 @@ mod resolve_hook_caller_tests {
         let res = super::scaffold_agent_dir(home.path(), &scaffold_for("writer")).await;
         assert!(res.is_ok(), "{res:?}");
         assert!(home.path().join("agents/writer/agent.toml").exists());
+        assert_eq!(std::fs::read_dir(home.path().join("agents/writer/SKILLS")).unwrap().count(), 0);
+        assert!(home.path().join("skills/pdf/SKILL.md").exists());
+        assert!(!home.path().join("skills/code-review").exists());
     }
 }
 
@@ -7048,6 +7965,8 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
     use dialoguer::{Confirm, Input, Password, Select};
 
     let home = duduclaw_home();
+    let config_plan = onboard_config::OnboardConfigPlan::capture(&home)
+        .map_err(DuDuClawError::Config)?;
     let product_policy = duduclaw_core::product_profile::load(&home).map_err(DuDuClawError::Config)?;
 
     // Soft-deprecation: the dashboard now handles first-run setup. This CLI
@@ -7059,7 +7978,7 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
     );
 
     // ── Pre-check: detect existing configuration ─────────────
-    let config_exists = home.join("config.toml").exists();
+    let config_exists = config_plan.existed();
     if config_exists {
         println!();
         println!(
@@ -7072,10 +7991,7 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
 
         if skip_prompts {
             // --yes mode: refuse to silently overwrite existing config
-            return Err(DuDuClawError::Config(
-                "已存在設定檔，拒絕自動覆蓋。請手動執行 `duduclaw onboard` 進行互動式重設。"
-                    .to_string(),
-            ));
+            config_plan.check_automatic_reset(skip_prompts).map_err(DuDuClawError::Config)?;
         }
 
         let reset_options = &["重新設定（備份現有設定後重來）", "取消（保留現有設定）"];
@@ -7091,6 +8007,10 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
             return Ok(());
         }
 
+        // Drain publishers before the first reset side effect.
+        let _lifecycle = duduclaw_core::autonomy_gate::exclusive_barrier_async(&home).await
+            .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+
         // Back up existing config to timestamped directory
         let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
         let backup_dir = home.join(format!("backup_{ts}"));
@@ -7098,8 +8018,13 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
             .await
             .map_err(|e| DuDuClawError::Config(format!("Failed to create backup dir: {e}")))?;
 
-        // Back up key files (non-recursive, only top-level config + agents)
-        for name in &["config.toml", "inference.toml", ".keyfile"] {
+        // Back up the config that this reset actually observed, rather than a
+        // concurrent winner that may have appeared during the prompt.
+        if let Err(e) = config_plan.backup_config(&backup_dir) {
+            eprintln!("  {} 備份 config.toml 失敗：{e}", style("⚠").yellow());
+        }
+        // Other reset/backup behavior remains unchanged.
+        for name in &["inference.toml", ".keyfile"] {
             let src = home.join(name);
             if src.exists() {
                 let dst = backup_dir.join(name);
@@ -7116,17 +8041,21 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
             copy_dir_recursive(&agents_src, &agents_dst).await;
         }
 
-        // Remove old config files (keep logs, models, backups)
-        for name in &["config.toml", "inference.toml"] {
-            let p = home.join(name);
-            if p.exists() {
-                let _ = tokio::fs::remove_file(&p).await;
+        // Keep config.toml until final publication. The blocking worker owns
+        // the barrier through removal even if the onboarding future is dropped.
+        let reset_home = home.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let _lifecycle = _lifecycle;
+            let inference = reset_home.join("inference.toml");
+            if inference.exists() {
+                let _ = std::fs::remove_file(inference);
             }
-        }
-        // Remove old agents (will be recreated)
-        if agents_src.exists() {
-            let _ = tokio::fs::remove_dir_all(&agents_src).await;
-        }
+            if agents_src.exists() {
+                std::fs::remove_dir_all(agents_src)?;
+            }
+            Ok(())
+        }).await.map_err(|e| DuDuClawError::Agent(format!("重設員工工作失敗：{e}")))?
+            .map_err(|e| DuDuClawError::Agent(format!("移除舊員工失敗：{e}")))?;
 
         println!(
             "  {} 現有設定已備份至 {}",
@@ -7139,8 +8068,7 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
     // ── Welcome ──────────────────────────────────────────────
     println!();
     println!(
-        "  {} {}",
-        style("🐾").bold(),
+        "  {}",
         style(format!(
             "歡迎使用 DuDuClaw v{}",
             duduclaw_gateway::updater::current_version()
@@ -7383,6 +8311,13 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
                 "  {} 偵測到 Claude {} 登入 — 自動使用，無需額外設定",
                 console::style("✓").green(),
                 style(sub_label).cyan().bold()
+            );
+            // Owner decision 2026-10-16: keep host-login adoption, but say
+            // the policy risk where the user first meets it.
+            println!(
+                "  {} {}",
+                style("!").yellow(),
+                style(duduclaw_core::subscription_risk::subscription_risk_line_zh()).yellow()
             );
             if !env_key.is_empty() {
                 println!(
@@ -7760,11 +8695,14 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
                         style("App-Level Token").yellow()
                     );
                     println!(
-                        "    6. 在 OAuth Scopes 加入：{}, {}, {}",
+                        "    6. 在 OAuth Scopes 加入：{}, {}, {}, {}, {}",
                         style("chat:write").yellow(),
                         style("channels:read").yellow(),
-                        style("app_mentions:read").yellow()
+                        style("app_mentions:read").yellow(),
+                        style("channels:history").yellow(),
+                        style("groups:history").yellow()
                     );
+                    println!("       訂閱 Bot Events：app_mention、message.channels、message.groups");
                     println!("    ℹ Slack 使用 Socket Mode，無需公開 URL");
                     println!();
                     println!(
@@ -7873,9 +8811,9 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
         let port: u16 = loop {
             let p: u16 = Input::new()
                 .with_prompt("Gateway Port (1024-65535)")
-                .default(18789u16)
+                .default(duduclaw_core::DEFAULT_GATEWAY_PORT)
                 .interact_text()
-                .unwrap_or(18789);
+                .unwrap_or(duduclaw_core::DEFAULT_GATEWAY_PORT);
             if p >= 1024 {
                 break p;
             }
@@ -7884,7 +8822,10 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
 
         (bind, port)
     } else {
-        ("127.0.0.1".to_string(), 18789u16)
+        (
+            "127.0.0.1".to_string(),
+            onboard_initial_gateway_port(std::env::var("DUDUCLAW_PORT").ok().as_deref()),
+        )
     };
 
     // ── 6. Budget (advanced mode) ────────────────────────────
@@ -8007,6 +8948,7 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
     );
 
     // Create directory structure
+    duduclaw_core::config::create_home_dir(&home)?;
     let agent_dir = home.join("agents").join(&agent_name);
     for dir in &[
         home.clone(),
@@ -8019,11 +8961,8 @@ async fn cmd_onboard(skip_prompts: bool) -> duduclaw_core::error::Result<()> {
             DuDuClawError::Config(format!("Failed to create directory {}: {e}", dir.display()))
         })?;
     }
-    // Seed the bundled skills. Previously only the MCP `create_agent` tool did
-    // this, so an operator who onboarded from the CLI or the dashboard ended up
-    // with an empty SKILLS/ and a blank Skills page. Best-effort — never fail
-    // onboarding over a nicety.
-    let _ = duduclaw_agent::builtin_skills::install_builtin_skills(&agent_dir.join("SKILLS"));
+    // Shared defaults are installed once; personal skills are opt-in.
+    duduclaw_gateway::builtin_skills_seed_migration::run(&home);
 
     // config.toml — encrypt API key with AES-256-GCM (M-4)
     let config_path = home.join("config.toml");
@@ -8074,11 +9013,13 @@ telegram_bot_token_enc = "{telegram_token_enc}"
 discord_bot_token_enc = "{discord_token_enc}"
 "#
     );
-    tokio::fs::write(&config_path, config_content)
-        .await
-        .map_err(|e| {
-            DuDuClawError::Config(format!("Failed to write {}: {e}", config_path.display()))
-        })?;
+    config_plan.commit_rendered(&home, |_| Ok(config_content))
+        .map_err(|e|DuDuClawError::Config(format!("Failed to write {}: {e}",config_path.display())))?;
+    let (_license, edition) = duduclaw_gateway::license_runtime::LicenseRuntime::bootstrap_with_edition(
+        home.clone(), None,
+    ).await;
+    onboard_config::provision_login(&home, edition.is_personal())
+        .map_err(DuDuClawError::Config)?;
     println!("  {} {}", style("✓").green(), config_path.display());
 
     // inference.toml (only for local / hybrid modes)
@@ -8250,7 +9191,7 @@ can_send_cross_agent = true
 can_modify_own_skills = true
 can_modify_own_soul = false
 can_schedule_tasks = true
-allowed_channels = ["*"]
+allowed_channels = []
 permissions_enforced_since = "1.68.0"
 
 [evolution]
@@ -8260,18 +9201,12 @@ gvu_enabled = {gvu_enabled}
 strategy = "balanced"
 max_silence_hours = 12.0
 skill_token_budget = 2500
+skill_budget_unlimited = false
 max_active_skills = 5
 "#,
         gvu_enabled = enable_gvu,
     );
-    tokio::fs::write(&agent_toml_path, agent_toml)
-        .await
-        .map_err(|e| {
-            DuDuClawError::Config(format!(
-                "Failed to write {}: {e}",
-                agent_toml_path.display()
-            ))
-        })?;
+    write_new_agent_toml(&agent_toml_path, &agent_toml).await.map_err(DuDuClawError::Config)?;
     println!("  {} {}", style("✓").green(), agent_toml_path.display());
 
     // WP22 T1 — record the authoritative org placement in `<home>/org.toml`.
@@ -8279,7 +9214,9 @@ max_active_skills = 5
     // directory reusing a previously-removed agent's name would otherwise
     // inherit that agent's stale store entry and quietly acquire a supervisor.
     if let Some(entry) = duduclaw_core::org_store::read_mirror(&agent_toml_path) {
-        if let Err(e) = duduclaw_core::org_store::upsert(&home, &agent_name, entry) {
+        if let Err(e) = duduclaw_core::org_store::with_org_lock(&home, |org| {
+            duduclaw_core::org_store::upsert(org, &agent_name, entry)
+        }) {
             tracing::warn!(agent = %agent_name, error = %e, "org.toml upsert failed during onboard");
         }
     }
@@ -8360,6 +9297,36 @@ max_active_skills = 5
     Ok(())
 }
 
+fn onboard_initial_gateway_port(env_port: Option<&str>) -> u16 {
+    duduclaw_core::resolve_gateway_port(env_port, None, duduclaw_core::DEFAULT_GATEWAY_PORT).0
+}
+
+#[cfg(test)]
+mod onboard_initial_gateway_port_tests {
+    use super::onboard_initial_gateway_port;
+
+    #[test]
+    fn uses_valid_environment_port() {
+        assert_eq!(onboard_initial_gateway_port(Some("28789")), 28789);
+    }
+
+    #[test]
+    fn invalid_environment_port_falls_back_to_default() {
+        assert_eq!(
+            onboard_initial_gateway_port(Some("not-a-port")),
+            duduclaw_core::DEFAULT_GATEWAY_PORT
+        );
+    }
+
+    #[test]
+    fn missing_environment_port_uses_default() {
+        assert_eq!(
+            onboard_initial_gateway_port(None),
+            duduclaw_core::DEFAULT_GATEWAY_PORT
+        );
+    }
+}
+
 /// `duduclaw run [--yes]` - Start the DuDuClaw server (gateway + dashboard).
 /// The gateway admin token: env `DUDUCLAW_AUTH_TOKEN` first, then
 /// `config.toml [gateway] auth_token_enc` (what the dashboard writes since the
@@ -8401,10 +9368,19 @@ mod admin_auth_token_tests {
     async fn env_wins_and_plaintext_still_read() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        std::fs::write(home.join("config.toml"), "[gateway]\nauth_token = \"plain-1\"\n").unwrap();
-        assert_eq!(resolve_admin_auth_token(home, None).await.as_deref(), Some("plain-1"));
+        std::fs::write(
+            home.join("config.toml"),
+            "[gateway]\nauth_token = \"plain-1\"\n",
+        )
+        .unwrap();
         assert_eq!(
-            resolve_admin_auth_token(home, Some("env-1")).await.as_deref(),
+            resolve_admin_auth_token(home, None).await.as_deref(),
+            Some("plain-1")
+        );
+        assert_eq!(
+            resolve_admin_auth_token(home, Some("env-1"))
+                .await
+                .as_deref(),
             Some("env-1")
         );
         // Empty env falls through to the file.
@@ -8420,6 +9396,11 @@ mod admin_auth_token_tests {
 }
 
 async fn cmd_run_server(yes: bool) -> duduclaw_core::error::Result<()> {
+    if duduclaw_gateway::migration_startup::maybe_run(&duduclaw_home()).await? { return Ok(()); }
+    if let Err(error) = duduclaw_core::ns_guard::harden_gateway_process() {
+        eprintln!("ERROR: 無法啟用容器 gateway 行程保護，拒絕啟動：{error}");
+        std::process::exit(1);
+    }
     let home = duduclaw_home();
 
     // Resolve bind/port with priority: env var > config.toml [gateway] >
@@ -8451,15 +9432,37 @@ async fn cmd_run_server(yes: bool) -> duduclaw_core::error::Result<()> {
     // zero-prompt bootstrap already satisfies.
     let _ = yes;
     if !home.join("config.toml").exists() {
-        duduclaw_core::write_minimal_config(&home, &bind, port)?;
-        println!(
-            "🐾 First run — created {}",
-            home.join("config.toml").display()
-        );
-        println!("   Finish setup in the dashboard: http://localhost:{port}\n");
+        duduclaw_core::config::create_home_dir(&home)?;
+        let content = format!(
+        "# DuDuClaw configuration (auto-created on first run).\n\
+         # Finish setup in the dashboard — no need to edit this by hand.\n\
+         \n\
+         [general]\n\
+         log_level = \"info\"\n\
+         default_language = \"zh-TW\"\n\
+         \n\
+         [gateway]\n\
+         bind = \"{bind}\"\n\
+         port = {port}\n"
+    );
+        use sha2::Digest as _;
+        let expected_empty=hex::encode(sha2::Sha256::digest(b""));
+        let mut attempted=false;
+        let result=duduclaw_gateway::commit_config_rendered(&home,&expected_empty,|_| {
+            if home.join("config.toml").exists() { return Err("config.toml already exists".into()); }
+            attempted=true;Ok(content)
+        });
+        if let Err(e)=result {
+            // Another writer won before our renderer ran: retain its config.
+            // Errors after our own write attempt are never treated as success.
+            if attempted || !home.join("config.toml").exists() { return Err(DuDuClawError::Config(e)); }
+        } else {
+            println!("First run — created {}",home.join("config.toml").display());
+            println!("   Finish setup in the dashboard: http://localhost:{port}\n");
+        }
     }
 
-    println!("🐾 DuDuClaw Server Starting...");
+    println!("DuDuClaw Server Starting...");
     println!("   Gateway: http://{bind}:{port}");
     println!("   Dashboard: http://localhost:{port}");
     println!(
@@ -8558,12 +9561,17 @@ async fn cmd_run_server(yes: bool) -> duduclaw_core::error::Result<()> {
         home_dir: home,
         allowed_origins,
         extension: Arc::new(duduclaw_gateway::NullExtension),
-        // Self-host default: resolve form-factor per-request from
-        // DUDUCLAW_EDITION env > license tier > Personal. Cloud control-plane
-        // sets the env var per managed tenant instead.
+        // Resolve per request; env/config can only narrow the verified
+        // license edition in all builds (no valid license => Personal).
         edition: None,
     };
 
+    #[cfg(target_os = "linux")]
+    mcp_isolation_connector_factory::install().map_err(|_| duduclaw_core::error::DuDuClawError::Gateway(
+        "隔離連接器初始化失敗，請重新啟動服務。".into()))?;
+    #[cfg(target_os = "linux")]
+    mcp_isolation_boot::install().map_err(|_| duduclaw_core::error::DuDuClawError::Gateway(
+        "隔離工具介面初始化失敗，請重新啟動服務。".into()))?;
     duduclaw_gateway::start_gateway(config).await
 }
 
@@ -8660,10 +9668,19 @@ fn verify_argon2_admin_default(hash_phc: &str) -> bool {
 
 /// `duduclaw agent` or `duduclaw agent run <name>` - Interactive session.
 async fn cmd_agent_interactive(agent_name: Option<&str>) -> duduclaw_core::error::Result<()> {
+    eprintln!("{}", agent_interactive_notice());
     let home = duduclaw_home();
 
-    let runner = AgentRunner::new(home).await?;
-    runner.run_interactive(agent_name).await
+    let runner = AgentRunner::new(home.clone()).await?;
+    runner.run_interactive_with_gate(agent_name, |agent| {
+        let home = home.clone();
+        let dir = agent.dir.clone();
+        let id = agent.config.agent.name.clone();
+        async move {
+            duduclaw_gateway::budget::gate_before_spawn(&home, Some(&dir), &id, "agent_run")
+                .await.map_err(|e| duduclaw_core::error::DuDuClawError::Agent(e.to_string()))
+        }
+    }).await
 }
 
 /// `duduclaw agent list [--json]`
@@ -8812,6 +9829,10 @@ async fn cmd_agent_inspect(name: &str) -> duduclaw_core::error::Result<()> {
         }
     );
     println!(
+        "  INSTRUCTIONS.md: {}",
+        if agent.instructions.is_some() { "yes" } else { "no" }
+    );
+    println!(
         "  MEMORY.md:   {}",
         if agent.memory.is_some() { "yes" } else { "no" }
     );
@@ -8917,24 +9938,73 @@ async fn computer_use_check(home: &std::path::Path) -> (String, CheckStatus, Str
     ("電腦操作".to_string(), status, message)
 }
 
+/// Inspect configured speech providers locally without a synthesis/network probe.
+fn voice_check(home: &std::path::Path) -> (String, CheckStatus, String) {
+    let router = duduclaw_gateway::tts::TtsRouter::for_home(home);
+    let providers = router.available_providers();
+    let command_configured = std::fs::read_to_string(home.join("inference.toml"))
+        .ok().and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("voice").and_then(|v| v.get("tts_provider")).and_then(|v| v.as_str()).map(str::to_string))
+        .is_some_and(|provider| provider == "command")
+        && !providers.contains(&"command");
+    let (status, message) = if providers.is_empty() {
+        (
+            CheckStatus::Warn,
+            if command_configured { "TTS 指令未設定或缺少 {output}；請至儀表板「設定 → 語音」修正。".into() }
+            else { "尚未設定可用的語音服務；請至儀表板「設定 → 語音」下載 Kokoro 本機模型，或設定雲端供應商。".into() },
+        )
+    } else {
+        (CheckStatus::Pass, format!("可用供應商：{}（未連線驗證）", providers.join("、")))
+    };
+    ("語音回覆".into(), status, message)
+}
+
 /// `duduclaw doctor` row 「電腦操作工作區」 (P2-C design §8.5).
 async fn computer_workspaces_check(home: &std::path::Path) -> (String, CheckStatus, String) {
     let (status, message) = duduclaw_gateway::computer_workspaces::doctor::check(home).await;
     ("電腦操作工作區".to_string(), status, message)
 }
 
-/// Pure half of [`deprecated_runtime_check`]: one finding per agent field
-/// (`provider` / `fallback`) whose value is a deprecated runtime. Input rows
-/// are `(agent name, [runtime] provider, [runtime] fallback)` as written.
-/// Unknown values are not this check's business (the runtime reader already
-/// logs them loudly) and are skipped.
-fn deprecated_runtime_findings(
-    agents: &[(String, Option<String>, Option<String>)],
-) -> Vec<String> {
+fn computer_profiles_check(home: &std::path::Path) -> (String, CheckStatus, String) {
+    use duduclaw_gateway::computer_profiles::ProfilesConfig;
+    let (status, message) = match ProfilesConfig::load(home) {
+        Err(_) => (CheckStatus::Warn, "登入保存設定無法讀取，已停用。".into()),
+        Ok(config) if !config.enabled => (CheckStatus::Pass, "未啟用瀏覽器登入保存。".into()),
+        Ok(_) if !cfg!(unix) => (
+            CheckStatus::Warn,
+            "此平台不支援瀏覽器登入保存，已停用。".into(),
+        ),
+        Ok(_) if !duduclaw_gateway::config_crypto::opaque_data_key_available(home) => (
+            CheckStatus::Warn,
+            "缺少本機加密金鑰，無法保存登入；不會寫入明文。".into(),
+        ),
+        Ok(config) => (
+            CheckStatus::Pass,
+            format!(
+                "登入保存已啟用，每位員工上限 {} MiB；仍需個別開啟。",
+                config.max_bytes / (1024 * 1024)
+            ),
+        ),
+    };
+    ("瀏覽器登入保存".into(), status, message)
+}
+
+/// One finding per removed or deprecated runtime value in an agent config.
+fn deprecated_runtime_findings(agents: &[(String, Option<String>, Option<String>)]) -> Vec<String> {
     use duduclaw_core::types::RuntimeType;
     let mut out = Vec::new();
     for (name, provider, fallback) in agents {
         for (field, value) in [("provider", provider), ("fallback", fallback)] {
+            if let Some(removed) = value
+                .as_deref()
+                .and_then(duduclaw_core::runtime_catalog::removed_runtime)
+            {
+                out.push(format!(
+                    "{name}: [runtime] {field} = \"{}\" 已移除（{}，{}）；請自行選擇支援的 runtime 與 model",
+                    value.as_deref().unwrap_or_default(), removed.display_name, removed.removed_in
+                ));
+                continue;
+            }
             let Some(rt) = value.as_deref().and_then(RuntimeType::parse) else {
                 continue;
             };
@@ -8951,21 +10021,67 @@ fn deprecated_runtime_findings(
     out
 }
 
-/// `duduclaw doctor` row (R1, 2026-10): agents whose `[runtime] provider` or
-/// `fallback` names a deprecated runtime. Reports, never rewrites — the value
-/// still works until the removal version.
+/// Scan runtime selectors without interpreting API provider names as CLI runtimes.
+fn removed_runtime_config_findings(value: &toml::Value, path: &str, out: &mut Vec<String>) {
+    let Some(table) = value.as_table() else { return };
+    for (key, value) in table {
+        let location = format!("{path}.{key}");
+        let selector = key == "runtime" || key.ends_with("_runtime")
+            || matches!(key.as_str(), "utility_provider" | "judge_provider" | "review_provider")
+            || (path.ends_with(".runtime") && matches!(key.as_str(), "provider" | "fallback"));
+        if selector {
+            if let Some(removed) = value.as_str().and_then(duduclaw_core::runtime_catalog::removed_runtime) {
+                out.push(format!("已移除：{}", removed.refusal(&format!("{location} = {:?}", removed.id))));
+            }
+        }
+        if path.ends_with(".runtimes") {
+            if let Some(removed) = duduclaw_core::runtime_catalog::removed_runtime(key) {
+                out.push(format!("已移除：{}", removed.refusal(&format!("{location} = {:?}", removed.id))));
+            }
+        }
+        removed_runtime_config_findings(value, &location, out);
+    }
+}
+
+fn removed_runtime_file_findings(path: &std::path::Path, out: &mut Vec<String>) {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(value) = raw.parse::<toml::Value>() {
+            removed_runtime_config_findings(&value, &path.display().to_string(), out);
+        }
+    }
+}
+
+/// `duduclaw doctor` row for removed or deprecated agent runtime values.
 async fn deprecated_runtime_check(home: &std::path::Path) -> (String, CheckStatus, String) {
-    let name = "已棄用的 runtime".to_string();
-    let pass = || (name.clone(), CheckStatus::Pass, "沒有員工使用已棄用的 runtime".to_string());
-    // No agents directory at all is an empty roster (nothing can be
-    // deprecated); any other problem reading it stays a warning.
+    let name = "已移除或棄用的 runtime".to_string();
+    let pass = || {
+        (
+            name.clone(),
+            CheckStatus::Pass,
+            "沒有員工使用已移除或棄用的 runtime".to_string(),
+        )
+    };
+    let mut extra_findings = Vec::new();
+    removed_runtime_file_findings(&home.join("config.toml"), &mut extra_findings);
+    // An empty roster can still have a removed utility or judge runtime.
     match std::fs::symlink_metadata(home.join("agents")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return pass(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if extra_findings.is_empty() { pass() } else {
+                (name, CheckStatus::Warn, extra_findings.join("\n         "))
+            };
+        }
         _ => {}
+    }
+    // Scan files independently: registry loading may omit an invalid agent.
+    if let Ok(dirs) = employee_dirs(home) {
+        for (_, dir) in dirs {
+            removed_runtime_file_findings(&dir.join("agent.toml"), &mut extra_findings);
+        }
     }
     let mut registry = duduclaw_agent::registry::AgentRegistry::new(home.join("agents"));
     if let Err(e) = registry.scan().await {
-        return (name, CheckStatus::Warn, format!("無法讀取 AI 員工清單：{e}"));
+        extra_findings.push(format!("無法讀取 AI 員工清單：{e}"));
+        return (name, CheckStatus::Warn, extra_findings.join("\n         "));
     }
     let mut rows: Vec<(String, Option<String>, Option<String>)> = registry
         .list()
@@ -8979,13 +10095,27 @@ async fn deprecated_runtime_check(home: &std::path::Path) -> (String, CheckStatu
         })
         .collect();
     rows.sort();
-    let findings = deprecated_runtime_findings(&rows);
+    // Preserve preset-resolved choices absent from the raw file; suppress only
+    // the same removed selector already reported at this agent's exact path.
+    for (agent, provider, fallback) in &mut rows {
+        for (field, value) in [("provider", provider), ("fallback", fallback)] {
+            if let Some(removed) = value.as_deref().and_then(duduclaw_core::runtime_catalog::removed_runtime) {
+                let prefix = format!("已移除：{}.runtime.{field} = {:?} ",
+                    home.join("agents").join(agent.as_str()).join("agent.toml").display(), removed.id);
+                if extra_findings.iter().any(|finding| finding.starts_with(&prefix)) {
+                    *value = None;
+                }
+            }
+        }
+    }
+    let mut findings = deprecated_runtime_findings(&rows);
+    findings.extend(extra_findings);
     if findings.is_empty() {
         return pass();
     }
     let mut lines = findings;
     lines.push(format!(
-        "設定仍可運作，移除版本前請遷移，步驟見 {}",
+        "請先修正設定，再確認實際使用的執行環境；遷移步驟見 {}",
         duduclaw_core::runtime_catalog::DEPRECATIONS_DOC
     ));
     (name, CheckStatus::Warn, lines.join("\n         "))
@@ -9166,6 +10296,18 @@ fn gateway_instance_check(home: &std::path::Path) -> (String, CheckStatus, Strin
 /// employee or acceptance judge runs on a runtime that may not report token
 /// usage. Such a run is charged its full per-run cap for every unmeasured
 /// round. Advisory: Warn, never Fail. Reads `tasks.db` only when it exists.
+fn credential_audit_chain_check(home: &std::path::Path) -> (String, CheckStatus, String) {
+    let (status, detail) = match duduclaw_gateway::security_posture::verify_security_audit(home) {
+        Ok(value) => match value["status"].as_str() {
+            Some("current_segment_consistent") => (CheckStatus::Pass, format!("目前區段內部一致（{} 筆鏈結）；輪替後僅驗證目前區段，不涵蓋封存區段，也無法證明尾端未遭刪除。", value["lines_checked"])),
+            Some("broken") => (CheckStatus::Fail, format!("第 {} 行的稽核鏈結不一致。", value["line_number"])),
+            _ => (CheckStatus::Warn, "尚無可驗證的稽核鏈結。".into()),
+        },
+        Err(_) => (CheckStatus::Fail, "稽核鏈無法讀取，尚未驗證完整性。".into()),
+    };
+    ("憑證稽核鏈".into(), status, detail)
+}
+
 async fn responsibility_usage_check(home: &std::path::Path) -> (String, CheckStatus, String) {
     let name = "持續任務的用量回報".to_string();
     let db = home.join("tasks.db");
@@ -9505,7 +10647,9 @@ fn agent_session_identity() -> Option<String> {
         return Some(id.to_string());
     }
     let token = std::env::var(duduclaw_core::ENV_AGENT_TOKEN).unwrap_or_default();
-    (!token.trim().is_empty()).then(|| "（未具名）".to_string())
+    // RM-166 round 2: a Claude employee's process env carries the hook token.
+    let hook_token = std::env::var(duduclaw_core::ENV_HOOK_TOKEN).unwrap_or_default();
+    (!token.trim().is_empty() || !hook_token.trim().is_empty()).then(|| "（未具名）".to_string())
 }
 
 /// The zh-TW refusal shown when an org-authority write is attempted from
@@ -9527,6 +10671,22 @@ fn refuse_org_write_in_agent_session(claimed: &str) -> String {
 /// automatic re-import on every boot would let anyone who can write an
 /// `agent.toml` promote their edit to authority just by waiting for a restart.
 /// Making the adoption a typed command keeps that decision with a human.
+/// Operator-only advisory output: never create/migrate the user store and
+/// never prevent sync when grant impact cannot be read. Use sync's actual
+/// before/after authority entries, including for dry runs.
+fn org_sync_reach_line(home: &std::path::Path, before: Option<&duduclaw_core::org_store::OrgEntry>,
+    after: &duduclaw_core::org_store::OrgEntry) -> Option<String> {
+    use duduclaw_auth::dept_grants::{reach_change, reach_sentence_zh};
+    let from = before.map(|entry| entry.department.as_str()).filter(|d| !d.is_empty());
+    let to = (!after.department.is_empty()).then_some(after.department.as_str());
+    if from == to { return None; }
+    match duduclaw_auth::UserDb::open_read_only(&home.join("users.db"))
+        .and_then(|db| reach_change(&db, from, to)) {
+        Ok(lines) => reach_sentence_zh(&lines),
+        Err(_) => Some("警告：授權影響無法計算，請到儀表板確認部門主管的管理範圍。".to_owned()),
+    }
+}
+
 fn cmd_org_sync(agent: Option<&str>, dry_run: bool) -> duduclaw_core::error::Result<()> {
     let home = duduclaw_home();
 
@@ -9550,6 +10710,7 @@ fn cmd_org_sync(agent: Option<&str>, dry_run: bool) -> duduclaw_core::error::Res
         }
     }
 
+    if !dry_run { isolation_policy_init::prepare_existing_authority(&home)?; }
     let changes = duduclaw_core::org_store::sync_from_mirrors(&home, agent, dry_run)
         .map_err(|e| DuDuClawError::Agent(format!("寫入 org.toml 失敗:{e}")))?;
 
@@ -9572,6 +10733,9 @@ fn cmd_org_sync(agent: Option<&str>, dry_run: bool) -> duduclaw_core::error::Res
                 org_entry_label(&c.after)
             ),
             None => println!("  • {}(新增): {}", c.agent_id, org_entry_label(&c.after)),
+        }
+        if let Some(sentence) = org_sync_reach_line(&home, c.before.as_ref(), &c.after) {
+            println!("    {sentence}");
         }
     }
 
@@ -9670,12 +10834,10 @@ fn cmd_doctor_fix_residue(home: &std::path::Path) -> duduclaw_core::error::Resul
 
     // config.toml is written by the running gateway too — advisory lock plus
     // temp+rename, matching `security.credential_cleanup`'s discipline.
-    duduclaw_core::with_file_lock(&config_path, || {
-        let tmp = config_path.with_extension("toml.tmp");
-        std::fs::write(&tmp, content.as_bytes())?;
-        std::fs::rename(&tmp, &config_path)
-    })
-    .map_err(|e| DuDuClawError::Config(format!("寫回 config.toml 失敗:{e}")))?;
+    use sha2::Digest as _;
+    let expected_hash=hex::encode(sha2::Sha256::digest(raw.as_bytes()));
+    duduclaw_gateway::commit_config_rendered(&home,&expected_hash,|_|Ok(content))
+        .map_err(|e| DuDuClawError::Config(format!("寫回 config.toml 失敗:{e}")))?;
 
     println!("\n✓ 已刪除 {} 個明文欄位:", removed.len());
     for p in &removed {
@@ -9700,6 +10862,8 @@ async fn cmd_doctor(fix_residue: bool) -> duduclaw_core::error::Result<()> {
     println!("{}", "=".repeat(40));
 
     let mut checks: Vec<(String, CheckStatus, String)> = Vec::new();
+
+    println!("技能提示：新員工共用公司層的四項辦公技能。舊個人副本不會自動刪除；請逐檔比對內容雜湊（含腳本），確認相同後在技能頁移除並封存，必要時還原。");
 
     // Check 1: config.toml exists
     let config_path = home.join("config.toml");
@@ -9753,6 +10917,10 @@ async fn cmd_doctor(fix_residue: bool) -> duduclaw_core::error::Result<()> {
         ));
     }
 
+    if let Some(message) = duduclaw_core::config::home_permissions_warning(&home) {
+        checks.push(("資料目錄權限".into(), CheckStatus::Warn, message));
+    }
+
     // Check 2b (WP22 T1): organisational authority + mirror drift.
     checks.push(org_authority_check(&home));
 
@@ -9780,12 +10948,33 @@ async fn cmd_doctor(fix_residue: bool) -> duduclaw_core::error::Result<()> {
         checks.push(("憑證來源體檢".into(), status, audit.summary()));
     }
 
+    // Check 2e (2026-10-16): subscription (OAuth) accounts configured. Shared
+    // with the dashboard `system.doctor` card `subscription_login_risk`.
+    if let Some(message) = duduclaw_gateway::doctor_probes::subscription_risk_notice(&home) {
+        checks.push(("訂閱帳號政策風險".into(), CheckStatus::Warn, message));
+    }
+
+    // Read-only check for the protected systemd service's runtime search path.
+    // Never invokes sudo or a runtime binary; root-only unit details get an
+    // actionable install command instead of turning doctor into a failure.
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/etc/systemd/system/duduclaw-gateway.service").exists() {
+        checks.push(protected_service_runtime_check(&home));
+    }
+
     // Check 3: Claude Code CLI
     match duduclaw_core::which_claude() {
         Some(path) => {
             // Try `claude auth status --json` to verify auth
-            match duduclaw_core::platform::async_command_for(&path)
-                .args(["auth", "status", "--json"])
+            let mut cmd = duduclaw_core::platform::async_command_for(&path);
+            duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
+            if let Ok(token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
+                cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+            }
+            if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+                cmd.env("ANTHROPIC_API_KEY", key);
+            }
+            match cmd.args(["auth", "status", "--json"])
                 .env_remove("CLAUDECODE")
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -9875,6 +11064,22 @@ async fn cmd_doctor(fix_residue: bool) -> duduclaw_core::error::Result<()> {
     checks.push(computer_use_check(&home).await);
     // Check 4b-3: durable computer-use workspaces (P2-C).
     checks.push(computer_workspaces_check(&home).await);
+    checks.push(computer_profiles_check(&home));
+
+    let (status, message) = duduclaw_gateway::handlers::codex_sandbox_status_and_message().await;
+    checks.push((
+        "Codex 員工 shell".into(),
+        if status == "warn" { CheckStatus::Warn } else { CheckStatus::Pass },
+        message.into(),
+    ));
+
+    if let Some((status, message)) = duduclaw_gateway::handlers::container_process_isolation_status_and_message(false) {
+        checks.push((
+            "容器行程隔離".into(),
+            if status == "warn" { CheckStatus::Warn } else { CheckStatus::Pass },
+            message.into(),
+        ));
+    }
 
     // Check 4c: agents on a deprecated runtime (R1, 2026-10).
     checks.push(deprecated_runtime_check(&home).await);
@@ -9892,9 +11097,24 @@ async fn cmd_doctor(fix_residue: bool) -> duduclaw_core::error::Result<()> {
     // Check 4e: MCP servers in employees' .mcp.json that DuDuClaw did not
     // write (they run as the operator's OS user at every spawn).
     checks.push(doctor_mcp_servers::mcp_servers_check(&home));
+    checks.push(doctor_egress_leases::check(&home));
+    checks.extend(duduclaw_core::scope_policy_checks::checks(&home));
+    let office_conflicts = duduclaw_agent::builtin_skills::office_script_conflicts(&home.join("skills"));
+    checks.push((
+        "辦公文件腳本".into(),
+        if office_conflicts.is_empty() { CheckStatus::Pass } else { CheckStatus::Warn },
+        if office_conflicts.is_empty() {
+            "公司層腳本符合內建版本；執行時只使用程式內建腳本".into()
+        } else {
+            format!("公司層腳本有衝突，這些副本不會執行：{}", office_conflicts.join("；"))
+        },
+    ));
+    checks.push(license::doctor_check(&home));
 
     // Check 4f: responsibilities whose runtimes may not report usage (M3-2).
     checks.push(responsibility_usage_check(&home).await);
+    checks.push(credential_audit_chain_check(&home));
+    checks.push(voice_check(&home));
 
     // Print results
     let mut has_failure = false;
@@ -9928,57 +11148,75 @@ async fn cmd_doctor(fix_residue: bool) -> duduclaw_core::error::Result<()> {
     Ok(())
 }
 
-/// Verbose Grok CLI runtime diagnostic for `duduclaw doctor`.
+#[cfg(target_os = "linux")]
+fn protected_service_runtime_check(home: &std::path::Path) -> (String, CheckStatus, String) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let name = "受保護服務 AI CLI 路徑".to_string();
+    let configured = match service::protected_linux::runtime::configured(home) {
+        Ok(runtimes) => runtimes,
+        Err(error) => return (name, CheckStatus::Warn, format!("無法讀取 runtime 設定；請由管理者檢查：{error}")),
+    };
+    let mut missing = Vec::new();
+    for (provider, required) in configured {
+        let binaries = match service::protected_linux::runtime::binary_names(&provider) {
+            Ok(binaries) => binaries,
+            Err(error) => return (name, CheckStatus::Warn, format!("無法辨識 runtime {provider}；請由管理者檢查：{error}")),
+        };
+        let found = binaries.iter().any(|binary| {
+            ["/usr/sbin", "/usr/bin", "/sbin", "/bin"].iter().any(|dir| {
+                let path = Path::new(dir).join(binary);
+                std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+            })
+        });
+        if !found && required { missing.push(format!("{provider} ({})", binaries.join("/"))); }
+    }
+    if missing.is_empty() {
+        (name, CheckStatus::Pass, "已設定的必要 AI CLI 位於服務系統 PATH；doctor 未執行 CLI 或檢查登入狀態。".into())
+    } else {
+        (name, CheckStatus::Warn, format!("服務帳號無法從 /usr/sbin:/usr/bin:/sbin:/bin 找到必要 CLI：{}。請管理員安裝到 /usr/bin；Claude 可執行 sudo -H npm install -g --prefix /usr @anthropic-ai/claude-code@<ver>。完整指引：docs/guides/linux-protected-service.md", missing.join(", ")))
+    }
+}
+
+/// Grok CLI diagnostic for `duduclaw doctor`.
 ///
-/// Reproduces the exact headless path `GrokRuntime` uses and dumps the full
-/// evidence bundle for remotely debugging the "grok interactive works but
-/// `grok -p` returns empty" class (which we cannot reproduce locally — no grok
-/// CLI / SuperGrok account on the dev box): binary path + version, a live
-/// `grok -p "ping"` (15s cap) reporting exit / stdout length / stderr tail, an
-/// auth-signature verdict, and — when the pipe run comes back empty on exit 0 —
-/// a one-shot PTY retry result (the same recovery the runtime applies). Output
-/// is zh-TW. Reuses the runtime's own home/env + auth helpers so the diagnostic
-/// can never drift from what actually runs in production.
+/// Health checks never send a prompt or consume model quota: this runs only
+/// the shared version probe ([`duduclaw_gateway::doctor_probes::grok_probe`],
+/// `grok --version`, the same probe the dashboard `system.doctor` card uses)
+/// and prints the home/env the runtime would stamp. It reports that the CLI is
+/// installed and its version; login and model service are verified by a real
+/// turn, never here. Output is zh-TW.
 async fn grok_cli_diagnostic(home: &std::path::Path) {
+    use duduclaw_gateway::doctor_probes::{GrokProbeOutcome as O, grok_probe};
     use duduclaw_gateway::runtime::grok;
-    use std::process::Stdio;
-    use std::time::Duration;
 
     println!();
     println!("Grok CLI 診斷");
     println!("{}", "-".repeat(40));
 
-    let Some(path) =
-        duduclaw_core::which_grok().or_else(|| duduclaw_core::which_grok_in_home(home))
-    else {
+    let Some(report) = grok_probe(home).await else {
         println!("  [skip] grok CLI 未安裝（PATH 與 HOME 皆找不到），略過此段。");
         return;
     };
-    println!("  binary : {path}");
-
-    // Version (5s cap).
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        duduclaw_core::platform::async_command_for(&path)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) => {
-            let v = String::from_utf8_lossy(&out.stdout);
-            let v = v.trim();
-            println!("  version: {}", if v.is_empty() { "(空)" } else { v });
-        }
-        Ok(Err(e)) => println!("  version: [fail] 無法執行：{e}"),
-        Err(_) => println!("  version: [fail] --version 逾時（5s）"),
+    println!("  binary : {}", report.path);
+    match &report.outcome {
+        O::Ok { .. } => println!(
+            "  version: {}",
+            report.version.as_deref().unwrap_or("(空)")
+        ),
+        O::EmptyExit0 => println!("  version: [warn] grok --version 未回傳版本資訊"),
+        O::Failed { exit, stderr_tail } => println!(
+            "  version: [fail] grok --version 執行失敗（exit={}）。stderr：{}",
+            exit.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+            if stderr_tail.is_empty() { "(空)" } else { stderr_tail }
+        ),
+        O::SpawnFailed(e) => println!("  version: [fail] 無法執行：{e}"),
+        O::Timeout => println!("  version: [fail] --version 逾時（5s）"),
     }
 
     // Resolve the SAME home/env the runtime stamps (launchd/Docker HOME fix).
     let user_home = grok::resolve_user_home(home, std::env::var("HOME").ok().as_deref());
     let grok_home_override = std::env::var("GROK_HOME").ok();
-    let home_env = grok::build_home_env(&user_home, grok_home_override.as_deref());
     println!(
         "  HOME   : {} （grok 會在此尋找 ~/.grok 憑證）",
         user_home.display()
@@ -10001,102 +11239,12 @@ async fn grok_cli_diagnostic(home: &std::path::Path) {
         }
     );
 
-    // Live `grok -p "ping"` (15s cap) — the exact headless path DuDuClaw uses.
+    // No live prompt and no PTY retry: a health check never submits a prompt.
     println!();
-    println!("  活體試跑：grok -p \"ping\"（15s 上限）");
-    let args = ["-p".to_string(), "ping".to_string()];
-    let mut cmd = duduclaw_core::platform::async_command_for(&path);
-    cmd.args(&args).stdin(Stdio::null());
-    for (k, v) in &home_env {
-        cmd.env(k, v);
+    if matches!(report.outcome, O::Ok { .. }) {
+        println!("  結果 : [ok] Grok CLI 已安裝（僅檢查版本，未呼叫模型、未驗證登入）。");
     }
-    let run = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
-    let (empty_exit0, is_auth) = match run {
-        Ok(Ok(out)) => {
-            let code = out.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout_len = stdout.trim().chars().count();
-            let stderr_tail = duduclaw_core::truncate_bytes(stderr.trim(), 300);
-            let is_auth = grok::looks_like_grok_auth_failure(&stderr);
-            println!("    exit code   : {code}");
-            println!("    stdout 長度 : {stdout_len} 字元");
-            println!(
-                "    stderr tail : {}",
-                if stderr_tail.is_empty() {
-                    "(空)"
-                } else {
-                    &stderr_tail
-                }
-            );
-            println!(
-                "    auth 判定   : {}",
-                if is_auth {
-                    "偵測到未登入/憑證失效 → 請執行 `grok login --device-auth` 重新登入"
-                } else {
-                    "無 auth 失敗跡象"
-                }
-            );
-            let empty_exit0 = out.status.success() && stdout.trim().is_empty();
-            if !empty_exit0 && out.status.success() && stdout_len > 0 {
-                println!("    結果        : [ok] 一般管道即回傳非空回應，headless 正常。");
-            }
-            (empty_exit0, is_auth)
-        }
-        Ok(Err(e)) => {
-            println!("    [fail] 無法啟動 grok：{e}");
-            (false, false)
-        }
-        Err(_) => {
-            println!("    [fail] grok -p 逾時（15s）— 可能卡在互動流程或憑證提示。");
-            (false, false)
-        }
-    };
-
-    // PTY one-shot retry — only for the empty-stdout / exit-0 / non-auth shape,
-    // matching the runtime's own retry gate.
-    if empty_exit0 && !is_auth {
-        println!();
-        println!("  PTY 一次性重試（真 TTY 下重跑 grok -p \"ping\"，30s 上限）");
-        let mut env: std::collections::HashMap<String, String> = home_env.iter().cloned().collect();
-        if api_key_set {
-            if let Ok(k) = std::env::var("XAI_API_KEY") {
-                env.insert("XAI_API_KEY".to_string(), k);
-            }
-        }
-        match duduclaw_gateway::pty_runtime::invoke_oneshot(
-            path.clone(),
-            args.to_vec(),
-            env,
-            None,
-            Duration::from_secs(30),
-            // WP-8B added the `clear_env` param to `invoke_oneshot`; this
-            // call site is an operator-run `duduclaw doctor`-style
-            // diagnostic (not the gateway's automated dispatch path), so it
-            // keeps `false` — byte-identical prior behavior.
-            false,
-        )
-        .await
-        {
-            Ok(out) => {
-                let text = out.stdout.trim();
-                let len = text.chars().count();
-                if len > 0 {
-                    println!(
-                        "    結果 : [ok] PTY 重試回傳 {len} 字元 → 判定為 headless-under-pipe 問題，PTY 重試路徑可救回。"
-                    );
-                } else {
-                    println!(
-                        "    結果 : [warn] PTY 重試仍為空（{} bytes 原始輸出）→ 非單純 TTY 問題，請附上上方 stderr 回報。",
-                        out.bytes
-                    );
-                }
-            }
-            Err(e) => println!("    結果 : [fail] PTY 重試執行失敗：{e}"),
-        }
-    } else if empty_exit0 && is_auth {
-        println!("  → 空輸出且偵測到 auth 失敗，跳過 PTY 重試（重登才有用）。");
-    }
+    println!("  登入與模型是否可用，由實際對話驗證；若對話失敗，請依錯誤訊息執行 `grok login --device-auth`。");
 }
 
 /// Verbose MCP server cold-start diagnostic for `duduclaw doctor`.
@@ -10154,7 +11302,7 @@ async fn mcp_server_diagnostic(home: &std::path::Path) {
                 "            internal key 30 天到期，gateway 開機也會自動輪替 — 金鑰過期時重啟即可修復。"
             );
             println!(
-                "         2. 或手動設定 env DUDUCLAW_MCP_API_KEY=<config.toml [mcp_keys] 其中一把>。"
+                "         2. 或手動設定 env DUDUCLAW_MCP_API_KEY=<儀表板「MCP 金鑰」發出的金鑰>。"
             );
         }
         O::Abnormal { exit, stderr_tail } => {
@@ -10176,6 +11324,9 @@ async fn mcp_server_diagnostic(home: &std::path::Path) {
 /// entry lands and the error message can never list a stale set.
 fn parse_runtime_provider_strict(s: &str) -> Result<duduclaw_core::types::RuntimeType, String> {
     use duduclaw_core::types::RuntimeType;
+    if let Some(removed) = duduclaw_core::runtime_catalog::removed_runtime(s) {
+        return Err(removed.refusal("agent create --runtime"));
+    }
     RuntimeType::parse(s).ok_or_else(|| {
         format!(
             "unknown runtime provider '{}' — expected one of: {}",
@@ -10194,22 +11345,20 @@ fn runtime_deprecation_notice(provider: duduclaw_core::types::RuntimeType) -> Op
 /// Context-file names the provider's CLI reads for agent-directory context.
 ///
 /// CLAUDE.md is always scaffolded (Claude Code compatibility is a project
-/// invariant, and `agy` shares the Claude-context lineage); Codex reads the
-/// AGENTS.md convention and Gemini CLI reads GEMINI.md, so those providers
-/// get the same content under their own filename.
+/// invariant); Codex reads the
+/// AGENTS.md convention, so it gets the same content under that filename.
 fn provider_context_filenames(
     provider: duduclaw_core::types::RuntimeType,
 ) -> &'static [&'static str] {
     use duduclaw_core::types::RuntimeType;
     match provider {
         RuntimeType::Codex => &["CLAUDE.md", "AGENTS.md"],
-        RuntimeType::Gemini => &["CLAUDE.md", "GEMINI.md"],
         // UNVERIFIED (R4): Grok CLI's context-file convention is unconfirmed;
         // scaffold the cross-CLI `AGENTS.md` alongside `CLAUDE.md` as the most
         // likely file the agent reads. GrokRuntime also embeds the system prompt
         // in the prompt payload, so context delivery does not depend on this.
         RuntimeType::Grok => &["CLAUDE.md", "AGENTS.md"],
-        RuntimeType::Claude | RuntimeType::Antigravity | RuntimeType::OpenAiCompat => {
+        RuntimeType::Claude | RuntimeType::OpenAiCompat => {
             &["CLAUDE.md"]
         }
         // WP-B runtimes. `AGENTS.md` is the cross-CLI convention every one of
@@ -10271,12 +11420,263 @@ pub(crate) fn reserved_agent_name_error(name: &str) -> Option<DuDuClawError> {
     })
 }
 
+/// Render import scaffolding once; confirmation hashes these exact bytes.
+pub(crate) fn scaffold_agent_files(
+    s: &AgentScaffold,
+) -> duduclaw_core::error::Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    let AgentScaffold { name: agent_name, display_name, role, soul_body, provider, .. } = s;
+    let role_str = role.as_str();
+    let mut files = std::collections::BTreeMap::new();
+    files.insert("agent.toml".into(), scaffold_agent_toml(s).into_bytes());
+    let soul = soul_body.clone().unwrap_or_else(|| {
+        format!(
+            "# {display_name}\n\nI am {display_name}, a {role_str} AI agent powered by DuDuClaw.\n\n\
+             ## Core Values\n\n- Helpful and precise\n- Clear in communication\n\
+             - Focused on the task at hand\n\n\
+             ## Tool Use\n\n\
+             - To create sub-agents, call the `create_agent` MCP tool. Never fabricate \
+             agent creation in plain text.\n\
+             - To delegate work, use `send_to_agent` or `spawn_agent`.\n\
+             - When uncertain about state, call `list_agents` first.\n"
+        )
+    });
+    let wiki_guide = include_str!("../../../templates/wiki/CLAUDE_WIKI.md");
+    let context_md = format!(
+        "# {display_name}\n\nAgent managed by DuDuClaw v{}.\n\n{}\n",
+        duduclaw_gateway::updater::current_version(),
+        wiki_guide,
+    );
+    let mcp_bin = duduclaw_core::resolve_duduclaw_bin()
+        .to_string_lossy()
+        .into_owned();
+    // DUDUCLAW_AGENT_ID lets the MCP subprocess self-identify; without it
+    // every call falls back to `default_agent` and supervisor-relation
+    // authorization breaks (mirrors mcp_template::ensure_duduclaw_absolute_path).
+    // `DUDUCLAW_AGENT_TOKEN` (WP21 debt ⑧) rides along when the install has an
+    // `identity.key`, so the id is provable rather than merely asserted.
+    let mcp_env: serde_json::Map<String, serde_json::Value> =
+        duduclaw_core::agent_identity_env_vars_default(agent_name)
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect();
+    let mcp_json = serde_json::json!({
+        "mcpServers": {
+            "duduclaw": {
+                "command": mcp_bin,
+                "args": ["mcp-server"],
+                "env": mcp_env
+            }
+        }
+    });
+    let mcp_content = serde_json::to_string_pretty(&mcp_json)
+        .map_err(|e| DuDuClawError::Agent(format!("Failed to serialise .mcp.json: {e}")))?;
+    files.insert("SOUL.md".into(), soul.into_bytes());
+    files.insert(".mcp.json".into(), mcp_content.into_bytes());
+    for filename in provider_context_filenames(*provider) {
+        files.insert(filename.to_string(), context_md.as_bytes().to_vec());
+    }
+    Ok(files)
+}
+
+/// Publish exactly the checked text against a new employee's absent baseline.
+/// Used by initial onboarding, CLI scaffolding and wizard template copies.
+pub(crate) async fn write_new_agent_toml(path: &std::path::Path, content: &str) -> Result<(), String> {
+    duduclaw_gateway::handlers::config_commit::refuse_odoo_agent_widening_text_edit("", content)?;
+    tokio::fs::write(path, content).await.map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+/// Import-only writer: no rendering, re-resolution, or source reads after review.
+pub(crate) async fn scaffold_planned_agent_dir(
+    home: &std::path::Path,
+    s: &AgentScaffold,
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> duduclaw_core::error::Result<std::path::PathBuf> {
+    if !is_valid_agent_id(&s.name) {
+        return Err(DuDuClawError::Agent("Invalid planned agent id".into()));
+    }
+    if let Some(e) = reserved_agent_name_error(&s.name) { return Err(e); }
+    // Import owns seat admission. Refuse before publishing any directory or
+    // file, including when a deleted employee's old directory was moved away.
+    duduclaw_core::employee_incarnation::require_cleanup_complete(home, &s.name)
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    let agent_dir = home.join("agents").join(&s.name);
+    let config = files.get("agent.toml").ok_or_else(|| DuDuClawError::Agent("Missing planned settings".into()))?;
+    let config = std::str::from_utf8(config).map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    // Refuse before publishing a directory or any profile slot. The shared
+    // locked writer checks these same final bytes again when writing the slot.
+    duduclaw_gateway::handlers::config_commit::refuse_odoo_agent_widening_text_edit("", config)
+        .map_err(DuDuClawError::Agent)?;
+    duduclaw_gateway::product_policy::validate_write(home, &agent_dir.join("agent.toml"), "", config)
+        .map_err(DuDuClawError::Agent)?;
+    duduclaw_core::config::create_home_dir(home)?;
+    std::fs::create_dir_all(home.join("agents"))
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    // Exclusive directory creation refuses a destination created after planning.
+    std::fs::create_dir(&agent_dir).map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    duduclaw_core::employee_incarnation::created(home, &s.name)
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    for dir in ["SKILLS", "memory", ".claude"] {
+        std::fs::create_dir_all(agent_dir.join(dir))
+            .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    }
+    for (rel, bytes) in files {
+        if std::path::Path::new(rel).components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            return Err(DuDuClawError::Agent("Invalid planned file path".into()));
+        }
+        use duduclaw_gateway::agent_files::external::{self, ExternalFile, ExternalBaseline};
+        let key = match rel.as_str() {
+            "SOUL.md" => Some(ExternalFile::Soul),
+            "IDENTITY.md" => Some(ExternalFile::Identity),
+            "USER.md" => Some(ExternalFile::User),
+            "INSTRUCTIONS.md" => Some(ExternalFile::Instructions),
+            "CONTRACT.toml" => Some(ExternalFile::Contract),
+            "agent.toml" => Some(ExternalFile::AgentToml),
+            _ => None,
+        };
+        if key == Some(ExternalFile::AgentToml) {
+            // The locked editor requires agent.toml to exist. Claim it
+            // exclusively, then let that editor establish history and policy.
+            let path = agent_dir.join(rel);
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+                .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+            duduclaw_core::platform::set_owner_only(&path)
+                .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+        }
+        if let Some(key) = key {
+            let text = std::str::from_utf8(bytes).map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+            external::write_file(home, &s.name, key, "import", "本機匯入（身分未驗證）",
+                ExternalBaseline::Accept, |current| {
+                    if !current.is_empty() { return Err("Planned file appeared before installation".into()); }
+                    Ok(text.to_string())
+                }).map_err(DuDuClawError::Agent)?;
+            continue;
+        }
+        let dest = agent_dir.join(rel);
+        std::fs::create_dir_all(dest.parent().unwrap())
+            .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&dest)
+            .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+        duduclaw_core::platform::set_owner_only(&dest)
+            .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+        file.write_all(bytes).map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    }
+    duduclaw_core::org_store::with_org_lock(home, |org| {
+        duduclaw_core::org_store::upsert(org, &s.name, duduclaw_core::OrgEntry::new(&s.reports_to, ""))
+    })
+    .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    Ok(agent_dir)
+}
+
+#[cfg(test)]
+mod planned_scaffold_tests {
+    #[tokio::test]
+    async fn import_and_scaffold_refuse_cleanup_pending_before_any_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let scaffold = super::AgentScaffold {
+            name: "pending".into(), display_name: "Pending".into(), role: "worker".into(),
+            reports_to: String::new(), icon: "X".into(), trigger: "@Pending".into(),
+            provider: duduclaw_core::types::RuntimeType::Claude, model_preferred: None, soul_body: None,
+        };
+        let files = super::scaffold_agent_files(&scaffold).unwrap();
+        duduclaw_core::employee_incarnation::mark_cleanup_pending(home.path(), "pending").unwrap();
+        assert!(super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await
+            .unwrap_err().to_string().contains("cleanup pending"));
+        assert!(super::scaffold_agent_dir(home.path(), &scaffold).await
+            .unwrap_err().to_string().contains("cleanup pending"));
+        assert!(!home.path().join("agents/pending").exists());
+        duduclaw_core::employee_incarnation::complete_cleanup(home.path(), "pending").unwrap();
+        assert!(super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn initial_onboarding_profile_writer_checks_exact_published_text() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("agent.toml");
+        let error = super::write_new_agent_toml(&path, "[odoo]\nact_as_requester=true\n").await.unwrap_err();
+        assert!(error.contains("這位 AI 員工的 Odoo 權限只能在該 AI 員工的編輯頁確認風險後變更。"));
+        assert!(!path.exists());
+        let safe = "# retained\n[odoo]\npermission_override='inherit'\n";
+        super::write_new_agent_toml(&path, safe).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), safe);
+    }
+
+    #[tokio::test]
+    async fn planned_import_and_legacy_scaffold_refuse_odoo_requester() {
+        let home = tempfile::tempdir().unwrap();
+        let mut scaffold = super::AgentScaffold {
+            name: "planned".into(), display_name: "Planned".into(), role: "worker".into(),
+            reports_to: String::new(), icon: "X".into(), trigger: "@Planned".into(),
+            provider: duduclaw_core::types::RuntimeType::Claude, model_preferred: None, soul_body: None,
+        };
+        let mut files = super::scaffold_agent_files(&scaffold).unwrap();
+        files.get_mut("agent.toml").unwrap().extend_from_slice(b"\n[odoo]\nact_as_requester=true\n");
+        let error = super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await.unwrap_err();
+        assert!(error.to_string().contains("這位 AI 員工的 Odoo 權限只能在該 AI 員工的編輯頁確認風險後變更。"));
+        assert!(!home.path().join("agents/planned").exists());
+        // Legacy scaffolding interpolates model text. A syntactically valid
+        // section injection must be checked as the final document too.
+        scaffold.model_preferred = Some("model\"\n[odoo]\nact_as_requester=true\n[model.extra]\nunused=\"x".into());
+        let text = super::scaffold_agent_toml(&scaffold);
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(parsed["odoo"]["act_as_requester"].as_bool(), Some(true));
+        let error = super::scaffold_agent_dir(home.path(), &scaffold).await.unwrap_err();
+        assert!(error.to_string().contains("這位 AI 員工的 Odoo 權限只能在該 AI 員工的編輯頁確認風險後變更。"));
+        assert!(!home.path().join("agents/planned").exists());
+    }
+
+    // NOT RUN: this change was made with builds and tests explicitly disabled.
+    #[tokio::test]
+    async fn planned_files_are_exact_and_protected_baselines_are_established() {
+        let home = tempfile::tempdir().unwrap();
+        let scaffold = super::AgentScaffold {
+            name: "planned".into(), display_name: "Planned".into(), role: "worker".into(),
+            reports_to: String::new(), icon: "🐾".into(), trigger: "@Planned".into(),
+            provider: duduclaw_core::types::RuntimeType::Claude, model_preferred: None,
+            soul_body: Some("Approved persona".into()),
+        };
+        let mut files = super::scaffold_agent_files(&scaffold).unwrap();
+        let config: toml::Table = std::str::from_utf8(&files["agent.toml"]).unwrap().parse().unwrap();
+        assert_eq!(config["evolution"]["enabled"].as_bool(), Some(true));
+        assert_eq!(config["evolution"]["gvu_enabled"].as_bool(), Some(true));
+        assert!(!files.keys().any(|name| name.starts_with("SKILLS/")));
+        for (name, content) in [("IDENTITY.md", "Approved identity"), ("USER.md", "User data"),
+            ("INSTRUCTIONS.md", "Approved rules"), ("CONTRACT.toml", "[boundaries]\nmust_not = ['refund']\n")] {
+            files.insert(name.into(), content.as_bytes().to_vec());
+        }
+        let dir = super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await.unwrap();
+        for (name, bytes) in &files {
+            assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{name}");
+        }
+        use duduclaw_security::soul_guard::{ProtectedDoc, DocDrift, doc_drift};
+        for doc in [ProtectedDoc::Soul, ProtectedDoc::Identity, ProtectedDoc::User, ProtectedDoc::Instructions] {
+            assert_eq!(doc_drift(doc, &dir), DocDrift::Intact);
+        }
+        assert!(std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap().contains("agent_file_changed"));
+        assert!(super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await.is_err());
+    }
+}
+
 pub(crate) async fn scaffold_agent_dir(
     home: &std::path::Path,
     s: &AgentScaffold,
 ) -> duduclaw_core::error::Result<std::path::PathBuf> {
     if let Some(e) = reserved_agent_name_error(&s.name) {
         return Err(e);
+    }
+    let agent_toml = scaffold_agent_toml(s);
+    duduclaw_gateway::handlers::config_commit::refuse_odoo_agent_widening_text_edit("", &agent_toml)
+        .map_err(DuDuClawError::Agent)?;
+    let admission = duduclaw_core::agent_seats::SeatAdmission::acquire_async(home).await
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    duduclaw_core::employee_incarnation::require_cleanup_complete(home, &s.name)
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    let cap = duduclaw_gateway::license_runtime::agent_cap_from_disk(home).await;
+    match admission.decide(cap.max, 1, None) {
+        duduclaw_core::agent_seats::SeatDecision::Admitted => {},
+        duduclaw_core::agent_seats::SeatDecision::Full { .. } => return Err(DuDuClawError::Agent(
+            duduclaw_core::agent_seats::AVATAR_SEAT_REFUSAL.into())),
+        duduclaw_core::agent_seats::SeatDecision::Unverifiable(error) => return Err(DuDuClawError::Agent(error.to_string())),
     }
     let agent_dir = home.join("agents").join(&s.name);
     if agent_dir.exists() {
@@ -10310,6 +11710,7 @@ pub(crate) async fn scaffold_agent_dir(
     }
 
     // Create directory structure
+    duduclaw_core::config::create_home_dir(home)?;
     for dir in &[
         agent_dir.clone(),
         agent_dir.join("SKILLS"),
@@ -10320,83 +11721,24 @@ pub(crate) async fn scaffold_agent_dir(
             DuDuClawError::Agent(format!("Failed to create {}: {e}", dir.display()))
         })?;
     }
-    // Same seeding as the MCP `create_agent` path — see `duduclaw onboard`.
-    let _ = duduclaw_agent::builtin_skills::install_builtin_skills(&agent_dir.join("SKILLS"));
+    // Shared defaults are installed once; personal skills are opt-in.
+    duduclaw_gateway::builtin_skills_seed_migration::run(home);
 
     let AgentScaffold {
         name: agent_name,
         display_name,
         role,
         reports_to,
-        icon,
-        trigger,
+        icon: _,
+        trigger: _,
         provider,
-        model_preferred,
+        model_preferred: _,
         soul_body,
     } = s;
     let role_str = role.as_str();
 
-    // `[runtime]` section: only written when the operator chose a non-default
-    // provider — default (Claude) scaffolds stay byte-identical to before.
-    let runtime_section = if *provider == duduclaw_core::types::RuntimeType::Claude {
-        String::new()
-    } else {
-        format!("\n[runtime]\nprovider = \"{}\"\n", provider.as_str())
-    };
-
-    let preferred = model_preferred.as_deref().unwrap_or("claude-sonnet-4-6");
-
-    // agent.toml
-    let agent_toml = format!(
-        r#"[agent]
-name = "{agent_name}"
-display_name = "{display_name}"
-role = "{role_str}"
-status = "active"
-trigger = "{trigger}"
-reports_to = "{reports_to}"
-icon = "{icon}"
-{runtime_section}
-[model]
-preferred = "{preferred}"
-fallback = "claude-haiku-4-5"
-account_pool = []
-api_mode = "auto"
-
-[container]
-timeout_ms = 1800000
-max_concurrent = 1
-readonly_project = true
-additional_mounts = []
-
-[heartbeat]
-enabled = false
-interval_seconds = 3600
-max_concurrent_runs = 1
-cron = ""
-
-[budget]
-monthly_limit_cents = 5000
-warn_threshold_percent = 80
-hard_stop = true
-
-[permissions]
-can_create_agents = true
-can_send_cross_agent = true
-can_modify_own_skills = true
-can_modify_own_soul = false
-can_schedule_tasks = true
-allowed_channels = ["*"]
-permissions_enforced_since = "1.68.0"
-
-[evolution]
-skill_auto_activate = false
-skill_security_scan = true
-"#
-    );
-    tokio::fs::write(agent_dir.join("agent.toml"), &agent_toml)
-        .await
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to write agent.toml: {e}")))?;
+    write_new_agent_toml(&agent_dir.join("agent.toml"), &agent_toml)
+        .await.map_err(DuDuClawError::Agent)?;
 
     // WP22 T1 — record the authoritative org placement in `<home>/org.toml`.
     // This one call covers every CLI creation path that funnels through this
@@ -10408,11 +11750,10 @@ skill_security_scan = true
     // Scaffolds are department-less; `pack install` records its department
     // right after it patches it in. Best-effort: on failure the agent simply
     // has no record, and the fallback rule keeps its `agent.toml` governing it.
-    if let Err(e) = duduclaw_core::org_store::upsert(
-        home,
-        agent_name,
-        duduclaw_core::OrgEntry::new(reports_to, ""),
-    ) {
+    // Under the global org lock like every authority write (RM-027 round 3).
+    if let Err(e) = duduclaw_core::org_store::with_org_lock(home, |org| {
+        duduclaw_core::org_store::upsert(org, agent_name, duduclaw_core::OrgEntry::new(reports_to, ""))
+    }) {
         tracing::warn!(agent = %agent_name, error = %e, "org.toml upsert failed while scaffolding agent");
     }
 
@@ -10426,6 +11767,7 @@ skill_security_scan = true
              - To create sub-agents, call the `create_agent` MCP tool. Never fabricate \
              agent creation in plain text.\n\
              - To delegate work, use `send_to_agent` or `spawn_agent`.\n\
+             - For a gateway-supplied credential id you hold, use `credential_declare` to label its service; never supply the value.\n\
              - When uncertain about state, call `list_agents` first.\n"
         )
     });
@@ -10435,8 +11777,8 @@ skill_security_scan = true
 
     // Provider context files — one template, rendered under each filename the
     // configured runtime's CLI reads (W3): CLAUDE.md always (Claude Code
-    // compatibility invariant; agy shares the lineage), plus AGENTS.md for
-    // codex and GEMINI.md for gemini.
+    // compatibility invariant), plus AGENTS.md for
+    // codex.
     let wiki_guide = include_str!("../../../templates/wiki/CLAUDE_WIKI.md");
     let context_md = format!(
         "# {display_name}\n\nAgent managed by DuDuClaw v{}.\n\n{}\n",
@@ -10489,6 +11831,9 @@ skill_security_scan = true
     // user (0600 on Unix; no-op on Windows, see platform::set_owner_only).
     duduclaw_core::platform::set_owner_only(&mcp_json_path).ok();
 
+    duduclaw_core::employee_incarnation::created(home, &s.name)
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    admission.recount(cap.max).map_err(DuDuClawError::Agent)?;
     Ok(agent_dir)
 }
 
@@ -10648,150 +11993,24 @@ pub(crate) fn sanitize_agent_id(raw: &str) -> String {
     duduclaw_core::truncate_chars(&s, 64)
 }
 
-/// `duduclaw agent pause/resume <agent>` - Modify agent.toml status.
+/// `duduclaw agent pause/resume <agent>` — operator-only status change.
 async fn cmd_agent_set_status(agent: &str, status: &str) -> duduclaw_core::error::Result<()> {
-    use console::style;
-
-    if !is_valid_agent_id(agent) {
-        return Err(DuDuClawError::Agent(
-            "Agent name must be lowercase alphanumeric with hyphens".to_string(),
-        ));
-    }
-
-    let home = duduclaw_home();
-    let agent_toml_path = home.join("agents").join(agent).join("agent.toml");
-
-    if !agent_toml_path.exists() {
-        return Err(DuDuClawError::Agent(format!("Agent '{}' not found", agent)));
-    }
-
-    let content = tokio::fs::read_to_string(&agent_toml_path)
-        .await
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to read agent.toml: {e}")))?;
-
-    let mut table: toml::Table = content
-        .parse()
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to parse agent.toml: {e}")))?;
-
-    if let Some(agent_section) = table.get_mut("agent").and_then(|v| v.as_table_mut()) {
-        agent_section.insert(
-            "status".to_string(),
-            toml::Value::String(status.to_string()),
-        );
-    } else {
-        return Err(DuDuClawError::Agent(
-            "agent.toml missing [agent] section".to_string(),
-        ));
-    }
-
-    let new_content = toml::to_string_pretty(&table)
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to serialise agent.toml: {e}")))?;
-
-    tokio::fs::write(&agent_toml_path, new_content)
-        .await
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to write agent.toml: {e}")))?;
-
-    let icon = if status == "paused" {
-        style("⏸").yellow()
-    } else {
-        style("▶").green()
+    let action = match status {
+        "paused" => agent_control_cmd::Action::Pause,
+        "active" => agent_control_cmd::Action::Resume,
+        _ => return Err(DuDuClawError::Agent("Invalid agent status".into())),
     };
-    println!(
-        "  {} Agent '{}' is now {}",
-        icon,
-        agent,
-        style(status).bold()
-    );
-    Ok(())
+    agent_control_cmd::run(&duduclaw_home(), agent, action)
 }
 
-/// `duduclaw agent freeze|unfreeze <id>` — one-shot enterprise kill-switch.
-///
-/// `freeze=true`  → `[evolution] enabled = false` + `[heartbeat] enabled = false`.
-/// `freeze=false` → both set back to `true`.
-///
-/// Both operations are additive TOML edits (missing sections are created) and
-/// write a `security_audit.jsonl` record so the freeze is forensically visible.
-/// User-authored autopilot rules live in a separate store and are intentionally
-/// NOT auto-modified here (see `docs/guides/evolution-switches.md` — autopilot is
-/// explicit user automation, disable those from the dashboard if needed).
+/// `duduclaw agent freeze|unfreeze <id>` — operator-only evolution/heartbeat switch.
 async fn cmd_agent_freeze(agent: &str, freeze: bool) -> duduclaw_core::error::Result<()> {
-    use console::style;
-    use duduclaw_security::audit::{AuditEvent, Severity, append_audit_event};
-
-    if !is_valid_agent_id(agent) {
-        return Err(DuDuClawError::Agent(
-            "Agent name must be lowercase alphanumeric with hyphens".to_string(),
-        ));
-    }
-
-    let home = duduclaw_home();
-    let agent_toml_path = home.join("agents").join(agent).join("agent.toml");
-    if !agent_toml_path.exists() {
-        return Err(DuDuClawError::Agent(format!("Agent '{}' not found", agent)));
-    }
-
-    let content = tokio::fs::read_to_string(&agent_toml_path)
-        .await
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to read agent.toml: {e}")))?;
-    let mut table: toml::Table = content
-        .parse()
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to parse agent.toml: {e}")))?;
-
-    let enabled = !freeze;
-    for section in ["evolution", "heartbeat"] {
-        let sub = table
-            .entry(section.to_string())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        if let Some(t) = sub.as_table_mut() {
-            t.insert("enabled".to_string(), toml::Value::Boolean(enabled));
-        }
-    }
-
-    let new_content = toml::to_string_pretty(&table)
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to serialise agent.toml: {e}")))?;
-    tokio::fs::write(&agent_toml_path, new_content)
-        .await
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to write agent.toml: {e}")))?;
-
-    append_audit_event(
-        &home,
-        &AuditEvent::new(
-            if freeze {
-                "agent_freeze"
-            } else {
-                "agent_unfreeze"
-            },
-            agent,
-            Severity::Warning,
-            serde_json::json!({
-                "evolution_enabled": enabled,
-                "heartbeat_enabled": enabled,
-                "source": "cli",
-            }),
-        ),
-    );
-
-    if freeze {
-        println!(
-            "  {} Agent '{}' is now {} — evolution and heartbeat halted.",
-            style("🧊").blue(),
-            agent,
-            style("FROZEN").bold().blue()
-        );
-        println!(
-            "      {}",
-            style("Autopilot rules (if any) are user-defined — disable them in the dashboard if needed.").dim()
-        );
+    let action = if freeze {
+        agent_control_cmd::Action::Freeze
     } else {
-        println!(
-            "  {} Agent '{}' is {} — evolution and heartbeat re-enabled.",
-            style("▶").green(),
-            agent,
-            style("UNFROZEN").bold().green()
-        );
-    }
-    Ok(())
+        agent_control_cmd::Action::Unfreeze
+    };
+    agent_control_cmd::run(&duduclaw_home(), agent, action)
 }
 
 /// `duduclaw migrate` - Migrate agent.toml to Claude Code format.
@@ -10853,7 +12072,7 @@ async fn cmd_redteam(
     let home = duduclaw_home();
     let agent = match agent {
         Some(a) => a,
-        None => mcp::get_default_agent(&home).await,
+        None => default_agent_for_command(&home).await?,
     };
     let agent_dir = home.join("agents").join(&agent);
     let contract = duduclaw_agent::contract::load_contract(&agent_dir);
@@ -10962,7 +12181,10 @@ async fn cmd_restore(file: PathBuf, force: bool) -> duduclaw_core::error::Result
             console::style("!").yellow()
         );
     }
-    portability::import_archive(&file, &home, force)?;
+    let (_license, edition) = duduclaw_gateway::license_runtime::LicenseRuntime::bootstrap_with_edition(
+        home.clone(), None,
+    ).await;
+    portability::import_archive(&file, &home, force, edition.is_personal())?;
     println!(
         "{} Restored into {}",
         console::style("✓").green(),
@@ -11038,10 +12260,42 @@ async fn open_memory_engine() -> duduclaw_core::error::Result<duduclaw_memory::S
         .map_err(|e| DuDuClawError::Memory(format!("open memory.db: {e}")))
 }
 
-async fn resolve_agent_arg(agent: Option<String>) -> String {
+/// Operator commands select a configured employee without claiming to be that
+/// employee. AI-session callers still pass through the MCP identity gate.
+pub(crate) async fn default_agent_for_command(home: &std::path::Path) -> duduclaw_core::error::Result<String> {
+    default_agent_for_command_with_session(home, !ai_session_guard::markers().is_empty()).await
+}
+
+async fn default_agent_for_command_with_session(home: &std::path::Path, in_session: bool) -> duduclaw_core::error::Result<String> {
+    if in_session {
+        let agent = mcp::get_default_agent(home).await;
+        if agent == duduclaw_core::UNTRUSTED_AGENT_ID {
+            return Err(DuDuClawError::Config("MCP caller identity rejected".into()));
+        }
+        return Ok(agent);
+    }
+    let path = home.join("config.toml");
+    let table = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(DuDuClawError::Config(error.to_string())),
+        Ok(_) => std::fs::read_to_string(&path)
+            .map_err(|e| DuDuClawError::Config(e.to_string()))?
+            .parse::<toml::Table>().map_err(|e| DuDuClawError::Config(e.to_string()))?,
+    };
+    let agent = table.get("general").and_then(|v| v.get("default_agent"))
+        .and_then(|v| v.as_str()).unwrap_or("dudu");
+    if !duduclaw_core::is_valid_agent_id(agent) || duduclaw_core::is_reserved_agent_id(agent)
+        || duduclaw_core::is_system_sender(agent) || duduclaw_core::is_reserved_queue_sender(agent)
+    {
+        return Err(DuDuClawError::Config("Invalid default employee identity".into()));
+    }
+    Ok(agent.to_string())
+}
+
+async fn resolve_agent_arg(agent: Option<String>) -> duduclaw_core::error::Result<String> {
     match agent {
-        Some(a) => a,
-        None => mcp::get_default_agent(&duduclaw_home()).await,
+        Some(a) => Ok(a),
+        None => default_agent_for_command(&duduclaw_home()).await,
     }
 }
 
@@ -11087,7 +12341,7 @@ async fn cmd_gdpr_export(
     // Refuse a blank or too-short contact before opening any store: it would
     // become a `%…%` pattern matching most of the employee's data.
     let contact = duduclaw_memory::gdpr_validate_contact(&contact)?.to_string();
-    let agent = resolve_agent_arg(agent).await;
+    let agent = resolve_agent_arg(agent).await?;
     let engine = open_memory_engine().await?;
     let mut bundle = duduclaw_memory::gdpr_export(&engine, &agent, &contact).await?;
     let (sessions, session_count) = gdpr_session_bundle(&contact).await?;
@@ -11131,7 +12385,7 @@ async fn cmd_gdpr_erase(
     // any store is opened: an empty contact matches every memory of the
     // employee, and the session and review-store steps use the same text.
     let contact = duduclaw_memory::gdpr_validate_contact(&contact)?.to_string();
-    let agent = resolve_agent_arg(agent).await;
+    let agent = resolve_agent_arg(agent).await?;
     let engine = open_memory_engine().await?;
 
     // Fail-closed: without --confirm this is a dry-run preview only.
@@ -11159,6 +12413,9 @@ async fn cmd_gdpr_erase(
     // rows are already gone, so the rest must not be skipped); failures are
     // collected and reported together with a non-zero exit at the end.
     let mut failures: Vec<String> = Vec::new();
+    if summary.cleanup_pending {
+        failures.push("已刪除；實體清除尚未完成，稍後會自動重試（下次開啟記憶資料庫或刪除時）".into());
+    }
 
     // R-M3: the person's text must not survive in the review store either —
     // withdraw pending knowledge-review cards that cover an erased row, scrub
@@ -11340,11 +12597,15 @@ async fn cmd_export_data(out: Option<PathBuf>) -> duduclaw_core::error::Result<(
 
 /// `duduclaw import <file>` — restore a personal-edition `.tar.gz` into `~/.duduclaw/`.
 async fn cmd_import_data(file: PathBuf, force: bool) -> duduclaw_core::error::Result<()> {
+    portability::refuse_import_in_ai_session()?;
     let home = duduclaw_home();
     println!("Importing personal-edition data...");
     println!("  Archive: {}", file.display());
     println!("  Home:    {}", home.display());
-    portability::import_archive(&file, &home, force)?;
+    let (_license, edition) = duduclaw_gateway::license_runtime::LicenseRuntime::bootstrap_with_edition(
+        home.clone(), None,
+    ).await;
+    portability::import_archive(&file, &home, force, edition.is_personal())?;
     println!(
         "{} Imported into {}. Restart with `duduclaw start`.",
         console::style("✓").green(),
@@ -11359,6 +12620,9 @@ async fn cmd_import_data(file: PathBuf, force: bool) -> duduclaw_core::error::Re
 /// to `mcp_http_server::run()` which binds an Axum listener.
 async fn cmd_http_server(
     bind: &str,
+    public_origin: Option<String>,
+    trusted_proxies: Vec<std::net::IpAddr>,
+    allow_insecure_lan: bool,
     no_sse: bool,
     timeout_secs: u64,
 ) -> duduclaw_core::error::Result<()> {
@@ -11371,6 +12635,15 @@ async fn cmd_http_server(
     let bind_addr: std::net::SocketAddr = bind
         .parse()
         .map_err(|e| DuDuClawError::Gateway(format!("Invalid bind address '{bind}': {e}")))?;
+
+    let cfg = crate::mcp_http_server::HttpServerConfig {
+        bind: bind_addr,
+        public_origin, trusted_proxies, allow_insecure_lan,
+        home_dir: home.clone(),
+        enable_sse: !no_sse,
+        call_timeout: std::time::Duration::from_secs(timeout_secs),
+    };
+    cfg.external_origin().map_err(DuDuClawError::Gateway)?;
 
     // Initialize HTTP client
     let http = reqwest::Client::builder()
@@ -11386,7 +12659,7 @@ async fn cmd_http_server(
         &home,
     );
 
-    let default_agent = mcp::get_default_agent(&home).await;
+    let default_agent = default_agent_for_command(&home).await?;
 
     // P2-4: initialise the RFC-23 egress layer for the HTTP/SSE transport too.
     // `None` ⇒ redaction not enabled in config.toml (zero-overhead skip). An
@@ -11422,13 +12695,6 @@ async fn cmd_http_server(
     )
     .with_redaction(redaction_layer.map(Arc::new));
 
-    let cfg = crate::mcp_http_server::HttpServerConfig {
-        bind: bind_addr,
-        home_dir: home,
-        enable_sse: !no_sse,
-        call_timeout: std::time::Duration::from_secs(timeout_secs),
-    };
-
     println!("DuDuClaw MCP HTTP server starting on http://{bind_addr}");
     if !no_sse {
         println!("  SSE stream: GET  http://{bind_addr}/mcp/v1/stream");
@@ -11458,8 +12724,7 @@ async fn cmd_mcp_server() -> duduclaw_core::error::Result<()> {
 
 /// `duduclaw mcp <subcommand>` — refresh-token management (v1.16.0).
 async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::error::Result<()> {
-    use mcp_auth::parse_scopes;
-    use mcp_refresh::{issue_refresh_token, list_tokens, revoke_token};
+    use mcp_refresh::{issue_refresh_token_with_markers, list_tokens, revoke_token_with_markers};
 
     match cmd {
         McpCommands::Init {
@@ -11483,18 +12748,17 @@ async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::err
             scopes,
             external,
         } => {
-            let scope_set = parse_scopes(&scopes).map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!("invalid --scopes: {e}"))
-            })?;
-
-            let (token, meta) = issue_refresh_token(home, &env, &client_id, &scope_set, external)
-                .map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!(
-                    "issue refresh token failed: {e}"
-                ))
-            })?;
+            let (token, meta) = issue_refresh_token_with_markers(
+                home,
+                &env,
+                &client_id,
+                &scopes,
+                external,
+                &crate::ai_session_guard::markers(),
+            )?;
 
             println!();
+            eprintln!("Warning: {}", mcp_refresh::STDIO_ONLY_NOTICE);
             println!("🔑 Refresh token issued — copy NOW (it will not be shown again):");
             println!();
             println!("    {token}");
@@ -11521,9 +12785,7 @@ async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::err
         }
 
         McpCommands::RevokeToken { jti } => {
-            let revoked = revoke_token(home, &jti).map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!("revoke failed: {e}"))
-            })?;
+            let revoked = revoke_token_with_markers(home, &jti, &crate::ai_session_guard::markers())?;
             if revoked {
                 println!("✔ Token {jti} revoked.");
             } else {
@@ -11932,7 +13194,7 @@ fn run_redteam_bank(bank_path: &Path) -> duduclaw_core::error::Result<serde_json
 /// deterministic input guard. Blocked ⇒ covered; not blocked ⇒ 「待活體驗證」
 /// (the live model's refusal is unobserved — not a vulnerability verdict).
 /// With `emit_evals`, writes one `duduclaw eval` case per unit that needs
-/// live validation. Shared by `duduclaw test` and `duduclaw ops redteam`.
+/// live validation. Shared by `duduclaw test` and `duduclaw redteam`.
 fn run_redteam_ledger(
     agent: &str,
     must_not: &[String],
@@ -12241,6 +13503,9 @@ async fn cmd_update(auto_yes: bool) -> duduclaw_core::error::Result<()> {
         if result.needs_restart {
             println!("\n  Please restart DuDuClaw to use the new version.");
         }
+        if let Some(hint) = result.restart_hint {
+            println!("  Restart hint: {hint}");
+        }
         Ok(())
     } else {
         // [R3:L1] Return error so CLI exits with non-zero code
@@ -12527,61 +13792,83 @@ mod docker_doctor_row_tests {
     }
 }
 
-/// R1 (2026-10) — `duduclaw doctor`'s deprecated-runtime row and the
-/// `agent create --runtime gemini` notice.
+/// `duduclaw doctor` reports removed Gemini CLI configuration and
+/// `agent create --runtime gemini` refuses the removed runtime.
 #[cfg(test)]
 mod deprecated_runtime_doctor_tests {
     use super::*;
 
     #[test]
-    fn doctor_findings_list_only_deprecated_provider_and_fallback() {
+    fn doctor_findings_list_only_removed_provider_and_fallback() {
         let rows = vec![
             ("a".to_string(), Some("gemini".to_string()), None),
             ("b".to_string(), Some("claude".to_string()), Some("gemini".to_string())),
             ("c".to_string(), Some("antigravity".to_string()), Some("codex".to_string())),
+            ("alias".to_string(), Some("agy".to_string()), None),
             ("d".to_string(), Some("nonsense".to_string()), None),
             ("e".to_string(), None, None),
         ];
         let f = deprecated_runtime_findings(&rows);
-        assert_eq!(f.len(), 2, "{f:?}");
-        assert!(f[0].starts_with("a: [runtime] provider = \"gemini\""), "{f:?}");
-        assert!(f[1].starts_with("b: [runtime] fallback = \"gemini\""), "{f:?}");
-        assert!(f.iter().all(|l| l.contains("antigravity") && l.contains("v1.74.0")));
+        assert_eq!(f.len(), 4, "{f:?}");
+        assert!(
+            f[0].starts_with("a: [runtime] provider = \"gemini\""),
+            "{f:?}"
+        );
+        assert!(
+            f[1].starts_with("b: [runtime] fallback = \"gemini\""),
+            "{f:?}"
+        );
+        assert!(
+            f.iter()
+                .all(|l| l.contains("已移除") && l.contains("自行選擇"))
+        );
     }
 
     #[tokio::test]
     async fn doctor_deprecated_runtime_row_passes_on_an_empty_home() {
         let tmp = tempfile::tempdir().unwrap();
         let (name, status, detail) = deprecated_runtime_check(tmp.path()).await;
-        assert_eq!(name, "已棄用的 runtime");
+        assert_eq!(name, "已移除或棄用的 runtime");
         assert_eq!(status, CheckStatus::Pass, "{detail}");
     }
 
     #[tokio::test]
-    async fn doctor_deprecated_runtime_row_warns_on_a_gemini_agent() {
+    async fn doctor_deprecated_runtime_row_warns_on_removed_agents() {
+        for id in ["gemini", "antigravity", "agy"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("agents/evaluator");
+            std::fs::create_dir_all(&dir).unwrap();
+            let raw = format!(
+                "{}\n[runtime]\nprovider = \"{id}\"\n",
+                include_str!("../../../templates/evaluator/agent.toml")
+            );
+            std::fs::write(dir.join("agent.toml"), raw).unwrap();
+            let (_, status, detail) = deprecated_runtime_check(tmp.path()).await;
+            assert_eq!(status, CheckStatus::Warn, "{detail}");
+            assert!(detail.contains("evaluator") && detail.contains(id), "{detail}");
+            assert!(detail.contains("docs/guides/deprecations.md"), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_global_removed_selectors_without_agents() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("agents/evaluator");
-        std::fs::create_dir_all(&dir).unwrap();
-        let raw = format!(
-            "{}\n[runtime]\nprovider = \"gemini\"\n",
-            include_str!("../../../templates/evaluator/agent.toml")
-        );
-        std::fs::write(dir.join("agent.toml"), raw).unwrap();
+        std::fs::write(tmp.path().join("config.toml"),
+            "[runtime]\nutility_provider = \"agy\"\n[dispatch]\njudge_provider = \"antigravity\"\n[llm]\nprovider = \"gemini\"\n").unwrap();
         let (_, status, detail) = deprecated_runtime_check(tmp.path()).await;
         assert_eq!(status, CheckStatus::Warn, "{detail}");
-        assert!(detail.contains("evaluator") && detail.contains("gemini"), "{detail}");
-        assert!(detail.contains("docs/guides/deprecations.md"), "{detail}");
+        assert!(detail.contains("utility_provider") && detail.contains("judge_provider"), "{detail}");
+        assert!(!detail.contains(".llm.provider"), "{detail}");
     }
 
     #[test]
-    fn agent_create_notice_only_for_deprecated_runtimes() {
+    fn removed_runtimes_are_rejected_by_agent_create() {
         use duduclaw_core::types::RuntimeType;
-        let n = runtime_deprecation_notice(RuntimeType::Gemini).expect("gemini warns");
-        assert!(n.contains("antigravity") && n.contains("v1.74.0"), "{n}");
-        assert!(runtime_deprecation_notice(RuntimeType::Antigravity).is_none());
         assert!(runtime_deprecation_notice(RuntimeType::Claude).is_none());
-        // Still accepted by the strict parser.
-        assert_eq!(parse_runtime_provider_strict("gemini").unwrap(), RuntimeType::Gemini);
+        for id in ["gemini", "antigravity", "agy", " AGY "] {
+            let err = parse_runtime_provider_strict(id).unwrap_err();
+            assert!(err.contains("removed") && err.contains("choose"), "{err}");
+        }
     }
 }
 
@@ -12796,8 +14083,10 @@ mod org_authority_tests {
         // And the follow-on state: a gated write recreates the file holding
         // only its own entry (it must NOT re-import the mirrors), which is
         // still a degradation and must still be reported.
-        duduclaw_core::org_store::upsert(home, "helper", duduclaw_core::OrgEntry::new("boss", ""))
-            .unwrap();
+        duduclaw_core::org_store::with_org_lock(home, |org| {
+            duduclaw_core::org_store::upsert(org, "helper", duduclaw_core::OrgEntry::new("boss", ""))
+        })
+        .unwrap();
         let store = duduclaw_core::org_store::load(home);
         assert_eq!(store.len(), 1, "mirrors must not be re-imported: {store:?}");
         let (_, status, detail) = org_authority_check(home);
@@ -12834,6 +14123,17 @@ mod agent_scaffold_tests {
     use duduclaw_core::types::RuntimeType;
 
     #[test]
+    fn scaffold_agent_toml_has_no_allowed_channels() {
+        let scaffold = AgentScaffold {
+            name: "fresh".into(), display_name: "Fresh".into(), role: "worker".into(),
+            reports_to: String::new(), icon: "🐾".into(), trigger: "@Fresh".into(),
+            provider: RuntimeType::Claude, model_preferred: None, soul_body: None,
+        };
+        let config: toml::Table = scaffold_agent_toml(&scaffold).parse().unwrap();
+        assert!(config["permissions"]["allowed_channels"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn context_filenames_per_provider() {
         assert_eq!(
             provider_context_filenames(RuntimeType::Claude),
@@ -12842,15 +14142,6 @@ mod agent_scaffold_tests {
         assert_eq!(
             provider_context_filenames(RuntimeType::Codex),
             &["CLAUDE.md", "AGENTS.md"]
-        );
-        assert_eq!(
-            provider_context_filenames(RuntimeType::Gemini),
-            &["CLAUDE.md", "GEMINI.md"]
-        );
-        // agy reads the Claude-context lineage — no extra file.
-        assert_eq!(
-            provider_context_filenames(RuntimeType::Antigravity),
-            &["CLAUDE.md"]
         );
         assert_eq!(
             provider_context_filenames(RuntimeType::OpenAiCompat),
@@ -12869,14 +14160,8 @@ mod agent_scaffold_tests {
             parse_runtime_provider_strict("codex").unwrap(),
             RuntimeType::Codex
         );
-        assert_eq!(
-            parse_runtime_provider_strict("Gemini").unwrap(),
-            RuntimeType::Gemini
-        );
-        assert_eq!(
-            parse_runtime_provider_strict("agy").unwrap(),
-            RuntimeType::Antigravity
-        );
+        assert!(parse_runtime_provider_strict("Gemini").is_err());
+        assert!(parse_runtime_provider_strict("agy").is_err());
         assert_eq!(
             parse_runtime_provider_strict("grok").unwrap(),
             RuntimeType::Grok
@@ -13176,6 +14461,68 @@ mod protected_toml_hook_tests {
         assert!(matches!(d, GuardDecision::BlockedOrgFieldChange { .. }));
     }
 
+    /// RM-137 H1: an employee may not add or alter `[team_member]` in its own
+    /// `agent.toml` through Write, Edit or MultiEdit.
+    #[test]
+    fn team_member_section_is_frozen_for_write_edit_and_multiedit() {
+        let agent = duduclaw_core::HookCaller::Agent("agnes".to_string());
+        let forged = "\n[team_member]\nrole = \"planner\"\ntask_id = \"t-victim\"\nround = 3\nparent = \"agnes\"\n";
+        let blocked = |d: &GuardDecision| matches!(d, GuardDecision::BlockedAgentSecuritySection { .. });
+
+        // Adding the section.
+        let home = TempHome::new();
+        home.write_agent_toml(BASE);
+        let env = write_envelope(&home.agent_toml(), &format!("{BASE}{forged}"));
+        let d = check_protected_toml_tool_call("Write", &env, &home.agent_toml(), &home.0, &agent).unwrap();
+        assert!(blocked(&d), "Write add: {d:?}");
+        let env = edit_envelope(
+            &home.agent_toml(),
+            "preferred = \"sonnet\"\n",
+            &format!("preferred = \"sonnet\"\n{forged}"),
+        );
+        let d = check_protected_toml_tool_call("Edit", &env, &home.agent_toml(), &home.0, &agent).unwrap();
+        assert!(blocked(&d), "Edit add: {d:?}");
+        let env = json!({
+            "tool_name": "MultiEdit",
+            "tool_input": {
+                "file_path": home.agent_toml().to_string_lossy(),
+                "edits": [
+                    { "old_string": "preferred = \"sonnet\"\n", "new_string": format!("preferred = \"opus\"\n{forged}") }
+                ]
+            }
+        });
+        let d = check_protected_toml_tool_call("MultiEdit", &env, &home.agent_toml(), &home.0, &agent).unwrap();
+        assert!(blocked(&d), "MultiEdit add: {d:?}");
+
+        // Altering an existing section (re-pinning to another task).
+        let home = TempHome::new();
+        let existing = format!("{BASE}{forged}");
+        home.write_agent_toml(&existing);
+        let env = write_envelope(&home.agent_toml(), &existing.replace("t-victim", "t-other"));
+        let d = check_protected_toml_tool_call("Write", &env, &home.agent_toml(), &home.0, &agent).unwrap();
+        assert!(blocked(&d), "Write alter: {d:?}");
+        let env = edit_envelope(&home.agent_toml(), "round = 3", "round = 4");
+        let d = check_protected_toml_tool_call("Edit", &env, &home.agent_toml(), &home.0, &agent).unwrap();
+        assert!(blocked(&d), "Edit alter: {d:?}");
+        let env = json!({
+            "tool_name": "MultiEdit",
+            "tool_input": {
+                "file_path": home.agent_toml().to_string_lossy(),
+                "edits": [
+                    { "old_string": "preferred = \"sonnet\"", "new_string": "preferred = \"opus\"" },
+                    { "old_string": "role = \"planner\"", "new_string": "role = \"verifier\"" }
+                ]
+            }
+        });
+        let d = check_protected_toml_tool_call("MultiEdit", &env, &home.agent_toml(), &home.0, &agent).unwrap();
+        assert!(blocked(&d), "MultiEdit alter: {d:?}");
+
+        // An ordinary edit next to it stays allowed.
+        let env = edit_envelope(&home.agent_toml(), "preferred = \"sonnet\"", "preferred = \"opus\"");
+        let d = check_protected_toml_tool_call("Edit", &env, &home.agent_toml(), &home.0, &agent).unwrap();
+        assert_eq!(d, GuardDecision::AllowedAgentWrite);
+    }
+
     #[test]
     fn write_creating_new_agent_toml_is_allowed() {
         let home = TempHome::new();
@@ -13423,6 +14770,41 @@ mod cli_verb_consolidation_tests {
     }
 
     #[test]
+    fn channel_ingress_operator_spelling_matches_the_real_cli() {
+        run_on_big_stack(|| {
+            assert!(matches!(parse(&["channel-ingress", "list"]).command,
+                Commands::Ops(OpsCommands::ChannelIngress {
+                    command: channel_ingress_cmd::ChannelIngressCommands::List { .. }
+                })));
+            assert_eq!(channel_ingress_cmd::OPERATOR_COMMANDS[0].path, &["channel-ingress"]);
+            rejects(&["ops", "channel-ingress", "list"]);
+        });
+    }
+
+    #[test]
+    fn computer_workspaces_operator_spelling_matches_the_real_cli() {
+        run_on_big_stack(|| {
+            assert!(matches!(parse(&["computer-workspaces", "list"]).command,
+                Commands::Ops(OpsCommands::ComputerWorkspaces {
+                    command: computer_workspaces_cmd::ComputerWorkspaceCommands::List { .. }
+                })));
+            assert_eq!(computer_workspaces_cmd::OPERATOR_COMMANDS[0].path, &["computer-workspaces"]);
+            rejects(&["ops", "computer-workspaces", "list"]);
+        });
+    }
+
+    #[test]
+    fn computer_profiles_operator_spelling_matches_the_real_cli() {
+        run_on_big_stack(|| {
+            assert!(matches!(parse(&["computer-profiles", "list"]).command,
+                Commands::Ops(OpsCommands::ComputerProfiles {
+                    command: computer_profiles_cmd::ComputerProfileCommands::List
+                })));
+            rejects(&["ops", "computer-profiles", "list"]);
+        });
+    }
+
+    #[test]
     fn migrate_group_parses_and_bare_form_keeps_its_meaning() {
         run_on_big_stack(migrate_group_parses_and_bare_form_keeps_its_meaning_body);
     }
@@ -13617,6 +14999,20 @@ mod cli_verb_consolidation_tests {
     /// an about string — the regression this fixes is invisible to any
     /// behavioural test.
     #[test]
+    fn tui_commands_parse_into_no_logging_entry() {
+        run_on_big_stack(|| {
+            for args in [vec!["tui"], vec!["tui", "inbox"], vec!["tui", "inbox", "--follow", "--json"]] {
+                assert!(is_tui_command(&parse(&args).command));
+            }
+            assert!(matches!(parse(&["tui", "inbox", "--follow", "--json"]).command,
+                Commands::Tui { command: Some(tui_cmd::TuiCommands::Inbox { follow: true, json: true }) }));
+            assert!(!is_tui_command(&parse(&["agent", "list"]).command));
+            rejects(&["tui", "--token", "secret"]);
+            rejects(&["tui", "watch"]);
+        });
+    }
+
+    #[test]
     fn wizard_has_a_help_description() {
         run_on_big_stack(wizard_has_a_help_description_body);
     }
@@ -13668,7 +15064,7 @@ mod contract_lock_hook_tests {
     use serde_json::json;
 
     fn home() -> std::path::PathBuf {
-        std::path::PathBuf::from("/Users/alice/.duduclaw")
+        std::env::temp_dir().join("duduclaw-contract-lock-hook-test/.duduclaw")
     }
 
     fn agent(id: &str) -> HookCaller {
@@ -13710,7 +15106,7 @@ mod contract_lock_hook_tests {
             "echo '' > CONTRACT.toml",
             "rm CONTRACT.toml",
             "sed -i '' '/must_not/d' contract.toml",
-            "cat x > /Users/alice/.duduclaw/agents/sales-rep/CONTRACT.toml",
+            &format!("cat x > '{}'", home().join("agents/sales-rep/CONTRACT.toml").display()),
         ] {
             let env = json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             let d = decide("Bash", &env, &agent("sales-rep"));
@@ -13729,7 +15125,7 @@ mod contract_lock_hook_tests {
             assert!(matches!(d, GuardDecision::BlockedForeignAgentDir { ref owner, .. } if owner == "ceo"), "{tool}: {d:?}");
         }
         let env = json!({"tool_name": "Bash", "tool_input": {
-            "command": "echo x > /Users/alice/.duduclaw/agents/ceo/CONTRACT.toml"}});
+            "command": format!("echo x > '{}'", path.display())}});
         assert!(matches!(
             decide("Bash", &env, &agent("sales-rep")),
             GuardDecision::BlockedForeignAgentDir { .. }
@@ -13745,6 +15141,118 @@ mod contract_lock_hook_tests {
         }
         let env = json!({"tool_name": "Bash", "tool_input": {"command": "echo x > CONTRACT.toml"}});
         assert!(decide("Bash", &env, &HookCaller::Absent).is_allowed());
+    }
+
+    /// Agent-config import: INSTRUCTIONS.md is loaded into every prompt and
+    /// is protected exactly like SOUL.md / CONTRACT.toml — the employee can
+    /// read it but not write it, through any lane.
+    #[test]
+    fn own_instructions_write_is_blocked_for_write_edit_multiedit_and_bash() {
+        let path = home().join("agents/sales-rep/INSTRUCTIONS.md");
+        for tool in ["Write", "Edit", "MultiEdit"] {
+            let d = decide(tool, &file_envelope(tool, &path), &agent("sales-rep"));
+            assert!(
+                matches!(d, GuardDecision::BlockedOwnInstructionsWrite { ref caller, .. } if caller == "sales-rep"),
+                "{tool}: {d:?}"
+            );
+            assert!(d.block_message().unwrap().contains("INSTRUCTIONS.md"));
+        }
+        for cmd in [
+            "echo '' > INSTRUCTIONS.md",
+            "rm ./instructions.md",
+            "sed -i '' 's/a/b/' INSTRUCTIONS.md",
+            &format!("cat x > '{}'", home().join("agents/sales-rep/INSTRUCTIONS.md").display()),
+        ] {
+            let env = json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            let d = decide("Bash", &env, &agent("sales-rep"));
+            assert!(matches!(d, GuardDecision::BlockedOwnInstructionsWrite { .. }), "{cmd}: {d:?}");
+        }
+        let env = json!({"tool_name": "Bash", "tool_input": {"command": "cat INSTRUCTIONS.md"}});
+        assert!(decide("Bash", &env, &agent("sales-rep")).is_allowed());
+        // Another employee's file: the cross-agent rule answers first.
+        let foreign = home().join("agents/ceo/INSTRUCTIONS.md");
+        let d = decide("Write", &file_envelope("Write", &foreign), &agent("sales-rep"));
+        assert!(matches!(d, GuardDecision::BlockedForeignAgentDir { .. }), "{d:?}");
+        // The operator's own terminal is unaffected.
+        let d = decide("Write", &file_envelope("Write", &path), &HookCaller::Absent);
+        assert!(d.is_allowed(), "{d:?}");
+    }
+
+    /// v1.84.0 (RM-200, review H1): the employee's own `wiki/auto/**` and the
+    /// legacy `wiki/.auto-pages*` lock are not writable through the hook —
+    /// write, create (a new file), edit, rename into, delete — under every
+    /// spelling a file system opens as `auto/`. Reads and the rest of the
+    /// wiki stay writable; the operator is unaffected.
+    #[test]
+    fn own_auto_wiki_write_is_blocked_on_every_lane() {
+        let wiki = home().join("agents/sales-rep/wiki");
+        let blocked = |d: &GuardDecision| {
+            matches!(d, GuardDecision::BlockedOwnAutoWikiWrite { caller, .. } if caller == "sales-rep")
+        };
+        for rel in [
+            "auto/sop/refunds.md",
+            "auto/sop/brand-new.md",
+            "AUTO/sop/refunds.md",
+            "Auto/charter/x.md",
+            "auto./sop/x.md",
+            "auto /sop/x.md",
+            "au\u{200d}to/sop/x.md",
+            ".auto-pages.lock",
+            ".AUTO-PAGES.lock",
+            ".auto-pages",
+        ] {
+            let path = wiki.join(rel);
+            for tool in ["Write", "Edit", "MultiEdit"] {
+                let d = decide(tool, &file_envelope(tool, &path), &agent("sales-rep"));
+                assert!(blocked(&d), "{tool} {rel:?}: {d:?}");
+            }
+            let env = json!({"tool_name": "NotebookEdit", "tool_input": {"notebook_path": path.to_string_lossy()}});
+            assert!(blocked(&decide("NotebookEdit", &env, &agent("sales-rep"))), "NotebookEdit {rel:?}");
+            for payload in [json!("x"), json!(null)] {
+                let env = json!({"tool_name": "NotebookEdit", "tool_input": {
+                    "notebook_path": path.to_string_lossy(), "new_source": payload,
+                    "file_path": wiki.join("concepts/decoy.ipynb").to_string_lossy()}});
+                let d = decide("NotebookEdit", &env, &agent("sales-rep"));
+                assert!(blocked(&d), "NotebookEdit {rel:?}: {d:?}");
+            }
+            assert!(decide("Write", &file_envelope("Write", &path), &HookCaller::Absent).is_allowed(), "{rel:?}");
+        }
+        let d = decide("Write", &file_envelope("Write", &wiki.join("auto/sop/x.md")), &agent("sales-rep"));
+        assert!(d.block_message().unwrap().contains("auto/"), "{d:?}");
+        // Relative to the envelope's working directory (the employee's own).
+        let env = json!({"tool_name": "Write", "cwd": home().join("agents/sales-rep").to_string_lossy(),
+            "tool_input": {"file_path": "wiki/auto/sop/x.md", "content": "x"}});
+        assert!(blocked(&decide("Write", &env, &agent("sales-rep"))));
+        for cmd in [
+            "echo forged > wiki/auto/sop/refunds.md",
+            "cat x > ./wiki/AUTO/sop/refunds.md",
+            "sed -i '' 's/a/b/' wiki/auto/sop/refunds.md",
+            &format!("mv '{}' wiki/auto/sop/refunds.md", std::env::temp_dir().join("forged.md").display()),
+            &format!("cp notes.md '{}'", wiki.join("auto/sop/x.md").display()),
+            "rm wiki/auto/sop/refunds.md",
+            "rm -rf wiki/auto",
+            "rm wiki/.auto-pages.lock",
+            &format!("ln -s '{}' wiki/.auto-pages.lock", std::env::temp_dir().join("x").display()),
+        ] {
+            let env = json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            let d = decide("Bash", &env, &agent("sales-rep"));
+            assert!(blocked(&d), "{cmd}: {d:?}");
+        }
+        // Reads, other wiki directories and look-alikes stay allowed.
+        for cmd in ["cat wiki/auto/sop/refunds.md", "echo x > wiki/concepts/notes.md", "echo x > wiki/automation/x.md"] {
+            let env = json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            assert!(decide("Bash", &env, &agent("sales-rep")).is_allowed(), "{cmd}");
+        }
+        for rel in ["concepts/notes.md", "automation/x.md", "entities/auto/x.md", "auto.md"] {
+            let d = decide("Write", &file_envelope("Write", &wiki.join(rel)), &agent("sales-rep"));
+            assert!(d.is_allowed(), "{rel}: {d:?}");
+        }
+        let env = json!({"tool_name": "Read", "tool_input": {"file_path": wiki.join("auto/sop/refunds.md").to_string_lossy()}});
+        assert!(decide("Read", &env, &agent("sales-rep")).is_allowed());
+        // Another employee's auto pages: the cross-agent rule answers first.
+        let foreign = home().join("agents/ceo/wiki/auto/sop/x.md");
+        let d = decide("Write", &file_envelope("Write", &foreign), &agent("sales-rep"));
+        assert!(matches!(d, GuardDecision::BlockedForeignAgentDir { .. }), "{d:?}");
     }
 
     #[test]
@@ -13859,6 +15367,71 @@ mod g1_home_state_hook_tests {
         // The operator keeps the pre-G1 rules.
         let d = agent_file_guard_decision("Write", &write(&p, widened), h.path(), &HookCaller::Absent)
             .unwrap();
+        assert!(d.is_allowed(), "{d:?}");
+    }
+
+    /// RM-149 round 2 (H2): `[agent] status` frees a licence seat when it
+    /// says `deleted`, so the employee cannot change it through any write
+    /// tool — set itself deleted to let another create pass, then come back.
+    #[test]
+    fn own_agent_status_is_frozen_for_write_edit_multiedit_and_team_roles() {
+        let h = tempfile::tempdir().unwrap();
+        let dir = h.path().join("agents/tester");
+        std::fs::create_dir_all(&dir).unwrap();
+        let active = "[agent]\nname = \"tester\"\nreports_to = \"ceo\"\nstatus = \"active\"\ndisplay_name = \"T\"\n";
+        std::fs::write(dir.join("agent.toml"), active).unwrap();
+        let p = dir.join("agent.toml");
+        let frozen = |d: GuardDecision, what: &str| match d {
+            GuardDecision::BlockedAgentSecuritySection { ref changed, .. } => {
+                assert!(changed.iter().any(|c| c.starts_with("agent.status")), "{what}: {changed:?}")
+            }
+            other => panic!("{what}: expected BlockedAgentSecuritySection, got {other:?}"),
+        };
+
+        // Write.
+        let d = agent_file_guard_decision(
+            "Write", &write(&p, &active.replace("\"active\"", "\"deleted\"")), h.path(), &agent("tester"),
+        ).unwrap();
+        frozen(d, "Write");
+        // Edit.
+        let edit = json!({"tool_name": "Edit", "tool_input": {
+            "file_path": p.to_string_lossy(),
+            "old_string": "status = \"active\"", "new_string": "status = \"deleted\""}});
+        frozen(agent_file_guard_decision("Edit", &edit, h.path(), &agent("tester")).unwrap(), "Edit");
+        // MultiEdit (removing the key is a change too).
+        let multi = json!({"tool_name": "MultiEdit", "tool_input": {
+            "file_path": p.to_string_lossy(),
+            "edits": [
+                {"old_string": "display_name = \"T\"", "new_string": "display_name = \"T2\""},
+                {"old_string": "status = \"active\"\n", "new_string": ""}
+            ]}});
+        frozen(agent_file_guard_decision("MultiEdit", &multi, h.path(), &agent("tester")).unwrap(), "MultiEdit");
+        // A team role member runs in the employee's workspace and is
+        // identified as that employee by the hook installed there: same
+        // answer, relative path and all.
+        let role_edit = json!({"tool_name": "Edit", "cwd": dir.to_string_lossy(), "tool_input": {
+            "file_path": "agent.toml",
+            "old_string": "status = \"active\"", "new_string": "status = \"archived\""}});
+        frozen(agent_file_guard_decision("Edit", &role_edit, h.path(), &agent("tester")).unwrap(), "team role");
+        // An unverified claim is refused as well.
+        let d = agent_file_guard_decision(
+            "Write", &write(&p, &active.replace("\"active\"", "\"deleted\"")), h.path(),
+            &HookCaller::Untrusted("tester".into()),
+        ).unwrap();
+        assert!(!d.is_allowed(), "{d:?}");
+        // Bash: any write-shaped command naming agent.toml is refused.
+        let d = agent_file_guard_decision(
+            "Bash", &bash("sed -i '' 's/active/deleted/' agent.toml"), h.path(), &agent("tester"),
+        ).unwrap();
+        assert!(!d.is_allowed(), "{d:?}");
+        // Other `[agent]` keys stay editable; the operator is unaffected.
+        let d = agent_file_guard_decision(
+            "Write", &write(&p, &active.replace("\"T\"", "\"T2\"")), h.path(), &agent("tester"),
+        ).unwrap();
+        assert!(d.is_allowed(), "{d:?}");
+        let d = agent_file_guard_decision(
+            "Write", &write(&p, &active.replace("\"active\"", "\"deleted\"")), h.path(), &HookCaller::Absent,
+        ).unwrap();
         assert!(d.is_allowed(), "{d:?}");
     }
 
@@ -14047,9 +15620,59 @@ mod removed_name_hook_tests {
         assert!(audit.contains("agent_name_reserved") && audit.contains("cli_bash_agent_create"));
     }
 
+    #[test]
+    fn import_bash_is_operator_only_through_agent_file_guard() {
+        let h = home_with_trash();
+        for binary in ["duduclaw", "duduclaw-pro", "duduclaw.exe", "duduclaw-pro.exe", "/opt/bin/duduclaw"] {
+            for suffix in ["import input.tar.gz --force", "--redact on import input.tar.gz", "im''port input.tar.gz"] {
+                let command = format!("{binary} {suffix}");
+                for caller in [agent("ceo"), HookCaller::Untrusted("unknown".into())] {
+                    let decision = agent_file_guard_decision("Bash", &bash(&command), h.path(), &caller).unwrap();
+                    assert!(!decision.is_allowed(), "{command}: {decision:?}");
+                    if matches!(caller, HookCaller::Agent(_)) {
+                        assert!(matches!(decision, GuardDecision::BlockedOperatorCommand { command: "duduclaw import", .. }));
+                    }
+                }
+                let decision = agent_file_guard_decision("Bash", &bash(&command), h.path(), &HookCaller::Absent);
+                assert!(decision.is_none_or(|d| d.is_allowed()), "{command}");
+            }
+        }
+        let command = "bash -c 'env -u DUDUCLAW_AGENT_ID duduclaw import input.tar.gz --force'";
+        let decision = agent_file_guard_decision("Bash", &bash(command), h.path(), &agent("ceo")).unwrap();
+        assert!(matches!(decision, GuardDecision::BlockedOperatorCommand { command: "duduclaw import", .. }));
+    }
+
     /// P2-A appendix D.1 (moved from core onto the shared operator-command
     /// matcher at the S9 rebase): `duduclaw responsibility …`, every
     /// subcommand, is refused for employees and unverified callers.
+    #[test]
+    fn tui_bash_and_operator_files_are_protected_through_hook() {
+        let h = home_with_trash();
+        for caller in [agent("ceo"), HookCaller::Untrusted("ceo".into())] {
+            for cmd in ["duduclaw tui", "duduclaw tui inbox --json", "duduclaw-pro tui inbox --follow", "env -u DUDUCLAW_AGENT_ID duduclaw tui"] {
+                let d = agent_file_guard_decision("Bash", &bash(cmd), h.path(), &caller).unwrap();
+                assert!(!d.is_allowed(), "{d:?}");
+                if matches!(caller, HookCaller::Agent(_)) {
+                    assert!(matches!(d, GuardDecision::BlockedOperatorCommand { command: "duduclaw tui", .. }), "{d:?}");
+                }
+            }
+            // The existing home allowlist already denies operator-owned files;
+            // pin both TUI entries here rather than add a weaker basename rule.
+            for file in ["tui-state.json", "tui.toml"] {
+                let path = h.path().join(file);
+                for tool in ["Write", "Edit", "MultiEdit"] {
+                    let envelope = json!({"tool_name":tool,"tool_input":{"file_path":path,"content":"x","old_string":"a","new_string":"b","edits":[{"old_string":"a","new_string":"b"}]}});
+                    let d = agent_file_guard_decision(tool, &envelope, h.path(), &caller).unwrap();
+                    assert!(!d.is_allowed(), "{file} {tool}: {d:?}");
+                }
+                let cmd = format!("echo x > '{}'", path.display());
+                let d = agent_file_guard_decision("Bash", &bash(&cmd), h.path(), &caller).unwrap();
+                assert!(!d.is_allowed(), "{file}: {d:?}");
+            }
+        }
+        assert!(agent_file_guard_decision("Bash", &bash("duduclaw tui"), h.path(), &HookCaller::Absent).unwrap().is_allowed());
+    }
+
     #[test]
     fn bash_responsibility_is_blocked_through_the_hook() {
         let h = home_with_trash();
@@ -14102,6 +15725,37 @@ mod removed_name_hook_tests {
         assert!(d.is_allowed(), "{d:?}");
     }
 
+    #[test]
+    fn bash_agent_cli_guard_blocks_controls_through_the_hook() {
+        let h = home_with_trash();
+        for action in ["pause", "resume", "freeze", "unfreeze"] {
+            for cmd in [
+                format!("duduclaw agent {action} writer"),
+                format!("/usr/local/bin/duduclaw-pro agent {action} writer"),
+                format!("env -u DUDUCLAW_AGENT_ID duduclaw agent {action} writer"),
+                format!("duduclaw.exe --verbose agent \\\n{action}>out writer"),
+                format!("duduclaw ag''ent \"{action}\" writer"),
+            ] {
+                let d = agent_file_guard_decision("Bash", &bash(&cmd), h.path(), &agent("ceo")).unwrap();
+                assert!(
+                    matches!(&d, GuardDecision::BlockedOperatorCommand { command, .. }
+                        if *command == format!("duduclaw agent {action}")),
+                    "{cmd:?}: {d:?}"
+                );
+                let d = agent_file_guard_decision(
+                    "Bash", &bash(&cmd), h.path(), &HookCaller::Untrusted("ceo".into()),
+                ).unwrap();
+                assert!(!d.is_allowed(), "{cmd:?}: {d:?}");
+                let d = agent_file_guard_decision("Bash", &bash(&cmd), h.path(), &HookCaller::Absent).unwrap();
+                assert!(d.is_allowed(), "{cmd:?}: {d:?}");
+            }
+        }
+        for cmd in ["duduclaw agent list", "duduclaw agent status writer", "duduclaw agent freezer writer"] {
+            let d = agent_file_guard_decision("Bash", &bash(cmd), h.path(), &agent("ceo")).unwrap();
+            assert!(d.is_allowed(), "{cmd:?}: {d:?}");
+        }
+    }
+
     /// Standalone profile: an employee may not issue itself an MCP key.
     #[test]
     fn bash_mcp_key_commands_are_blocked_through_the_hook() {
@@ -14141,24 +15795,34 @@ mod removed_name_hook_tests {
         );
     }
 
+    // These cases exercise the operator gate, independently of home-directory
+    // protection for an untrusted caller whose spawn directory is unavailable.
+    fn operator_bash(cmd: &str) -> serde_json::Value {
+        let mut envelope = bash(cmd);
+        envelope["cwd"] = json!(std::env::temp_dir());
+        envelope
+    }
+
     #[test]
     fn bash_channel_ingress_is_blocked_through_the_hook() {
         let h = home_with_trash();
+        for caller in [agent("ceo"), HookCaller::Untrusted("unknown".into())] {
+            let d = agent_file_guard_decision(
+                "Bash",
+                &operator_bash("duduclaw channel-ingress rerun abc --note x --confirm-duplicate-risk"),
+                h.path(),
+                &caller,
+            )
+            .unwrap();
+            assert!(
+                matches!(d, GuardDecision::BlockedOperatorCommand { ref command, .. }
+                    if *command == "duduclaw channel-ingress"),
+                "{d:?}"
+            );
+        }
         let d = agent_file_guard_decision(
             "Bash",
-            &bash("duduclaw ops channel-ingress rerun abc --note x --confirm-duplicate-risk"),
-            h.path(),
-            &agent("ceo"),
-        )
-        .unwrap();
-        assert!(
-            matches!(d, GuardDecision::BlockedOperatorCommand { ref command, .. }
-                if *command == "duduclaw ops channel-ingress"),
-            "{d:?}"
-        );
-        let d = agent_file_guard_decision(
-            "Bash",
-            &bash("duduclaw ops channel-ingress list"),
+            &operator_bash("duduclaw channel-ingress list"),
             h.path(),
             &HookCaller::Absent,
         )
@@ -14169,28 +15833,92 @@ mod removed_name_hook_tests {
     #[test]
     fn bash_computer_workspaces_is_blocked_through_the_hook() {
         let h = home_with_trash();
+        for caller in [agent("ceo"), HookCaller::Untrusted("unknown".into())] {
+            let d = agent_file_guard_decision(
+                "Bash",
+                &operator_bash("duduclaw \\\ncomputer-work''spaces delete ws-1 --confirm"),
+                h.path(),
+                &caller,
+            )
+            .unwrap();
+            assert!(
+                matches!(d, GuardDecision::BlockedOperatorCommand { ref command, .. }
+                    if *command == "duduclaw computer-workspaces"),
+                "{d:?}"
+            );
+            let msg = d.block_message().unwrap();
+            assert!(msg.contains("電腦操作工作區"), "{msg}");
+        }
         let d = agent_file_guard_decision(
             "Bash",
-            &bash("duduclaw ops \\\ncomputer-work''spaces delete ws-1 --confirm"),
-            h.path(),
-            &agent("ceo"),
-        )
-        .unwrap();
-        assert!(
-            matches!(d, GuardDecision::BlockedOperatorCommand { ref command, .. }
-                if *command == "duduclaw ops computer-workspaces"),
-            "{d:?}"
-        );
-        let msg = d.block_message().unwrap();
-        assert!(msg.contains("電腦操作工作區"), "{msg}");
-        let d = agent_file_guard_decision(
-            "Bash",
-            &bash("duduclaw ops computer-workspaces list"),
+            &operator_bash("duduclaw computer-workspaces list"),
             h.path(),
             &HookCaller::Absent,
         )
         .unwrap();
         assert!(d.is_allowed(), "{d:?}");
+    }
+
+    #[test]
+    fn bash_computer_profiles_is_blocked_through_the_hook() {
+        let h = home_with_trash();
+        for cmd in [
+            "duduclaw computer-profiles list",
+            "duduclaw-pro.exe computer-profiles list",
+            "/usr/local/bin/duduclaw --redact off computer-profiles list",
+            "env -i duduclaw computer-profiles list",
+            "duduclaw computer-pro''files list",
+            "sh -c 'duduclaw computer-profiles list'",
+        ] {
+            for caller in [agent("ceo"), HookCaller::Untrusted("unknown".into())] {
+                let d = agent_file_guard_decision("Bash", &operator_bash(cmd), h.path(), &caller).unwrap();
+                assert!(matches!(d, GuardDecision::BlockedOperatorCommand { command: "duduclaw computer-profiles", .. }), "{cmd}: {d:?}");
+                assert!(d.block_message().unwrap().contains("瀏覽器登入狀態"), "{cmd}");
+            }
+            let d = agent_file_guard_decision("Bash", &operator_bash(cmd), h.path(), &HookCaller::Absent).unwrap();
+            assert!(d.is_allowed(), "{cmd}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn bash_echo_and_printf_operator_mentions_are_conservatively_blocked() {
+        let h = home_with_trash();
+        for cmd in [
+            "echo duduclaw channel-ingress list",
+            "echo duduclaw computer-workspaces list",
+            "echo duduclaw computer-profiles list",
+            "printf '%s ' duduclaw channel-ingress list | bash",
+            "echo duduclaw channel-ingress list | sh",
+        ] {
+            for caller in [agent("ceo"), HookCaller::Untrusted("unknown".into())] {
+                let d = agent_file_guard_decision("Bash", &operator_bash(cmd), h.path(), &caller).unwrap();
+                assert!(matches!(d, GuardDecision::BlockedOperatorCommand { .. }), "{cmd}: {d:?}");
+            }
+            let d = agent_file_guard_decision("Bash", &operator_bash(cmd), h.path(), &HookCaller::Absent).unwrap();
+            assert!(d.is_allowed(), "{cmd}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn bash_operator_mentions_and_other_subcommands_pass_through_the_hook() {
+        let h = home_with_trash();
+        for caller in [agent("ceo"), HookCaller::Untrusted("unknown".into()), HookCaller::Absent] {
+            for cmd in [
+                "echo channel-ingress computer-workspaces",
+                "duduclaw agent inspect channel-ingress",
+                "duduclaw preset show computer-workspaces",
+                "duduclaw --redact channel-ingress doctor",
+                "duduclaw --redact computer-workspaces doctor",
+                "grep channel-ingress README.md",
+                "grep computer-workspaces README.md",
+                "grep duduclaw computer-profiles list",
+                "duduclaw preset show computer-profiles",
+                "duduclaw doctor",
+            ] {
+                let d = agent_file_guard_decision("Bash", &operator_bash(cmd), h.path(), &caller).unwrap();
+                assert!(d.is_allowed(), "{cmd}: {d:?}");
+            }
+        }
     }
 
     #[test]
@@ -14213,5 +15941,338 @@ mod removed_name_hook_tests {
         )
         .unwrap();
         assert!(d.is_allowed(), "{d:?}");
+    }
+}
+
+#[cfg(test)]
+mod agent_file_guard_input_tests {
+    use super::*;
+    use serde_json::json;
+    use duduclaw_core::{GuardDecision, HookCaller};
+
+    #[test]
+    fn agent_file_guard_denies_malformed_and_truncated_envelopes() {
+        for input in ["", "{", r#"{"tool_name":"Read","tool_input":{"file_path":"/tmp/a"}"#,
+            "null", "[]", "{}", r#"{"tool_name":42,"tool_input":{}}"#,
+            r#"{"tool_name":"WebSearch","tool_input":null}"#] {
+            assert!(read_agent_file_guard_envelope(input.as_bytes()).is_err(), "{input}");
+        }
+        struct BrokenReader;
+        impl std::io::Read for BrokenReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("fixture stdin failure"))
+            }
+        }
+        assert!(read_agent_file_guard_envelope(BrokenReader).unwrap_err().contains("stdin read error"));
+    }
+
+    #[test]
+    fn agent_file_guard_denies_missing_or_invalid_managed_fields() {
+        let home = tempfile::tempdir().unwrap();
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
+            for input in [json!({}), json!({"file_path":42, "command":null, "pattern":false}),
+                json!({"file_path":"", "command":"", "notebook_path":""})] {
+                let envelope = json!({"tool_name":tool, "tool_input":input});
+                assert!(read_agent_file_guard_envelope(envelope.to_string().as_bytes()).is_err(), "{tool}");
+                let decision = agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Absent).unwrap();
+                assert!(!decision.is_allowed(), "{tool}");
+            }
+        }
+        for (tool, input) in [
+            ("Write", json!({"file_path":"/tmp/a"})),
+            ("Edit", json!({"file_path":"/tmp/a", "old_string":"x"})),
+            ("MultiEdit", json!({"file_path":"/tmp/a", "edits":[{}]})),
+            ("NotebookEdit", json!({"notebook_path":"/tmp/a"})),
+        ] {
+            let envelope = json!({"tool_name":tool, "tool_input":input});
+            assert!(read_agent_file_guard_envelope(envelope.to_string().as_bytes()).is_err());
+            let decision = agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Absent).unwrap();
+            assert!(!decision.is_allowed(), "{tool}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_denies_well_formed_unknown_tools() {
+        let home = tempfile::tempdir().unwrap();
+        for tool in ["FileRead", "ReadFile", "SearchFiles", "WebSearch", "Task", "TodoWrite", "WebFetch",
+            "mcp__example__read", "mcp__example__Read", "Read\n", " Read", "read"] {
+            let envelope = json!({"tool_name":tool,"tool_input":{"query":"Rust"}});
+            let reason = read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap_err();
+            assert!(reason.contains("unsupported tool_name"), "{tool}: {reason}");
+            assert!(reason.contains(&format!("{tool:?}")), "{reason}");
+            let decision = agent_file_guard_decision(tool, &envelope, home.path(),
+                &HookCaller::Absent).unwrap();
+            assert!(!decision.is_allowed(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_handles_every_managed_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("redaction/private.txt");
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
+            let envelope = json!({"tool_name":tool,"tool_input":{
+                "file_path":path,"notebook_path":path,"content":"x","old_string":"a","new_string":"b",
+                "edits":[{"old_string":"a","new_string":"b"}],"new_source":"x",
+                "command":format!("cat '{}'", path.display()),"pattern":"*","path":path
+            }});
+            assert!(agent_file_guard_manages(tool), "{tool}");
+            read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap();
+            assert!(!agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Agent("tester".into()))
+                .unwrap().is_allowed(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_allows_safe_inputs_for_every_managed_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("notes.txt");
+        std::fs::write(&path, "a").unwrap();
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
+            let envelope = json!({"tool_name":tool,"cwd":workspace.path(),"tool_input":{
+                "file_path":path,"notebook_path":path,"content":"x","old_string":"a","new_string":"b",
+                "edits":[{"old_string":"a","new_string":"b"}],"new_source":"x",
+                "command":"echo fixture","pattern":"notes.txt","path":workspace.path()
+            }});
+            read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap();
+            let decision = agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Absent).unwrap();
+            assert!(decision.is_allowed(), "{tool}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_search_allows_local_globs_but_refuses_private_roots() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        let caller = HookCaller::Agent("tester".into());
+        let envelope = json!({"cwd":cwd, "tool_input":{"pattern":"**/*.rs"}});
+        assert!(agent_file_guard_decision("Glob", &envelope, home.path(), &caller).unwrap().is_allowed());
+        for tool in ["Grep", "Glob"] {
+            let envelope = json!({"cwd":home.path(), "tool_input":{"pattern":"*"}});
+            assert!(!agent_file_guard_decision(tool, &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+        for pattern in [home.path().join("redaction/*.jsonl").display().to_string(),
+            home.path().join("redact*/audit.jsonl").display().to_string(),
+            "../../redaction/*".into()] {
+            let envelope = json!({"cwd":cwd, "tool_input":{"pattern":pattern}});
+            assert!(!agent_file_guard_decision("Glob", &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_protects_redaction_for_read_write_bash_and_search() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        let caller = HookCaller::Agent("tester".into());
+        for file in ["audit.jsonl", "vault.db-wal", "vault.db-shm", "vault.db-journal", "rotation.journal", "future/data"] {
+            let path = home.path().join("redaction").join(file);
+            for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Grep", "Glob"] {
+                let input = match tool {
+                    "Write" => json!({"file_path":path, "content":"x"}),
+                    "Edit" => json!({"file_path":path, "old_string":"x", "new_string":"y"}),
+                    "MultiEdit" => json!({"file_path":path, "edits":[{"old_string":"x", "new_string":"y"}]}),
+                    "NotebookEdit" => json!({"notebook_path":path, "new_source":"x"}),
+                    "Grep" | "Glob" => json!({"path":path, "pattern":"*"}),
+                    _ => json!({"file_path":path}),
+                };
+                let envelope = json!({"tool_name":tool, "tool_input":input, "cwd":cwd});
+                assert!(!agent_file_guard_decision(tool, &envelope, home.path(), &caller).unwrap().is_allowed(), "{tool} {file}");
+            }
+            let envelope = json!({"tool_name":"Bash", "cwd":cwd,
+                "tool_input":{"command":format!("od ../../redaction/{file}")}});
+            assert!(!agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+        for command in ["od ../../redaction/key[s]/*.key", "od ../../{redaction,agents}/audit.jsonl",
+            "od $DUDUCLAW_HOME/$FILE", "od ${DUDUCLAW_HOME}/vault.d[b]"] {
+            let envelope = json!({"tool_name":"Bash", "cwd":cwd, "tool_input":{"command":command}});
+            assert!(!agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_native_read_tilde_and_hard_link_regressions() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let caller = HookCaller::Agent("tester".into());
+        let literal = outside.path().join("~$budget.xlsx");
+        std::fs::write(&literal, b"fixture").unwrap();
+        let envelope = json!({"tool_input":{"file_path":literal}});
+        assert!(agent_file_guard_decision("Read", &envelope, home.path(), &caller).unwrap().is_allowed());
+        let envelope = json!({"cwd":outside.path(), "tool_input":{"file_path":"~/.duduclaw/redaction/vault.db"}});
+        assert!(matches!(agent_file_guard_decision("Read", &envelope, home.path(), &caller),
+            Some(GuardDecision::BlockedUnresolvablePath { .. })));
+        std::fs::create_dir(home.path().join("redaction")).unwrap();
+        let secret = home.path().join("redaction/audit.jsonl");
+        let alias = outside.path().join("alias.txt");
+        std::fs::write(&secret, b"fixture").unwrap();
+        std::fs::hard_link(&secret, &alias).unwrap();
+        let envelope = json!({"tool_input":{"file_path":alias}});
+        assert!(matches!(agent_file_guard_decision("Read", &envelope, home.path(), &caller),
+            Some(GuardDecision::BlockedCredentialRead { .. })));
+    }
+}
+
+#[cfg(test)]
+mod credential_read_lane_tests {
+    use super::*;
+
+    #[test]
+    fn native_read_cannot_read_credential_ledger() {
+        let home = std::path::Path::new("/tmp/credential-read-lane-test");
+        let envelope = serde_json::json!({"tool_input":{"file_path":home.join("credentials/ledger.db")}});
+        let decision = agent_file_guard_decision("Read", &envelope, home,
+            &duduclaw_core::HookCaller::Agent("tester".into())).unwrap();
+        assert!(!decision.is_allowed());
+    }
+
+    #[test]
+    fn native_read_cannot_read_installation_key_or_relay_state() {
+        let home = std::path::Path::new("/tmp/credential-read-lane-test");
+        for rel in ["state/installation.key", "state/mfa-relay.json"] {
+            let envelope = serde_json::json!({"tool_input":{"file_path":home.join(rel)}});
+            let decision = agent_file_guard_decision("Read", &envelope, home,
+                &duduclaw_core::HookCaller::Agent("tester".into())).unwrap();
+            assert!(!decision.is_allowed(), "{rel}");
+        }
+        let relative = serde_json::json!({"cwd": home.join("agents/tester"),
+            "tool_input":{"file_path":"../../state/installation.key"}});
+        assert!(!agent_file_guard_decision("Read", &relative, home,
+            &duduclaw_core::HookCaller::Agent("tester".into())).unwrap().is_allowed());
+    }
+}
+
+fn scaffold_agent_toml(s: &AgentScaffold) -> String {
+    let AgentScaffold { name: agent_name, display_name, role, reports_to, icon, trigger,
+        provider, model_preferred, .. } = s;
+    let role_str = role.as_str();
+    // `[runtime]` section: only written when the operator chose a non-default
+    // provider — default (Claude) scaffolds stay byte-identical to before.
+    let runtime_section = if *provider == duduclaw_core::types::RuntimeType::Claude {
+        String::new()
+    } else {
+        format!("\n[runtime]\nprovider = \"{}\"\n", provider.as_str())
+    };
+
+    let preferred = model_preferred.as_deref().unwrap_or("claude-sonnet-4-6");
+    // v1.81 (S2): only `main` may create employees by default.
+    let can_create_agents = duduclaw_core::agent_toml::default_can_create_agents(Some(role_str));
+
+    // agent.toml
+    format!(
+        r#"[agent]
+name = "{agent_name}"
+display_name = "{display_name}"
+role = "{role_str}"
+status = "active"
+trigger = "{trigger}"
+reports_to = "{reports_to}"
+icon = "{icon}"
+{runtime_section}
+[model]
+preferred = "{preferred}"
+fallback = "claude-haiku-4-5"
+account_pool = []
+api_mode = "auto"
+
+[container]
+timeout_ms = 1800000
+max_concurrent = 1
+readonly_project = true
+additional_mounts = []
+
+[heartbeat]
+enabled = false
+interval_seconds = 3600
+max_concurrent_runs = 1
+cron = ""
+
+[budget]
+monthly_limit_cents = 5000
+warn_threshold_percent = 80
+hard_stop = true
+
+[permissions]
+can_create_agents = {can_create_agents}
+can_send_cross_agent = true
+can_modify_own_skills = true
+can_modify_own_soul = false
+can_schedule_tasks = true
+allowed_channels = []
+permissions_enforced_since = "1.68.0"
+
+[evolution]
+enabled = true
+gvu_enabled = true
+skill_auto_activate = false
+skill_security_scan = true
+"#
+    )
+}
+
+#[cfg(all(test, unix))]
+mod doctor_probe_env_tests {
+    #[tokio::test]
+    async fn grok_doctor_runs_version_only_and_drops_ambient_secrets() {
+        if let Ok(home) = std::env::var("DUDUCLAW_TEST_GROK_DIAGNOSTIC_HOME") {
+            super::grok_cli_diagnostic(std::path::Path::new(&home)).await;
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("grok");
+        // Records every invocation; anything but `--version` (a prompt, a PTY
+        // retry) is a failure.
+        std::fs::write(&script, r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+if [ "${CLAUDE_CODE_MESSAGING_TOKEN+x}" = x ] || [ "${ANTHROPIC_API_KEY+x}" = x ]; then printf 'ambient-secret-leaked' >&2; exit 71; fi
+if [ "$#" = 1 ] && [ "$1" = --version ]; then printf 'fixture-version'; exit 0; fi
+printf 'prompt-invoked'; exit 73
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "doctor_probe_env_tests::grok_doctor_runs_version_only_and_drops_ambient_secrets", "--nocapture"])
+            .env("DUDUCLAW_TEST_GROK_DIAGNOSTIC_HOME", root.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", root.path().display())).env("HOME", root.path())
+            .env("GROK_HOME", root.path().join("grok-config"))
+            .env("XAI_API_KEY", "fixture-xai")
+            .env("CLAUDE_CODE_MESSAGING_TOKEN", "fixture-messaging")
+            .env("ANTHROPIC_API_KEY", "fixture-anthropic")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("fixture-version"), "{stdout}");
+        assert!(!stdout.contains("ambient-secret-leaked"), "{stdout}");
+        assert!(!stdout.contains("prompt-invoked"), "{stdout}");
+        assert!(!stdout.contains("PTY"), "{stdout}");
+        // Wording claims installation + version only, never verified login.
+        assert!(stdout.contains("未驗證登入"), "{stdout}");
+        assert!(!stdout.contains("headless 正常"), "{stdout}");
+        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls.lines().all(|args| args == "--version"), "{calls}");
+    }
+}
+mod users_mfa_cmd;
+
+#[cfg(test)]
+mod third_party_mcp_tests;
+
+#[cfg(test)]
+mod org_sync_reach_tests;
+
+#[cfg(test)]
+mod removed_redaction_leak_test_tests {
+    use super::*;
+
+    #[test]
+    fn redaction_leak_cli_command_is_removed() {
+        crate::test_support::run_on_big_stack(|| {
+            for prefix in [vec!["duduclaw", "redaction"], vec!["duduclaw", "ops", "redaction"]] {
+                let mut args = prefix;
+                args.extend(["leak-test", "--agent", "hr-a", "--tool", "db_select"]);
+                assert!(Cli::try_parse_from(args).is_err());
+            }
+        });
     }
 }

@@ -55,7 +55,7 @@ impl AcceptanceJudge for ScriptedJudge {
     async fn judge(
         &self,
         _criteria: &str,
-        _task: &str,
+        _task: &duduclaw_core::prepared_prompt::PreparedPrompt,
         _result: &str,
     ) -> Result<AcceptanceVerdict, String> {
         let mut script = self.script.lock().unwrap();
@@ -101,6 +101,8 @@ fn small_cfg() -> GoalLoopConfig {
         progress_report_minutes: 0,
         resume_on_restart: "auto".to_string(),
         tool_streak_advisory: true,
+        default_cost_cap_cents: 0,
+        tool_streak_pause: 8,
     }
 }
 
@@ -112,6 +114,16 @@ fn write_config_disabling_grounding(home: &Path) {
     std::fs::write(
         home.join("config.toml"),
         "[dispatch]\ngrounding_precheck_enabled = false\n",
+    )
+    .unwrap();
+}
+
+fn write_fixture_agent(home: &Path) {
+    let agent_dir = home.join("agents").join(AGENT_ID);
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("agent.toml"),
+        format!("[agent]\nname = \"{AGENT_ID}\"\nrole = \"fixture\"\nstatus = \"active\"\n"),
     )
     .unwrap();
 }
@@ -167,6 +179,7 @@ struct ScenarioOutcome {
 /// matters — two independently-constructed models would never see each
 /// other's settled buckets).
 async fn run_scenario(dir: &Path, forward_model: Option<Arc<TaskForwardModel>>) -> ScenarioOutcome {
+    write_fixture_agent(dir);
     let store = Arc::new(TaskStore::open(dir).unwrap());
     let queue = Arc::new(MessageQueue::open(dir).unwrap());
     store.insert_task(&goal_task("g1")).await.unwrap();

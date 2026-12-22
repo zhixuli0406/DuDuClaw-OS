@@ -1,10 +1,14 @@
 //! Real database and authenticated-caller fixtures; no provider or Docker calls.
+#[path = "tests_service_isolation.rs"]
+mod isolation_tests;
 use super::*;
 use crate::approval::ApprovalStore;
 use std::collections::HashMap;
 fn context(id: &str, role: UserRole) -> UserContext {
-    UserContext {user_id:id.into(),email:format!("{id}@example.invalid"),role,
-        agent_access:HashMap::from([("worker".into(),AccessLevel::Operator)]),must_change_password:false}
+    UserContext {
+            origin: duduclaw_auth::acl::ContextOrigin::Other,
+            member_key_id: None,credential_epoch:0,user_id:id.into(),email:format!("{id}@example.invalid"),role,
+        agent_access:HashMap::from([("worker".into(),AccessLevel::Operator)]),must_change_password:false, team_access: Default::default(), acl_generation: 0,}
 }
 fn user(id: &str, role: UserRole) -> TrustedCaller {
     TrustedCaller::from_user(&context(id,role)).unwrap()
@@ -25,11 +29,12 @@ fn register_accounts(home: &Path) {
     }
 }
 fn fixture() -> (tempfile::TempDir, PublicDiscoverySpec, ApprovalBroker) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::discovery::private_test_home();
     let home = dir.path().canonicalize().unwrap();
     register_accounts(&home);
-    std::fs::create_dir_all(home.join("agents/worker")).unwrap();
-    std::fs::write(home.join("agents/worker/agent.toml"), "[agent]\nname='worker'\n").unwrap();
+    crate::trigger_route::tests::write_agent(
+        &home.join("agents"), "worker", "Worker", "@worker", "specialist", "",
+    );
     let root = home.join("approved"); std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("solution.txt"),"baseline").unwrap();
     workspace::create_private_directory(&home.join("discovery")).unwrap();
@@ -246,7 +251,7 @@ async fn discovery_signed_agent_always_waits_for_manager_even_with_autonomy_full
 // Persist an actual broker-created record without invoking a channel notifier.
 fn persist_approval(home: &Path, record: &crate::approval::ApprovalRecord) {
     let _store = ApprovalStore::open(home).unwrap();
-    let conn = rusqlite::Connection::open(home.join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home)).unwrap();
     conn.execute("INSERT INTO approvals(id,agent_id,action_kind,summary,payload,status,created_at,decided_at,decided_by,ttl_seconds) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         rusqlite::params![record.id.as_str(),record.agent_id,record.action_kind,record.summary,
             record.payload.to_string(),record.status.as_str(),record.created_at,record.decided_at,record.decided_by,record.ttl_seconds]).unwrap();
@@ -353,22 +358,22 @@ async fn discovery_manager_decision_recovers_after_broker_commit_before_task_aut
 #[tokio::test]
 #[cfg_attr(not(unix), ignore = "discovery is unix-only: private-ACL, link-count and flock checks fail closed on this platform")]
 async fn discovery_catalog_and_create_share_the_production_runtime_capability_gate() {
-    for runtime in ["codex","antigravity","agy","grok"] {
+    for runtime in ["codex","grok"] {
         let (dir,mut spec,broker)=fixture(); let home=dir.path().canonicalize().unwrap();
         let mut config=load_config(&home).unwrap();
         let configured=config.attempt.runtimes["claude"].clone();
-        for name in ["codex","antigravity","grok"] { config.attempt.runtimes.insert(name.into(),configured.clone()); }
+        for name in ["codex","grok"] { config.attempt.runtimes.insert(name.into(),configured.clone()); }
         std::fs::write(home.join("config.toml"),toml::to_string(&std::collections::BTreeMap::from([("discovery",config)])).unwrap()).unwrap();
         let caller=user("manager",UserRole::Manager);
         let offered=catalog(&home,&caller,"worker").unwrap();
-        assert_eq!(offered["runtimes"],json!(["antigravity","claude","codex","grok"]),"every configured family runs under the host-side contract");
+        assert_eq!(offered["runtimes"],json!(["claude","codex","grok"]),"every configured family runs under the host-side contract");
         let store=TaskStore::open(&home).unwrap();
         spec.runtime=runtime.into();
         assert!(create(&home,&store,&broker,&caller,"worker","Explore","Improve fixture",spec.clone()).await.is_ok(),"public create accepts {runtime}");
         assert_eq!(store.discovery_tasks().await.unwrap().len(),1);
-        let canonical=if runtime=="agy" {"antigravity"} else {runtime};
+        let canonical=runtime;
         let frozen:Value=serde_json::from_str(store.discovery_tasks().await.unwrap()[0].discovery_spec_json.as_deref().unwrap()).unwrap();
-        assert_eq!(frozen["spec"]["runtime"],canonical,"the alias is stored under the family name");
+        assert_eq!(frozen["spec"]["runtime"],canonical,"the runtime is stored under the family name");
         let listed=list(&home,&caller,Some("worker"),10).await.unwrap();
         assert_eq!(listed["runs"][0]["runtime"],canonical);
     }
@@ -377,7 +382,7 @@ async fn discovery_catalog_and_create_share_the_production_runtime_capability_ga
     let caller=user("manager",UserRole::Manager);
     assert_eq!(catalog(&home,&caller,"worker").unwrap()["runtimes"],json!(["claude"]));
     let store=TaskStore::open(&home).unwrap();
-    for runtime in ["grok","cursor"] {
+    for runtime in ["codex","grok","cursor"] {
         spec.runtime=runtime.into();
         assert!(create(&home,&store,&broker,&caller,"worker","Explore","Improve fixture",spec.clone()).await.is_err(),"{runtime} must be refused");
     }
@@ -475,7 +480,7 @@ async fn discovery_real_rpc_approval_queue_online_terminal_tree_and_artifact_jou
     assert_eq!(store.get_task(task).await.unwrap().unwrap().status,"queued");
     assert_eq!(store.atomic_claim(task,"ordinary","2026-09-30T00:00:00Z","2099-09-30T00:00:00Z").await.unwrap(),crate::task_store::ClaimOutcome::NotClaimable);
     let calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    lifecycle::poll_inner(&home,journey_mode(calls.clone(),false)).await.unwrap();
+    lifecycle::poll_inner(&home,&Arc::new(TaskStore::open(&home).unwrap()),&crate::approval::ApprovalBroker::open(&home).unwrap(),journey_mode(calls.clone(),false)).await.unwrap();
     let row=wait_terminal(&home,task).await;
     assert_eq!(row.status,"done","the real queue callback must run Online, not synthesize a terminal row");
     assert!(row.claimed_by.as_deref().unwrap().starts_with("discovery-"));
@@ -511,7 +516,7 @@ async fn discovery_real_rpc_cancellation_stops_shared_budget_and_survives_restar
         "title":"Explore","description":"Improve fixture","discovery":spec}),&manager).await);
     let task=created["task_id"].as_str().unwrap(); let run=created["run_id"].as_str().unwrap();
     let calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    lifecycle::poll_inner(&home,journey_mode(calls.clone(),true)).await.unwrap();
+    lifecycle::poll_inner(&home,&Arc::new(TaskStore::open(&home).unwrap()),&crate::approval::ApprovalBroker::open(&home).unwrap(),journey_mode(calls.clone(),true)).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5),async {
         while calls.load(std::sync::atomic::Ordering::SeqCst)==0 {tokio::time::sleep(std::time::Duration::from_millis(10)).await;}
     }).await.unwrap();
@@ -875,4 +880,69 @@ async fn discovery_rows_carry_kind_through_the_real_tasks_list_rpc() {
     let kind_of=|id:&str|rows.iter().find(|row|row["id"]==id).unwrap_or_else(||panic!("{id} missing from {listed}"))["kind"].clone();
     assert_eq!(kind_of(&created.task_id),"discovery");
     assert_eq!(kind_of("ordinary-kind"),"task");
+}
+
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "discovery filesystem validation is unix-only")]
+async fn refused_mcp_admission_creates_no_discovery_task_or_approval() {
+    let (dir, spec, broker) = fixture();
+    let home = dir.path().canonicalize().unwrap();
+    let store = TaskStore::open(&home).unwrap();
+    let caller = user("employee", UserRole::Employee);
+    let result = create_from_value_with_admission(
+        &home, &store, &broker, &caller,
+        json!({
+            "kind": "discovery", "assigned_to": "worker", "title": "Explore",
+            "description": "Improve fixture", "discovery": spec,
+        }),
+        Box::pin(async { Err("admission refused at commit".to_string()) }),
+    ).await;
+    assert_eq!(result.unwrap_err(), "admission refused at commit");
+    assert!(broker.list_pending(None).await.unwrap().is_empty());
+    assert!(store.discovery_active_tasks().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "discovery requires Unix workspace isolation")]
+async fn dashboard_cannot_approve_legacy_main_discovery_work() {
+    for mode in ["role", "default", "unreadable", "malformed", "normal"] {
+        for admin in [false, true] {
+            let (dir, spec, _) = fixture();
+            let home = dir.path().canonicalize().unwrap();
+            let broker = ApprovalBroker::open(&home).unwrap();
+            let store = Arc::new(TaskStore::open(&home).unwrap());
+            // Create the pre-hotfix request before changing which employee is main.
+            let created = create(&home, &store, &broker, &user("employee", UserRole::Employee),
+                "worker", "Legacy discovery", "Improve fixture", spec).await.unwrap();
+            let id = created.approval_id.as_deref().unwrap();
+            let path = home.join("config.toml");
+            let config = std::fs::read_to_string(&path).unwrap();
+            if mode == "role" {
+                crate::trigger_route::tests::write_agent(
+                    &home.join("agents"), "worker", "Worker", "@worker", "main", "",
+                );
+            } else if mode == "default" {
+                std::fs::write(&path, format!("{config}\n[general]\ndefault_agent='worker'\n")).unwrap();
+            }
+            let handler = crate::handlers::MethodHandler::new(home.clone()).await;
+            handler.set_edition_override(Some(duduclaw_core::EditionProfile::Enterprise)).await;
+            handler.set_task_store(store.clone()).await;
+            if mode == "unreadable" {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            } else if mode == "malformed" {
+                std::fs::write(&path, "[broken").unwrap();
+            }
+            let ctx = if admin { UserContext::admin_fallback() } else { context("manager", UserRole::Manager) };
+            let frame = handler.handle("approvals.decide", json!({"id":id,"approve":true}), &ctx).await;
+            if !admin && mode != "normal" {
+                assert!(matches!(frame, crate::protocol::WsFrame::Response { ok: false, ref error, .. }
+                    if error.as_ref().and_then(Value::as_str) == Some("主代理僅管理員可以使用。")), "{mode}: {frame:?}");
+                assert_eq!(store.get_task(&created.task_id).await.unwrap().unwrap().status, "pending_approval");
+            } else if !matches!(mode, "unreadable" | "malformed") {
+                rpc_payload(frame);
+                assert_eq!(store.get_task(&created.task_id).await.unwrap().unwrap().status, "queued");
+            }
+        }
+    }
 }

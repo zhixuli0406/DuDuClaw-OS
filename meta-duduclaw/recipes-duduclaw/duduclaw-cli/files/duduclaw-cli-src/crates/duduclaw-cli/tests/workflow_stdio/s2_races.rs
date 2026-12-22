@@ -53,6 +53,7 @@ pub(super) async fn accept_activation(
         "fixtures_digest": spec.fixtures_digest
     });
     let binding = ExecutionBinding {
+        conversation_audience: Default::default(),
         schema_version: 1,
         run_id: uuid::Uuid::new_v4().to_string(),
         run_origin_kind: "workflow".into(),
@@ -96,11 +97,16 @@ pub(super) async fn accept_activation(
             .unwrap(),
     };
     let admin_ctx = duduclaw_auth::UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch: 0,
         user_id: admin.id,
         email: admin.email,
         role: duduclaw_auth::UserRole::Admin,
         agent_access: Default::default(),
         must_change_password: false,
+        team_access: Default::default(),
+        acl_generation: 0,
     };
     broker
         .decide_bound_dashboard(&acceptance, &admin_ctx, true)
@@ -126,6 +132,7 @@ async fn auto_ticket(home: &Path, session: &Session, prepare: &PrepareTicket) ->
     let payload =
         json!({"name":prepare.effective.tool,"arguments":prepare.effective.effective_arguments});
     let binding = ExecutionBinding {
+        conversation_audience: Default::default(),
         schema_version: 1,
         run_id: run.run_id,
         run_origin_kind: "workflow".into(),
@@ -225,7 +232,7 @@ async fn race(mode: &str, phase: &str) {
     };
     std::fs::write(
         home.path().join("agents/alice/agent.toml"),
-        format!("[agent]\nname='alice'\nrole='fixture'\n[capabilities]\nautonomy_level='auto'\n{config}"),
+        format!("[agent]\nname='alice'\nrole='fixture'\nstatus='active'\n[capabilities]\nautonomy_level='auto'\n{config}"),
     )
     .unwrap();
     let mut alice = session(home.path(), "alice", &key).await;

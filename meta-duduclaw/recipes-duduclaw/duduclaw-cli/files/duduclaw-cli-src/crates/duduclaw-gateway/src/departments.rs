@@ -52,7 +52,9 @@ fn subdirs(root: &Path) -> Vec<String> {
     };
     entries
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter(|e| std::fs::symlink_metadata(e.path()).is_ok_and(|meta| {
+            meta.is_dir() && !duduclaw_memory::wiki_path::is_link_metadata(&meta)
+        }))
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| duduclaw_core::is_valid_department(n))
         .collect()
@@ -62,7 +64,9 @@ fn subdirs(root: &Path) -> Vec<String> {
 /// defensively — the wiki tree is operator-curated, not adversarial, but a
 /// symlink loop must not hang the RPC.
 fn count_files(dir: &Path, depth: usize) -> usize {
-    if depth > 6 {
+    if depth > 6 || !std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_dir() && !duduclaw_memory::wiki_path::is_link_metadata(&meta)
+    }) {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -70,7 +74,8 @@ fn count_files(dir: &Path, depth: usize) -> usize {
     };
     entries
         .filter_map(|e| e.ok())
-        .map(|e| match e.file_type() {
+        .map(|e| match std::fs::symlink_metadata(e.path()) {
+            Ok(t) if duduclaw_memory::wiki_path::is_link_metadata(&t) => 0,
             Ok(t) if t.is_dir() => count_files(&e.path(), depth + 1),
             Ok(t) if t.is_file() => 1,
             _ => 0,
@@ -139,7 +144,10 @@ pub fn create_department(
         return Err(format!("部門「{name}」已存在"));
     }
     let dir = wiki_departments_root(home_dir).join(name);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("建立部門目錄失敗：{e}"))
+    duduclaw_core::with_file_lock(&dir,|| {
+        if let Some(parent)=dir.parent() {std::fs::create_dir_all(parent)?;}
+        std::fs::create_dir(&dir)
+    }).map_err(|e| format!("建立部門目錄失敗：{e}"))
 }
 
 /// Remove a department. Fail-safe ordering:
@@ -168,16 +176,19 @@ pub fn remove_department(
             info.wiki_pages, info.skills,
         ));
     }
+    let anchor=wiki_departments_root(home_dir).join(name);
+    duduclaw_core::with_file_lock(&anchor,|| {
     for root in [
         wiki_departments_root(home_dir),
         skills_departments_root(home_dir),
     ] {
         let dir = root.join(name);
         if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| format!("刪除部門目錄失敗：{e}"))?;
+            std::fs::remove_dir_all(&dir)?;
         }
     }
     Ok(())
+    }).map_err(|e|format!("刪除部門目錄失敗：{e}"))
 }
 
 #[cfg(test)]

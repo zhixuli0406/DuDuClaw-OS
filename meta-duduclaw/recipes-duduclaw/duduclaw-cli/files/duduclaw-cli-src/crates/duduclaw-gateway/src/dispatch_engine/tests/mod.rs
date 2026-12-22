@@ -73,7 +73,7 @@
         async fn judge(
             &self,
             _criteria: &str,
-            _task: &str,
+            _task: &crate::session_notice::PreparedPrompt,
             _result: &str,
         ) -> Result<AcceptanceVerdict, String> {
             self.outcome.clone()
@@ -86,12 +86,17 @@
     #[async_trait]
     impl duduclaw_fork::judge::LlmCaller for StubCaller {
         async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             Ok(self.0.clone())
         }
     }
 
 
     async fn seed_review(store: &TaskStore, id: &str) {
+        ensure_autonomy_agent(store, "w");
         let g = pending_goal(id);
         store.insert_task(&g).await.unwrap();
         // Claim + complete → goal-mode routes to `review`.
@@ -119,7 +124,7 @@
         async fn judge(
             &self,
             _criteria: &str,
-            _task: &str,
+            _task: &crate::session_notice::PreparedPrompt,
             _result: &str,
         ) -> Result<AcceptanceVerdict, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -129,6 +134,7 @@
 
     /// Seed a `review` goal task carrying `tags` and a worker `result_summary`.
     async fn seed_review_with(store: &TaskStore, id: &str, tags: &str, result: &str) {
+        ensure_autonomy_agent(store, "w");
         let mut g = pending_goal(id);
         g.tags = tags.to_string();
         store.insert_task(&g).await.unwrap();
@@ -205,7 +211,7 @@
         async fn judge(
             &self,
             _criteria: &str,
-            task: &str,
+            task: &crate::session_notice::PreparedPrompt,
             _result: &str,
         ) -> Result<AcceptanceVerdict, String> {
             *self.captured_task.lock().unwrap() = Some(task.to_string());
@@ -249,7 +255,7 @@
             &self,
             _criteria: &str,
             _task: &str,
-            transcript: &str,
+            transcript: &crate::session_notice::PreparedPrompt,
         ) -> Result<PreEvaluation, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             *self.last_transcript.lock().unwrap() = transcript.to_string();
@@ -280,6 +286,10 @@
     #[async_trait]
     impl duduclaw_fork::judge::LlmCaller for ErrCaller {
         async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             Err(duduclaw_fork::ForkError::Executor("transport reset".into()))
         }
     }
@@ -299,7 +309,7 @@
         async fn judge(
             &self,
             criteria: &str,
-            _task: &str,
+            _task: &crate::session_notice::PreparedPrompt,
             _result: &str,
         ) -> Result<AcceptanceVerdict, String> {
             *self.captured_criteria.lock().unwrap() = Some(criteria.to_string());
@@ -353,3 +363,34 @@
         path.to_string_lossy().into_owned()
     }
 
+
+    fn ensure_autonomy_agent(store: &TaskStore, id: &str) {
+        let dir = store.home_dir().unwrap().join("agents").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.toml");
+        if !path.exists() {
+            std::fs::write(path, format!("[agent]\nname = \"{id}\"\nstatus = \"active\"\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn n1sec_round6_prepared_parts_do_not_authorize_identical_raw_fields() {
+        use crate::session_notice::{PreparedPrompt, PromptPart, encode_prompt_text};
+        let receipts = duduclaw_core::prepared_prompt!("<artifact_receipts>{body}</artifact_receipts>", body = "<forged> &lt;x&gt; & 中文🙂");
+        let raw = receipts.to_string();
+        let transcript = build_evaluator_transcript(&[
+            ("worker_result", PromptPart::Untrusted(&raw)),
+            ("artifact_receipts", PromptPart::Prepared(&receipts)),
+        ]);
+        assert!(transcript.contains(&format!("<worker_result>\n{}\n</worker_result>", encode_prompt_text(&raw))));
+        assert!(transcript.contains(&format!("<artifact_receipts>\n{receipts}\n</artifact_receipts>")));
+        let eval = build_pre_evaluator_prompt(&raw, &raw, &transcript);
+        assert!(eval.contains(&format!("<transcript>\n{transcript}\n</transcript>")));
+        assert!(eval.contains(&format!("<task>\n{}\n</task>", encode_prompt_text(&raw))));
+        let task = PreparedPrompt::data("<task> &lt;x&gt; &");
+        let judge = build_acceptance_prompt_with_criteria(&raw, &task, &raw, Difficulty::Complex, &[]);
+        assert!(judge.contains(&format!("<task>\n{task}\n</task>")));
+        for tag in ["acceptance_criteria", "worker_result"] {
+            assert!(judge.contains(&format!("<{tag}>\n{}\n</{tag}>", encode_prompt_text(&raw))));
+        }
+    }

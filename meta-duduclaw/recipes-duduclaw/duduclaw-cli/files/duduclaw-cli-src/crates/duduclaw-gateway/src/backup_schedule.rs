@@ -213,8 +213,9 @@ pub fn schedule_backup_excludes(home_dir: &Path) -> Vec<String> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .filter(|s| !s.is_empty());
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
     if let Some(base) = base {
+        out.push(format!("./{base}/computer_profiles"));
         out.push(format!("./{base}/{BACKUPS_DIRNAME}"));
         out.push(format!(
             "./{base}/{}",
@@ -452,11 +453,13 @@ async fn tar_backup_excluding(
 ) -> std::io::Result<std::process::ExitStatus> {
     let mut cmd = tokio::process::Command::new("tar");
     cmd.arg("-czf").arg(dest_path);
-    for pattern in excludes {
+    // Authority lock identities and revocation epochs belong to this home.
+    for pattern in excludes.iter().map(String::as_str)
+        .chain(crate::backup_restore::AUTHORITY_BACKUP_EXCLUDES.iter().copied()) {
         cmd.arg("--exclude").arg(pattern);
     }
     cmd.arg("-C").arg(source_dir).arg(".");
-    cmd.status().await
+    duduclaw_core::execution_gate::status(&mut cmd, duduclaw_core::execution_gate::ExecutionClass::ParseWorker).await
 }
 
 #[cfg(test)]
@@ -680,6 +683,7 @@ mod tests {
     fn schedule_backup_excludes_covers_backups_staging_and_preserved_dirs() {
         let home = Path::new("/data/duduclaw");
         let excludes = schedule_backup_excludes(home);
+        assert!(excludes.contains(&"./duduclaw/computer_profiles".to_string()));
         assert!(
             excludes.contains(&"./duduclaw/backups".to_string()),
             "{excludes:?}"
@@ -735,6 +739,14 @@ mod tests {
         .unwrap();
         // A real sibling file so the archive isn't trivially empty.
         std::fs::write(home.join("agent.toml"), b"[agent]\nname=\"kiki\"\n").unwrap();
+        for name in [
+            ".google-authority",
+            #[cfg(unix)]
+            ".GOOGLE-AUTHORITY. ",
+        ] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+            std::fs::write(home.join(name).join("epoch"), b"old epoch").unwrap();
+        }
 
         let cfg = BackupScheduleConfig::from_home(&home);
         let sched = BackupScheduler::new(home.clone());
@@ -753,6 +765,8 @@ mod tests {
         );
 
         let entries2 = list_tar_gz_entries(&backups_dir(&home).join(&filename2));
+        assert!(!entries2.iter().any(|path| Path::new(path).components().any(|part|
+            duduclaw_core::authority_coordinator::is_authority_namespace(&part.as_os_str().to_string_lossy()))));
 
         assert!(
             !entries2.iter().any(|e| e.contains(&filename1)),

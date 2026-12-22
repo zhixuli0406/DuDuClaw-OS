@@ -23,6 +23,12 @@ impl GoalLoopDriver {
         // pushes an approval to the agent's channel (Observer: notify-only, auto
         // close). Runs before dispatch so a task escalated this tick is notified
         // next tick (avoids double-processing within one tick).
+        self.store.reconcile_owner_asks().await?;
+        crate::owner_ask::timeout::tick(&self.home_dir, now).await?;
+        for id in self.store.expire_goal_questions(now).await? {
+            self.notified_needs_human.lock().await.remove(&id);
+            self.close_needs_human_episode(&id).await;
+        }
         self.reconcile_needs_human().await;
 
         // ── P2-A: steering sweep, stop reconciliation, responsibility wake
@@ -90,6 +96,9 @@ impl GoalLoopDriver {
             //    Free the slot NOW — before the candidate check below, because
             //    such a task is still `todo` and therefore a candidate — so the
             //    Personal-edition cap is not held by a round that never ran. ──
+            // A fresh strict assignee check parks a broken employee immediately in
+            // on_dispatch_failed; escalated_this_tick prevents a stale candidate
+            // from being enqueued again in this same pass.
             if let Some(failed_error) = self.dispatch_failure_for(&inflight, &id).await {
                 if self
                     .on_dispatch_failed(&mut inflight, &id, &failed_error)
@@ -140,6 +149,24 @@ impl GoalLoopDriver {
                         if first_capture {
                             self.capture_round_state(t).await;
                         }
+                        let streak_detail = match self.tool_streak_pause_detail(t).await {
+                            Ok(detail) => detail,
+                            Err(e) => {
+                                warn!(task = %t.id, error = %e, "goal loop: tool streak history unreadable — skipping this task");
+                                continue;
+                            }
+                        };
+                        if let Some(detail) = streak_detail {
+                            self.escalate(
+                                &mut inflight,
+                                t,
+                                &detail,
+                                crate::pause_reason::PauseReason::NoProgress,
+                            )
+                            .await?;
+                            escalated_this_tick.insert(id.clone());
+                            continue;
+                        }
                         self.push_progress(
                             t,
                             "review",
@@ -159,6 +186,7 @@ impl GoalLoopDriver {
                 "done" => {
                     let handled = match &task_opt {
                         Some(t) => {
+                            self.emit_goal_event("goal.done", t);
                             self.push_progress(t, "done", crate::goal_notify::GoalProgress::Done)
                                 .await
                         }
@@ -188,6 +216,11 @@ impl GoalLoopDriver {
                 // needs_human) — no longer the driver's dispatch concern.
                 // needs_human progress is pushed by reconcile_needs_human.
                 _ => {
+                    if let Some(t) = &task_opt {
+                        if t.status == "failed" {
+                            self.emit_goal_event("goal.failed", t);
+                        }
+                    }
                     if let Some(removed) = inflight.remove(&id) {
                         self.release_lease(&removed); // RFC-27: free the slot
                     }
@@ -253,13 +286,57 @@ impl GoalLoopDriver {
         };
 
         for task in &candidates {
+            if escalated_this_tick.contains(&task.id) { continue; }
+            // Preserve the employee origin before kickoff/planning can call a model.
+            if let Some(caller) = crate::autonomous_runtime::task_caller(&self.home_dir, task) {
+                if duduclaw_core::autonomy_gate::check(&self.home_dir, &caller,
+                    duduclaw_core::autonomy_gate::AutonomyPath::GoalLoop).is_err() {
+                    continue;
+                }
+            }
+            let autonomy = duduclaw_core::autonomy_gate::check(
+                &self.home_dir, &task.assigned_to,
+                duduclaw_core::autonomy_gate::AutonomyPath::GoalLoop,
+            );
+            if let Err(pause) = &autonomy {
+                if !pause.is_agent_config_refusal() {
+                    // An operator pause still takes precedence over configuration checks.
+                    if (task.revision_round > 0 || task.status == "revising")
+                        && !crate::dispatcher::goal_turn_active(&self.home_dir, &task.id).await?
+                    {
+                        self.escalate(&mut inflight, task, &pause.to_string(),
+                            crate::pause_reason::PauseReason::OperatorPaused).await?;
+                        active = inflight.len();
+                    }
+                    continue;
+                }
+            }
+            // The autonomy gate does not validate provider/model compatibility.
+            // Refuse every admitted candidate before kickoff or planning can run.
+            if let Err(refusal) = crate::entry_gate::check_task_assignee(&self.home_dir, &task.assigned_to) {
+                self.handle_dispatch_failure(&mut inflight, &task.id,
+                    dispatch::DispatchFailure::Entry(&refusal)).await?;
+                active = inflight.len();
+                continue;
+            }
+            if autonomy.is_err() {
+                if let Err(detail) = crate::team_composer::check_team_dispatchable_for_task(
+                    &self.home_dir, &task.assigned_to, &task.id,
+                ) {
+                    self.escalate(&mut inflight, task, &detail,
+                        crate::pause_reason::PauseReason::BlockedNeedsDecision).await?;
+                    active = inflight.len();
+                }
+                continue;
+            }
             // ── P2-A E-H2: register the dispatch, then re-check the task. A
             // stop that lands from here on stays `cancel_pending` until this
             // iteration is over (and the dispatcher fences the round); a stop
             // that landed since the candidate scan skips the task now. Only the
             // stop tree and status are checked here (M-1): a paused, expired or
             // reassigned occurrence still meets the deadline guard below. ──
-            let _dispatch_guard = crate::responsibility::team_activity::DispatchGuard::register(&task.id);
+            let _dispatch_guard =
+                crate::responsibility::team_activity::DispatchGuard::register(&task.id);
             if let Err(reason) = self.store.fence_candidate(&task.id).await {
                 debug!(task = %task.id, %reason, "goal loop: candidate no longer dispatchable");
                 continue;
@@ -380,13 +457,53 @@ impl GoalLoopDriver {
                 }
             }
 
+            // A fast judge can return a completed round to revising before
+            // the driver observes review. Read its bounded ledger window too.
+            let streak_detail = match self.tool_streak_pause_detail(task).await {
+                Ok(detail) => detail,
+                Err(e) => {
+                    warn!(task = %task.id, error = %e, "goal loop: tool streak history unreadable — skipping this task");
+                    continue;
+                }
+            };
+            if let Some(detail) = streak_detail {
+                self.escalate(
+                    &mut inflight,
+                    task,
+                    &detail,
+                    crate::pause_reason::PauseReason::NoProgress,
+                )
+                .await?;
+                active = inflight.len();
+                continue;
+            }
+
             // ── D4 item 2: resolve the agent via the dispatch policy ──
             // Default (no policy) ⇒ `task` unchanged (dispatch to `assigned_to`).
             // A policy may re-route to another roster member; the reassignment is
             // persisted so downstream (heartbeat pull, activity) is consistent.
+            let callers = crate::autonomous_runtime::task_caller(&self.home_dir, task)
+                .into_iter().collect::<Vec<_>>();
+            let selection = match &self.policy {
+                Some(policy) => {
+                    let (selection, denied) = crate::autonomous_runtime::scope(
+                        &self.home_dir, &task.assigned_to, &callers, async {
+                            let selection = policy.select(task, &roster).await;
+                            (selection, crate::autonomous_runtime::was_denied())
+                        },
+                    ).await;
+                    // A scorer can fall back to the original assignment on error.
+                    // A pause refusal must instead leave this candidate untouched.
+                    if denied {
+                        continue;
+                    }
+                    selection
+                }
+                None => None,
+            };
             let reassigned;
             let task: &TaskRow = match &self.policy {
-                Some(policy) => match policy.select(task, &roster).await {
+                Some(policy) => match selection {
                     Some(sel) if !sel.trim().is_empty() && sel != task.assigned_to => {
                         match self
                             .store
@@ -425,6 +542,25 @@ impl GoalLoopDriver {
                 },
                 None => task,
             };
+
+            // The dispatch policy can select another employee. Check the
+            // effective recipient before any kickoff or model work for them.
+            let autonomy = duduclaw_core::autonomy_gate::check(
+                &self.home_dir, &task.assigned_to,
+                duduclaw_core::autonomy_gate::AutonomyPath::GoalLoop,
+            );
+            if autonomy.as_ref().is_err_and(|pause| !pause.is_agent_config_refusal()) {
+                continue;
+            }
+            if let Err(refusal) = crate::entry_gate::check_task_assignee(&self.home_dir, &task.assigned_to) {
+                self.handle_dispatch_failure(&mut inflight, &task.id,
+                    dispatch::DispatchFailure::Entry(&refusal)).await?;
+                active = inflight.len();
+                continue;
+            }
+            if autonomy.is_err() {
+                continue;
+            }
 
             // ── D4 item 3: per-task iteration cap (MaAS dynamic depth) ──
             let iter_cap = self.iteration_cap_for(task);
@@ -489,6 +625,58 @@ impl GoalLoopDriver {
             };
             if !should_dispatch {
                 continue;
+            }
+
+            match self.goal_cost(task).await {
+                durable::OccurrenceCost::Within => {}
+                durable::OccurrenceCost::Unavailable => continue,
+                durable::OccurrenceCost::NeedsDecision(detail) => {
+                    self.escalate(
+                        &mut inflight,
+                        task,
+                        &detail,
+                        crate::pause_reason::PauseReason::BlockedNeedsDecision,
+                    )
+                    .await?;
+                    active = inflight.len();
+                    continue;
+                }
+                durable::OccurrenceCost::Exceeded { spent, cap } => {
+                    let detail = format!("目標已花費 {spent} 美分，達到費用上限 {cap} 美分，已暫停。提高上限後可繼續。");
+                    self.escalate(
+                        &mut inflight,
+                        task,
+                        &detail,
+                        crate::pause_reason::PauseReason::BudgetExhausted,
+                    )
+                    .await?;
+                    active = inflight.len();
+                    continue;
+                }
+                durable::OccurrenceCost::AgentBudget(message) => {
+                    self.escalate(
+                        &mut inflight,
+                        task,
+                        &message,
+                        crate::pause_reason::PauseReason::BudgetExhausted,
+                    )
+                    .await?;
+                    active = inflight.len();
+                    continue;
+                }
+            }
+
+            // Refuse ordinary goals too, before another round is enqueued.
+            if durable.as_ref().and_then(|info| info.occurrence.as_ref()).is_none() {
+                let agent_dir = self.home_dir.join("agents").join(&task.assigned_to);
+                if let Err(refusal) = crate::budget::gate_before_spawn(
+                    &self.home_dir, Some(&agent_dir), &task.assigned_to, "goal_round",
+                ).await {
+                    self.escalate(&mut inflight, task, &refusal.to_string(),
+                        crate::pause_reason::PauseReason::BlockedNeedsDecision).await?;
+                    active = inflight.len();
+                    continue;
+                }
             }
 
             // ── A1: build this round's structured `<state>` block ──
@@ -600,19 +788,30 @@ impl GoalLoopDriver {
                 match self.occurrence_cost(task, info).await {
                     durable::OccurrenceCost::Within => {}
                     durable::OccurrenceCost::Unavailable => continue,
+                    durable::OccurrenceCost::NeedsDecision(detail) => {
+                        self.escalate(
+                            &mut inflight,
+                            task,
+                            &detail,
+                            crate::pause_reason::PauseReason::BlockedNeedsDecision,
+                        )
+                        .await?;
+                        active = inflight.len();
+                        continue;
+                    }
                     durable::OccurrenceCost::AgentBudget(message) => {
                         self.post_activity(
                             crate::responsibility::activity::OCCURRENCE_COST_CAP,
                             &task.assigned_to,
                             Some(&task.id),
-                            &format!("員工的預算上限已用完，責任這次執行轉人工 — {}（{}）", task.title,
+                            &format!("員工的預算檢查未通過，責任這次執行轉人工 — {}（{}）", task.title,
                                 duduclaw_core::truncate_chars(&message, 120)),
                         )
                         .await;
                         self.escalate(
                             &mut inflight,
                             task,
-                            "employee budget cap",
+                            &message,
                             crate::pause_reason::PauseReason::BudgetExhausted,
                         )
                         .await?;
@@ -893,11 +1092,62 @@ impl GoalLoopDriver {
             {
                 continue;
             }
+            let autonomy = duduclaw_core::autonomy_gate::check(
+                &self.home_dir, &task.assigned_to,
+                duduclaw_core::autonomy_gate::AutonomyPath::GoalLoop,
+            );
+            if autonomy.as_ref().is_err_and(|pause| !pause.is_agent_config_refusal()) {
+                if let Some(lease) = acquired_lease.take() {
+                    duduclaw_core::concurrency_release(&self.home_dir, &lease);
+                }
+                continue;
+            }
+            if let Some(caller) = crate::autonomous_runtime::task_caller(&self.home_dir, task) {
+                if duduclaw_core::autonomy_gate::check(&self.home_dir, &caller,
+                    duduclaw_core::autonomy_gate::AutonomyPath::GoalLoop).is_err() {
+                    if let Some(lease) = acquired_lease.take() {
+                        duduclaw_core::concurrency_release(&self.home_dir, &lease);
+                    }
+                    continue;
+                }
+            }
+            // Revalidate after awaited kickoff/state work, at the handoff boundary.
+            if let Err(refusal) = crate::entry_gate::check_task_assignee(&self.home_dir, &task.assigned_to) {
+                if let Some(lease) = acquired_lease.take() {
+                    duduclaw_core::concurrency_release(&self.home_dir, &lease);
+                }
+                self.handle_dispatch_failure(&mut inflight, &task.id,
+                    dispatch::DispatchFailure::Entry(&refusal)).await?;
+                active = inflight.len();
+                continue;
+            }
+            if autonomy.is_err() {
+                if let Some(lease) = acquired_lease.take() {
+                    duduclaw_core::concurrency_release(&self.home_dir, &lease);
+                }
+                continue;
+            }
             // P2-A: a durable round always runs Solo on the fixed-id rail.
-            let (team_dispatch, gate_inputs_json) = if durable.is_some() {
-                (None, None)
+            let team_result = if durable.is_some() {
+                crate::team_composer::check_team_dispatchable(&self.home_dir, &task.assigned_to)
+                    .map_err(enqueue::TeamDispatchError::ConfigRefused)
+                    .and_then(|()| enqueue::check_frozen_team_runtime(task))
+                    .map(|()| (None, None))
             } else {
                 self.try_team_dispatch(task, next_iter, &state_text).await
+            };
+            let (team_dispatch, gate_inputs_json) = match team_result {
+                Ok(dispatch) => dispatch,
+                Err(enqueue::TeamDispatchError::ConfigRefused(detail)) => {
+                    if let Some(lease) = acquired_lease.take() {
+                        duduclaw_core::concurrency_release(&self.home_dir, &lease);
+                    }
+                    self.handle_dispatch_failure(&mut inflight, &task.id,
+                        dispatch::DispatchFailure::TeamConfig(&detail)).await?;
+                    active = inflight.len();
+                    continue;
+                }
+                Err(enqueue::TeamDispatchError::Infrastructure(error)) => return Err(error),
             };
             // Freeze the same title/description/criteria classifier the
             // difficulty-scaled guard used for this actual dispatch.

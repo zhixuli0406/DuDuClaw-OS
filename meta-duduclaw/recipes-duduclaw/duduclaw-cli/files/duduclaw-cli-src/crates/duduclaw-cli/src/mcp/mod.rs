@@ -16,17 +16,7 @@ use tracing::{info, warn};
 
 // ── Tool definitions ─────────────────────────────────────────
 
-pub(crate) struct ToolDef {
-    name: &'static str,
-    description: &'static str,
-    params: &'static [ParamDef],
-}
-
-pub(crate) struct ParamDef {
-    name: &'static str,
-    description: &'static str,
-    required: bool,
-}
+pub(crate) use duduclaw_core::mcp_tool_defs::{ParamDef, ToolDef};
 
 /// Outcome of an install-class approval gate.
 ///
@@ -61,7 +51,7 @@ pub(crate) struct ActionGuardOutcome {
     findings: Vec<duduclaw_gateway::approval::ActionGuardFinding>,
 }
 
-/// Delegation context read from environment variables (or injected for testing).
+/// Verified host delegation metadata; tests may inject a context directly.
 #[derive(Debug, Clone)]
 pub(crate) struct DelegationContext {
     depth: u8,
@@ -69,17 +59,42 @@ pub(crate) struct DelegationContext {
 }
 
 impl DelegationContext {
-    /// Read from env vars set by the dispatcher. This is the ONLY trusted source
-    /// in production — tool params are ignored to prevent LLM agents from spoofing.
-    fn from_env() -> Self {
-        let depth = std::env::var(duduclaw_core::ENV_DELEGATION_DEPTH)
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(0);
-        let origin = std::env::var(duduclaw_core::ENV_DELEGATION_ORIGIN)
-            .ok()
-            .filter(|s| !s.is_empty());
-        Self { depth, origin }
+    /// An unsigned/expired context has no delegation headroom. Ordinary tools
+    /// still run as the verified worker, but cannot start a new delegation.
+    fn from_env(home: &Path, worker: &str) -> Self {
+        // MERGE-NOTE: origin/main requires a signed DUDUCLAW_DELEGATION_CONTEXT
+        // from the process env; native Linux isolated calls have no process
+        // env and instead carry host-registered run metadata (the ISO side
+        // read depth/origin through `mcp_isolation_identity::var`). Inside an
+        // isolated call the connection-bound host mapping is authoritative; a
+        // home/worker mismatch or missing mapping leaves no headroom.
+        if let Some(call) = crate::mcp_isolation::current() {
+            if call.home.as_path() != home || call.agent != worker {
+                return Self { depth: duduclaw_core::MAX_DELEGATION_DEPTH, origin: None };
+            }
+            let depth = crate::mcp_isolation_identity::var(duduclaw_core::ENV_DELEGATION_DEPTH)
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(duduclaw_core::MAX_DELEGATION_DEPTH);
+            let origin = crate::mcp_isolation_identity::var(duduclaw_core::ENV_DELEGATION_ORIGIN)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|origin| if duduclaw_core::identity_token::is_system_delegation_origin(&origin) {
+                    worker.to_string()
+                } else { origin });
+            return Self { depth, origin };
+        }
+        match verified_delegation_context(home, worker) {
+            Some(context) => Self {
+                depth: context.depth,
+                // The signed root records its host source. Queue origin must
+                // remain the employee chain root for pause and lease fencing.
+                origin: Some(if duduclaw_core::identity_token::is_system_delegation_origin(&context.origin) {
+                    worker.to_string()
+                } else { context.origin }),
+            },
+            None => Self { depth: duduclaw_core::MAX_DELEGATION_DEPTH, origin: None },
+        }
     }
 }
 
@@ -158,11 +173,11 @@ pub(crate) struct TeamMemberSection {
 
 // ── Submodules (P10a: mcp.rs was split by tool family) ──────
 mod action_guard;
+pub(crate) mod admin_ai_client;
 mod agent_admin;
 mod agent_update;
 mod agents;
 pub(crate) mod approval;
-pub(crate) mod workflow_operation;
 mod audit_reliability;
 mod autopilot_skills;
 mod belief;
@@ -170,34 +185,67 @@ mod bus_tasks;
 mod channels;
 mod codrive_mail;
 mod computer_use_client;
+pub(crate) mod egress_client;
 mod config_read;
 mod cost;
 mod cron_tasks;
 mod decision_tools;
 mod delegation;
+pub(crate) mod delegation_roles;
+mod discovery;
+mod group_history;
+
+pub(crate) async fn handle_bound_group_history(args: &serde_json::Value, home: &std::path::Path, employee: &str) -> serde_json::Value {
+    group_history::handle_for_employee(args, home, employee).await
+}
+
 mod dispatch;
 mod evolution;
 mod exec;
 mod google;
+pub(crate) mod google_execute_client;
+#[cfg(test)]
+pub(crate) use google_execute_client::test_transport as google_execute_test_transport;
+mod google_identity_client;
+pub(crate) mod google_selection_client;
 mod identity;
 mod inference;
 mod jsonrpc;
+mod knowledge_client;
 mod media_tools;
+mod meeting_tools;
 mod memory_tools;
 mod messaging;
 mod notion_github;
 mod odoo;
+mod odoo_access;
+pub(crate) use odoo_access::odoo_bound_preconnect;
+mod odoo_actor;
+#[cfg(test)]
+mod odoo_access_tests;
+pub(crate) mod odoo_identity_client;
+mod odoo_generic_write;
+mod odoo_attachment;
+pub(crate) use odoo_attachment::{validate_attachment, ValidatedAttachment};
+mod odoo_writeback;
+pub(crate) use odoo_writeback::odoo_writeback_precheck;
+mod on_behalf_of;
+pub(crate) mod main_principal_gate;
 mod os_tools;
+mod personal_target;
+mod personal_wildcard;
 mod record_authz;
-mod responsibilities;
 mod reminders;
+mod responsibilities;
+mod credential_declare;
 mod server;
 mod skills;
 mod skills_lifecycle;
 mod spawn;
 mod tasks;
-mod discovery;
 mod tasks_goals;
+pub(crate) mod ask_owner;
+pub(crate) mod goal_ask;
 mod team_handoff;
 mod tools_def;
 mod tools_list;
@@ -208,10 +256,10 @@ mod wiki_maint;
 mod wiki_shared;
 mod wiki_shared_ops;
 mod wiki_util;
+pub(crate) mod workflow_operation;
 mod working_state;
 
 pub(crate) use action_guard::*;
-pub(crate) use responsibilities::*;
 pub(crate) use agent_admin::*;
 pub(crate) use agent_update::*;
 pub(crate) use agents::*;
@@ -223,11 +271,13 @@ pub(crate) use bus_tasks::*;
 pub(crate) use channels::*;
 pub(crate) use codrive_mail::*;
 pub(crate) use computer_use_client::handle_computer_use_tool;
+pub(crate) use computer_use_client::signed_headers as signed_loopback_headers;
 pub use config_read::*;
 pub(crate) use cost::*;
 pub(crate) use cron_tasks::*;
 pub(crate) use decision_tools::*;
 pub(crate) use delegation::*;
+pub(crate) use discovery::*;
 pub(crate) use dispatch::*;
 pub(crate) use evolution::*;
 pub(crate) use exec::*;
@@ -235,20 +285,24 @@ pub(crate) use google::*;
 pub(crate) use identity::*;
 pub(crate) use inference::*;
 pub(crate) use jsonrpc::*;
+pub(crate) use knowledge_client::{KNOWLEDGE_TOOLS, handle_knowledge_tool};
 pub(crate) use media_tools::*;
+pub(crate) use meeting_tools::*;
 pub(crate) use memory_tools::*;
 pub(crate) use messaging::*;
 pub(crate) use notion_github::*;
 pub(crate) use odoo::*;
+pub(crate) use odoo_generic_write::*;
+pub(crate) use on_behalf_of::*;
 pub(crate) use os_tools::*;
 pub(crate) use record_authz::*;
 pub(crate) use reminders::*;
+pub(crate) use responsibilities::*;
 pub use server::*;
 pub(crate) use skills::*;
 pub(crate) use skills_lifecycle::*;
 pub(crate) use spawn::*;
 pub(crate) use tasks::*;
-pub(crate) use discovery::*;
 pub(crate) use tasks_goals::*;
 pub(crate) use team_handoff::*;
 pub(crate) use tools_def::*;
@@ -262,34 +316,11 @@ pub(crate) use wiki_shared_ops::*;
 pub(crate) use wiki_util::*;
 pub(crate) use working_state::*;
 
+/// 2026-10: tool effect classes, action rules and the explore lane.
 #[cfg(test)]
-mod tests;
+mod action_rules_tests;
 #[cfg(test)]
 mod agent_identity_tests;
-#[cfg(test)]
-mod wiki_schema_tests;
-#[cfg(test)]
-mod task_board_tests;
-#[cfg(test)]
-mod working_state_mcp_tests;
-#[cfg(test)]
-mod team_handoff_mcp_tests;
-#[cfg(test)]
-mod ephemeral_caller_dir_tests;
-#[cfg(test)]
-mod mcp_scope_dispatch_tests;
-#[cfg(test)]
-mod wiki_namespace_tests;
-#[cfg(test)]
-mod odoo_pool_dispatch_tests;
-#[cfg(test)]
-mod skill_description_parser_tests;
-#[cfg(test)]
-mod audit_input_tests;
-#[cfg(test)]
-mod wp5_install_approval_tests;
-#[cfg(test)]
-mod office_script_tests;
 /// R5: `agent.toml` reader directions inside this module, pinned.
 ///
 /// Three readers here moved onto the shared typed parse point
@@ -308,16 +339,45 @@ mod office_script_tests;
 #[cfg(test)]
 mod agent_toml_reader_direction_tests;
 #[cfg(test)]
+mod audit_input_tests;
+#[cfg(test)]
+mod ephemeral_caller_dir_tests;
+#[cfg(test)]
 mod mail_tool_tests;
-/// O7: the `tools/list` fixed-cost budget (golden bytes + description caps).
 #[cfg(test)]
-mod tools_list_budget_tests;
-/// 2026-10: tool effect classes, action rules and the explore lane.
+mod mcp_scope_dispatch_tests;
 #[cfg(test)]
-mod action_rules_tests;
+mod odoo_pool_dispatch_tests;
+/// v1.82 (RM-134): per-agent keys on the HTTP transport vs process-agent tools.
+#[cfg(test)]
+mod per_agent_bearer_tests;
+/// RM-120: explicit-grant generic `odoo_create` / `odoo_write`.
+#[cfg(test)]
+mod odoo_generic_write_tests;
+#[cfg(test)]
+mod office_script_tests;
+#[cfg(test)]
+mod skill_description_parser_tests;
 /// Standalone profile: `tools/list` for scoped non-employee callers.
 #[cfg(test)]
 mod standalone_listing_tests;
+#[cfg(test)]
+mod task_board_tests;
+#[cfg(test)]
+mod team_handoff_mcp_tests;
+#[cfg(test)]
+mod tests;
+/// O7: the `tools/list` fixed-cost budget (golden bytes + description caps).
+#[cfg(test)]
+mod tools_list_budget_tests;
+#[cfg(test)]
+mod wiki_namespace_tests;
+#[cfg(test)]
+mod wiki_schema_tests;
+#[cfg(test)]
+mod working_state_mcp_tests;
+#[cfg(test)]
+mod wp5_install_approval_tests;
 // ── T5 merged-entry-point regression tests (O3 / O4 / O13) ─────────────────
 #[cfg(test)]
 mod merged_entry_tests;
@@ -328,11 +388,22 @@ mod record_authz_tests;
 #[cfg(test)]
 mod responsibilities_tests;
 // P2-A round 4: host-decided parent for tasks created during a round.
-#[cfg(test)]
-mod round_parent_tests;
 /// Pre-`RecordActor` handler signatures for the existing tests.
 #[cfg(test)]
 mod caller_shims;
+#[cfg(test)]
+mod round_parent_tests;
 // Task audience (U6) in `tasks_list` / `activity_list`.
 #[cfg(test)]
 mod task_audience_mcp_tests;
+
+pub(crate) mod egress_gate;
+pub(crate) mod recipient_gate;
+
+#[cfg(test)]
+mod tool_pruning_tests;
+
+pub(crate) mod google_owner_client;
+
+pub(crate) mod person_key_client;
+pub(crate) mod person_tools;

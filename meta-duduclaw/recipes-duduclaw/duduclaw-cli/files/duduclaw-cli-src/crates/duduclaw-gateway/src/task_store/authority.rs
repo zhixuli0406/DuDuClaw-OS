@@ -25,6 +25,8 @@ const AUTHORITY_COLUMNS: &[&str] = &[
     "acceptance_criteria",
     "acceptance_criteria_baseline",
     "deadline_at",
+    "cost_cap_cents",
+    "timeout_secs",
     "risk_boundary",
     "plan_pending",
     "team_spec_json",
@@ -106,6 +108,8 @@ pub fn task_snapshot_hash(task: &TaskRow) -> String {
         "acceptance_criteria": task.acceptance_criteria,
         "acceptance_criteria_baseline": task.acceptance_criteria_baseline,
         "deadline_at": task.deadline_at,
+        "cost_cap_cents": task.cost_cap_cents,
+        "timeout_secs": task.timeout_secs,
         "risk_boundary": task.risk_boundary,
         "plan_pending": task.plan_pending,
         "team_spec_json": task.team_spec_json,
@@ -170,7 +174,8 @@ impl TaskStore {
         // Epoch tombstones outlive task deletion and every task purge. Never GC
         // them while any old authorization can be presented. The whole migration
         // and trigger replacement commit together, including existing-row floors.
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        // init_schema owns the checked transaction for all migrations.
+        let tx = conn;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS task_authority_epochs (
             task_id TEXT PRIMARY KEY, revision_floor INTEGER NOT NULL CHECK(revision_floor>=1));
             INSERT INTO task_authority_epochs(task_id,revision_floor)
@@ -210,7 +215,6 @@ impl TaskStore {
             .map_err(|e| format!("init task authority epochs: {e}"))?;
         tx.execute_batch(&ddl)
             .map_err(|e| format!("init task authority schema: {e}"))?;
-        tx.commit()
-            .map_err(|e| format!("commit task authority schema: {e}"))
+        verify_live_io()
     }
 }

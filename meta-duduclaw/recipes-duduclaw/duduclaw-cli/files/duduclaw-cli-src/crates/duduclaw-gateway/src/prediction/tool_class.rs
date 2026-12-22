@@ -161,12 +161,11 @@ fn classify_mcp(name: &str) -> Option<ToolClass> {
 
         // ── Skills ──
         "skill_search" | "skill_gaps" => ToolClass::Search,
-        "skill_list" | "skill_curator_status" | "skill_synthesis_status" | "shared_skill_list" => {
+        "skill_list" | "skill_synthesis_status" | "shared_skill_list" => {
             ToolClass::Read
         }
         "skill_extract"
         | "skill_graduate"
-        | "skill_pin"
         | "skill_from_recording"
         | "skill_hub_install"
         | "skill_bank_feedback"
@@ -175,14 +174,14 @@ fn classify_mcp(name: &str) -> Option<ToolClass> {
         "skill_security_scan" | "skill_synthesis_run" => ToolClass::Exec,
 
         // ── Google Workspace / Notion / GitHub external APIs ──
-        "gmail_create_draft"
+        "gmail_send_draft" | "calendar_delete_event" | "gmail_create_draft"
         | "gmail_read"
         | "gmail_search"
         | "calendar_create_event"
         | "calendar_list_events"
         | "drive_read"
         | "drive_search"
-        | "docs_append"
+        | "docs_append" | "docs_create" | "docs_replace_text" | "sheets_create" | "sheets_update" | "calendar_update_event"
         | "docs_read"
         | "sheets_append"
         | "sheets_read"
@@ -359,6 +358,13 @@ mod tests {
         "desktop_record_stop",
         "diff_branches",
         "docs_append",
+        "docs_create",
+        "docs_replace_text",
+        "sheets_create",
+        "sheets_update",
+        "calendar_update_event",
+        "calendar_delete_event",
+        "gmail_send_draft",
         "docs_read",
         "drive_read",
         "drive_search",
@@ -421,6 +427,7 @@ mod tests {
         "notion_search",
         "notion_status",
         "odoo_connect",
+        "odoo_create",
         "odoo_crm_create_lead",
         "odoo_crm_leads",
         "odoo_crm_update_stage",
@@ -437,6 +444,7 @@ mod tests {
         "odoo_schema_fields",
         "odoo_search",
         "odoo_status",
+        "odoo_write",
         "office_script",
         "os_calendar_today",
         "os_frontmost",
@@ -464,14 +472,12 @@ mod tests {
         "sheets_append",
         "sheets_read",
         "skill_bank_feedback",
-        "skill_curator_status",
         "skill_extract",
         "skill_from_recording",
         "skill_gaps",
         "skill_graduate",
         "skill_hub_install",
         "skill_list",
-        "skill_pin",
         "skill_search",
         "skill_security_scan",
         "skill_synthesis_run",
@@ -650,7 +656,7 @@ mod tests {
             ToolClass::Exec
         );
         assert_eq!(
-            ToolClass::classify(RuntimeType::Gemini, "run_shell_command"),
+            ToolClass::classify(RuntimeType::Grok, "run_shell_command"),
             ToolClass::Exec
         );
     }

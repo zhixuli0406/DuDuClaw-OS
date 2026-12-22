@@ -10,14 +10,25 @@ impl MethodHandler {
     /// Refuses to store credentials if encryption is unavailable.
     /// Uses atomic write (temp + rename).
     pub(crate) async fn handle_odoo_configure(&self, params: Value) -> WsFrame {
+        // Admin switch: the value sent with this save wins, else the stored one.
+        let config_path = self.home_dir.join("config.toml");
+        let original=match super::config_commit::read_text_or_empty(&config_path) {
+            Ok(raw)=>raw,Err(e)=>return WsFrame::error_response("",&format!("Failed to write config: {e}")),
+        };
+        let config_expected_hash=super::config_commit::content_hash(&original);
+        let mut table=original.parse::<toml::Table>().unwrap_or_default();
+        let stored_allow = duduclaw_odoo::OdooConfig::from_toml(&table).allow_private_network;
+        let allow_private = params
+            .get("allow_private_network")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(stored_allow);
         // Validate URL
         let url = match params.get("url").and_then(|v| v.as_str()).map(str::trim) {
-            Some(u) if Self::is_safe_odoo_url(u) => u,
-            Some(_) => {
-                return WsFrame::error_response(
-                    "",
-                    "Odoo URL must use HTTPS (http:// only allowed for localhost/127.0.0.1)",
-                );
+            Some(u) => {
+                if let Err(msg) = duduclaw_odoo::url_guard::check_url(u, allow_private) {
+                    return WsFrame::error_response("", &msg);
+                }
+                u
             }
             _ => return WsFrame::error_response("", "Missing 'url' parameter"),
         };
@@ -69,11 +80,17 @@ impl MethodHandler {
             }
         };
 
-        let config_path = self.home_dir.join("config.toml");
-        let mut table = self.read_config_table(&config_path).await;
-
         // Build the [odoo] section
         let mut odoo = toml::map::Map::new();
+        // This dedicated switch is changed only through its audited RPC (or
+        // explicit config editing), never reset by the connection form.
+        if let Some(value) = table.get("odoo").and_then(|v| v.get("member_credentials")) {
+            odoo.insert("member_credentials".into(), toml::Value::Boolean(value.as_bool() == Some(true)));
+        }
+        odoo.insert(
+            "allow_private_network".into(),
+            toml::Value::Boolean(allow_private),
+        );
         odoo.insert("url".into(), toml::Value::String(url.into()));
         odoo.insert("db".into(), toml::Value::String(db.into()));
         odoo.insert("protocol".into(), toml::Value::String(protocol.into()));
@@ -262,15 +279,11 @@ impl MethodHandler {
         table.insert("odoo".into(), toml::Value::Table(odoo));
 
         // Atomic write: temp + rename
-        let tmp_path = config_path.with_extension("toml.tmp");
-        if let Err(e) = self.write_config_table(&tmp_path, &table).await {
-            return WsFrame::error_response("", &format!("Failed to write config: {e}"));
-        }
-        if let Err(e) = tokio::fs::rename(&tmp_path, &config_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return WsFrame::error_response("", &format!("Failed to commit config: {e}"));
+        if let Err(e)=super::config_commit::commit_table_locked(&config_path,config_expected_hash,&table).await {
+            return WsFrame::error_response("",&format!("Failed to write config: {e}"));
         }
 
+        // The gateway periodic worker prepares every effective saved identity.
         info!("odoo.configure completed");
         WsFrame::ok_response("", json!({ "success": true }))
     }

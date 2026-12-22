@@ -1,6 +1,17 @@
+#[path = "server_company.rs"]
+mod server_company;
 mod data_exports_http;
+#[path = "server_migration_bootstrap.rs"]
+mod migration_bootstrap;
+mod a2a_http;
+#[path = "server_invites.rs"]
+mod server_invites;
 #[cfg(test)]
 mod data_exports_http_tests;
+#[cfg(test)]
+mod task_rpc_http_tests;
+#[cfg(test)]
+mod extension_http_tests;
 
 use axum::body::Bytes;
 use axum::{
@@ -63,7 +74,7 @@ static LOGIN_RATE_LIMITER: std::sync::LazyLock<Mutex<HashMap<(IpAddr, String), (
 const LOOPBACK_THROTTLE_IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
 /// The address the login limiter keys on for a peer `ip`.
-fn login_throttle_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn login_throttle_ip(ip: IpAddr) -> IpAddr {
     if ip.is_loopback() {
         LOOPBACK_THROTTLE_IP
     } else {
@@ -73,7 +84,7 @@ fn login_throttle_ip(ip: IpAddr) -> IpAddr {
 
 /// Returns `true` if the attempt from `(ip, email)` is within the rate budget.
 /// Loopback peers share one key per email ([`login_throttle_ip`]).
-fn check_login_rate_limit(ip: IpAddr, email: &str) -> bool {
+pub(crate) fn check_login_rate_limit(ip: IpAddr, email: &str) -> bool {
     let ip = login_throttle_ip(ip);
     let mut map = LOGIN_RATE_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -91,7 +102,7 @@ fn check_login_rate_limit(ip: IpAddr, email: &str) -> bool {
 
 /// Clear the failed-attempt counter for `(ip, email)` after a successful login
 /// so a legitimate user is never penalised for earlier typos (M2).
-fn reset_login_rate_limit(ip: IpAddr, email: &str) {
+pub(crate) fn reset_login_rate_limit(ip: IpAddr, email: &str) {
     let ip = login_throttle_ip(ip);
     let mut map = LOGIN_RATE_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
     map.remove(&(ip, email.to_string()));
@@ -160,36 +171,318 @@ pub struct GatewayConfig {
     pub allowed_origins: Vec<String>,
     /// Plugin extension point. Defaults to [`NullExtension`].
     pub extension: Arc<dyn GatewayExtension>,
-    /// Explicit product form-factor override. `None` means resolve at request
-    /// time from `DUDUCLAW_EDITION` env > license tier > `Personal`. Cloud
-    /// control-plane sets `Some(..)` (or the env var) per managed tenant.
+    /// Product form-factor restriction, always capped by the verified license.
+    /// `None` resolves per request from the license and `DUDUCLAW_EDITION`.
+    /// Debug assertions never permit elevation.
     pub edition: Option<duduclaw_core::EditionProfile>,
 }
 
 /// Internal shared state for the Axum application.
-struct AppState {
-    auth: AuthManager,
-    handler: MethodHandler,
-    tx: broadcast::Sender<String>,
+pub(crate) struct AppState {
+    pub(crate) auth: AuthManager,
+    pub(crate) handler: Arc<MethodHandler>,
+    pub(crate) tx: broadcast::Sender<String>,
     /// Broadcast channel for real-time events (channel status, etc.) pushed to clients.
-    event_tx: broadcast::Sender<String>,
+    pub(crate) event_tx: broadcast::Sender<String>,
+    pub(crate) prepared_events: tokio::sync::OnceCell<broadcast::Sender<Arc<crate::handlers::PreparedPush>>>,
     /// User database for multi-user authentication.
-    user_db: Arc<UserDb>,
+    pub(crate) user_db: Arc<UserDb>,
     /// JWT configuration for token issuance and verification.
-    jwt_config: Arc<JwtConfig>,
+    pub(crate) jwt_config: Arc<JwtConfig>,
     /// Channel-DM delivery for passwordless login OTP codes (WP12). Injected so
     /// the pre-auth OTP handler never needs raw channel config / secret manager.
-    otp_delivery: Arc<dyn crate::otp_delivery::OtpDeliverer>,
+    pub(crate) otp_delivery: Arc<dyn crate::otp_delivery::OtpDeliverer>,
     /// DuDuClaw home directory (`~/.duduclaw`). Used by the voice endpoints to
     /// read `[voice]` STT/TTS config from `config.toml`.
-    home_dir: std::path::PathBuf,
+    pub(crate) home_dir: std::path::PathBuf,
+}
+
+impl AsRef<MethodHandler> for AppState {
+    fn as_ref(&self) -> &MethodHandler { &self.handler }
+}
+
+/// Identity policy and initial key creation are mandatory startup gates.
+fn prepare_identity_key(home: &std::path::Path) -> std::io::Result<()> {
+    let strict = duduclaw_core::require_identity_token_from_home(home)?;
+    if !strict {
+        tracing::warn!("MCP identity-token grace period is active; unverified employee claims are accepted only until identity_token_grace_until. Re-enable require_identity_token after upgrading agent configs.");
+    }
+    crate::identity_transition::log_startup_mode(home, strict);
+    duduclaw_core::ensure_identity_key(home)?;
+    info!(require_identity_token = strict, "MCP caller-identity signing key ready");
+    Ok(())
+}
+
+/// Check any existing identity-store entry before schema initialization can
+/// create a symlink target and obscure the original unreadable policy state.
+fn precheck_identity_policy(home: &std::path::Path, personal: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(home.join("users.db")) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            crate::mfa::precheck_boot_policy(home, personal).map(|_| ())
+        }
+        Ok(_) => Err("MFA policy state unavailable: users.db must be a regular file, not a symlink or special file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod identity_policy_precheck_tests {
+    use super::precheck_identity_policy;
+
+    #[test]
+    fn mfa_legacy_unseeded_policy_passes_boot_precheck_without_writing() {
+        let home = tempfile::tempdir().unwrap();
+        let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        conn.execute("DELETE FROM mfa_policy_state", []).unwrap();
+        for personal in [false, true] {
+            precheck_identity_policy(home.path(), personal).unwrap();
+        }
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM mfa_policy_state", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap());
+        assert!(!duduclaw_auth::mfa::read_enforcement(&conn).unwrap());
+    }
+
+    // Match the released users and unseeded policy schema, without invoking
+    // the new migration to build the fixture (which would hide the regression).
+    fn v1792_unseeded_store(home: &std::path::Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(home.join("users.db")).unwrap();
+        conn.execute_batch("CREATE TABLE users (
+            id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'employee',
+            status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, last_login TEXT,
+            must_change_password INTEGER NOT NULL DEFAULT 0,
+            bootstrap_owner INTEGER NOT NULL DEFAULT 0, credential_epoch INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE mfa_policy_state (
+            id INTEGER PRIMARY KEY CHECK(id=1), enforced INTEGER NOT NULL, enforced_at INTEGER
+        );").unwrap();
+        conn
+    }
+
+    #[test]
+    fn mfa_v1792_unseeded_upgrade_without_config_key_stays_false() {
+        for personal in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let conn = v1792_unseeded_store(home.path());
+            std::fs::write(home.path().join("config.toml"), "[gateway]\nport=18789\n").unwrap();
+            precheck_identity_policy(home.path(), personal).unwrap();
+            // The read-only precheck leaves seeding to UserDb, as on real boot.
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM mfa_policy_state", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+            crate::mfa::reload_policy(home.path());
+            assert!(!crate::mfa::enforced(home.path(), personal).unwrap());
+            assert_eq!(crate::mfa::policy_status(home.path())["degraded"], false);
+            let rows = conn.prepare("SELECT id, enforced FROM mfa_policy_state").unwrap()
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap()
+                .collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(rows, vec![(1, 0)]);
+        }
+    }
+
+    #[test]
+    fn mfa_v1792_unseeded_upgrade_with_explicit_true_enforces_after_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = v1792_unseeded_store(home.path());
+        std::fs::write(home.path().join("config.toml"), "[auth]\nmfa_enforced=true\n").unwrap();
+        precheck_identity_policy(home.path(), false).unwrap();
+        let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        assert!(!duduclaw_auth::mfa::read_enforcement(&conn).unwrap());
+        crate::mfa::reload_policy(home.path());
+        assert!(crate::mfa::enforced(home.path(), false).unwrap());
+        assert_eq!(crate::mfa::policy_status(home.path())["degraded"], false);
+        let rows = conn.prepare("SELECT id, enforced FROM mfa_policy_state").unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(rows, vec![(1, 1)]);
+    }
+
+    #[test]
+    fn legacy_identity_store_passes_without_initializing_mfa_tables() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        conn.execute_batch("CREATE TABLE users(id TEXT)").unwrap();
+        precheck_identity_policy(home.path(), false).unwrap();
+        assert!(!crate::mfa::boot_policy(home.path(), false).unwrap());
+        let tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name GLOB 'mfa_*'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(tables, 0);
+    }
+
+    #[test]
+    fn partial_mfa_identity_store_refuses_before_initialization() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        conn.execute_batch("CREATE TABLE users(id TEXT); CREATE TABLE mfa_credentials(id TEXT);").unwrap();
+        assert!(precheck_identity_policy(home.path(), false).is_err());
+        assert!(conn.prepare("SELECT enforced FROM mfa_policy_state").is_err());
+        assert_eq!(crate::mfa::policy_status(home.path())["degraded"], true);
+    }
+
+    #[test]
+    fn empty_and_non_sqlite_identity_stores_refuse() {
+        for bytes in [b"".as_slice(), b"not a sqlite database".as_slice()] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("users.db");
+            std::fs::write(&path, bytes).unwrap();
+            assert!(precheck_identity_policy(home.path(), false).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn dangling_identity_symlink_refuses_before_database_initialization() {
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("missing-users.db");
+        let link = home.path().join("users.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        for personal in [false, true] {
+            let error = precheck_identity_policy(home.path(), personal).unwrap_err();
+            assert!(error.contains("MFA policy state unavailable"), "{error}");
+        }
+        assert!(!target.exists(), "precheck must not create the symlink target");
+        assert!(std::fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn absent_identity_store_allows_fresh_install_without_creating_database() {
+        let home = tempfile::tempdir().unwrap();
+        for personal in [false, true] {
+            precheck_identity_policy(home.path(), personal).unwrap();
+        }
+        assert!(!home.path().join("users.db").exists());
+    }
+
+    #[test]
+    fn identity_directory_and_existing_symlink_refuse_in_all_editions() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("users.db");
+        std::fs::create_dir(&path).unwrap();
+        for personal in [false, true] {
+            assert!(precheck_identity_policy(home.path(), personal).is_err());
+        }
+        std::fs::remove_dir(&path).unwrap();
+        let target = home.path().join("existing-users.db");
+        std::fs::write(&target, b"preserve").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for personal in [false, true] {
+            assert!(precheck_identity_policy(home.path(), personal).is_err());
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
+    }
+}
+
+// Attempt ownership exactly once, before this process reads the live home.
+// A failed attempt permanently keeps singleton-gated work disabled.
+fn backup_restore_boot_allowed(
+    pending: bool,
+    acquire: impl FnOnce(bool) -> Result<(), String>,
+) -> bool {
+    match acquire(pending) {
+        Ok(()) => true,
+        Err(error) => {
+            error!(error = %error, "gateway singleton acquisition failed at early boot");
+            if pending {
+                error!("pending backup restore deferred: another gateway may hold this data directory; marker and staged data are unchanged; singleton-gated work remains disabled for this process lifetime; restart after the other gateway exits to apply the pending restore");
+            }
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod backup_restore_boot_tests {
+    use super::backup_restore_boot_allowed;
+
+    #[test]
+    fn no_marker_early_contention_never_promotes_after_marker_and_lock_change() {
+        use std::cell::Cell;
+        let pending = Cell::new(false);
+        let lock_free = Cell::new(false);
+        let attempts = Cell::new(0);
+        let singleton_held = backup_restore_boot_allowed(pending.get(), |for_restore| {
+            attempts.set(attempts.get() + 1);
+            assert!(!for_restore);
+            assert!(!lock_free.get());
+            Err("held during early boot".into())
+        });
+        // The other gateway stages a restore after the second boot probe, then exits.
+        assert!(!pending.get());
+        pending.set(true);
+        lock_free.set(true);
+        let mut late_work_ran = false;
+        if singleton_held {
+            late_work_ran = true;
+        }
+        assert!(pending.get() && lock_free.get());
+        assert!(!late_work_ran);
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn successful_early_attempt_enables_late_work_with_or_without_marker() {
+        for pending in [false, true] {
+            let singleton_held = backup_restore_boot_allowed(pending, |for_restore| {
+                assert_eq!(for_restore, pending);
+                Ok(())
+            });
+            let mut late_work_ran = false;
+            if singleton_held {
+                late_work_ran = true;
+            }
+            assert!(late_work_ran);
+        }
+    }
+
+    #[test]
+    fn pending_restore_contention_is_nonfatal() {
+        assert!(!backup_restore_boot_allowed(true, |for_restore| {
+            assert!(for_restore);
+            Err("held by another gateway".into())
+        }));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn start_gateway_future_is_send() {
+    fn assert_send<T: Send>(_: T) {}
+    // Only construct and drop the future; this never starts a gateway.
+    assert_send(start_gateway(GatewayConfig {
+        bind: "127.0.0.1".into(), port: 0, auth_token: None,
+        home_dir: std::path::PathBuf::new(), allowed_origins: vec![],
+        extension: Arc::new(crate::extension::NullExtension), edition: None,
+    }));
 }
 
 /// Start the WebSocket RPC gateway and block until it shuts down.
 pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Result<()> {
+    if crate::migration_startup::maybe_run(&config.home_dir).await? { return Ok(()); }
+    // v1.81 P1g: every ACL predicate refuses another person's Personal
+    // employee in protected mode — installed before any RPC can arrive.
+    crate::personal_visibility::install_acl_restriction(&config.home_dir);
     // Initialise the log broadcast channel (must happen before subscribers connect).
     let log_tx = crate::log::init_log_broadcaster();
     let tx = log_tx;
+    // Advisory only: a blocked shell still permits chat and MCP tools. Keep
+    // discovery and the real sandbox probe off the gateway's startup path.
+    #[cfg(target_os = "linux")]
+    tokio::spawn(async {
+        if let Some(binary) = duduclaw_core::which_codex() {
+            let result = crate::runtime::codex_sandbox::probe(&binary).await;
+            if result.blocked() {
+                warn!("{}", result.message(crate::updater::is_containerized()));
+                if let crate::runtime::codex_sandbox::SandboxProbe::Blocked { detail, .. } = &result {
+                    tracing::debug!(detail = %duduclaw_core::truncate_bytes(detail, 2048), "Codex employee shell sandbox probe blocked");
+                }
+            }
+        }
+    });
     // Boot reference for the /healthz scheduler-staleness probe.
     SERVER_START_UNIX.store(
         chrono::Utc::now().timestamp(),
@@ -197,6 +490,31 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     );
 
     let home_dir = config.home_dir.clone();
+    // Resolve once, before config provisioning; persist and bind this same
+    // validated address instead of interpolating environment strings into TOML.
+    if config.port == 0 {
+        return Err(duduclaw_core::error::DuDuClawError::Gateway(
+            "gateway port must be between 1 and 65535".into(),
+        ));
+    }
+    let listener_addr = tokio::net::lookup_host((config.bind.as_str(), config.port))
+        .await
+        .map_err(|e| duduclaw_core::error::DuDuClawError::Gateway(e.to_string()))?
+        .next()
+        .ok_or_else(|| duduclaw_core::error::DuDuClawError::Gateway("gateway bind resolved to no address".into()))?;
+
+
+    // Never retry after reading the live home, even if a restore appears later.
+    let singleton_held = backup_restore_boot_allowed(
+        crate::backup_restore::read_marker(&home_dir).is_some(),
+        |pending| {
+            if pending {
+                duduclaw_core::gateway_instance::acquire_for_restore(&home_dir)
+            } else {
+                duduclaw_core::gateway_instance::acquire(&home_dir)
+            }
+        },
+    );
 
     // ── B5 (OS security line P0): boot event ──────────────────────────────
     // One `os_boot` row per gateway process start, chained (B1) into
@@ -222,29 +540,64 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // a non-appliance install or an appliance box that never ran
     // `device.backup_restore`. See `backup_restore.rs`'s module doc for the
     // full ordering guarantee (old data is always preserved, never deleted).
-    match crate::backup_restore::perform_pending_restore_swap(
-        &home_dir,
-        &chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string(),
-    ) {
-        Ok(Some(report)) => {
-            crate::metrics::global_metrics().backup_restore_swap_ok();
-            info!(
-                preserved = %report.preserved_dir.display(),
-                entries = report.entries_swapped,
-                "device migration restore applied at boot — previous data preserved"
-            );
-        }
-        Ok(None) => {}
-        Err(e) => {
-            crate::metrics::global_metrics().backup_restore_swap_fail();
-            tracing::error!(
-                error = ?e,
-                "device migration restore failed at boot — gateway continues with whatever \
-                 state is on disk; if old data was already preserved it is under a \
-                 restore-backup-<timestamp> directory in the home dir"
-            );
+    if singleton_held {
+        match crate::backup_restore::perform_pending_restore_swap(
+            &home_dir,
+            &chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string(),
+        ) {
+            Ok(Some(report)) => {
+                crate::metrics::global_metrics().backup_restore_swap_ok();
+                info!(
+                    preserved = %report.preserved_dir.display(),
+                    entries = report.entries_swapped,
+                    "device migration restore applied at boot — previous data preserved"
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                crate::metrics::global_metrics().backup_restore_swap_fail();
+                tracing::error!(
+                    error = ?e,
+                    "device migration restore failed at boot — gateway continues with whatever \
+                     state is on disk; if old data was already preserved it is under a \
+                     restore-backup-<timestamp> directory in the home dir"
+                );
+            }
         }
     }
+
+    // Diagnose the effective, post-restore home before authority stores
+    // initialize or background readers start. Never change owners or ACLs.
+    #[cfg(windows)]
+    if let Err(error) = crate::fs_safe::sqlite::check_home_boundary(&home_dir) {
+        warn!(%error, "Features that read authority databases (users.db etc.) stay unavailable on Windows until the DuDuClaw home and its parent folders up to the nearest protected folder (normally the user profile) grant access only to the current user, SYSTEM and Administrators");
+    }
+
+    if singleton_held {
+        duduclaw_core::root_key::recovery::initialize(&home_dir);
+    }
+
+    // Import legacy installations only after the restore and singleton lock,
+    // before any channel or dispatcher can start third-party tools. Failure
+    // leaves the registry unavailable; built-ins and the Admin recovery UI stay up.
+    if singleton_held {
+        let migration_home = home_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::company_tools_migrate::initialize_on_boot(&migration_home)
+        }).await {
+            Ok(status) if status.registry_state != crate::company_tools_migrate::RegistryState::Ok => {
+                warn!(state = ?status.registry_state, "Company tools registry unavailable; administrator recovery required");
+            }
+            Err(_) => warn!("Company tools registry initialization task failed"),
+            _ => {}
+        }
+    }
+
+    let _identity_listener = if singleton_held {
+        Some(crate::run_identity::start_listener(&home_dir).await
+            .map_err(duduclaw_core::error::DuDuClawError::Security)?)
+    } else { None };
+
 
     // ── System-settings app: re-apply a persisted static wired-network
     // config, if any (see `network::wired::reapply_wired_config_on_boot`'s
@@ -276,8 +629,10 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     }
 
     // Validate the installation policy after a possible restore and before runtime startup.
-    crate::product_policy::load(&home_dir)
-        .map_err(duduclaw_core::error::DuDuClawError::Config)?;
+    crate::product_policy::load(&home_dir).map_err(duduclaw_core::error::DuDuClawError::Config)?;
+    crate::runtime_readiness::log_startup_missing(&home_dir);
+    // F6h: memory namespace writer gate (a no-op outside protected mode).
+    crate::isolation_label_stores::install_memory_gate();
     crate::data_exports::initialize(&home_dir)
         .map_err(duduclaw_core::error::DuDuClawError::Gateway)?;
     {
@@ -319,6 +674,69 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
     }
 
+    // Opt-in group context retention. The helper re-checks lock ownership
+    // every pass, including after this process loses the gateway lock.
+    {
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+            loop {
+                interval.tick().await;
+                let pass_home = home.clone();
+                if let Err(error) = crate::group_context::blocking(move || crate::group_context::maintenance(&pass_home)).await {
+                    tracing::warn!(%error, "group context retention pass failed");
+                }
+            }
+        });
+    }
+
+    // Pending-confirmation ledger GC (expired ledgers, orphan locks, stale
+    // temp files). `maintenance` re-checks the gateway instance lock on every
+    // pass and does nothing in a process that does not hold it.
+    {
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+            loop {
+                interval.tick().await;
+                let pass_home = home.clone();
+                match tokio::task::spawn_blocking(move || crate::pending_items::maintenance(&pass_home)).await {
+                    Ok(Ok(report)) => tracing::debug!(
+                        removed_ledgers = report.removed_ledgers,
+                        rewritten_ledgers = report.rewritten_ledgers,
+                        removed_locks = report.removed_locks,
+                        removed_temps = report.removed_temps,
+                        busy = report.busy,
+                        refused = report.refused,
+                        "pending ledger GC pass"
+                    ),
+                    Ok(Err(error)) => tracing::warn!(%error, "pending ledger GC pass failed"),
+                    Err(error) => tracing::warn!(%error, "pending ledger GC task failed"),
+                }
+            }
+        });
+    }
+
+    // Turn-origin proof records (schedules, reminders, goals): remove the
+    // ones no job references any more. Only the gateway-lock holder works.
+    {
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let pass_home = home.clone();
+                if tokio::task::spawn_blocking(move || crate::recipient_guard::origin::maintenance(&pass_home))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("origin proof cleanup pass failed");
+                }
+            }
+        });
+    }
+
     // ── Forget by source: resume unfinished external steps (P2-B, D10) ───
     // An apply already deleted the rows and wrote the tombstones; what may
     // remain are its follow-up steps (auto wiki pages, review cards, hiding
@@ -338,6 +756,20 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         });
     }
 
+    {
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(error) = crate::disconnect_forget::sweep(&home).await {
+                    tracing::warn!(%error, "disconnect forget sweep deferred");
+                }
+            }
+        });
+    }
+
     // ── MCP Events: keep subscriptions alive (2026-10-08) ─────────
     // Re-calls `events/subscribe` before each grant runs out; does nothing
     // on an install with no subscriptions file.
@@ -348,73 +780,83 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
 
     let extension = config.extension.clone();
     let edition_override = config.edition;
-    {
-        // Startup-time best-effort resolution for the boot log (license tier
-        // may not be loaded yet; the live value is resolved per-request in
-        // `MethodHandler::resolve_edition_profile`).
-        let boot_edition = duduclaw_core::EditionProfile::resolve(
-            std::env::var("DUDUCLAW_EDITION").ok().as_deref(),
-            edition_override.map(|e| e.as_str()),
-            None,
-        );
-        info!("edition_profile={}", boot_edition.as_str());
-    }
-
-    // Provision the internal MCP API key as early as possible (before any
-    // child spawn) and record it via `set_internal_mcp_api_key`, from where
-    // `mcp_forward_env_vars()` folds it into every MCP env assembly point
-    // (per-runtime MCP config writers, `.mcp.json` template, tool-loop
-    // client). Without this, the M6 fail-closed `mcp-server` auth (v1.31)
-    // kills the tool surface of every runtime whose CLI spawns MCP children
-    // with a sanitized env (the Grok "查 odoo 不行" incident). An
-    // operator-provided env key always wins; provisioning failure is
-    // warn-not-fatal (status quo: no key).
-    if std::env::var(duduclaw_core::ENV_MCP_API_KEY)
-        .map(|v| v.trim().is_empty())
-        .unwrap_or(true)
-    {
-        match crate::mcp_internal_key::ensure_internal_mcp_key(&home_dir) {
-            Ok(key) => {
-                duduclaw_core::set_internal_mcp_api_key(key);
-                info!(
-                    "internal MCP API key active for this gateway (spawned MCP children authenticate)"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "internal MCP key provisioning failed — CLI-spawned duduclaw \
-                     mcp-server children will fail auth unless DUDUCLAW_MCP_API_KEY \
-                     is provided in the environment"
-                );
-            }
+    // Verify/seed the license before choosing defaults: a fresh licensed team
+    // must not be mistaken for Personal until the later service startup.
+    let (_license_runtime, boot_edition) = crate::license_runtime::LicenseRuntime::bootstrap_with_edition(
+        home_dir.clone(), edition_override,
+    ).await;
+    info!("edition_profile={}", boot_edition.as_str());
+    crate::isolation_readiness::initialize(!boot_edition.is_personal());
+    crate::isolation_readiness::connect_backend().await;
+    // Allow an old store with no MFA tables; refuse a partial MFA schema or
+    // unreadable policy before schema initialization can hide the failure.
+    precheck_identity_policy(&home_dir, boot_edition.is_personal())
+        .map_err(duduclaw_core::error::DuDuClawError::Gateway)?;
+    // Provision before UserDb::new consumes the only fresh-install signal.
+    let fresh_team = !boot_edition.is_personal() && crate::mfa::policy_store_is_absent(&home_dir);
+    let env_key = std::env::var(duduclaw_core::ENV_MCP_API_KEY).ok();
+    match crate::mcp_internal_key::ensure_internal_mcp_key_for_gateway(
+        &home_dir, listener_addr, boot_edition.is_personal(), env_key.as_deref(),
+    ) {
+        Ok(key) => {
+            duduclaw_core::set_internal_mcp_api_key(key);
+            info!("internal MCP API key registered for this gateway");
+        }
+        Err(error) if fresh_team => {
+            // Continuing could create users.db with the legacy false default
+            // and consume the fresh-install signal. Keep first boot retryable
+            // until strict config and durable policy have both been recorded.
+            return Err(duduclaw_core::error::DuDuClawError::Gateway(error));
+        }
+        Err(error) => {
+            // No fallback config write. MFA reload remains degraded if its
+            // durable boundary/config cannot be read.
+            tracing::warn!(%error, "internal MCP key provisioning failed");
         }
     }
+
+    // Existing/legacy stores still migrate without changing their MFA policy.
+    let user_db_path = home_dir.join("users.db");
+    let user_db = Arc::new(UserDb::new(&user_db_path).map_err(|e| {
+        duduclaw_core::error::DuDuClawError::Gateway(format!(
+            "Failed to initialize user database: {e}"
+        ))
+    })?);
+
+    // RM-134 (v1.82) — move dashboard-issued `[mcp_keys]` entries into the
+    // hashed key store (`mcp_keys.db`) and out of config.toml. Runs after the
+    // internal key provisioning above (which records that key's fingerprint).
+    // Idempotent and crash-safe: the pending set is recorded first, an entry
+    // leaves config only once the store holds it and its audit record is
+    // written; until then it stays pending, where the legacy window still
+    // accepts it. Once nothing is pending the completion marker is written
+    // and config.toml is never consulted for a non-internal key again; a
+    // later `[mcp_keys]` entry is reported as ignored, never imported.
+    match crate::mcp_keys_lifecycle::migrate_config_keys(&home_dir) {
+        Ok(report) if report.inserted + report.removed_from_config + report.kept_in_config > 0 => {
+            info!(?report, "MCP key store migration");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "MCP key store migration did not complete; keys stay in config.toml"),
+    }
+
+    // RM-166 (round 2, owner decision 2026-11-09) — record once when this
+    // release first started on this home, for the dashboard's 30-day
+    // "strict mode is on" notice. Never writes config.toml and never weakens
+    // strict mode (no automatic grace). Must run before
+    // `prepare_identity_key`, whose key creation would make a fresh install
+    // look like an existing one. Failures only log.
+    crate::identity_transition::record_first_start(&home_dir);
 
     // WP21 debt ⑧ — mint `<home>/identity.key` if absent, before any MCP env
     // block is assembled, so every `.mcp.json` / runtime config written later
     // in this boot carries a signable `DUDUCLAW_AGENT_TOKEN`. Never rotates an
     // existing key (that would invalidate tokens held by live CLI children).
-    // Failure is warn-not-fatal: no key ⇒ `IdentityVerdict::Disabled` ⇒ the
-    // pre-WP21 behaviour, which is exactly the right degradation.
-    match duduclaw_core::ensure_identity_key(&home_dir) {
-        Ok(_) => {
-            let strict = duduclaw_core::require_identity_token_from_home(&home_dir);
-            info!(
-                require_identity_token = strict,
-                "MCP caller-identity signing key ready ({})",
-                duduclaw_core::identity_key_path(&home_dir).display()
-            );
-        }
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "could not create the MCP caller-identity key — caller ids stay \
-                 unverified (env-var impersonation remains possible); this does \
-                 not affect any other functionality"
-            );
-        }
-    }
+    prepare_identity_key(&home_dir).map_err(|e| {
+        duduclaw_core::error::DuDuClawError::Gateway(format!(
+            "MCP identity initialization failed; repair the identity policy/key before restarting: {e}"
+        ))
+    })?;
 
     // WP22 T1 — bootstrap `<home>/org.toml`, the authoritative record of who
     // reports to whom. Seeding happens **once**, only when the file is absent:
@@ -452,8 +894,26 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         ),
     }
 
+    // An import replace that stopped half way (installer killed at the
+    // dashboard's timeout, machine went down) is put back now: the earlier
+    // version restored, the half-installed one moved aside, an audit event
+    // and a warning written per replace (`expert_replace_journal`).
+    for r in crate::expert_replace_journal::recover_interrupted(
+        &home_dir,
+        crate::expert_replace_journal::RecoverScope::Abandoned,
+    )
+    .await
+    {
+        tracing::warn!(
+            slug = %r.slug,
+            failures = r.outcome.failures.len(),
+            "import replace recovered at start"
+        );
+    }
+
     // Install operator-configured extra allowed Origins for dashboard WS/CORS.
     // Empty by default => built-in loopback origins only (no behaviour change).
+    remembered_sessions::set_origins(&config.allowed_origins, Some(config.port));
     let extra_origins = init_allowed_origins(config.allowed_origins.clone());
     if extra_origins.is_empty() {
         info!("dashboard WS/CORS: loopback origins only (localhost / 127.0.0.1 / [::1])");
@@ -502,6 +962,62 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
 
     let handler = MethodHandler::with_extension(config.home_dir, extension.clone()).await;
     handler.set_edition_override(edition_override).await;
+    let isolation_agents = handler.registry().clone();
+    crate::isolation_mcp::boot_protected(&home_dir, user_db.clone(), Arc::new(move |agent| {
+        use crate::isolation_mcp::VerificationError;
+        let registry = isolation_agents.try_read().map_err(|_| VerificationError::Unavailable)?;
+        let employee = registry.get(agent).ok_or(VerificationError::Revoked)?;
+        if !employee.config.agent.status.is_operational() {
+            return Err(VerificationError::Revoked);
+        }
+        Ok(())
+    })).await;
+
+    // F6g §3.6 (F6d boot wiring): finish, roll forward or roll back every
+    // interrupted adoption (`adopting` quarantine row). Protected mode only;
+    // spawnd IPC on the blocking pool, never delays boot. A roll-forward puts
+    // the adopted tree under agents/, so the registry is rescanned after.
+    // Only where the isolation architecture (spawnd) is installed.
+    if crate::runtime_readiness::isolation_active() {
+        let (recover_home, recover_registry) = (home_dir.clone(), handler.registry().clone());
+        tokio::spawn(async move {
+            let now = chrono::Utc::now().timestamp();
+            let home = recover_home.clone();
+            match tokio::task::spawn_blocking(move || crate::isolation_restore_rpc::recover_adoptions_on_boot(&home, now)).await {
+                Ok(Ok(report)) => {
+                    for (label, code) in &report.failed {
+                        warn!(label = %label, code, "employee adoption recovery at boot refused; retried on the next request");
+                    }
+                    if !report.done.is_empty() {
+                        info!(count = report.done.len(), "employee adoptions recovered at boot");
+                        if report.done.iter().any(|(_, _, action)| *action == "rolled_forward") {
+                            if let Err(error) = recover_registry.write().await.scan().await {
+                                warn!(error = %error, "employee adoption recovery: registry rescan failed");
+                            }
+                        }
+                    }
+                }
+                Ok(Err(error)) => warn!(code = error.code(), "employee adoption recovery at boot unavailable"),
+                Err(_) => warn!("employee adoption recovery at boot panicked"),
+            }
+        });
+        // F6i (§3.6): finish every quarantine purge a crash interrupted
+        // (`purging` row) before anything else runs for its label.
+        let purge_home = home_dir.clone();
+        tokio::spawn(async move {
+            let now = chrono::Utc::now().timestamp();
+            match tokio::task::spawn_blocking(move || crate::isolation_purge::recover_purges_on_boot(&purge_home, now)).await {
+                Ok(Ok((finished, failed))) => {
+                    for (label, code) in &failed {
+                        warn!(label = %label, code, "quarantine purge recovery at boot refused; retried on the next purge");
+                    }
+                    if !finished.is_empty() { info!(count = finished.len(), "quarantine purges finished at boot"); }
+                }
+                Ok(Err(error)) => warn!(code = error.code(), "quarantine purge recovery at boot unavailable"),
+                Err(_) => warn!("quarantine purge recovery at boot panicked"),
+            }
+        });
+    }
 
     // Initialize cost telemetry (must happen before any Claude CLI calls)
     if let Err(e) = crate::cost_telemetry::init_telemetry(&home_dir) {
@@ -601,57 +1117,18 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 .await;
             }
             crate::redaction_integration::BootOutcome::Disabled => {
+                if handler.get_redaction_poison().await.is_none() {
+                    handler.swap_redaction_manager(None).await;
+                }
                 tracing::debug!("Redaction pipeline not enabled in config.toml");
             }
         }
     }
 
-    // ── First-run license seeding (E2, enterprise Docker distribution) ──
-    //
-    // When this binary ships
-    // co-located with a signed OEM `license.json` (its path in the
-    // `DUDUCLAW_LICENSE_FILE` env var — the compose pack mounts it read-only at
-    // `/opt/license.json`), verify it against the baked issuer registry and copy
-    // it into `~/.duduclaw/license.json` *before* the license runtime loads it,
-    // so a customer `docker compose up` gets the baked license with zero
-    // `duduclaw license activate`. Idempotent (never overwrites an existing
-    // license) and fail-closed (an unverifiable candidate is skipped). The call
-    // logs its own outcome; the return value is only for tests.
-    let _ = crate::license_seed::seed_license_if_absent(&home_dir);
-
-    // ── License runtime bootstrap ───────────────────────────────
-    //
-    // Loads ~/.duduclaw/license.json (when present), verifies its Ed25519
-    // signature against trusted issuer public keys collected from
-    // `DUDUCLAW_LICENSE_PUBKEY_<ID>` env vars, and spawns two background
-    // tasks: a phone-home loop (refreshes the license on the cadence
-    // dictated by features.toml) and a CRL poll (downgrades on emergency
-    // revocations).
-    //
-    // Failure modes never crash the gateway: a missing license, an
-    // empty key registry, signature mismatch, expired license, or
-    // grace-period exceeded all collapse to OpenSource mode.
-    let _license_runtime = {
-        // Baked production issuer key (v2; v1 retired) + any operator env
-        // overrides, so a stock binary verifies a DuDuClaw-issued license.json
-        // with no extra setup — the enterprise upgrade path is "drop in
-        // license.json → restart". Env-only + OpenSource until the v2 pubkey is
-        // baked (see license_runtime::PROD_ISSUER_PUBKEY_HEX).
-        let registry = crate::license_runtime::production_registry();
-        let runtime =
-            crate::license_runtime::LicenseRuntime::bootstrap(home_dir.clone(), registry).await;
-        // Publish the runtime to the process-global slot so dashboard
-        // RPCs and other gateway services can read the current tier
-        // without having to thread a handle through the entire
-        // initialisation chain.
-        crate::license_runtime::set_global(runtime.clone());
-        // Spawn the background phone-home + CRL polling tasks. The
-        // returned JoinHandles are deliberately dropped — the tasks are
-        // long-lived and use cooperative cancellation via the runtime
-        // state itself, not handle abortion.
-        let _tasks = runtime.spawn_background_tasks();
-        runtime
-    };
+    // License verification already ran before MFA provisioning. Start remote
+    // refresh/CRL work here, after the rest of the early service initialization.
+    crate::license_runtime::set_global(_license_runtime.clone());
+    let _license_tasks = _license_runtime.spawn_background_tasks();
 
     // Initialize wiki trust store (Phase 2 of wiki RL trust feedback).
     // Best-effort: if open fails, the rest of the system still works — RAG
@@ -788,14 +1265,19 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     computer_use_sessions.spawn_background();
 
     // ── Initialize user database & JWT ───────────────────────
-    let user_db_path = home_dir.join("users.db");
-    let user_db = Arc::new(UserDb::new(&user_db_path).map_err(|e| {
-        duduclaw_core::error::DuDuClawError::Gateway(format!(
-            "Failed to initialize user database: {e}"
-        ))
-    })?);
-    // Ensure a default admin exists on first run
-    let bootstrap_password = match user_db.ensure_default_admin() {
+    crate::mfa::reload_policy(&home_dir);
+    // Establish the non-retroactive window before any channel accepts turns.
+    handler.resolve_edition_profile().await;
+    if let Err(e) = crate::team_oversight::observe_window(&home_dir, &user_db, "gateway_boot") {
+        // The observer persists reset-required (or retains a process latch
+        // when the DB is unavailable). Only B5 stays fenced; ordinary
+        // gateway operation must not depend on a new history audit writer.
+        warn!(error=%e,"team history activation sync failed; team history remains unavailable");
+    }
+    // A completed root-authenticated migration has an empty, fresh users DB.
+    // Its first Admin is established only through the root-issued setup token.
+    let migration_bootstrap = migration_bootstrap::start(&home_dir, user_db.clone(), listener_addr).await?;
+    let bootstrap_password = if migration_bootstrap.is_some() { None } else { match user_db.ensure_default_admin() {
         Ok(password) => password, // Some(..) on first run, None if an admin already existed
         Err(e) => {
             // C2 fix: fail hard if we can't create admin — don't silently continue
@@ -803,7 +1285,10 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 "Failed to initialize user database: {e}"
             )));
         }
-    };
+    } };
+
+    // Keep the root-only bootstrap listener alive for this gateway lifetime.
+    let _migration_bootstrap = migration_bootstrap;
 
     // WP3 (DESIGN-installer-settings-integration-2026-08.md §4): land an
     // installer-written pending-account.json, if the graphical installer ran
@@ -812,7 +1297,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // one-time password `ensure_default_admin` just generated no longer
     // matches the now-claimed row), so printing has to check the
     // POST-landing claim state, not just whether this was a first run.
-    crate::pending_account::land_pending_account(&user_db, &home_dir);
+    if _migration_bootstrap.is_none() {
+        crate::pending_account::land_pending_account(&user_db, &home_dir);
+    }
 
     // Stage 2 (design doc §5 plan (b)): land an installer-written
     // pending-network.json the same way — the live installer only
@@ -843,13 +1330,61 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             println!();
         } else {
             println!("\n  🔑 First-run admin — log in with this, you'll be asked to change it:");
-            println!("     Email:    {}", duduclaw_auth::db::BOOTSTRAP_PLACEHOLDER_EMAIL);
+            println!(
+                "     Email:    {}",
+                duduclaw_auth::db::BOOTSTRAP_PLACEHOLDER_EMAIL
+            );
             println!(
                 "     Password: {}",
                 bootstrap_password.as_deref().unwrap_or_default()
             );
             println!();
         }
+    }
+    // RM-135 (M3): the daemon never generates, prints or logs a first
+    // administrator setup code (stdout ends up in journald / `docker logs`).
+    // While the first-administrator window is open, one informational line
+    // without any code tells the operator to run the host command, which
+    // prints the code only to an interactive terminal.
+    if _migration_bootstrap.is_none() {
+        match user_db.mfa_bootstrap_pending() {
+            Ok(true) => info!(
+                "First administrator two-factor setup is waiting: run `duduclaw ops users mfa-setup-code` on this host \
+                 (Docker: inside the container, e.g. `docker exec -it <container> duduclaw ops users mfa-setup-code`) \
+                 and enter the code on the dashboard"
+            ),
+            Ok(false) => {}
+            Err(error) => warn!(%error, "first administrator two-factor setup state unreadable; setup refused"),
+        }
+    }
+    crate::skill_lifecycle::curator::restore_on_startup(&home_dir).await;
+    // Imported skill policy decisions belong only to the live lock holder.
+    {
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if !duduclaw_core::gateway_instance::held(&home) { continue; }
+                match duduclaw_core::private_sqlite::approval_store_status(&home).exists() {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => { warn!(%error, "skill policy approval store unavailable"); continue; }
+                }
+                if let Ok(broker) = crate::approval::ApprovalBroker::open(&home) {
+                    crate::skill_trust::run_once(&home, &broker).await;
+                }
+            }
+        });
+    }
+
+    // RM-136 (M5): deliver `users.mfa_reset` audit rows a previous process
+    // committed but did not deliver (held rows included). Only the gateway
+    // lock holder drains.
+    if duduclaw_core::gateway_instance::held(&home_dir) {
+        crate::company_timezone_init::run_once(&home_dir);
+        crate::handlers::drain_reset_audit_outbox(&home_dir, &user_db, true);
     }
     let jwt_config = Arc::new(JwtConfig::load_or_generate(&home_dir).map_err(|e| {
         duduclaw_core::error::DuDuClawError::Gateway(format!("Failed to initialize JWT: {e}"))
@@ -866,17 +1401,43 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         })?,
     );
 
-    // Start periodic session cleanup (every 6 hours, remove sessions older than 72 hours)
+    // Recheck bindings on every read; this pass also removes idle revoked links.
     {
         let sm = session_manager.clone();
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if crate::member_thread::sweep(&home, &sm).await.is_err() {
+                    tracing::warn!("Member thread maintenance skipped: authority or store unavailable");
+                }
+            }
+        });
+    }
+
+    // Native archives and idle call plaintext: startup, then every hour.
+    crate::native_sessions::sweep::spawn(home_dir.clone());
+
+    // Periodic conversation retention (every 6 hours). RM-173: the admin
+    // `[sessions] archive_after_days` / `purge_after_days` settings are re-read
+    // on every run; an unreadable config archives with the default and never
+    // purges (see `session_retention`).
+    {
+        let sm = session_manager.clone();
+        let home = home_dir.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
             loop {
                 interval.tick().await;
-                match sm.cleanup_inactive(72).await {
-                    Ok(n) if n > 0 => info!("Cleaned up {} inactive sessions", n),
-                    Ok(_) => {}
-                    Err(e) => warn!("Session cleanup error: {}", e),
+                let outcome = crate::session_retention::run(&home, &sm).await;
+                if outcome.archived > 0 || outcome.purged > 0 {
+                    info!(
+                        archived = outcome.archived,
+                        purged = outcome.purged,
+                        "Session retention: archived inactive / purged expired conversations"
+                    );
                 }
             }
         });
@@ -897,6 +1458,37 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {
                 interval.tick().await;
+                // Reuse this hourly maintenance timer. Only the gateway lock
+                // holder sweeps fences, even when no dashboard is connected.
+                let approvals_present = duduclaw_core::gateway_instance::held(&hd)
+                    && match duduclaw_core::private_sqlite::approval_store_status(&hd).exists() {
+                    Ok(present) => present,
+                    Err(error) => { warn!(%error, "approval cancellation fence store unavailable"); false }
+                };
+                if approvals_present {
+                    let home = hd.clone();
+                    match tokio::task::spawn_blocking(move || crate::approval::ApprovalBroker::open(&home)).await {
+                        Ok(Ok(broker)) => {
+                            if let Err(error) = broker.sweep_cancelled_turns().await {
+                                warn!(%error, "approval cancellation fence sweep failed");
+                            }
+                        }
+                        Ok(Err(error)) => warn!(%error, "approval cancellation fence store unavailable"),
+                        Err(error) => warn!(%error, "approval cancellation fence sweep worker failed"),
+                    }
+                }
+                if duduclaw_core::gateway_instance::held(&hd) {
+                    match crate::claude_runner::get_rotator_cached(&hd).await {
+                        Ok(rotator) => rotator.refresh_month().await,
+                        Err(error) => warn!(%error, "Account month maintenance unavailable"),
+                    }
+                    let home = hd.clone();
+                    match tokio::task::spawn_blocking(move || crate::owner_ask::dispatch_barrier::maintenance(&home)).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => warn!(%error, "owner ask dispatch cleanup deferred"),
+                        Err(error) => warn!(%error, "owner ask dispatch cleanup worker failed"),
+                    }
+                }
                 crate::cost_telemetry::adaptive_routing_check(&hd).await;
             }
         });
@@ -963,6 +1555,10 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         tokio::spawn(monitor.run(std::time::Duration::from_secs(1800)));
         info!("GVU stagnation detector scheduled — 30 min interval");
     }
+
+    tokio::spawn(crate::employee_health::run(home_dir.clone(), handler.registry().clone()));
+    // RM-134: MCP key expiry notices (7 days / 1 day before), gateway-lock holder only.
+    tokio::spawn(crate::mcp_keys_lifecycle::run_expiry_notices(home_dir.clone()));
 
     // ── Channel-outage alerting ─────────────────────────────────────────
     // `channel_failures.jsonl` previously had no reverse notification path —
@@ -1100,7 +1696,8 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     }
 
     // Event broadcast channel for pushing real-time updates (e.g. channel status) to dashboard
-    let (event_tx, _) = broadcast::channel::<String>(64);
+    let _ = crate::live_events::boot_id();
+    let (event_tx, _) = broadcast::channel::<String>(1024);
     handler.set_event_tx(event_tx.clone()).await;
     // B5: give `dashboard_navigate::push_dashboard_navigate` a handle to the
     // SAME sender every `/ws` connection subscribes to, so any code path in
@@ -1144,6 +1741,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
 
     // Store background task handles for graceful shutdown (BE-L4)
     let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    bg_handles.push(crate::owner_ask::resume::spawn(reply_ctx.clone()));
 
     // ── OS security line P0 (C1 producer 乙): SecurityPosture poll loop ──
     // Independent of the autopilot engine's own enable/disable gate below —
@@ -1205,17 +1803,31 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     crate::relay_client::spawn_relay_client(&home_dir, reply_ctx.clone());
     // Webhook channels: fill the always-mounted slots for the channels that
     // are configured now; `channels.add` fills the rest later (hot start).
+    // Await bounded placeholder recovery before shared/own HTTP or Pub/Sub ingress.
+    crate::googlechat_recovery::startup(&home_dir).await;
+    if let Some(task) = crate::googlechat_recovery::spawn(home_dir.clone()) {
+        handler.register_channel_handle("googlechat-placeholder-recovery", task).await;
+    }
     let webhook_slots = crate::webhook_slots::global();
     for (channel, _) in crate::webhook_slots::WEBHOOK_CHANNELS {
         let r = crate::webhook_slots::start_webhook(channel, &home_dir, reply_ctx.clone()).await;
         webhook_slots.set(channel, r);
     }
+    // AI employees' own Google Chat apps: one always-mounted path per
+    // employee id, verified per request against that employee's app
+    // (crate::googlechat_agents); credentials are checked in the background.
+    let googlechat_agents_router = crate::googlechat_agents::router(reply_ctx.clone());
+    crate::googlechat_agents::spawn_boot_probes(reply_ctx.clone());
+    crate::googlechat_pubsub::spawn(reply_ctx.clone());
     // Odoo website Live Chat: the bot answers as an Odoo operator. Always
     // spawned; it idles until `[odoo_livechat] enabled = true`, so the
     // dashboard can switch it on without a restart (crate::odoo_livechat).
     bg_handles.push(crate::odoo_livechat::spawn(&home_dir, reply_ctx.clone()));
     let webchat_ctx = reply_ctx.clone();
     info!("boot: channel startup done — starting schedulers");
+
+    crate::run_identity::install_background_issuer()
+        .map_err(duduclaw_core::error::DuDuClawError::Security)?;
 
     // Start unified heartbeat scheduler (per-agent: evolution + cron + monitoring)
     // Replaces the old start_evolution_timers — each agent's HeartbeatConfig
@@ -1239,11 +1851,39 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             );
         },
     );
+    let proactive_registry = handler.registry().clone();
+    if duduclaw_agent::heartbeat::install_protected_proactive_invoker(Arc::new(
+        move |home, agent, prompt, material| {
+            let registry = proactive_registry.clone();
+            Box::pin(async move {
+                // A shared employee is not a person. Only the stored approval
+                // can identify who authorized this recurring heartbeat.
+                let owner = crate::isolation_background::record_owner(&home, "heartbeat", &agent);
+                let principal = owner.clone();
+                crate::on_behalf_of::scope_first(principal,
+                    crate::explore_lane::EXPLORE.scope(true,
+                    crate::isolation_background::scope_record(&home, "heartbeat", &agent, &agent,
+                        owner.as_deref(), &material,
+                        crate::autonomous_runtime::scope(&home, &agent, &[],
+                        crate::process_group::with_class(duduclaw_core::execution_gate::ExecutionClass::Heartbeat,
+                        crate::claude_runner::call_claude_for_agent_with_type(&home, &registry, &agent,
+                            &prompt, crate::cost_telemetry::RequestType::Cron)))))).await
+            })
+        },
+    )).is_err() {
+        tracing::error!("受保護排程的執行介面無法註冊，相關工作維持暫停。");
+    }
     let heartbeat = duduclaw_agent::heartbeat::start_heartbeat_scheduler_with(
         home_dir.clone(),
         handler.registry().clone(),
         Some(silence_tx),
         Some(proactive_notice),
+        Some(Arc::new(|home, dir, agent| Box::pin(async move {
+            crate::entry_gate::check_task_assignee(&home, &agent)
+                .map_err(|refusal| crate::entry_gate::background_refusal(&refusal))?;
+            crate::budget::gate_before_spawn(&home, Some(&dir), &agent, "heartbeat_proactive")
+                .await.map_err(|e| e.to_string())
+        }))),
     );
     handler.set_heartbeat(heartbeat).await;
     info!("Heartbeat scheduler started (per-agent evolution + monitoring)");
@@ -1397,14 +2037,29 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
 
     // Dedicated discovery tasks share durable CAS claims and the host lease;
     // ordinary task dispatch never sees this queue.
-    if task_store_opt.is_some() {
+    if let Some(discovery_store) = task_store_opt.clone() {
         let discovery_home = home_dir.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Reuse the shared task store and keep one broker; a failed open
+            // is retried on the next tick, as before.
+            let mut broker: Option<crate::approval::ApprovalBroker> = None;
             loop {
                 tick.tick().await;
-                if let Err(error) = crate::discovery::service::poll(&discovery_home).await {
+                if broker.is_none() {
+                    match crate::approval::ApprovalBroker::open(&discovery_home) {
+                        Ok(opened) => broker = Some(opened),
+                        Err(error) => {
+                            warn!(%error, "discovery task queue refused execution");
+                            continue;
+                        }
+                    }
+                }
+                let Some(broker) = broker.as_ref() else { continue };
+                if let Err(error) =
+                    crate::discovery::service::poll_with(&discovery_home, &discovery_store, broker).await
+                {
                     warn!(%error, "discovery task queue refused execution");
                 }
             }
@@ -1431,10 +2086,26 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 Some(arc)
             }
             Err(e) => {
-                warn!("Failed to open autopilot store: {e}");
+                // v1.82 (M5): `autopilot.db` is opened owner-only / no-follow
+                // like `approvals.db`. If that fails (symlink, not a regular
+                // file, permissions) the autopilot engine does not start, so
+                // no rule — gated or not — runs (fail closed).
+                error!(
+                    "autopilot.db could not be opened securely: {e} — the autopilot engine is NOT \
+                     started and no autopilot rule (including approval-gated actions) will run \
+                     until this is fixed"
+                );
                 None
             }
         };
+
+    // WebChat schedules and reminders released in v1.81 predate gateway
+    // origin proofs. Mint theirs once, through the same live WebChat checks a
+    // turn uses, before either scheduler can fire: awaited here, ahead of the
+    // cron scheduler below and the reminder scheduler further down. Only the
+    // gateway-lock holder does any work; the cron store above already added
+    // the proof column.
+    crate::recipient_guard::origin::startup_backfill(&home_dir).await;
 
     let (cron_handle, cron_scheduler) = crate::cron_scheduler::start_cron_scheduler(
         home_dir.clone(),
@@ -1477,12 +2148,35 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // 3. Non-existent binary (e.g., stale `duduclaw-pro`) → fixes it
     {
         let agents_dir = home_dir.join("agents");
-        let fixed = duduclaw_agent::mcp_template::ensure_mcp_absolute_paths_all(&agents_dir);
+        // Backup and seal legacy third-party env before any config repair.
+        let migrated = duduclaw_agent::mcp_secret_migration::migrate_all(&home_dir);
+        if migrated.migrated > 0 {
+            info!(count = migrated.migrated, "Moved third-party MCP env into encrypted employee stores");
+        }
+        let fixed = if migrated.scan_complete {
+            duduclaw_agent::mcp_template::ensure_mcp_absolute_paths_all_except(&agents_dir, &migrated.failed)
+        } else {
+            // No second sweep may rewrite a config the migration could not inspect.
+            0
+        };
         if fixed > 0 {
             info!(
                 count = fixed,
                 "Fixed/created .mcp.json for agent MCP server discovery"
             );
+        }
+        // Third-party MCP servers (Codex, Grok): per-spawn
+        // upstream-env files and directories a stopped gateway may have left
+        // behind (they hold credentials).
+        let swept = crate::runtime::third_party_mcp::env_files::sweep_stale_env_files(&home_dir);
+        if swept > 0 {
+            info!(count = swept, "Removed stale MCP proxy env files");
+        }
+        // H1: per-call Codex homes (`<home>/run/codex/call-*`, `utility-*`)
+        // a crashed gateway left behind hold full system prompts.
+        let swept = crate::runtime::codex::owned_home::sweep_stale(&home_dir);
+        if swept > 0 {
+            info!(count = swept, "Removed stale Codex call directories");
         }
     }
 
@@ -1545,6 +2239,15 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         // drop isn't silent.
         let (ap_tx, ap_rx) =
             tokio::sync::broadcast::channel::<crate::autopilot_engine::AutopilotEvent>(8192);
+        // v1.82 (M1): only the process holding the gateway lock runs the
+        // autopilot trigger side (events.db → bus, CEP matcher, engine).
+        let trigger_plan = crate::autopilot_engine::trigger_runtime_plan(&home_dir);
+        if !trigger_plan.engine {
+            error!(
+                "another gateway holds this data directory: the autopilot events.db bridge, sequence \
+                 matcher and trigger engine do not run in this process (no rule fires here)"
+            );
+        }
         handler.set_autopilot_event_tx(ap_tx.clone()).await;
         // OS security line P0 (C1 producer 甲): give every gateway call site
         // (many have no `&self` on `MethodHandler`/`ReplyContext` to thread a
@@ -1642,12 +2345,19 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                     // (`cron.changed` / `memory.changed` / `skill.changed`) to
                     // the dashboard WebSocket, so a routine created from
                     // Telegram appears on RoutinesPage without a reload.
-                    bg_handles.push(crate::autopilot_engine::spawn_events_db_poll(
+                    // v1.82 (M1): a non-holder tails it for the dashboard
+                    // bridge only — never onto the autopilot bus.
+                    let (drive_ready_tx, drive_ready_rx) = tokio::sync::oneshot::channel();
+                    bg_handles.push(crate::autopilot_engine::spawn_events_db_poll_ready(
                         bus.clone(),
-                        ap_tx.clone(),
+                        trigger_plan.events_db_to_autopilot.then(|| ap_tx.clone()),
                         Some(event_tx.clone()),
+                        Some(drive_ready_tx),
                     ));
                     info!("Event bus (events.db) poll task started");
+                    if trigger_plan.events_db_to_autopilot {
+                        bg_handles.push(crate::drive_watch::poll::spawn_poll_loop(home_dir.clone(), drive_ready_rx));
+                    }
                     Some(bus)
                 }
                 Err(e) => {
@@ -1742,11 +2452,13 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         // goes through the identical circuit-breaker / execute_action /
         // history tail as an ordinary single-event rule match. Purely
         // additive: rules without a `sequence` column are untouched.
-        bg_handles.push(crate::cep_matcher::CepMatcher::spawn(
-            ap_store.clone(),
-            ap_tx.subscribe(),
-            ap_tx.clone(),
-        ));
+        if trigger_plan.cep_matcher {
+            bg_handles.push(crate::cep_matcher::CepMatcher::spawn(
+                ap_store.clone(),
+                ap_tx.subscribe(),
+                ap_tx.clone(),
+            ));
+        }
 
         // ── Resident sensing: external data streams → autopilot bus ─────
         // One poll task per `config.toml [[tick.sources]]` entry, feeding
@@ -1789,18 +2501,44 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
         odoo_event_tx = Some(ap_tx.clone());
 
-        // Spawn the engine loop
-        let engine = crate::autopilot_engine::AutopilotEngine::new(
-            home_dir.clone(),
-            ap_store,
-            ts,
-            mq_for_autopilot,
-            ap_rx,
-        )
-        .with_proactive_gate(proactive_gate)
-        .with_tick_hub(tick_hub);
-        bg_handles.push(tokio::spawn(async move { engine.run().await }));
-        info!("Autopilot trigger engine started");
+        // Spawn the engine loop — v1.82 (M1): only in the lock holder.
+        if !trigger_plan.engine {
+            drop(ap_rx);
+        } else {
+            let mut engine = crate::autopilot_engine::AutopilotEngine::new(
+                home_dir.clone(),
+                ap_store,
+                ts,
+                mq_for_autopilot,
+                ap_rx,
+            )
+            .with_registry(handler.registry().clone())
+            .with_proactive_gate(proactive_gate)
+            .with_tick_hub(tick_hub);
+            // v1.82 (security): attach the real ApprovalBroker so rules with
+            // `require_approval` wait for an Admin's approval and approved
+            // actions are executed (once) by the engine. Until v1.81 nothing
+            // attached it and such rules ran immediately (fail open). If the
+            // broker cannot open, the engine still starts but every gated rule
+            // is BLOCKED (fail closed) — and says so loudly at startup.
+            match crate::approval::ApprovalBroker::open(&home_dir) {
+                Ok(broker) => {
+                    engine = engine.with_approval_broker(Arc::new(broker));
+                }
+                Err(e) => error!(
+                    error = %e,
+                    "approvals.db open failed — autopilot rules with require_approval are BLOCKED until restart"
+                ),
+            }
+            if engine.has_approval_broker() {
+                info!("Autopilot approval gate attached (ApprovalBroker)");
+            } else {
+                error!("Autopilot approval gate NOT attached — gated rules will be blocked, never run");
+            }
+            handler.set_autopilot_breakers(engine.breaker_reader()).await;
+            bg_handles.push(tokio::spawn(async move { engine.run().await }));
+            info!("Autopilot trigger engine started");
+        }
     } else {
         info!("Autopilot engine disabled (missing task or autopilot store)");
         // OS-native Phase 1 watchers are only started inside the block above
@@ -1876,15 +2614,14 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // R-M1: releasing run leases and re-queuing workflow messages is only safe
     // when no other gateway runs on this home. Without the lock this process
     // does no workflow reconciliation, dispatch or sweep at all.
-    match duduclaw_core::gateway_instance::acquire(&home_dir) {
-        Ok(()) => {
-            reconcile_workflows_on_boot(&home_dir).await;
-            spawn_workflow_sweep(home_dir.to_path_buf());
-        }
-        Err(e) => error!(
-            error = %e,
+    if singleton_held {
+        handler.reconcile_autonomy_changes().await;
+        reconcile_workflows_on_boot(&home_dir).await;
+        spawn_workflow_sweep(home_dir.to_path_buf());
+    } else {
+        error!(
             "another gateway holds this data directory: workflow boot reconciliation, dispatch and sweep are disabled in this process (see `duduclaw doctor`)"
-        ),
+        );
     }
     let resumed_paused = handler.pause_inflight_goal_tasks_on_restart().await;
     if resumed_paused > 0 {
@@ -1894,20 +2631,57 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         );
     }
 
-    // ── Maintenance Mode — Entry A: boot-time-only reassert-closed ────
+    // ── Maintenance Mode — Entry A: boot reassert-closed + supervisor ────
     // `DESIGN-maintenance-mode-2026-08.md` §2.4: a gateway process restart
     // force-closes any in-flight maintenance window, unconditionally (even
     // with TTL time left) — stricter than `resume_on_restart=pause` above,
     // which still offers an `auto` mode; maintenance mode has no such
-    // option at all. Called exactly once, here, at boot — never from a hot
-    // reload path, mirroring `pause_inflight_goal_tasks_on_restart`'s own
-    // contract. Runs unconditionally (no feature gate): a stale open window
-    // surviving an in-memory-state wipe is exactly the orphan-window
-    // scenario this call exists to close.
-    if crate::maintenance::reassert_closed_on_boot(&home_dir).await > 0 {
-        warn!(
-            "maintenance mode was open before this restart — force-closed (revoke_reason=gateway_restart)"
+    // option at all. The ledger part runs here, before the dashboard serves
+    // anything. Then the maintenance supervisor starts as its own task
+    // (`DESIGN-maintenance-ssh-account-2026-10.md` M9, R3): it waits for sysd
+    // (every 2 s, up to 60 s), closes an orphan SSH key, runs the revoked
+    // windows' close actions, and from then on every 30 s does the TTL sweep,
+    // the sysd poll and the audit mirror. No feature gate and no dependency
+    // on `[dispatch] enabled`: a window must expire whatever else is off.
+    // Only the process holding `<home>/locks/gateway.lock` runs it: a second
+    // gateway on the same home must not revoke or stop the first one's window
+    // (its `WINDOW_LOCK` cannot see the other process's `opening` row).
+    if duduclaw_core::gateway_instance::held(&home_dir) {
+        let boot_revoked = crate::maintenance::revoke_on_boot(&home_dir).await;
+        if !boot_revoked.is_empty() {
+            warn!(
+                "maintenance mode was open before this restart — force-closed (revoke_reason=gateway_restart)"
+            );
+        }
+        let env = crate::maintenance::MaintEnv::system(&home_dir, Some(user_db.clone()));
+        // Reserve the window writer lock before serving RPCs, even if the
+        // spawned supervisor has not been polled yet. Status stays readable.
+        crate::maintenance::supervisor::spawn(Arc::new(env), boot_revoked).await;
+    } else {
+        error!(
+            "another gateway holds this data directory: the maintenance supervisor does not run in this process"
         );
+    }
+
+    // ── B5 session origin backfill ────────────────────────────────
+    // Rows written before `sessions.origin_kind` existed get an origin from
+    // their id once (re-runnable; rows a live turn stamped first are kept).
+    if duduclaw_core::gateway_instance::held(&home_dir) {
+        crate::session_origin::backfill::spawn(
+            home_dir.clone(),
+            session_manager.clone(),
+            user_db.clone(),
+        );
+    }
+
+    // ── Document knowledge base ingest worker ─────────────────────
+    // One extraction child at a time; only the lock-holding gateway writes
+    // `<home>/knowledge/knowledge.db` from background jobs.
+    if duduclaw_core::gateway_instance::held(&home_dir) {
+        crate::knowledge::worker::spawn(home_dir.clone());
+        // Employees archived or deleted outside the dashboard: their own
+        // collection is archived too.
+        handler.kb_own_reconcile().await;
     }
 
     // ── D5: semi-automatic topology evolution (human-gated) ───
@@ -1925,6 +2699,10 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // Pro edition: auto-download + install + graceful restart (unless disabled).
     // CE edition: notify dashboard only.
     let auto_update = crate::updater::auto_update_enabled(&home_dir);
+    // RM-155 (macOS; no-op elsewhere): LaunchAgent path migration, stale
+    // bundle-staging cleanup, and the one-time bare → DuDuClaw Gateway.app
+    // migration under launchd with auto-update enabled.
+    tokio::spawn(crate::updater::macos_boot_maintenance(home_dir.clone(), auto_update));
     {
         let etx = event_tx.clone();
         let home_for_update = home_dir.clone();
@@ -1964,6 +2742,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                             }),
                             seq: None,
                             state_version: None,
+                            boot_id: None,
                         };
                         if let Ok(json) = serde_json::to_string(&event) {
                             let _ = etx.send(json);
@@ -2029,6 +2808,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                                         }),
                                         seq: None,
                                         state_version: None,
+                                        boot_id: None,
                                     };
                                     if let Ok(json) = serde_json::to_string(&done_event) {
                                         let _ = etx.send(json);
@@ -2050,27 +2830,33 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                                     if result.needs_restart {
                                         // Graceful shutdown after 3s to let WebSocket
                                         // clients receive the notification. The
-                                        // restart flag makes the post-shutdown hook
-                                        // re-exec the new binary (works with or
-                                        // without launchd/systemd supervision).
+                                        // restart dispatcher uses a separate launchd job
+                                        // on macOS; other installs use graceful exec.
                                         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                                         info!(
                                             "Auto-update: restarting for v{}",
                                             info.latest_version
                                         );
-                                        duduclaw_core::platform::request_restart_after_shutdown();
-                                        duduclaw_core::platform::self_interrupt();
+                                        crate::updater::restart_after_update().await;
                                     }
                                 }
                                 Ok(result) => {
                                     // apply_update returned success=false (e.g. Homebrew)
                                     warn!(
-                                        msg = %result.message,
+                                        msg = %crate::updater::sanitize_failure_detail(&result.message),
                                         "Auto-update skipped"
                                     );
                                 }
                                 Err(e) => {
-                                    warn!(error = %e, "Auto-update failed — will retry next cycle");
+                                    let sanitized = crate::updater::sanitize_failure_detail(&e);
+                                    warn!(error = %sanitized, "Auto-update failed — will retry next cycle");
+                                    let failed_event = WsFrame::event(
+                                        "system.update_failed", crate::updater::failure_payload(&e),
+                                    );
+                                    if let Ok(json) = serde_json::to_string(&failed_event) {
+                                        let _ = etx.send(json);
+                                    }
+
 
                                     crate::security_autopilot::audit_and_emit(
                                         &home_for_update,
@@ -2080,7 +2866,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                                             duduclaw_security::audit::Severity::Warning,
                                             serde_json::json!({
                                                 "target_version": info.latest_version,
-                                                "error": e.replace('\n', " "),
+                                                "error": sanitized,
                                             }),
                                         ),
                                     );
@@ -2156,6 +2942,24 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
     }
 
+    // Only the lock-owning gateway migrates, before serving Odoo tools.
+    if duduclaw_core::gateway_instance::held(&home_dir) {
+        if let Err(error) = crate::odoo_access_migration::run(&home_dir).await {
+            tracing::warn!(%error, "Odoo company account migration not applied");
+        }
+    }
+
+    // One-time upgrade migration: keep an Odoo on an internal address working
+    // (writes `[odoo] allow_private_network = true` once, with an audit event).
+    // Awaited because the connector reads the switch on its first use; a
+    // failure only logs.
+    {
+        let report = crate::odoo_private_network_migration::run(&home_dir).await;
+        if let Some(e) = &report.error {
+            tracing::warn!("Odoo allow_private_network migration: {e}");
+        }
+    }
+
     // I-2b provenance backfill (2026-08-15): files archived before the
     // artifacts ledger existed carry no origin, so `/files` and the task
     // 「產物」tab would show them as history-less rows forever. The pass is
@@ -2184,16 +2988,47 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         crate::otp_delivery::ConfigOtpDeliverer::new(home_dir.clone(), reqwest::Client::new()),
     );
 
+    let policy_home = home_dir.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            timer.tick().await;
+            let home = policy_home.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::mfa::reload_policy(&home)).await;
+        }
+    });
     let state = Arc::new(AppState {
         auth: AuthManager::new(config.auth_token),
-        handler,
+        handler: Arc::new(handler),
         tx,
         event_tx,
+            prepared_events: Default::default(),
         user_db,
         jwt_config,
         otp_delivery,
         home_dir: home_dir.clone(),
     });
+    if duduclaw_core::gateway_instance::held(&home_dir) {
+        let schema_state = state.clone();
+        tokio::spawn(async move { schema_state.handler.run_odoo_schema_background().await; });
+    }
+
+
+    // Google provisioning maintenance belongs exclusively to the lock holder.
+    if crate::google_signin::onboarding::should_run(&home_dir) {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if crate::google_signin::onboarding::should_run(&bg_state.home_dir) {
+                    crate::google_signin::onboarding::run_once(
+                        &bg_state.handler, chrono::Utc::now().timestamp()).await;
+                }
+            }
+        });
+    }
 
     // M1/M60: open the shared audit index once and refresh it on a background
     // interval, so audit/reliability requests reuse one connection instead of
@@ -2214,6 +3049,10 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // reach open dashboards. `license.activate` broadcasts inline; this 60s
     // poll is the safety net for
     // background transitions, broadcasting only on an actual change.
+    // RM-175: it also applies a `license.json` written by the CLI
+    // (`duduclaw license refresh|activate`) within about a minute — a cheap
+    // size/mtime check, then the usual validation — instead of waiting for
+    // the daily CRL cycle.
     {
         let bg_state = state.clone();
         tokio::spawn(async move {
@@ -2222,6 +3061,10 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             tick.tick().await; // consume the immediate first tick
             loop {
                 tick.tick().await;
+                let reloaded = match crate::license_runtime::global() {
+                    Some(runtime) => runtime.reload_from_disk_if_changed().await,
+                    None => false,
+                };
                 let now = bg_state.handler.resolve_edition_profile().await;
                 if now != last {
                     tracing::info!(
@@ -2231,18 +3074,50 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                     );
                     bg_state.handler.broadcast_system_status().await;
                     last = now;
+                } else if reloaded {
+                    // Same edition, new seats / expiry: refresh open dashboards.
+                    bg_state.handler.broadcast_system_status().await;
                 }
             }
         });
     }
 
+    // RM-155: macOS folder access (TCC). The first pass runs at start-up —
+    // which is exactly the restart after an update, when macOS asks again —
+    // then on demand and every 10 minutes while anything is pending/denied.
+    // A change refreshes open dashboards; a TCC summary change (never the
+    // same state twice) is pushed to admins' linked channels.
+    #[cfg(target_os = "macos")]
+    {
+        let bg_state = state.clone();
+        let home = bg_state.home_dir.clone();
+        tokio::spawn(async move {
+            crate::macos_folder_access::run_watcher(home.clone(), move |report| {
+                let bg_state = bg_state.clone();
+                let home = home.clone();
+                async move {
+                    bg_state.handler.broadcast_system_status().await;
+                    crate::macos_folder_access::notify_admins(&home, &report).await;
+                }
+            })
+            .await;
+        });
+    }
+
     // WebChat endpoint — C5: now requires JWT auth (in-band) + Origin check,
     // mirroring the main /ws gate instead of being unauthenticated.
+    let meeting_auth_state = state.clone();
+    let extension_auth_state = state.clone();
+    let knowledge_users = state.user_db.clone();
+    let person_key_state = Arc::new(crate::person_key_route::PersonKeyRouteState::new(
+        home_dir.clone(), state.user_db.clone(), state.handler.clone(),
+    ));
     let webchat_state = Arc::new(crate::webchat::WebChatState::new(
         webchat_ctx,
         state.jwt_config.clone(),
         state.user_db.clone(),
     ));
+    let ag_ui_router = crate::webchat::ag_ui::router(webchat_state.clone());
     let webchat_router = Router::new()
         .route("/ws/chat", get(crate::webchat::ws_chat_handler))
         .with_state(webchat_state);
@@ -2250,16 +3125,47 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // ── REST API endpoints for authentication ────────────────
     let auth_router = Router::new()
         .route("/api/login", post(handle_login))
+        .route("/api/login/methods", get(crate::google_signin::routes::methods))
+        .route("/api/login/google/start", post(crate::google_signin::routes::start).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/login/google/callback", get(crate::google_signin::routes::callback))
+        .route("/api/login/google/complete", post(crate::google_signin::routes::complete).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/invite/check", post(server_invites::check_invite))
+        .route("/api/invite/redeem", post(server_invites::post_invite))
         .route("/api/otp/request", post(handle_otp_request))
         .route("/api/otp/verify", post(handle_otp_verify))
+        .route("/api/mfa/verify", post(server_mfa::verify))
+        .route("/api/mfa/enroll/begin", post(server_mfa::enroll_begin))
+        .route("/api/mfa/enroll/confirm", post(server_mfa::enroll_confirm))
+        // RM-135: first-Admin bootstrap proof (loopback claim / host setup code).
+        .route("/api/mfa/enroll/bootstrap", post(server_mfa::enroll_bootstrap))
+        .route("/api/mfa/email/send", post(server_mfa_email::send))
+        .route("/api/mfa/email/verify", post(server_mfa_email::verify))
+        .route("/api/mfa/passkey/list", post(server_mfa_passkey::list))
+        .route("/api/mfa/passkey/register/begin", post(server_mfa_passkey::register_begin))
+        .route("/api/mfa/passkey/register/finish", post(server_mfa_passkey::register_finish))
+        .route("/api/mfa/passkey/login/begin", post(server_mfa_passkey::login_begin))
+        .route("/api/mfa/passkey/login/finish", post(server_mfa_passkey::login_finish))
+        .route("/api/mfa/passkey/delete", post(server_mfa_passkey::delete))
         .route("/api/channel-identity/bind", post(handle_channel_bind))
+        .route("/api/channel-identity/unbind", post(handle_channel_unbind))
         .route(
             "/api/channel-identity/list",
             get(handle_channel_identity_list),
         )
         .route("/api/refresh", post(handle_refresh))
+        .route("/api/session/remember", post(remembered_sessions::remember))
+        .route("/api/session/refresh", post(remembered_sessions::refresh))
+        .route("/api/session/logout", post(remembered_sessions::logout))
+        .route("/api/session/devices", get(remembered_sessions::devices))
+        .route("/api/session/revoke", post(remembered_sessions::revoke))
         .route("/api/me", get(handle_me))
         .route("/api/change-password", post(handle_change_password))
+        .route("/api/brand", get(handle_public_brand))
+        .route("/api/migration/setup", get(migration_bootstrap::page))
+        .route("/api/migration/setup/claim", post(migration_bootstrap::claim).layer(DefaultBodyLimit::max(8192)))
+        .route("/api/company", get(server_company::company))
+        .route("/api/company/logo", server_company::upload_route())
+        .route("/api/company/logo/{filename}", get(server_company::logo))
         .route("/api/first-run/status", get(handle_first_run_status))
         .route("/api/first-run/claim", post(handle_first_run_claim))
         // D4a: OOBE pre-auth network setup — see `first_run_network_gate`'s
@@ -2296,7 +3202,11 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         // a `token` query param so browser preview/download links work.
         .route("/api/files", get(handle_files_list))
         .route("/api/files/download", get(handle_files_download))
-        .route("/api/data-exports/{id}/download", get(data_exports_http::download))
+        .route("/api/chat/attachments", get(handle_chat_attachment))
+        .route(
+            "/api/data-exports/{id}/download",
+            get(data_exports_http::download),
+        )
         .route("/api/files/preview", get(handle_files_preview))
         .route("/api/ccr/dashboard", get(handle_ccr_dashboard))
         .route(
@@ -2606,7 +3516,15 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             "/api/causal/alias/revoke",
             post(handle_causal_alias_revoke).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route("/api/me/google/authorization-request", get(handle_google_authorization_preview)
+            .post(handle_google_authorization_confirm).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/me/approvals/step-up", get(handle_approval_step_up_preview)
+            .post(handle_approval_step_up_confirm).layer(DefaultBodyLimit::max(4096)))
         .route("/api/mcp/oauth/callback", get(handle_mcp_oauth_callback))
+        .route(
+            crate::google_personal::flow::CALLBACK_PATH,
+            get(handle_personal_google_callback),
+        )
         // Native remote MCP sign-in (remote_mcp). Unauthenticated by design
         // (a browser redirect from the authorization server); the single-use,
         // ten-minute `state` bound to the pending sign-in is the guard.
@@ -2614,6 +3532,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             crate::remote_mcp::connect::CALLBACK_PATH,
             get(handle_remote_mcp_oauth_callback),
         )
+        .route(crate::remote_mcp::company_connect::CALLBACK_PATH, get(handle_company_tool_oauth_callback))
         .route(
             "/api/reliability/summary",
             get(handle_reliability_summary_http),
@@ -2634,6 +3553,32 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             "/api/experts/upload",
             post(handle_expert_upload).layer(DefaultBodyLimit::max(
                 crate::expert_admin::MAX_EXPERT_UPLOAD_BYTES + 512 * 1024,
+            )),
+        )
+        // Document knowledge base: multipart upload (editor of the
+        // collection) and original-file download (viewer). Bearer JWT; the
+        // body cap is `[knowledge] max_source_bytes` × 20 files + 1 MiB, read
+        // at boot (`knowledge::upload`).
+        .route(
+            "/api/knowledge/upload",
+            post(handle_knowledge_upload).layer(DefaultBodyLimit::max(
+                duduclaw_knowledge::limits::KnowledgeConfig::from_home(&home_dir)
+                    .max_upload_body_bytes(),
+            )),
+        )
+        .route(
+            "/api/knowledge/sources/{id}/original",
+            get(handle_knowledge_original),
+        )
+        // Task RPCs that carry files (交辦任務 page): the dashboard RPC socket
+        // refuses frames over 1 MiB, so `tasks.goal_create` /
+        // `tasks.skill_assign` with attachments come over HTTP and run the
+        // same `MethodHandler::handle` dispatch. Bearer JWT; body cap from
+        // `handlers::task_attachments`.
+        .route(
+            "/api/tasks/rpc",
+            post(handle_task_rpc_with_files).layer(DefaultBodyLimit::max(
+                crate::handlers::task_attachments::MAX_TASK_RPC_BODY_BYTES,
             )),
         )
         // WP-G1: device-migration ("汰機搬家") restore upload + the
@@ -2657,9 +3602,21 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             "/api/voice/config",
             get(handle_voice_config_get).post(handle_voice_config_set),
         )
-        .with_state(state)
+        // RM-064: read-only AI-employee work status for an external business
+        // system (`ddc_status_…` bearer). Always mounted; the handler 404s
+        // every request while `[external_status] enabled` is off, and answers
+        // non-GET methods itself so the method set is decided in one place.
+        .route(
+            crate::external_status::STATUS_PATH,
+            axum::routing::any(handle_external_status),
+        )
+        .route("/a2a", post(a2a_http::rpc))
+        .route("/.well-known/agent-card.json", get(a2a_http::card))
+        .route("/.well-known/agent.json", get(a2a_http::card))
+        .with_state(state.clone())
         .merge(auth_router)
-        .merge(webchat_router);
+        .merge(webchat_router)
+        .merge(ag_ui_router);
 
     // Wiki trust federation inbound endpoint — only mounted when the trust
     // store is initialised. Fails closed by returning 503 from a stub when
@@ -2696,6 +3653,25 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // (home_dir) + 64 KiB body cap, like the federation route above.
     app = app.merge(crate::license_serve::router(home_dir.clone()));
 
+    if duduclaw_core::gateway_instance::held(&home_dir) {
+        crate::meeting_transcription::spawn_google_stt_cleanup(home_dir.clone());
+        match crate::meeting_jobs::Manager::open(home_dir.clone()) {
+            Ok(jobs) => {
+                jobs.spawn();
+                match crate::meeting_uploads::Service::open(jobs.clone()) {
+                    Ok(uploads) => {
+                        let meeting_users=meeting_auth_state.user_db.clone();
+                        app=app.merge(crate::meeting_uploads::router_with_google(uploads.clone(),Arc::new(move |headers|knowledge_caller(&meeting_auth_state,headers)),meeting_users));
+                        match crate::meeting_links::router(uploads) {Ok(router)=>app=app.merge(router),Err(error)=>tracing::error!(%error,"meeting upload links unavailable")}
+                    }
+                    Err(error)=>tracing::error!(%error,"meeting uploads unavailable"),
+                }
+                app = app.merge(crate::meeting_jobs::http::router(jobs));
+            }
+            Err(error) => tracing::error!(%error, "meeting job service unavailable"),
+        }
+    }
+
     // ── Tool-driven computer use (internal) ───────────────────────
     // Always mounted; every request must come from a loopback peer, carry
     // the gateway-internal MCP key and a verified employee identity token
@@ -2703,6 +3679,57 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     app = app.merge(crate::computer_use_sessions::http::router(
         computer_use_sessions.clone(),
     ));
+    // Separate MCP processes delegate human permission checks to this
+    // host, using its verified license runtime and live opaque contexts.
+    app = app.merge(crate::on_behalf_of::route::router(Arc::new(
+        crate::on_behalf_of::route::RouteState::new(
+            home_dir.clone(),
+            Some(_license_runtime.clone()),
+        ),
+    )));
+    app = app.merge(crate::model_tier::remote::router(home_dir.clone()));
+    app = app.merge(crate::admin_ai::route::router(Arc::new(crate::admin_ai::route::RouteState::with_executor(home_dir.clone(), state.clone()))));
+    // RouteState synchronously restores durable sink fences (or records a
+    // fail-closed store error) before the listener below can serve any request.
+    app = app.merge(crate::egress_guard::router(Arc::new(
+        crate::egress_guard::RouteState::new(home_dir.clone()),
+    )));
+    app = app.merge(crate::credential_declaration::router(home_dir.clone()));
+    app = app.merge(crate::conversation_ledger::route::router(
+        home_dir.clone(), state.handler.registry().clone(),
+    ));
+    app = app.merge(crate::owner_ask::route::router(home_dir.clone()));
+    // ── Document knowledge base (internal) ────────────────────────
+    // `POST /api/internal/knowledge` behind the read-only `knowledge_*` MCP
+    // tools: same loopback + signed-identity authentication as the
+    // computer-use route, own nonce set and rate limit, 64 KiB body cap.
+    app = app.merge(crate::knowledge::route::router(Arc::new(
+        crate::knowledge::route::KnowledgeRouteState::new(
+            home_dir.clone(),
+            Some(knowledge_users.clone()),
+        ),
+    )));
+    // Personal MCP keys execute through the same live dashboard handler.
+    app = app.merge(crate::person_key_route::router(person_key_state));
+    app = app.merge(crate::odoo_identity::route::router(Arc::new(
+        crate::odoo_identity::route::OdooIdentityRouteState::new(
+            home_dir.clone(), knowledge_users.clone(),
+        ),
+    )));
+    // ── Per-employee Google identity (internal, B2a) ──────────────
+    // `POST /api/internal/google-token`: the MCP server's only way to a
+    // delegated colleague's token. Same loopback + signed-identity
+    // authentication, own nonce set and rate limit, 4 KiB body cap; the
+    // delegation key is unsealed only here (the gateway-lock holder).
+    app = app.merge(crate::google_identity::route::router(Arc::new(
+        crate::google_identity::route::GoogleTokenRouteState::new(
+            home_dir.clone(),
+            Some(knowledge_users.clone()),
+        ),
+    )));
+    app = app.merge(crate::google_identity::execute::router(Arc::new(
+        crate::google_identity::execute::ExecuteState::new(home_dir.clone(), Some(knowledge_users)),
+    )));
     // ── Device operations for the `os_*` MCP tools (internal) ─────
     // The mcp-server process reaches duduclaw-sysd only through this route
     // (sysd may answer only the gateway's main process). Same loopback +
@@ -2747,10 +3774,6 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             "/.well-known/mcp-server.json",
             get(well_known_mcp_server_card),
         )
-        // A2A v1.0 signed Agent Card (G6). `agent-card.json` is the v1.0 path;
-        // `agent.json` is kept as a legacy alias. Both serve the signed card.
-        .route("/.well-known/agent-card.json", get(well_known_agent_card))
-        .route("/.well-known/agent.json", get(well_known_agent_card))
         // JWKS advertising the A2A signing public key for card verification.
         .route("/.well-known/jwks.json", get(well_known_jwks));
 
@@ -2759,16 +3782,22 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // Webhook channels are always mounted; an unconfigured channel's empty
     // slot answers 404 (crate::webhook_slots).
     app = app.merge(crate::webhook_slots::router(webhook_slots));
-
-    // Merge plugin extension routes (if any)
-    if let Some(extra) = extension.extra_routes() {
-        app = app.merge(extra);
-    }
+    app = app.merge(googlechat_agents_router);
 
     #[cfg(feature = "dashboard")]
     {
-        app = app.merge(duduclaw_dashboard::dashboard_router());
+        let dashboard_base = crate::deep_link::configured_public_base(&home_dir).ok().flatten()
+            .map(|url| url.path().trim_end_matches('/').to_owned()).unwrap_or_default();
+        app = app.merge(duduclaw_dashboard::dashboard_router_at(dashboard_base));
     }
+
+    // Validate against the completed core router before opening the listener.
+    app = crate::extension::merge_routes(app, extension.as_ref(), Arc::new(move |headers, minimum_role| {
+        extension_caller(&extension_auth_state, headers, minimum_role)
+    })).map_err(|error| {
+        tracing::error!(%error, "extension HTTP registration refused");
+        duduclaw_core::error::DuDuClawError::Gateway(error)
+    })?;
 
     // ── Decision Lab kill switch (audit X1, 方案 6) ────────────────
     // `config.toml [decision] enabled` (default true — the line stays mounted).
@@ -2786,7 +3815,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         crate::decision_gate::decision_surface_gate,
     ));
 
-    let addr = format!("{}:{}", config.bind, config.port);
+    let addr = listener_addr;
     info!("boot: all background subsystems wired — binding HTTP");
     info!("Gateway starting on {}", addr);
 
@@ -2879,7 +3908,14 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = async {
+                while !duduclaw_core::root_key::recovery::restart_requested() {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            } => {},
+        }
         info!("Shutdown signal received, flushing state...");
         // sd_notify STOPPING=1 — best-effort, no-op off-systemd.
         let _ = crate::watchdog::notify_stopping();
@@ -2891,7 +3927,12 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
         // Mark the Odoo Live Chat bot offline so visitors are not routed to
         // a bot that is about to stop answering.
-        bounded_step("odoo livechat offline", 5, crate::odoo_livechat::go_offline_on_shutdown()).await;
+        bounded_step(
+            "odoo livechat offline",
+            5,
+            crate::odoo_livechat::go_offline_on_shutdown(),
+        )
+        .await;
         bounded_step("prediction engine flush", 20, pe_for_shutdown.flush_all()).await;
         bounded_step(
             "metacognition persist",
@@ -2939,12 +3980,25 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
     }
 
+    // Recovery needs a fresh root launcher, never an unprivileged re-exec.
+    // The monitor has already zeroized the key and durably charged the budget.
+    if duduclaw_core::root_key::recovery::restart_requested()
+        && duduclaw_core::root_key::state_kind() == duduclaw_core::root_key::StateKind::Refused {
+        std::process::exit(duduclaw_core::root_key::RECOVERY_RESTART_EXIT_CODE);
+    }
+
     // Self-update installed a new binary during this run: re-exec into it
     // now that the graceful shutdown sequence (prediction flush → worker
     // supervisor SIGTERM chain → axum drain) has completed. exec() keeps
-    // the PID on Unix, so launchd/systemd supervision is undisturbed; it
-    // also covers unsupervised foreground runs (npm wrapper, `duduclaw run`).
+    // the PID on Unix for systemd and foreground runs (npm wrapper,
+    // `duduclaw run`). Updated launchd jobs use the independent helper instead.
     if duduclaw_core::platform::restart_requested() {
+        if duduclaw_core::root_key::is_held() {
+            // Re-exec would reset dumpability and lose the one-shot key. PID 1
+            // exit kills every container child; Docker restarts the root stage.
+            info!("Protected root key held — exiting PID 1 for a full container restart");
+            std::process::exit(0);
+        }
         info!("Update installed — re-executing new binary...");
         let err = duduclaw_core::platform::self_restart();
         // self_restart only returns on failure.
@@ -2986,8 +4040,17 @@ async fn handle_login(
             .into_response();
     }
 
-    // Verify credentials
-    let user = match state.user_db.verify_password(&body.email, &body.password) {
+    // Verify credentials. Argon2 is slow on purpose, so it runs on the
+    // blocking pool instead of stalling a runtime worker that other
+    // connections' RPCs share.
+    let verified = {
+        let db = state.user_db.clone();
+        let (email, password) = (body.email.clone(), body.password.clone());
+        tokio::task::spawn_blocking(move || db.verify_password(&email, &password))
+            .await
+            .unwrap_or_else(|_| Err("invalid email or password".to_string()))
+    };
+    let user = match verified {
         Ok(u) => u,
         Err(e) => {
             warn!(email = %body.email, "Login failed: {e}");
@@ -3011,36 +4074,21 @@ async fn handle_login(
     };
 
     // Get agent bindings for this user
-    let bindings = state.user_db.get_user_agents(&user.id).unwrap_or_default();
-    let agent_access: Vec<(String, duduclaw_auth::AccessLevel)> = bindings
-        .iter()
-        .map(|b| (b.agent_name.clone(), b.access_level))
-        .collect();
+    if let Some(response) = server_mfa::after_first_factor(&state, &user, duduclaw_auth::mfa::FirstFactor::Password).await {
+        return response;
+    }
+
+    let policy_exempt = state.handler.resolve_edition_profile().await.is_personal();
 
     // Issue tokens
-    let access_token = match state.jwt_config.issue_access_token(&user, &agent_access) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Failed to issue access token: {e}");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "token generation failed"})),
-            )
-                .into_response();
-        }
-    };
-
-    let refresh_token = match state.jwt_config.issue_refresh_token(&user.id) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Failed to issue refresh token: {e}");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "token generation failed"})),
-            )
-                .into_response();
-        }
-    };
+    let (access_token, refresh_token) =
+        match state.user_db.mfa_issue_if_unenrolled(&user.id, user.credential_epoch, policy_exempt, |current, access| state.jwt_config.issue_session_tokens(current, access)) {
+            Ok(t) => t,
+            Err(e) => {
+                error!("Failed to issue access token: {e}");
+                return server_mfa::require_after_first_factor(&state, &user, duduclaw_auth::mfa::FirstFactor::Password).await;
+            }
+        };
 
     // M2: clear the failed-attempt counter on success so legitimate users are
     // not penalised by earlier typos and an attacker cannot lock the account.
@@ -3098,8 +4146,8 @@ async fn handle_otp_request(
                 challenge.code.clone(),
             );
             tokio::spawn(async move {
-                let text =
-                    format!("🐾 DuDuClaw 登入驗證碼：{code}\n5 分鐘內有效，請勿分享給任何人。");
+                let product = crate::distributor_brand::product_name();
+                let text = crate::otp_delivery::message(&channel, &product, &code);
                 match deliverer.deliver(&channel, &chat_id, &text).await {
                     Ok(()) => {
                         let _ = user_db.log_action(
@@ -3180,34 +4228,20 @@ async fn handle_otp_verify(
         }
     };
 
-    let bindings = state.user_db.get_user_agents(&user.id).unwrap_or_default();
-    let agent_access: Vec<(String, duduclaw_auth::AccessLevel)> = bindings
-        .iter()
-        .map(|b| (b.agent_name.clone(), b.access_level))
-        .collect();
+    if let Some(response) = server_mfa::after_first_factor(&state, &user, duduclaw_auth::mfa::FirstFactor::ChannelOtp).await {
+        return response;
+    }
 
-    let access_token = match state.jwt_config.issue_access_token(&user, &agent_access) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Failed to issue access token: {e}");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "token generation failed"})),
-            )
-                .into_response();
-        }
-    };
-    let refresh_token = match state.jwt_config.issue_refresh_token(&user.id) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Failed to issue refresh token: {e}");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "token generation failed"})),
-            )
-                .into_response();
-        }
-    };
+    let policy_exempt = state.handler.resolve_edition_profile().await.is_personal();
+
+    let (access_token, refresh_token) =
+        match state.user_db.mfa_issue_if_unenrolled(&user.id, user.credential_epoch, policy_exempt, |current, access| state.jwt_config.issue_session_tokens(current, access)) {
+            Ok(t) => t,
+            Err(e) => {
+                error!("Failed to issue access token: {e}");
+                return server_mfa::require_after_first_factor(&state, &user, duduclaw_auth::mfa::FirstFactor::ChannelOtp).await;
+            }
+        };
 
     let ip_str = ip.to_string();
     let _ = state
@@ -3238,13 +4272,14 @@ async fn handle_channel_bind(
     headers: axum::http::HeaderMap,
     Json(body): Json<ChannelBindBody>,
 ) -> impl IntoResponse {
-    // Fail-closed input validation (Haiku review #4).
-    const OTP_CHANNELS: [&str; 4] = ["telegram", "line", "discord", "slack"];
+    // Fail-closed input validation (Haiku review #4). Which channels may be
+    // bound is `BINDABLE_CHANNELS`, not the OTP delivery list: Google Chat can
+    // be bound (RM-152) but never receives a login code.
     if body.user_id.is_empty()
         || body.user_id.len() > 255
         || body.channel_user_id.is_empty()
         || body.channel_user_id.len() > 512
-        || !OTP_CHANNELS.contains(&body.channel.as_str())
+        || !duduclaw_auth::otp::is_bindable_channel(&body.channel)
     {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -3252,6 +4287,23 @@ async fn handle_channel_bind(
         )
             .into_response();
     }
+    let googlechat = body.channel == crate::googlechat_identity::CHANNEL;
+    // Google Chat ids are stored in their one canonical `users/<digits>` form
+    // so the sender lookup is exact equality on the whole id.
+    let channel_user_id = if googlechat {
+        match crate::googlechat_identity::normalize_user_id(body.channel_user_id.trim()) {
+            Some(id) => id,
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "Google Chat 使用者代號格式不正確：請填 users/ 後接一串數字（例如 users/123456789012345678901），或只填那串數字。"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        body.channel_user_id.clone()
+    };
     let token = match extract_bearer_token(&headers) {
         Some(t) => t,
         None => {
@@ -3262,6 +4314,9 @@ async fn handle_channel_bind(
                 .into_response();
         }
     };
+    if authenticate_jwt(&state, token).is_err() {
+        return (axum::http::StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"invalid or expired token"}))).into_response();
+    }
     let claims = match state.jwt_config.verify_access_token(token) {
         Ok(c) => c,
         _ => {
@@ -3297,11 +4352,44 @@ async fn handle_channel_bind(
         )
             .into_response();
     }
-    match state.user_db.bind_channel_identity(
+    let personal = state.handler.resolve_edition_profile().await.is_personal();
+    match crate::mfa::enforced(&state.home_dir, personal) {
+        Ok(_) => (),
+        Err(_) => return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"authentication service unavailable"}))).into_response(),
+    };
+    // One Chat user id stands for at most one person: refuse when another
+    // account's own linked Google account already derives it (the
+    // `channel_identities` primary key + takeover guard cover the rest).
+    if googlechat {
+        match crate::googlechat_identity::admin_bind_conflict(
+            &state.home_dir,
+            &state.user_db,
+            &channel_user_id,
+            &body.user_id,
+        ) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return (
+                    axum::http::StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": reason})),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({"error": "目前無法確認同仁的 Google 帳號連結，沒有綁定，請稍後再試。"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    match state.user_db.bind_channel_identity_authorized(
         &body.user_id,
         &body.channel,
-        &body.channel_user_id,
+        &channel_user_id,
         true,
+        Some(&caller.id),
     ) {
         Ok(()) => {
             let _ = state.user_db.log_action(
@@ -3311,8 +4399,22 @@ async fn handle_channel_bind(
                 Some(&body.channel),
                 None,
             );
+            if googlechat {
+                audit_googlechat_identity(&state, "googlechat_identity_bound", &caller.id, &body.user_id, &channel_user_id).await;
+            }
             Json(serde_json::json!({"success": true})).into_response()
         }
+        // Re-read inside the bind transaction (`bind_channel_identity_authorized`).
+        Err(e) if e == duduclaw_auth::otp::BIND_TARGET_NOT_ACTIVE => (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "這位同仁的帳號目前不是啟用狀態（已停用、已離職或已刪除），不能綁定通道身分。請先恢復帳號再綁定。"})),
+        )
+            .into_response(),
+        Err(e) if googlechat && e == "channel already bound to another user" => (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "這個 Google Chat 使用者已綁定給另一位同仁；請先在那位同仁的資料移除綁定。"})),
+        )
+            .into_response(),
         Err(e) => (
             axum::http::StatusCode::CONFLICT,
             Json(serde_json::json!({"error": e})),
@@ -3354,6 +4456,9 @@ async fn handle_channel_identity_list(
                 .into_response();
         }
     };
+    if authenticate_jwt(&state, token).is_err() {
+        return (axum::http::StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"invalid or expired token"}))).into_response();
+    }
     let claims = match state.jwt_config.verify_access_token(token) {
         Ok(c) => c,
         _ => {
@@ -3388,14 +4493,190 @@ async fn handle_channel_identity_list(
         )
             .into_response();
     }
-    match state.user_db.verified_channels_for_user(&q.user_id) {
-        Ok(identities) => Json(serde_json::json!({ "identities": identities })).into_response(),
+    match state.user_db.verified_channels_with_proof(&q.user_id) {
+        Ok(identities) => {
+            let mut list = match serde_json::to_value(&identities) {
+                Ok(serde_json::Value::Array(list)) => list,
+                _ => {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": "identity list unavailable"})),
+                    )
+                        .into_response();
+                }
+            };
+            // RM-152: the Google Chat identity that comes from the person's
+            // own linked Google account is shown read-only (`source`), so an
+            // administrator can see why that sender is recognised. It is
+            // removed by disconnecting Google, not from here.
+            match crate::googlechat_identity::google_account_chat_user(&state.home_dir, &q.user_id) {
+                Ok(Some((chat_user, linked_at))) => list.push(serde_json::json!({
+                    "user_id": q.user_id,
+                    "channel": crate::googlechat_identity::CHANNEL,
+                    "channel_user_id": chat_user,
+                    "verified": true,
+                    "created_at": linked_at,
+                    "source": "google_account",
+                    "proof_status": "admin_prefilled",
+                    "proven_at": null,
+                })),
+                Ok(None) => {}
+                Err(_) => return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "identity list unavailable"})),
+                ).into_response(),
+            }
+            Json(serde_json::json!({ "identities": list })).into_response()
+        }
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e})),
         )
             .into_response(),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct ChannelUnbindBody {
+    user_id: String,
+    channel: String,
+    channel_user_id: String,
+}
+
+/// POST /api/channel-identity/unbind — admin-only (RM-152). Removes an
+/// administrator-created Google Chat binding of `user_id`. Only `googlechat`
+/// is accepted here (other channels keep their existing bind-only surface);
+/// a Google-account-derived identity is removed by disconnecting Google.
+/// Same auth posture as `handle_channel_bind`; the admin role is re-read
+/// from the DB inside the delete transaction.
+async fn handle_channel_unbind(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<ChannelUnbindBody>,
+) -> impl IntoResponse {
+    let channel_user_id = match crate::googlechat_identity::normalize_user_id(body.channel_user_id.trim()) {
+        Some(id)
+            if body.channel == crate::googlechat_identity::CHANNEL
+                && !body.user_id.is_empty()
+                && body.user_id.len() <= 255
+                && body.channel_user_id.len() <= 512 =>
+        {
+            id
+        }
+        _ => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid channel unbinding request"})),
+            )
+                .into_response();
+        }
+    };
+    let Some(token) = extract_bearer_token(&headers) else {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "missing Authorization header"})),
+        )
+            .into_response();
+    };
+    if authenticate_jwt(&state, token).is_err() {
+        return (axum::http::StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"invalid or expired token"}))).into_response();
+    }
+    let Ok(claims) = state.jwt_config.verify_access_token(token) else {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid or expired token"})),
+        )
+            .into_response();
+    };
+    let caller = match state.user_db.get_user(&claims.sub) {
+        Ok(Some(u)) => u,
+        _ => {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": "user not found"})),
+            )
+                .into_response();
+        }
+    };
+    if caller.role != duduclaw_auth::UserRole::Admin {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "admin required"})),
+        )
+            .into_response();
+    }
+    match state.user_db.unbind_channel_identity_authorized(
+        &body.user_id,
+        crate::googlechat_identity::CHANNEL,
+        &channel_user_id,
+        &caller.id,
+    ) {
+        Ok(true) => {
+            let home = state.home_dir.clone();
+            let user = body.user_id.clone();
+            if !matches!(tokio::task::spawn_blocking(move ||
+                crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, &user)).await, Ok(Ok(()))) {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error":"binding revoked; card retirement unavailable"}))).into_response();
+            }
+            let _ = state.user_db.log_action(
+                Some(&caller.id),
+                "channel_identity_unbound",
+                Some(&body.user_id),
+                Some(crate::googlechat_identity::CHANNEL),
+                None,
+            );
+            audit_googlechat_identity(&state, "googlechat_identity_unbound", &caller.id, &body.user_id, &channel_user_id).await;
+            Json(serde_json::json!({"success": true})).into_response()
+        }
+        Ok(false) => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "binding not found"})),
+        )
+            .into_response(),
+        Err(e) if e == "admin required" => (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "admin required"})),
+        )
+            .into_response(),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "unbind failed"})),
+        )
+            .into_response(),
+    }
+}
+
+/// Security audit row for an administrator's Google Chat bind / unbind
+/// (low frequency; `security_audit.jsonl`). Best-effort like the
+/// `auth_audit_log` row written next to it: the change is already committed.
+async fn audit_googlechat_identity(
+    state: &AppState,
+    event: &'static str,
+    actor: &str,
+    user_id: &str,
+    chat_user: &str,
+) {
+    let home = state.home_dir.clone();
+    let details = serde_json::json!({
+        "actor": actor,
+        "user_id": user_id,
+        "channel": crate::googlechat_identity::CHANNEL,
+        "channel_user_id": chat_user,
+        "source": "admin",
+    });
+    let _ = tokio::task::spawn_blocking(move || {
+        duduclaw_security::audit::append_audit_event(
+            &home,
+            &duduclaw_security::audit::AuditEvent::new(
+                event,
+                "gateway",
+                duduclaw_security::audit::Severity::Info,
+                details,
+            ),
+        );
+    })
+    .await;
 }
 
 /// Iterate every agent's wiki under `agents_dir` and run the Phase 3
@@ -3525,9 +4806,14 @@ async fn handle_refresh(
         }
     };
 
+    if state.user_db.remember_login_exchanged(claims.jti.as_deref()).unwrap_or(true) {
+        return (axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error":"refresh credential was exchanged"}))).into_response();
+    }
+
     // Fetch fresh user data and bindings
     let user = match state.user_db.get_user(&claims.sub) {
-        Ok(Some(u)) if u.status == duduclaw_auth::UserStatus::Active => u,
+        Ok(Some(u)) if u.status == duduclaw_auth::UserStatus::Active && duduclaw_auth::mfa::credential_epoch_matches(claims.credential_epoch, u.credential_epoch) => u,
         _ => {
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -3537,21 +4823,22 @@ async fn handle_refresh(
         }
     };
 
-    let bindings = state.user_db.get_user_agents(&user.id).unwrap_or_default();
-    let agent_access: Vec<(String, duduclaw_auth::AccessLevel)> = bindings
-        .iter()
-        .map(|b| (b.agent_name.clone(), b.access_level))
-        .collect();
+    // Existing access tokens and open connections are not revoked. Stop renewal;
+    // the caller enrolls when its current access token naturally expires.
+    if !server_mfa::refresh_allowed(&state, &user.id).await {
+        return (axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "請重新登入並完成雙因素驗證註冊。"}))).into_response();
+    }
 
-    let access_token = match state.jwt_config.issue_access_token(&user, &agent_access) {
+    let access_token = match state.user_db.mfa_refresh_and_issue(
+        &user.id, claims.credential_epoch, claims.jti.as_deref(), false,
+        |user, access| state.jwt_config.issue_access_token_in_session(user, access, claims.jti.as_deref()),
+    ) {
         Ok(t) => t,
         Err(e) => {
-            error!("Failed to issue access token: {e}");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "token generation failed"})),
-            )
-                .into_response();
+            error!("Failed to refresh access token: {e}");
+            return (axum::http::StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": "請重新登入並完成雙因素驗證註冊。"}))).into_response();
         }
     };
 
@@ -3574,6 +4861,18 @@ async fn handle_me(
         }
     };
 
+    if duduclaw_auth::member_keys::is_member_key(token) {
+        let ctx = match member_http_caller(&state, &headers, None).await { Ok(ctx) => ctx, Err(response) => return response };
+        return match state.handler.handle("users.me", serde_json::json!({}), &ctx).await {
+            WsFrame::Response { ok: true, payload: Some(payload), .. } => Json(payload).into_response(),
+            WsFrame::Response { error: Some(error), .. } if error.get("code").and_then(serde_json::Value::as_str) == Some("member_key_rate_limited") =>
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response(),
+            _ => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+        };
+    }
+    if authenticate_jwt(&state, token).is_err() {
+        return (axum::http::StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"invalid or expired token"}))).into_response();
+    }
     let claims = match state.jwt_config.verify_access_token(token) {
         Ok(c) => c,
         _ => {
@@ -3597,6 +4896,13 @@ async fn handle_me(
     };
 
     let bindings = state.user_db.get_user_agents(&user.id).unwrap_or_default();
+    let primary = match state.user_db.primary_agent(&user.id) {
+        Ok(value) => value,
+        Err(_) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "unable to read user preference"}))).into_response(),
+    };
+    let mut user = serde_json::json!(user);
+    user["primary_agent_id"] = serde_json::json!(primary);
 
     Json(serde_json::json!({
         "user": user,
@@ -3632,6 +4938,9 @@ async fn handle_change_password(
         }
     };
 
+    if authenticate_jwt(&state, token).is_err() {
+        return (axum::http::StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"invalid or expired token"}))).into_response();
+    }
     let claims = match state.jwt_config.verify_access_token(token) {
         Ok(c) => c,
         _ => {
@@ -3680,6 +4989,100 @@ struct FirstRunClaimRequest {
     #[serde(default)]
     email: Option<String>,
     password: String,
+}
+
+static PUBLIC_BRAND_LIMITER: std::sync::LazyLock<duduclaw_security::rate_limiter::RateLimiter> =
+    std::sync::LazyLock::new(|| duduclaw_security::rate_limiter::RateLimiter::new(
+        30, std::time::Duration::from_secs(60),
+    ));
+
+/// Public identity only: no subscription, license or distributor metadata.
+async fn handle_public_brand(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    // Use the peer, never an untrusted forwarded header; count 304s as well.
+    if !PUBLIC_BRAND_LIMITER.check_and_record(&format!("public_brand:{}", login_throttle_ip(addr.ip()))).await {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, "60"), (axum::http::header::CACHE_CONTROL, "no-store")],
+        ).into_response();
+    }
+    public_brand_response(&headers, crate::distributor_brand::effective())
+}
+
+fn public_brand_response(
+    headers: &axum::http::HeaderMap,
+    brand: Option<crate::distributor_brand::Brand>,
+) -> axum::response::Response {
+    use axum::http::{header, HeaderValue, StatusCode};
+    let revision = crate::distributor_brand::revision(brand.as_ref());
+    let etag = format!("\"{revision}\"");
+    // GET uses weak comparison; a comma-separated validator list and '*' are valid.
+    let unchanged = headers.get_all(header::IF_NONE_MATCH).iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| {
+            let value = value.trim();
+            value == "*" || value.strip_prefix("W/").unwrap_or(value) == etag
+        });
+    let mut response = if unchanged {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(brand).into_response()
+    };
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=60, must-revalidate"));
+    response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag).expect("hex ETag"));
+    response.headers_mut().insert("x-brand-revision", HeaderValue::from_str(&revision).expect("hex revision"));
+    response
+}
+
+#[cfg(test)]
+mod public_brand_tests {
+    use super::*;
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+
+    #[tokio::test]
+    async fn etag_validators_return_empty_304_and_short_public_cache() {
+        let headers = HeaderMap::new();
+        let fresh = public_brand_response(&headers, None);
+        assert_eq!(fresh.status(), StatusCode::OK);
+        assert_eq!(fresh.headers()[header::CACHE_CONTROL], "public, max-age=60, must-revalidate");
+        let etag = fresh.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert_eq!(fresh.headers()["x-brand-revision"], etag.trim_matches('"'));
+        assert_eq!(&axum::body::to_bytes(fresh.into_body(), 1024).await.unwrap()[..], b"null");
+        for validator in [etag.clone(), format!("\"other\", W/{etag}"), "*".into()] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&validator).unwrap());
+            let cached = public_brand_response(&headers, None);
+            assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(cached.headers()[header::ETAG], etag);
+            assert!(axum::body::to_bytes(cached.into_body(), 1024).await.unwrap().is_empty());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        let changed = public_brand_response(&headers, Some(crate::distributor_brand::Brand {
+            product_name: "Changed".into(), logo_light: "logo".into(), logo_dark: None,
+        }));
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_ne!(changed.headers()[header::ETAG], etag);
+    }
+
+    #[tokio::test]
+    async fn public_brand_limits_each_peer_even_for_conditional_requests() {
+        // Dedicated test peers avoid racing any other public-route test.
+        let peer: SocketAddr = "198.51.100.219:1234".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        for _ in 0..30 {
+            assert_eq!(handle_public_brand(ConnectInfo(peer), headers.clone()).await.status(), StatusCode::NOT_MODIFIED);
+        }
+        let refused = handle_public_brand(ConnectInfo(peer), headers.clone()).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
+        assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(handle_public_brand(ConnectInfo("198.51.100.220:1234".parse().unwrap()), headers).await.status(), StatusCode::NOT_MODIFIED);
+    }
 }
 
 /// GET /api/first-run/status — report whether this instance is unclaimed, so the
@@ -4152,6 +5555,7 @@ async fn handle_local_session(
             .into_response()
     }
 
+    if !server_mfa::legacy_token_allowed(&state).await { return refused(); }
     let enabled = local_session::auto_login_enabled(&state.home_dir);
     let is_personal = state.handler.resolve_edition_profile().await.is_personal();
     let origin_allowed = origin_is_allowed(&headers);
@@ -4199,34 +5603,15 @@ async fn handle_local_session(
         return refused();
     }
 
-    let bindings = state.user_db.get_user_agents(&user.id).unwrap_or_default();
-    let agent_access: Vec<(String, duduclaw_auth::AccessLevel)> = bindings
-        .iter()
-        .map(|b| (b.agent_name.clone(), b.access_level))
-        .collect();
-
-    let access_token = match state.jwt_config.issue_access_token(&user, &agent_access) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("local session: failed to issue access token: {e}");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "token generation failed"})),
-            )
-                .into_response();
-        }
-    };
-    let refresh_token = match state.jwt_config.issue_refresh_token(&user.id) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("local session: failed to issue refresh token: {e}");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "token generation failed"})),
-            )
-                .into_response();
-        }
-    };
+    let (access_token, refresh_token) =
+        match state.user_db.mfa_issue_local_session(&user.id, user.credential_epoch,
+            |user, access| state.jwt_config.issue_session_tokens(user, access)) {
+            Ok(t) => t,
+            Err(e) => {
+                error!("local session: failed to issue access token: {e}");
+                return refused();
+            }
+        };
 
     let _ = state.user_db.update_last_login(&user.id);
     // Attributed to the real user id — the reason plan A was chosen over
@@ -4323,6 +5708,7 @@ pub(crate) fn init_allowed_origins(raw: Vec<String>) -> Vec<String> {
 /// are normalized, empties dropped, deduped (config first, then env). Returns the
 /// resulting live list.
 pub(crate) fn set_allowed_origins(config_entries: Vec<String>) -> Vec<String> {
+    remembered_sessions::set_origins(&config_entries, None);
     let mut merged: Vec<String> = config_entries
         .iter()
         .filter_map(|s| normalize_origin_entry(s))
@@ -4369,6 +5755,14 @@ pub(crate) fn origin_is_allowed_with(headers: &axum::http::HeaderMap, extra: &[S
             duduclaw_core::origin_host_matches(origin, &allowed)
         }
     }
+}
+
+/// `GET /api/v1/status/employees` (RM-064) — see `crate::external_status`.
+async fn handle_external_status(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    crate::external_status::serve(&state.handler, &state.user_db, &state.home_dir, request).await
 }
 
 /// Extract Bearer token from Authorization header.
@@ -4453,7 +5847,27 @@ fn authorize_file_access(
     let token = extract_bearer_token(headers)
         .or(token_query)
         .ok_or_else(unauthorized)?;
-    let ctx = authenticate_jwt(state, token).map_err(|_| unauthorized())?;
+    // The token proves identity only. Like RPC live_context, rebuild all
+    // authority from one current users.db snapshot, never JWT bindings.
+    // This also refuses inactive users and database errors without a fallback.
+    let authenticated = if duduclaw_auth::member_keys::is_member_key(token) {
+        if extract_bearer_token(headers) != Some(token) { return Err(unauthorized()); }
+        let ctx = crate::member_keys::authenticate(&state.home_dir, &state.user_db, token).map_err(|_| unauthorized())?;
+        crate::member_keys::record_call(&state.home_dir, &state.user_db, &ctx, "http.attachments", true)
+            .map_err(member_http_error)?;
+        ctx
+    } else { authenticate_jwt(state, token).map_err(|_| unauthorized())? };
+    let mut ctx = crate::machine_employee::live_user_context(state.handler.home_dir(), &state.user_db, &authenticated.user_id)
+        .map_err(|_| unauthorized())?
+        .ok_or_else(unauthorized)?;
+    if !duduclaw_auth::mfa::credential_epoch_matches(authenticated.credential_epoch, ctx.credential_epoch) {
+        return Err(unauthorized());
+    }
+    if authenticated.member_key_id.is_some() && ctx.is_admin() { return Err(unauthorized()); }
+    ctx.origin = if authenticated.member_key_id.is_some() {
+        duduclaw_auth::acl::ContextOrigin::MemberKey
+    } else { authenticated.origin };
+    ctx.member_key_id = authenticated.member_key_id;
     require_password_changed(&ctx)?;
 
     let allowed = match agent {
@@ -4504,6 +5918,17 @@ fn authorize_causal_admin(
             .into_response());
     }
     Ok(ctx)
+}
+
+/// v1.81 P1g: the HTTP answer for a route naming another person's Personal
+/// employee (no step-up path over plain HTTP: owner only). Same text as an
+/// unknown / inaccessible employee.
+fn personal_http_refusal() -> axum::response::Response {
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "access denied" })),
+    )
+        .into_response()
 }
 
 fn causal_store_response(
@@ -7653,8 +9078,15 @@ async fn handle_causal_extract(
     ) else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Authorized admin operation with no employee identity. require() still
+    // retains any initiating employee ancestry before minting host authority.
+    let permit = match crate::model_tier::require(&state.home_dir, None, policy.model(), crate::model_tier::TierSite::Utility) {
+        Ok(permit) => permit,
+        Err(_) => return axum::http::StatusCode::FORBIDDEN.into_response(),
+    };
     let store = CausalStore::new(state.home_dir.join("memory.db"));
-    match crate::causal_extraction_runner::extract_candidates_with_provider(
+    match permit.scope(crate::autonomous_runtime::human_interactive(&state.home_dir,
+        crate::causal_extraction_runner::extract_candidates_with_provider(
         &store,
         &scope,
         &request.artifact_id,
@@ -7663,6 +9095,7 @@ async fn handle_causal_extract(
         provider.as_ref(),
         |scope, provider, model| policy.allows(scope, provider, model),
     )
+    ))
     .await
     {
         Ok(run) => Json(serde_json::json!({ "run": run })).into_response(),
@@ -8097,8 +9530,14 @@ async fn handle_causal_import_memory(
     headers: axum::http::HeaderMap,
     Json(request): Json<CausalImportMemoryRequest>,
 ) -> axum::response::Response {
-    if let Err(response) = authorize_causal_admin(&state, &headers) {
-        return response;
+    let ctx = match authorize_causal_admin(&state, &headers) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    // v1.81 P1g: another person's Personal employee's memory is never
+    // imported over this route (no step-up path here: owner only).
+    if ctx.hides_agent(&request.agent_id) {
+        return personal_http_refusal();
     }
     let db = state.home_dir.join("memory.db");
     causal_store_response(
@@ -8116,8 +9555,13 @@ async fn handle_causal_import_wiki(
     headers: axum::http::HeaderMap,
     Json(request): Json<CausalImportWikiRequest>,
 ) -> axum::response::Response {
-    if let Err(response) = authorize_causal_admin(&state, &headers) {
-        return response;
+    let ctx = match authorize_causal_admin(&state, &headers) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    // v1.81 P1g: see `handle_causal_import_memory`.
+    if ctx.hides_agent(&request.agent_id) {
+        return personal_http_refusal();
     }
     let db = state.home_dir.join("memory.db");
     causal_store_response(
@@ -8785,9 +10229,10 @@ mod decision_shadow_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -8801,7 +10246,7 @@ mod decision_shadow_api_tests {
             "authorization",
             format!("Bearer {admin_token}").parse().unwrap(),
         );
-        admin_headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        admin_headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let mut employee_headers = admin_headers.clone();
         employee_headers.insert(
             "authorization",
@@ -9615,9 +11060,10 @@ mod decision_sla_shadow_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -9631,7 +11077,7 @@ mod decision_sla_shadow_api_tests {
             "authorization",
             format!("Bearer {admin_token}").parse().unwrap(),
         );
-        admin_headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        admin_headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let mut employee_headers = admin_headers.clone();
         employee_headers.insert(
             "authorization",
@@ -10064,9 +11510,10 @@ mod decision_model_candidate_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -10080,7 +11527,7 @@ mod decision_model_candidate_api_tests {
             "authorization",
             format!("Bearer {admin_token}").parse().unwrap(),
         );
-        admin_headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        admin_headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let mut employee_headers = admin_headers.clone();
         employee_headers.insert(
             "authorization",
@@ -10938,9 +12385,10 @@ mod causal_curation_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -10950,7 +12398,7 @@ mod causal_curation_api_tests {
             home_dir: home,
         });
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let body =
             || Bytes::from_static(b"{\"tenant_id\":1,\"probe_schema_field\":\"probe-secret\"}");
         let raw = || axum::extract::RawQuery(Some("probe_schema_field=probe-secret".into()));
@@ -11076,9 +12524,10 @@ mod causal_curation_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -11092,7 +12541,7 @@ mod causal_curation_api_tests {
             "authorization",
             format!("Bearer {admin_token}").parse().unwrap(),
         );
-        admin_headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        admin_headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let mut employee_headers = admin_headers.clone();
         employee_headers.insert(
             "authorization",
@@ -11739,9 +13188,10 @@ mod causal_curation_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -11755,7 +13205,7 @@ mod causal_curation_api_tests {
             "authorization",
             format!("Bearer {admin_token}").parse().unwrap(),
         );
-        admin_headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        admin_headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let mut employee_headers = admin_headers.clone();
         employee_headers.insert(
             "authorization",
@@ -11924,9 +13374,10 @@ mod causal_curation_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -11940,7 +13391,7 @@ mod causal_curation_api_tests {
             "authorization",
             format!("Bearer {admin_token}").parse().unwrap(),
         );
-        admin_headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        admin_headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let mut employee_headers = admin_headers.clone();
         employee_headers.insert(
             "authorization",
@@ -12086,9 +13537,10 @@ mod causal_curation_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -12102,7 +13554,7 @@ mod causal_curation_api_tests {
             "authorization",
             format!("Bearer {admin_token}").parse().unwrap(),
         );
-        admin_headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        admin_headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let mut employee_headers = admin_headers.clone();
         employee_headers.insert(
             "authorization",
@@ -13950,9 +15402,10 @@ mod causal_curation_api_tests {
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db,
             jwt_config,
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -13966,7 +15419,7 @@ mod causal_curation_api_tests {
             "authorization",
             format!("Bearer {admin_token}").parse().unwrap(),
         );
-        admin_headers.insert("origin", "http://localhost:18789".parse().unwrap());
+        admin_headers.insert("origin", "http://localhost:18889".parse().unwrap());
         let mut employee_headers = admin_headers.clone();
         employee_headers.insert(
             "authorization",
@@ -14092,21 +15545,22 @@ async fn authorize_review_artifact(
     state: &AppState,
     ctx: &UserContext,
     agent: Option<&str>,
-    name: &str
+    name: &str,
 ) -> Result<(), axum::response::Response> {
-    let denied = ||
+    let denied = || {
         (
             axum::http::StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error":"access denied"}))
+            Json(serde_json::json!({"error":"access denied"})),
         )
-            .into_response();
+            .into_response()
+    };
     let store = state.handler.workflow_store().await.map_err(|_| denied())?;
     crate::review_evidence::download::authorize_artifact_access(
         &state.home_dir,
         &store,
         ctx,
         agent,
-        name
+        name,
     )
     .await
     .map_err(|_| denied())?;
@@ -14135,7 +15589,10 @@ async fn handle_files_list(
     axum::extract::Query(q): axum::extract::Query<FilesListQuery>,
 ) -> axum::response::Response {
     let agent = q.agent.as_deref().filter(|s| !s.is_empty());
-    let ctx = match authorize_file_access(&state, &headers, None, agent) { Ok(ctx) => ctx, Err(resp) => return resp };
+    let ctx = match authorize_file_access(&state, &headers, None, agent) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let dir = match crate::files_api::attachments_dir(&state.home_dir, agent) {
         Some(d) => d,
         None => {
@@ -14148,7 +15605,12 @@ async fn handle_files_list(
     };
     let mut files = Vec::new();
     for file in crate::files_api::list_files(&dir) {
-        if authorize_review_artifact(&state, &ctx, agent, &file.name).await.is_ok() { files.push(file); }
+        if authorize_review_artifact(&state, &ctx, agent, &file.name)
+            .await
+            .is_ok()
+        {
+            files.push(file);
+        }
     }
     // I-2b: join the provenance ledger so the panel can say which task / AI
     // staff member delivered a file versus which files a human sent in.
@@ -14165,7 +15627,16 @@ async fn handle_files_list(
         until_ms: q.until,
     };
     let files = crate::files_api::filter_files(files, &filter);
-    Json(serde_json::json!({ "files": files })).into_response()
+    let mut visible = Vec::new();
+    for file in files {
+        if authorize_review_artifact(&state, &ctx, agent, &file.name)
+            .await
+            .is_ok()
+        {
+            visible.push(file);
+        }
+    }
+    Json(serde_json::json!({ "files": visible })).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -14177,103 +15648,68 @@ struct FilesDownloadQuery {
     token: Option<String>,
 }
 
-/// GET /api/files/download — stream a single attachment file.
+#[derive(serde::Deserialize)]
+struct ChatAttachmentQuery { id: String, #[serde(default)] preview: bool }
+
+/// Dashboard JWT header only: no credentials in href/src/query strings.
+async fn handle_chat_attachment(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<ChatAttachmentQuery>,
+) -> axum::response::Response {
+    let ctx = match member_http_caller(&state, &headers, Some(("http.chat.attachment", false))).await { Ok(c) => c, Err(r) => return r };
+    let max = if q.preview { crate::chat_attachments::limits::MAX_PREVIEW } else { crate::chat_attachments::limits::MAX_DOWNLOAD };
+    let (bytes, name, admission) = match state.handler.history_attachment_bytes(&ctx, &q.id, max).await {
+        Ok(f) => f,
+        Err(_) => return axum::http::StatusCode::NOT_FOUND.into_response(),
+    };
+    let mime = crate::files_api::content_type_for(&name);
+    let inline = matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+    let disposition = if inline { "inline" } else { "attachment" };
+    let cd = format!("{disposition}; filename*=UTF-8''{}", crate::files_api::encode_filename_star(&name));
+    let size = bytes.len();
+    let mut response = axum::response::Response::new(crate::chat_attachments::response::body(bytes, admission));
+    let h = response.headers_mut();
+    h.insert("content-length", axum::http::HeaderValue::from_str(&size.to_string()).expect("numeric length"));
+    h.insert("content-encoding", axum::http::HeaderValue::from_static("identity"));
+    h.insert("content-type", axum::http::HeaderValue::from_static(mime));
+    h.insert("content-disposition", axum::http::HeaderValue::from_str(&cd).unwrap_or_else(|_| axum::http::HeaderValue::from_static("attachment")));
+    h.insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
+    h.insert("cache-control", axum::http::HeaderValue::from_static("private, no-store"));
+    h.insert("content-security-policy", axum::http::HeaderValue::from_static("sandbox; default-src 'none'"));
+    response
+}
+
+#[cfg(test)]
+mod chat_attachments_http_tests;
+
+#[cfg(test)]
+mod member_key_content_http_tests;
+
+mod files_snapshot;
+
+/// GET /api/files/download — authorize and serve the same bounded FD snapshot.
 async fn handle_files_download(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<FilesDownloadQuery>,
 ) -> axum::response::Response {
     let agent = q.agent.as_deref().filter(|s| !s.is_empty());
-    // Auth (header or `token` query) + per-agent authorization, fail-closed.
     let ctx = match authorize_file_access(&state, &headers, q.token.as_deref(), agent) {
         Ok(ctx) => ctx,
-        Err(resp) => return resp
+        Err(resp) => return resp,
     };
-    if let Err(resp) = authorize_review_artifact(&state, &ctx, agent, &q.name).await {
-        return resp;
-    }
-
-    let dir = match crate::files_api::attachments_dir(&state.home_dir, agent) {
-        Some(d) => d,
-        None => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid agent id" })),
-            )
-                .into_response();
-        }
+    let snapshot = match files_snapshot::load(&state, &ctx, agent, &q.name,
+        crate::chat_attachments::limits::MAX_DOWNLOAD).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
     };
-
-    let path = match crate::files_api::resolve_attachment_file(&dir, &q.name) {
-        Ok(p) => p,
-        Err(crate::files_api::ResolveError::BadRequest) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid file name" })),
-            )
-                .into_response();
-        }
-        Err(crate::files_api::ResolveError::Denied) => {
-            return (
-                axum::http::StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "access denied" })),
-            )
-                .into_response();
-        }
-        Err(crate::files_api::ResolveError::NotFound) => {
-            return (
-                axum::http::StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "file not found" })),
-            )
-                .into_response();
-        }
-    };
-
-    let file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(_) => {
-            return (
-                axum::http::StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "file not found" })),
-            )
-                .into_response();
-        }
-    };
-
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let body = axum::body::Body::from_stream(stream);
-    let ct = crate::files_api::content_type_for(&q.name);
-    let disposition = if crate::files_api::is_inline_previewable(&q.name) {
-        "inline"
-    } else {
-        "attachment"
-    };
-    // RFC 5987 filename* keeps CJK filenames intact across the header.
-    let cd = format!(
-        "{disposition}; filename*=UTF-8''{}",
-        crate::files_api::encode_filename_star(&q.name)
-    );
-
-    let mut resp = axum::response::Response::new(body);
-    resp.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static(ct),
-    );
-    resp.headers_mut().insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        axum::http::HeaderValue::from_str(&cd)
-            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("attachment")),
-    );
-    resp
+    files_snapshot::response(snapshot.bytes, &q.name, crate::files_api::content_type_for(&q.name),
+        crate::files_api::is_inline_previewable(&q.name), snapshot.admission)
 }
 
-/// GET /api/files/preview — in-browser preview for office documents.
-///
-/// Natively-previewable types (pdf/images) stream inline directly. Office
-/// types (docx/xlsx/pptx/…) are converted to PDF via LibreOffice headless
-/// with an mtime-validated cache under `<home>/cache/preview/<agent>/`;
-/// LibreOffice missing → explicit 503 JSON (never a broken byte stream).
-/// Same auth + path fences as `handle_files_download`.
+/// GET /api/files/preview — inline bytes or an isolated conversion of the same
+/// checked snapshot. Never pass the mutable attachment pathname to LibreOffice.
 async fn handle_files_preview(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -14282,193 +15718,30 @@ async fn handle_files_preview(
     let agent = q.agent.as_deref().filter(|s| !s.is_empty());
     let ctx = match authorize_file_access(&state, &headers, q.token.as_deref(), agent) {
         Ok(ctx) => ctx,
-        Err(resp) => return resp
+        Err(resp) => return resp,
     };
-    if let Err(resp) = authorize_review_artifact(&state, &ctx, agent, &q.name).await {
-        return resp;
-    }
-    let dir = match crate::files_api::attachments_dir(&state.home_dir, agent) {
-        Some(d) => d,
-        None => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid agent id" })),
-            )
-                .into_response();
-        }
+    let snapshot = match files_snapshot::load(&state, &ctx, agent, &q.name,
+        crate::chat_attachments::limits::MAX_PREVIEW).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
     };
-    let path = match crate::files_api::resolve_attachment_file(&dir, &q.name) {
-        Ok(p) => p,
-        Err(crate::files_api::ResolveError::BadRequest) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid file name" })),
-            )
-                .into_response();
-        }
-        Err(crate::files_api::ResolveError::Denied) => {
-            return (
-                axum::http::StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "access denied" })),
-            )
-                .into_response();
-        }
-        Err(crate::files_api::ResolveError::NotFound) => {
-            return (
-                axum::http::StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "file not found" })),
-            )
-                .into_response();
-        }
-    };
-
-    // Natively previewable → stream the file itself inline.
+    // load rechecks live authority against the opened bytes, including inline.
     if crate::files_api::is_inline_previewable(&q.name) {
-        return stream_preview_pdf(&path, &q.name, crate::files_api::content_type_for(&q.name))
-            .await;
+        return files_snapshot::response(snapshot.bytes, &q.name, crate::files_api::content_type_for(&q.name),
+            true, snapshot.admission);
     }
     if !crate::files_api::is_office_convertible(&q.name) {
-        return (
-            axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(serde_json::json!({ "error": "此檔案類型不支援預覽，請下載後開啟" })),
-        )
-            .into_response();
+        return files_snapshot::error(axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "此檔案類型不支援預覽，請下載後開啟");
     }
 
-    // WP-4G: office documents are zip containers, and the file being previewed
-    // may be an attachment a stranger sent into a channel. LibreOffice is a
-    // recursive-descent OOXML parser with no resource ceiling of its own — a
-    // zip bomb or a deeply-nested part would take out the host, not just the
-    // conversion. Gate BEFORE the process is spawned; fail-closed on violation.
-    let limits = crate::document_limits::DocumentLimits::from_home(&state.home_dir);
-    if let Err(v) = crate::document_limits::guard_document_path(&path, &limits) {
-        tracing::warn!(
-            file = %q.name,
-            violation = v.kind(),
-            "files preview: refused — document exceeds inbound resource limits"
-        );
-        return (
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({ "error": v.user_message(&q.name) })),
-        )
-            .into_response();
+    // Package A must replace the legacy soffice spawn with an isolated service.
+    // Successful ZIP preflight does not make executing this parser as gateway safe.
+    if duduclaw_parse_worker::client::required() {
+        return files_snapshot::error(axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "隔離預覽服務尚未就緒，請下載檔案開啟。");
     }
-
-    // Cache: <home>/cache/preview/<agent|_shared>/<stem>.pdf, valid while it
-    // is newer than the source file.
-    let cache_dir = crate::files_api::preview_cache_dir(&state.home_dir, agent);
-    let stem = std::path::Path::new(&q.name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("preview");
-    let cached = cache_dir.join(format!("{stem}.pdf"));
-    let src_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let cache_fresh = match (
-        std::fs::metadata(&cached).and_then(|m| m.modified()),
-        src_mtime,
-    ) {
-        (Ok(c), Some(s)) => c >= s,
-        _ => false,
-    };
-
-    if !cache_fresh {
-        let Some(soffice) = crate::files_api::find_soffice() else {
-            return (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": "尚未安裝 LibreOffice，無法產生 Office 檔預覽；請下載檔案開啟，或安裝 LibreOffice 後重試"
-                })),
-            )
-                .into_response();
-        };
-        if let Err(e) = std::fs::create_dir_all(&cache_dir) {
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("preview cache dir failed: {e}") })),
-            )
-                .into_response();
-        }
-        // Isolated LO profile: parallel conversions against the default
-        // profile fight over its lock and abort.
-        let profile = cache_dir.join(".lo_profile");
-        let profile_arg = format!("-env:UserInstallation=file://{}", profile.display());
-        let run = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            tokio::process::Command::new(&soffice)
-                .arg("--headless")
-                .arg(profile_arg)
-                .arg("--convert-to")
-                .arg("pdf")
-                .arg("--outdir")
-                .arg(&cache_dir)
-                .arg(&path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .output(),
-        )
-        .await;
-        let converted = match run {
-            Ok(Ok(out)) if out.status.success() && cached.is_file() => true,
-            Ok(Ok(out)) => {
-                let raw = String::from_utf8_lossy(&out.stderr);
-                let stderr = duduclaw_core::truncate_bytes(&raw, 240);
-                tracing::warn!(file = %q.name, %stderr, "files preview: soffice conversion failed");
-                false
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(file = %q.name, error = %e, "files preview: soffice spawn failed");
-                false
-            }
-            Err(_) => {
-                tracing::warn!(file = %q.name, "files preview: soffice conversion timed out (60s)");
-                false
-            }
-        };
-        if !converted {
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": "預覽轉檔失敗，請下載檔案開啟" })),
-            )
-                .into_response();
-        }
-    }
-
-    stream_preview_pdf(&cached, &format!("{stem}.pdf"), "application/pdf").await
-}
-
-/// Stream `path` inline with `ct` + an RFC 5987 filename header.
-async fn stream_preview_pdf(
-    path: &std::path::Path,
-    filename: &str,
-    ct: &'static str,
-) -> axum::response::Response {
-    let file = match tokio::fs::File::open(path).await {
-        Ok(f) => f,
-        Err(_) => {
-            return (
-                axum::http::StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "file not found" })),
-            )
-                .into_response();
-        }
-    };
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let body = axum::body::Body::from_stream(stream);
-    let cd = format!(
-        "inline; filename*=UTF-8''{}",
-        crate::files_api::encode_filename_star(filename)
-    );
-    let mut resp = axum::response::Response::new(body);
-    resp.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static(ct),
-    );
-    resp.headers_mut().insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        axum::http::HeaderValue::from_str(&cd)
-            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("inline")),
-    );
-    resp
+    files_snapshot::office_preview(&state, &ctx, agent, &q.name, snapshot).await
 }
 
 // ── Voice endpoints (openhuman-parity B: STT + TTS) ──────────────
@@ -14500,7 +15773,213 @@ fn require_bearer(
     require_password_changed(&ctx)
 }
 
-/// POST /api/experts/upload — stage an expert-pack `.zip` for installation.
+fn member_http_error(error: String) -> axum::response::Response {
+    let status = if error == "member_key_rate_limited" { axum::http::StatusCode::TOO_MANY_REQUESTS }
+        else { axum::http::StatusCode::UNAUTHORIZED };
+    (status, Json(serde_json::json!({"error": "member key refused", "code": if status == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        "member_key_rate_limited" } else { "member_key_refused" }}))).into_response()
+}
+
+/// Explicit member HTTP surfaces only; task RPC is charged by dispatch.
+async fn member_http_caller(state: &AppState, headers: &axum::http::HeaderMap,
+    operation: Option<(&str, bool)>) -> Result<UserContext, axum::response::Response> {
+    if let Some(raw) = extract_bearer_token(headers)
+        && duduclaw_auth::member_keys::is_member_key(raw) {
+        let home = state.home_dir.clone();
+        let db = state.user_db.clone();
+        let raw = raw.to_owned();
+        let operation = operation.map(|(method, write)| (method.to_owned(), write));
+        return tokio::task::spawn_blocking(move || {
+            let ctx = crate::member_keys::authenticate(&home, &db, &raw).map_err(member_http_error)?;
+            if let Some((method, write)) = operation {
+                crate::member_keys::record_call(&home, &db, &ctx, &method, write).map_err(member_http_error)?;
+                if crate::handlers::member_contract::MEMBER_KEY_CONVERSATION_HTTP_OPERATIONS.contains(&method.as_str()) {
+                    let live = crate::member_keys::refresh_authority(&home, &db, &ctx).map_err(member_http_error)?;
+                    if !live.include_conversations {
+                        return Err((axum::http::StatusCode::FORBIDDEN, Json(serde_json::json!({
+                            "error": "member key conversation scope required", "code": "member_key_conversation_scope"
+                        }))).into_response());
+                    }
+                    return Ok(live.context);
+                }
+            }
+            Ok(ctx)
+        }).await.map_err(|_| member_http_error("member key authority unavailable".into()))?;
+    }
+    knowledge_caller(state, headers)
+}
+
+/// Bearer JWT → active, password-changed dashboard user (fail-closed).
+/// The error is the ready-to-send response, like `require_bearer`.
+#[allow(clippy::result_large_err)]
+fn knowledge_caller(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<UserContext, axum::response::Response> {
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "missing Authorization header" })),
+        )
+            .into_response()
+    })?;
+    let ctx = authenticate_jwt(state, token).map_err(|_| {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid or expired token" })),
+        )
+            .into_response()
+    })?;
+    require_password_changed(&ctx)?;
+    Ok(ctx)
+}
+
+/// Extension handlers receive current authority, never the role/bindings cached
+/// in a JWT. Reuse the core token/epoch/account/password checks first.
+fn extension_caller(state: &AppState, headers: &axum::http::HeaderMap, minimum_role: duduclaw_auth::UserRole) -> Result<UserContext, axum::response::Response> {
+    let identity = knowledge_caller(state, headers)?;
+    let ctx = crate::machine_employee::live_user_context(state.handler.home_dir(), &state.user_db, &identity.user_id)
+        .map_err(|_| axum::http::StatusCode::UNAUTHORIZED.into_response())?
+        .ok_or_else(|| axum::http::StatusCode::UNAUTHORIZED.into_response())?;
+    require_password_changed(&ctx)?;
+    if !ctx.has_role(minimum_role) {
+        return Err(axum::http::StatusCode::FORBIDDEN.into_response());
+    }
+    Ok(ctx)
+}
+
+/// POST /api/knowledge/upload — see `knowledge::upload`.
+async fn handle_knowledge_upload(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    multipart: Multipart,
+) -> axum::response::Response {
+    match member_http_caller(&state, &headers, Some(("http.knowledge.upload", true))).await {
+        Ok(ctx) => {
+            crate::knowledge::upload::handle_upload(
+                &state.home_dir,
+                &ctx,
+                Some(state.user_db.clone()),
+                multipart,
+            )
+            .await
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// The only methods `POST /api/tasks/rpc` forwards.
+const TASK_RPC_HTTP_METHODS: [&str; 2] = ["tasks.goal_create", "tasks.skill_assign"];
+
+/// Requests with files `POST /api/tasks/rpc` works on at once; each one can
+/// hold its ~67 MB body, the parsed JSON and the decoded files in memory.
+static TASK_RPC_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Longest a `POST /api/tasks/rpc` body may take to arrive once it holds a slot.
+const TASK_RPC_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// POST /api/tasks/rpc — `{ "method", "params" }` for a task RPC whose
+/// attachments do not fit a dashboard socket frame. Authenticated like the
+/// knowledge upload (Bearer JWT, password already changed), then dispatched
+/// through `MethodHandler::handle`, so the live identity, edition and
+/// per-method authorisation are exactly the socket's. Answers with the same
+/// `res` frame the socket would send.
+async fn handle_task_rpc_with_files(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    // Authenticate and take a slot from the headers alone, before a byte of
+    // the (up to ~67 MB) body is read: an unauthenticated or surplus request
+    // is refused without the gateway buffering its upload.
+    let ctx = match member_http_caller(&state, &headers, None).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let too_large = || {
+        (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "request body too large" })),
+        )
+            .into_response()
+    };
+    let declared = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > crate::handlers::task_attachments::MAX_TASK_RPC_BODY_BYTES as u64) {
+        return too_large();
+    }
+    let Ok(_slot) = TASK_RPC_SLOTS.try_acquire() else {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "busy: another upload is in progress, try again" })),
+        )
+            .into_response();
+    };
+    let bad_request = |msg: &str| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+    // A slow sender must not hold one of the two slots indefinitely.
+    let read = tokio::time::timeout(
+        TASK_RPC_BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, crate::handlers::task_attachments::MAX_TASK_RPC_BODY_BYTES),
+    )
+    .await;
+    let body = match read {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return too_large(),
+        Err(_) => {
+            return (
+                axum::http::StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({ "error": "upload took too long" })),
+            )
+                .into_response();
+        }
+    };
+    let mut req: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return bad_request("body must be JSON"),
+    };
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !TASK_RPC_HTTP_METHODS.contains(&method.as_str()) {
+        return bad_request("method not available here");
+    }
+    let params = match req.get_mut("params").map(serde_json::Value::take) {
+        Some(p @ serde_json::Value::Object(_)) => p,
+        _ => return bad_request("params must be an object"),
+    };
+    let frame = state.handler.handle(&method, params, &ctx).await;
+    Json(frame).into_response()
+}
+
+/// GET /api/knowledge/sources/{id}/original — see `knowledge::upload`.
+async fn handle_knowledge_original(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    match member_http_caller(&state, &headers, Some(("http.knowledge.original", false))).await {
+        Ok(ctx) => {
+            crate::knowledge::upload::handle_original(
+                &state.home_dir,
+                &ctx,
+                Some(state.user_db.clone()),
+                &id,
+            )
+            .await
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// POST /api/experts/upload — stage an expert-pack `.zip` (or a single-file
+/// agent definition: `.md` subagent / instructions, Dify `.yml`) for
+/// installation.
 ///
 /// Multipart body with a `file` (or `pack`) part, ≤50 MiB. Admin-only
 /// (Bearer JWT + role check — fail-closed). The upload is staged under
@@ -14520,7 +15999,7 @@ async fn handle_expert_upload(
         None => {
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "missing Authorization header" })),
+                Json(serde_json::json!({ "error": "missing Authorization header", "code": "upload.unauthorized" })),
             )
                 .into_response();
         }
@@ -14530,7 +16009,7 @@ async fn handle_expert_upload(
         Err(_) => {
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "invalid or expired token" })),
+                Json(serde_json::json!({ "error": "invalid or expired token", "code": "upload.unauthorized" })),
             )
                 .into_response();
         }
@@ -14541,7 +16020,7 @@ async fn handle_expert_upload(
     if !ctx.is_admin() {
         return (
             axum::http::StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "只有管理員可以上傳專家包" })),
+            Json(serde_json::json!({ "error": "只有管理員可以匯入 AI 團隊", "code": "upload.forbidden" })),
         )
             .into_response();
     }
@@ -14555,7 +16034,7 @@ async fn handle_expert_upload(
             Err(e) => {
                 return (
                     axum::http::StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("malformed multipart: {e}") })),
+                    Json(serde_json::json!({ "error": format!("malformed multipart: {e}"), "code": "upload.malformed" })),
                 )
                     .into_response();
             }
@@ -14573,7 +16052,8 @@ async fn handle_expert_upload(
                             return (
                                 axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                                 Json(serde_json::json!({
-                                    "error": "檔案超過 50 MB 上限"
+                                    "error": "檔案超過 50 MB 上限",
+                                    "code": "upload.too_large"
                                 })),
                             )
                                 .into_response();
@@ -14585,7 +16065,8 @@ async fn handle_expert_upload(
                         return (
                             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                             Json(serde_json::json!({
-                                "error": format!("讀取上傳內容失敗（檔案過大或連線中斷）: {e}")
+                                "error": format!("讀取上傳內容失敗（檔案過大或連線中斷）: {e}"),
+                                "code": "upload.interrupted"
                             })),
                         )
                             .into_response();
@@ -14599,16 +16080,32 @@ async fn handle_expert_upload(
     let Some(data) = data else {
         return (
             axum::http::StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "missing 'file' field" })),
+            Json(serde_json::json!({ "error": "missing 'file' field", "code": "upload.no_file" })),
         )
             .into_response();
     };
-    // Light sanity: a zip starts with the "PK" local-file signature. The real
-    // fence (zip-slip, per-entry caps) runs inside the install pipeline.
-    if data.len() < 4 || &data[..2] != b"PK" {
+    // Light sanity per type. A zip starts with the "PK" local-file
+    // signature; a single-file agent definition (.md / .yml) must be UTF-8
+    // text. The real fences (zip-slip, per-entry caps, content scanning) run
+    // inside the install pipeline.
+    let ext = crate::expert_admin::upload_extension(&crate::expert_admin::sanitize_upload_name(
+        &client_name,
+    ))
+    .unwrap_or("zip");
+    let looks_right = if ext == "zip" {
+        data.len() >= 4 && data.starts_with(b"PK")
+    } else {
+        std::str::from_utf8(&data).is_ok()
+    };
+    if !looks_right {
+        let (msg, code) = if ext == "zip" {
+            ("不是有效的 .zip 檔", "upload.not_zip")
+        } else {
+            ("檔案不是 UTF-8 文字檔", "upload.not_text")
+        };
         return (
             axum::http::StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "不是有效的 .zip 檔" })),
+            Json(serde_json::json!({ "error": msg, "code": code })),
         )
             .into_response();
     }
@@ -14618,7 +16115,7 @@ async fn handle_expert_upload(
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("建立暫存目錄失敗: {e}") })),
+            Json(serde_json::json!({ "error": format!("建立暫存目錄失敗: {e}"), "code": "upload.write_failed" })),
         )
             .into_response();
     }
@@ -14639,7 +16136,7 @@ async fn handle_expert_upload(
     if let Err(e) = tokio::fs::write(&dest, &data).await {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("寫入上傳檔失敗: {e}") })),
+            Json(serde_json::json!({ "error": format!("寫入上傳檔失敗: {e}"), "code": "upload.write_failed" })),
         )
             .into_response();
     }
@@ -14855,7 +16352,7 @@ async fn handle_stt(
     headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> axum::response::Response {
-    if let Err(resp) = require_bearer(&state, &headers) {
+    if let Err(resp) = member_http_caller(&state, &headers, Some(("http.voice.stt", true))).await {
         return resp;
     }
 
@@ -14957,6 +16454,45 @@ async fn handle_stt(
     }
 }
 
+/// Bounded sliding windows: at most 10,000 users and 30 timestamps per user.
+#[derive(Default)]
+struct TtsRateLimiter {
+    users: HashMap<String, std::collections::VecDeque<Instant>>,
+}
+
+impl TtsRateLimiter {
+    fn take(&mut self, user_id: &str, now: Instant) -> bool {
+        let window = std::time::Duration::from_secs(60);
+        self.users.retain(|_, requests| {
+            while requests.front().is_some_and(|at| now.duration_since(*at) >= window) {
+                requests.pop_front();
+            }
+            !requests.is_empty()
+        });
+        if self.users.len() >= 10_000 && !self.users.contains_key(user_id) { return false; }
+        let requests = self.users.entry(user_id.to_string()).or_default();
+        if requests.len() >= 30 { return false; }
+        requests.push_back(now);
+        true
+    }
+}
+
+static TTS_RATE_LIMITER: std::sync::LazyLock<Mutex<TtsRateLimiter>> =
+    std::sync::LazyLock::new(|| Mutex::new(TtsRateLimiter::default()));
+static TTS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn check_tts_rate_limit(user_id: &str) -> bool {
+    TTS_RATE_LIMITER.lock().map(|mut limiter| limiter.take(user_id, Instant::now())).unwrap_or(false)
+}
+
+fn tts_busy_response() -> axum::response::Response {
+    (
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::RETRY_AFTER, "60")],
+        Json(serde_json::json!({ "error": "語音合成請求過多，請稍後再試。" })),
+    ).into_response()
+}
+
 #[derive(serde::Deserialize)]
 struct TtsRequestBody {
     text: String,
@@ -14966,7 +16502,7 @@ struct TtsRequestBody {
 
 /// POST /api/tts — synthesize speech for `text`, returning audio bytes.
 ///
-/// Reuses `tts.rs` (edge-tts / MiniMax / OpenAI / Piper). The provider strategy
+/// Reuses `tts.rs` (Kokoro / Azure / MiniMax / OpenAI / Piper). The provider strategy
 /// follows `inference.toml [voice] tts_provider`. When TTS is explicitly
 /// disabled (or no provider is available) this returns HTTP 501 so the client
 /// can quietly turn its play toggle off.
@@ -14975,11 +16511,13 @@ async fn handle_tts(
     headers: axum::http::HeaderMap,
     Json(req): Json<TtsRequestBody>,
 ) -> axum::response::Response {
-    use crate::tts::{TtsProvider, TtsRouter, TtsStrategy};
+    use crate::tts::{TtsProvider, TtsRouter};
 
-    if let Err(resp) = require_bearer(&state, &headers) {
-        return resp;
-    }
+    let caller = match member_http_caller(&state, &headers, Some(("http.voice.tts", true))).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if !check_tts_rate_limit(&caller.user_id) { return tts_busy_response(); }
 
     let text = req.text.trim();
     if text.is_empty() {
@@ -14990,63 +16528,29 @@ async fn handle_tts(
             .into_response();
     }
 
-    // Read [voice] tts_provider / tts_voice from inference.toml (where the
-    // dashboard Voice tab persists them).
-    let (tts_provider, cfg_voice) = {
-        let path = state.home_dir.join("inference.toml");
-        let table: toml::Table = tokio::fs::read_to_string(&path)
-            .await
-            .ok()
-            .and_then(|c| c.parse().ok())
-            .unwrap_or_default();
-        let voice = table
-            .get("voice")
-            .and_then(|v| v.as_table())
-            .cloned()
-            .unwrap_or_default();
-        (
-            voice
-                .get("tts_provider")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase(),
-            voice
-                .get("tts_voice")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string(),
-        )
+    if req.text.chars().count() > crate::tts::MAX_TTS_TEXT_CHARS {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "TTS text exceeds the 5000 characters limit" })),
+        ).into_response();
+    }
+    let _slot = match tokio::time::timeout(std::time::Duration::from_secs(10), TTS_SLOTS.acquire()).await {
+        Ok(Ok(slot)) => slot,
+        _ => return tts_busy_response(),
     };
 
-    // Explicit opt-out → 501 (client closes its play toggle).
-    if matches!(tts_provider.as_str(), "none" | "off" | "disabled") {
+    let router = TtsRouter::for_home(&state.home_dir);
+    if !router.is_available() {
         return (
             axum::http::StatusCode::NOT_IMPLEMENTED,
             Json(serde_json::json!({
                 "error": "尚未啟用語音朗讀（TTS）。請至「設定 → 語音」選擇語音供應商後再試。"
             })),
-        )
-            .into_response();
+        ).into_response();
     }
-
-    let strategy = match tts_provider.as_str() {
-        "edge-tts" | "edge" => TtsStrategy::EdgeOnly,
-        "minimax" | "openai-tts" | "openai" => TtsStrategy::CloudBest,
-        _ => TtsStrategy::LocalFirst,
-    };
-
-    let models_dir = state.home_dir.join("models");
-    let router = TtsRouter::auto_detect_for_home(&state.home_dir, &models_dir, strategy);
-
-    let voice = if req.voice.trim().is_empty() {
-        cfg_voice
-    } else {
-        req.voice.trim().to_string()
-    };
-
-    match router.synthesize(text, &voice).await {
+    let voice = req.voice.trim();
+    let text = crate::markdown_render::to_line_plain(text);
+    match router.synthesize(&text, voice).await {
         Ok(audio) if !audio.is_empty() => {
             // Sniff the container so the browser <audio> element decodes it.
             let ct = if audio.starts_with(b"RIFF") {
@@ -15402,11 +16906,16 @@ fn pre_auth_handshake_allowed(
 /// rows never claim a person did this.
 fn pre_auth_context() -> UserContext {
     UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other,
+        member_key_id: None,
+        credential_epoch: 0,
         user_id: "lockscreen".to_string(),
         email: "lockscreen@local".to_string(),
         role: duduclaw_auth::UserRole::Employee,
         agent_access: HashMap::new(),
         must_change_password: false,
+        team_access: Default::default(),
+        acl_generation: 0,
     }
 }
 
@@ -15424,6 +16933,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
     // authentication path leaves it false, so `RpcConnInfo::pre_auth` (and
     // with it the dispatch-top allowlist) is opt-in, never a fallback.
     let mut pre_auth = false;
+    let mut legacy_admin_authenticated = false;
+    let mut dashboard_session: Option<(String, String)> = None;
+    let mut access_expires: Option<u64> = None;
 
     // --- Authentication gate ---
     // Resolve a UserContext from the first "connect" message.
@@ -15433,7 +16945,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
     //   3. Appliance lock screen: credential-less, loopback, restricted
     //   4. No auth configured: admin fallback
 
-    let user_ctx: UserContext = if state.auth.is_auth_required() || has_users(&state.user_db) {
+    let mut user_ctx: UserContext = if state.auth.is_auth_required() || has_users(&state.user_db) {
         // Timeout auth handshake to prevent Slowloris-style resource exhaustion (BE-C4)
         let auth_timeout = std::time::Duration::from_secs(10);
         let result = match tokio::time::timeout(auth_timeout, socket.recv()).await {
@@ -15473,16 +16985,52 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                 .and_then(|v| v.as_str())
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
+                            let member_param = params.get("member_key").and_then(|v| v.as_str());
                             let pre_auth_ok = pre_auth_handshake_allowed(
-                                jwt_param.is_some() || token_param.is_some(),
+                                jwt_param.is_some() || token_param.is_some() || params.get("member_key").is_some(),
                                 duduclaw_core::is_appliance(),
                                 crate::power_local::ip_is_loopback(peer.ip()),
                             );
 
                             // ── JWT authentication (new) ─────────────────────
-                            if let Some(jwt_str) = jwt_param {
-                                match authenticate_jwt(&state, jwt_str) {
+                            if params.get("member_key").is_some() {
+                                let result = if jwt_param.is_some() || token_param.is_some() {
+                                    Err("present exactly one credential".to_owned())
+                                } else {
+                                    member_param.ok_or_else(|| "member key invalid".to_owned())
+                                        .and_then(|raw| crate::member_keys::authenticate(&state.home_dir, &state.user_db, raw))
+                                };
+                                match result {
                                     Ok(ctx) => {
+                                        let frame = WsFrame::ok_response(&id, serde_json::json!({
+                                            "status": "authenticated", "boot_id": crate::live_events::boot_id(),
+                                            "user": {"id": ctx.user_id, "email": ctx.email, "role": ctx.role.to_string()},
+                                            "must_change_password": false,
+                                        }));
+                                        let _ = socket.send(Message::Text(serde_json::to_string(&frame).unwrap_or_default().into())).await;
+                                        Ok(ctx)
+                                    }
+                                    Err(_) => {
+                                        let frame = WsFrame::error_response(&id, "member key authentication failed");
+                                        let _ = socket.send(Message::Text(serde_json::to_string(&frame).unwrap_or_default().into())).await;
+                                        Err(())
+                                    }
+                                }
+                            } else if let Some(jwt_str) = jwt_param {
+                                match authenticate_jwt(&state, jwt_str) {
+                                    Ok(mut ctx) => {
+                                        ctx.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+                                        // Session provenance comes only from this
+                                        // verified JWT, never connect parameters.
+                                        access_expires = Some(0);
+                                        dashboard_session = state
+                                            .jwt_config
+                                            .verify_access_token(jwt_str)
+                                            .ok()
+                                            .and_then(|claims| {
+                                                access_expires = Some(claims.exp);
+                                                claims.jti.map(|jti| (claims.sub, jti))
+                                            });
                                         // `must_change_password` is surfaced here so a
                                         // future frontend can route straight to a
                                         // change-password screen on the handshake
@@ -15493,6 +17041,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                             &id,
                                             serde_json::json!({
                                                 "status": "authenticated",
+                                                "boot_id": crate::live_events::boot_id(),
                                                 "user": {
                                                     "id": ctx.user_id,
                                                     "email": ctx.email,
@@ -15543,7 +17092,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                 pre_auth = true;
                                 let ok = WsFrame::ok_response(
                                     &id,
-                                    serde_json::json!({ "status": "pre_auth" }),
+                                    serde_json::json!({ "status": "pre_auth", "boot_id": crate::live_events::boot_id() }),
                                 );
                                 let _ = socket
                                     .send(Message::Text(
@@ -15554,14 +17103,20 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                 Ok(pre_auth_context())
                             }
                             // ── Legacy token authentication ────────────────────
+                            else if !server_mfa::legacy_token_allowed(&state).await {
+                                let err = WsFrame::error_response(&id, "已要求雙因素驗證；請使用帳號與雙因素驗證登入，不能使用舊版共用 token。");
+                                let _ = socket.send(Message::Text(serde_json::to_string(&err).unwrap_or_default().into())).await;
+                                Err(())
+                            }
                             else if state.auth.is_auth_required() {
                                 let token =
                                     params.get("token").and_then(|v| v.as_str()).unwrap_or("");
                                 match state.auth.validate(token) {
                                     Ok(()) => {
+                                        legacy_admin_authenticated = true;
                                         let ok = WsFrame::ok_response(
                                             &id,
-                                            serde_json::json!({"status": "authenticated"}),
+                                            serde_json::json!({"status": "authenticated", "boot_id": crate::live_events::boot_id()}),
                                         );
                                         let _ = socket
                                             .send(Message::Text(
@@ -15634,16 +17189,94 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
     // Transport facts for this connection, resolved once and carried on every
     // RPC it makes: the real TCP peer (the sole basis for "is this caller
     // sitting at the machine") and whether the handshake was credential-less.
-    let conn_info = crate::power_local::RpcConnInfo::from_ws(peer, pre_auth);
+    let mut conn_info = crate::power_local::RpcConnInfo::from_ws(peer, pre_auth);
+    if legacy_admin_authenticated {
+        conn_info = conn_info.with_legacy_admin_authenticated();
+    }
 
     // Split the socket so we can drive sending and receiving concurrently.
     let (mut sink, mut stream) = socket.split();
     let mut log_rx = state.tx.subscribe();
-    let mut event_rx = state.event_tx.subscribe();
+    // Clone before OnceCell::get_or_init. The init future must not borrow
+    // AppState while the cell itself is borrowed, and the snapshot task is
+    // shared by every connection on this process.
+    let raw_events = state.event_tx.clone();
+    let prepare_home = state.home_dir.clone();
+    let prepared_tx = state.prepared_events.get_or_init(|| async move {
+        let mut raw = raw_events.subscribe();
+        let (prepared_tx, _) = broadcast::channel(1024);
+        let output = prepared_tx.clone();
+        let home = prepare_home;
+        tokio::spawn(async move {
+            loop {
+                let line = match raw.recv().await {
+                    Ok(line) => line,
+                    Err(broadcast::error::RecvError::Lagged(_)) =>
+                        serde_json::to_string(&WsFrame::event("events_lost", serde_json::json!({}))).unwrap(),
+                    Err(_) => break,
+                };
+                if let Some(frame) = crate::handlers::PreparedPush::prepare(home.clone(), line).await {
+                    let _ = output.send(Arc::new(frame));
+                }
+            }
+        });
+        prepared_tx
+    }).await;
+    let mut prepared_rx = prepared_tx.subscribe();
+    let (_thread_bus, mut thread_rx) = crate::member_thread::live::subscribe(&state.home_dir, &user_ctx.user_id);
+
     // Per-connection gate for broadcast events (task gate, employee binding,
     // admin-only kinds, lock screen); see `handlers/push_filter.rs`.
-    let mut push_gate = crate::handlers::PushGate::new(&state.home_dir, &user_ctx, pre_auth);
+    let mut push_gate = crate::handlers::PushGate::new_with_legacy(
+        &state.home_dir,
+        &user_ctx,
+        pre_auth,
+        conn_info.legacy_admin_authenticated,
+    );
+    // Keep at most one authorization future, started only after selecting a
+    // frame for delivery. Never queue already-authorized JSON: a slow socket
+    // must not build a backlog retaining a revoked reader's authority.
+    let mut event_gate = Some(push_gate.clone());
+    let mut pending_push: Option<tokio::task::JoinHandle<(crate::handlers::PushGate, Option<String>)>> = None;
+    let mut pending_source: Option<Arc<crate::handlers::PreparedPush>> = None;
     let mut logs_subscribed = false;
+    let mut sequence = crate::live_events::EventSequence::default();
+    let run_state = state.clone();
+    // Both run authorizers snapshot the connection's current identity at
+    // call time. A self-service MFA handover keeps the same user/slots.
+    let (run_identity, run_ctx) = tokio::sync::watch::channel((0u64, user_ctx.clone()));
+    let deliver_ctx = run_ctx.clone();
+    let (run_subscriptions, queued_rx) = crate::live_events::RunSubscriptions::new_authorized(
+        &state.home_dir, &user_ctx.user_id, Arc::new(move |step| {
+            let state = run_state.clone();
+            let (_, ctx) = run_ctx.borrow().clone();
+            Box::pin(async move { state.handler.may_push_run_step(&step, &ctx).await })
+        }),
+    );
+    // Authorize again off the select loop, into a one-slot channel. The arm
+    // below only receives a step that already passed that check.
+    let (ready_tx, mut run_rx) = tokio::sync::mpsc::channel(1);
+    #[cfg(test)]
+    let test_ready_tx = ready_tx.clone();
+    {
+        let subscriptions = run_subscriptions.clone();
+        let deliver_state = state.clone();
+        crate::live_events::spawn_forwarder(
+                subscriptions,
+                queued_rx,
+                ready_tx,
+                Arc::new(move |step| {
+                    let state = deliver_state.clone();
+                    let (revision, ctx) = deliver_ctx.borrow().clone();
+                    Box::pin(async move { (revision, state.handler.may_push_run_step(&step, &ctx).await) })
+                }),
+            );
+    }
+    let mut run_commands = crate::live_events::RateWindow::default();
+    let mut run_rate = crate::live_events::RateWindow::default();
+    // Serialize subscription changes; other RPCs remain fully concurrent.
+    let mut run_command_pending = false;
+    let mut run_dropped_notice = false;
 
     // ── P4-3+: OS-native live event tail (opt-in, admin-gated) ────────────
     // A fresh `Receiver` scoped to THIS connection — dropping it (loop exit /
@@ -15681,12 +17314,70 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
     // os_events_subscribed and logs_subscribed updates (see the
     // os.events.subscribe authorization note below).
     let (rpc_tx, mut rpc_rx) =
-        tokio::sync::mpsc::channel::<(WsFrame, Option<bool>, Option<bool>)>(64);
+        tokio::sync::mpsc::channel::<(WsFrame, Option<bool>, Option<bool>, Option<(bool, serde_json::Value)>)>(64);
 
+    let mut recovery = crate::handlers::live_context::SocketRecovery::default();
+
+    // Coalesce authorized output discarded during identity-store outages.
+    // Only heartbeat checks consume SocketRecovery's three-tick window.
+    let mut output_lost = false;
+    #[cfg(test)]
+    let _ = live_events_socket_tests::SOCKET_TEST_HOOKS.try_with(|hooks| {
+        if let Some(tx) = hooks.ready.lock().unwrap().take() {
+            let _ = tx.send(live_events_socket_tests::SocketProbe {
+                steps: test_ready_tx.clone(),
+                identity: run_identity.subscribe(),
+                subscriptions: run_subscriptions.clone(),
+                events: prepared_tx.clone(),
+                push_pause: hooks.push_pause.clone(),
+                handover_pause: hooks.handover_pause.clone(),
+                unsubscribe_after_stage: hooks.unsubscribe_after_stage.clone(),
+            });
+        }
+    });
+    macro_rules! socket_output_gate {
+        ($heartbeat:expr, $drops_output:expr) => {
+            if !remembered_sessions::dashboard_socket_age_valid(dashboard_session.is_some(), conn_start.elapsed().as_secs()) {
+                let _ = sink.send(Message::Close(None)).await;
+                break;
+            }
+            if let Some((user, session)) = dashboard_session.as_ref() {
+                if !state.user_db.remember_session_valid(Some(session), user, chrono::Utc::now().timestamp()).unwrap_or(false) {
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+            let validity = server_mfa::socket_validity(
+                &state, &user_ctx, access_expires, legacy_admin_authenticated, $heartbeat,
+            ).await;
+            let allowed = recovery.observe(validity, $heartbeat);
+            #[cfg(test)]
+            let _ = live_events_socket_tests::SOCKET_TEST_HOOKS.try_with(|hooks| {
+                let _ = hooks.checked.send(($heartbeat, $drops_output, allowed));
+            });
+            if !allowed {
+                if recovery.closed() {
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                }
+                output_lost |= $drops_output;
+                // No ping is sent while paused. Do not let the ordinary
+                // pong deadline cut short the identity recovery window.
+                if $heartbeat { last_pong = std::time::Instant::now(); }
+                continue;
+            }
+            if output_lost {
+                let Some(text) = sequence.lost() else { break; };
+                if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                output_lost = false;
+            }
+        };
+    }
     loop {
         tokio::select! {
             // ── Heartbeat ping ─────────────────────────────
             _ = heartbeat_interval.tick() => {
+                socket_output_gate!(true, false);
                 if last_pong.elapsed().as_secs() > 60 {
                     warn!("Dashboard WebSocket heartbeat timeout");
                     break;
@@ -15706,6 +17397,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                 #[allow(clippy::collapsible_match)]
                 match msg {
                     Message::Text(text) => {
+                        socket_output_gate!(false, false);
                         let frame = match serde_json::from_str::<WsFrame>(&text) {
                             Ok(f) => f,
                             Err(e) => {
@@ -15719,6 +17411,85 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
 
                         match frame {
                             WsFrame::Request { id, method, params } => {
+                                if server_mfa::is_session_handover(&method) {
+                                    #[cfg(test)]
+                                    if let Some((entered, release)) = live_events_socket_tests::SOCKET_TEST_HOOKS
+                                        .try_with(|hooks| hooks.handover_pause.lock().unwrap().take()).ok().flatten()
+                                    {
+                                        let _ = entered.send(true);
+                                        let _ = release.await;
+                                        // Stage an actually completed authorization in
+                                        // run_rx before committing the test handover.
+                                        let ready = run_rx.recv().await.expect("test ready step");
+                                        test_ready_tx.try_send(ready).expect("test ready slot");
+                                        if let Some(selector) = live_events_socket_tests::SOCKET_TEST_HOOKS
+                                            .try_with(|hooks| hooks.unsubscribe_after_stage.lock().unwrap().take())
+                                            .ok().flatten() {
+                                            run_subscriptions.update(selector, false).unwrap();
+                                        }
+                                    }
+                                    // Keep commit -> rebind -> send in one socket turn. These
+                                    // local MFA operations do not call external services. A
+                                    // spawned response would let a heartbeat retire this
+                                    // connection after commit but before it could rebind.
+                                    let result = crate::mfa::ACCESS_EXPIRY.scope(access_expires,
+                                        crate::google_personal::DASHBOARD_SESSION.scope(
+                                            dashboard_session.clone(),
+                                            server_mfa::call_with_handover(&state, &method, params, &user_ctx, conn_info),
+                                        )).await;
+                                    if let Some(handover) = result.handover {
+                                        handover.apply(&mut user_ctx, &mut dashboard_session, &mut access_expires);
+                                        push_gate = crate::handlers::PushGate::new_with_legacy(
+                                            &state.home_dir, &user_ctx, pre_auth, legacy_admin_authenticated,
+                                        );
+                                        let revision = run_identity.borrow().0.checked_add(1)
+                                            .expect("connection identity revision exhausted");
+                                        run_identity.send_replace((revision, user_ctx.clone()));
+                                        // Never use an old task's result or restore its gate.
+                                        // Re-authorize the source under the new identity;
+                                        // handover alone neither loses output nor advances seq.
+                                        if let Some(pending) = pending_push.take() {
+                                            pending.abort();
+                                            let frame = pending_source.as_ref().expect("pending push source").clone();
+                                            let mut gate = push_gate.clone();
+                                            pending_push = Some(tokio::spawn(async move {
+                                                let result = gate.filter_prepared(frame).await;
+                                                (gate, result)
+                                            }));
+                                        } else {
+                                            event_gate = Some(push_gate.clone());
+                                        }
+                                    }
+                                    // Force a fresh read: a pre-commit cache hit belongs to
+                                    // the old epoch; another reset must still revoke us.
+                                    let validity = server_mfa::socket_validity(
+                                        &state, &user_ctx, access_expires, legacy_admin_authenticated, true,
+                                    ).await;
+                                    if !recovery.observe(validity, false) {
+                                        if recovery.closed() {
+                                            let _ = sink.send(Message::Close(None)).await;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let mut response = result.response;
+                                    if let WsFrame::Response { id: ref mut response_id, .. } = response {
+                                        *response_id = id;
+                                    }
+                                    let text = serde_json::to_string(&response).unwrap_or_default();
+                                    if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                                    continue;
+                                }
+                                let is_run_command = matches!(method.as_str(), "runs.subscribe" | "runs.unsubscribe");
+                                if is_run_command {
+                                    if run_command_pending || !run_commands.command(conn_start.elapsed().as_millis() as u64) {
+                                        let response = WsFrame::error_response(&id, "run subscription rate limited; retry later");
+                                        let text = serde_json::to_string(&response).unwrap_or_default();
+                                        if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                                        continue;
+                                    }
+                                    run_command_pending = true;
+                                }
                                 // Log subscription state is gated on the
                                 // response below, like os.events (F5-D: the
                                 // flag used to flip on the method name before
@@ -15732,11 +17503,12 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                 let task_state = state.clone();
                                 let task_ctx = user_ctx.clone();
                                 let task_tx = rpc_tx.clone();
+                                let task_session = dashboard_session.clone();
                                 tokio::spawn(async move {
-                                    let mut response = task_state
-                                        .handler
-                                        .handle_conn(&method, params, &task_ctx, conn_info)
-                                        .await;
+                                    let mut response = crate::mfa::ACCESS_EXPIRY.scope(access_expires, crate::google_personal::DASHBOARD_SESSION.scope(
+                                        task_session,
+                                        task_state.handler.handle_conn(&method, params, &task_ctx, conn_info),
+                                    )).await;
 
                                     // P4-3+ OS live event tail: unlike `logs.subscribe` above
                                     // (which flips its flag on the method NAME alone, before
@@ -15766,7 +17538,14 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                     if let WsFrame::Response { id: ref mut resp_id, .. } = response {
                                         *resp_id = id;
                                     }
-                                    let _ = task_tx.send((response, os_update, logs_update)).await;
+                                    let run_update = is_run_command.then(|| {
+                                        let selected = match &response {
+                                            WsFrame::Response { ok: true, payload: Some(p), .. } => p.get("subscription").cloned().unwrap_or_default(),
+                                            _ => serde_json::Value::Null,
+                                        };
+                                        (method == "runs.subscribe", selected)
+                                    });
+                                    let _ = task_tx.send((response, os_update, logs_update, run_update)).await;
                                 });
                             }
                             other => { warn!("Received non-request frame: {:?}", other); }
@@ -15774,6 +17553,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                     }
                     Message::Close(_) => { info!("WebSocket connection closed by client"); break; }
                     Message::Ping(data) => {
+                        socket_output_gate!(false, false);
                         if sink.send(Message::Pong(data)).await.is_err() { break; }
                     }
                     Message::Pong(_) => {
@@ -15787,7 +17567,17 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
             // `rpc_tx` is held by this scope, so recv() can only yield None
             // after every in-flight task dropped its clone AND the local
             // sender was dropped — which never happens while this loop runs.
-            Some((response, os_update, logs_update)) = rpc_rx.recv() => {
+            Some((mut response, os_update, logs_update, run_update)) = rpc_rx.recv() => {
+                if let Some((subscribe, selected)) = run_update {
+                    run_command_pending = false;
+                    if let Ok(selector) = crate::live_events::RunSelector::parse(&selected) {
+                        if let Err(error) = run_subscriptions.update(selector, subscribe) {
+                            let id = match &response { WsFrame::Response { id, .. } => id.clone(), _ => String::new() };
+                            response = WsFrame::error_response(&id, error);
+                        }
+                    }
+                }
+                socket_output_gate!(false, false);
                 if let Some(on) = logs_update {
                     logs_subscribed = on;
                 }
@@ -15804,13 +17594,67 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                 if sink.send(Message::Text(resp_text.into())).await.is_err() { break; }
             }
 
+            // Loss is signalled only after a successful authorization; saturated
+            // admission keeps one silent marker until a later authorized step.
+            _ = run_subscriptions.loss_notified() => {
+                if run_subscriptions.take_lost() {
+                    output_lost = true;
+                    socket_output_gate!(false, false);
+                }
+            }
+
+            // Owner-addressed thread invalidations never enter the dashboard broadcast.
+            update = thread_rx.recv() => {
+                let Ok(update) = update else { continue; };
+                socket_output_gate!(false, false);
+                if !state.handler.thread_update_visible(&user_ctx, &update).await { continue; }
+                socket_output_gate!(false, true);
+                let frame = WsFrame::event("thread.updated", serde_json::json!({"thread_id":update.thread_id}));
+                let Some(text) = sequence.encode(frame) else { break; };
+                if sink.send(Message::Text(text.into())).await.is_err() { break; }
+            }
+
+            // Dedicated per-connection step queue: no dashboard broadcast.
+            // The step was authorized on the forwarder immediately before it
+            // entered this one-slot channel. Reject results from an older
+            // identity, including handovers during the authorization itself.
+            Some(ready) = run_rx.recv() => {
+                if !run_subscriptions.matches(&ready.step) { continue; }
+                if ready.revision != run_identity.borrow().0 {
+                    // This stale step passed authorization for this same reader;
+                    // loss reveals nothing they could not see at that moment.
+                    // Coalesce saturation and this discarded step into one notice.
+                    let _ = run_subscriptions.take_lost();
+                    output_lost = true;
+                    socket_output_gate!(false, false);
+                    continue;
+                }
+                let step = ready.step;
+                output_lost |= run_subscriptions.take_lost();
+                socket_output_gate!(false, true);
+                if !run_rate.take(conn_start.elapsed().as_millis() as u64, crate::live_events::RUN_STEPS_PER_SEC) {
+                    // Emit one reconciliation signal per capped window.
+                    if run_dropped_notice { continue; }
+                    run_dropped_notice = true;
+                    let Some(text) = sequence.lost() else { break; };
+                    if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                    continue;
+                }
+                run_dropped_notice = false;
+                let Some(text) = sequence.encode(step.frame()) else { break; };
+                if sink.send(Message::Text(text.into())).await.is_err() { break; }
+            }
+
             // ── Outbound log broadcast (only when subscribed) ─
             log_line = log_rx.recv(), if logs_subscribed => {
                 match log_line {
                     // The log tail is Manager+; a downgraded or suspended
                     // account stops receiving it within the push cache window.
-                    Ok(_) if !push_gate.allows_log_tail() => {}
+                    Ok(_) if !push_gate.allows_log_tail() => {
+                        socket_output_gate!(false, false);
+                    }
                     Ok(line) => {
+                        socket_output_gate!(false, true);
                         // Send as WsFrame::Event so the frontend can parse it uniformly
                         let data = serde_json::from_str::<serde_json::Value>(&line)
                             .unwrap_or(serde_json::Value::String(line));
@@ -15819,30 +17663,56 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                             payload: data,
                             seq: None,
                             state_version: None,
+                            boot_id: None,
                         };
-                        let text = serde_json::to_string(&push).unwrap_or_default();
+                        let Some(text) = sequence.encode(push) else { break; };
                         if sink.send(Message::Text(text.into())).await.is_err() { break; }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {} // drop missed events
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        output_lost = true;
+                        socket_output_gate!(false, false);
+                    }
                     Err(_) => break,
                 }
             }
 
-            // ── Outbound event broadcast (always active for authenticated clients) ─
-            event_line = event_rx.recv() => {
-                match event_line {
-                    Ok(json) => {
-                        // Events are already serialized as WsFrame::Event JSON.
-                        // Task events pass the same per-reader gate as the
-                        // task RPCs (live identity + TaskPacket audience):
-                        // dropped or reduced to the board card per connection.
-                        let Some(json) = push_gate.filter(&json) else {
-                            continue;
-                        };
-                        if sink.send(Message::Text(json.into())).await.is_err() { break; }
+            // Start bounded authorization without blocking incoming frames,
+            // heartbeats or RPC responses. Preserve the future across selects.
+            event_frame = prepared_rx.recv(), if pending_push.is_none() => {
+                let frame = match event_frame {
+                    Ok(frame) => frame,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        output_lost = true;
+                        socket_output_gate!(false, false);
+                        continue;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {} // drop missed events
                     Err(_) => break,
+                };
+                let mut gate = event_gate.take().expect("one pending push");
+                pending_source = Some(frame.clone());
+                #[cfg(test)]
+                let push_pause = live_events_socket_tests::SOCKET_TEST_HOOKS
+                    .try_with(|hooks| hooks.push_pause.lock().unwrap().take()).ok().flatten();
+                pending_push = Some(tokio::spawn(async move {
+                    let result = gate.filter_prepared(frame).await;
+                    #[cfg(test)]
+                    if let Some((filtered, release)) = push_pause {
+                        let _ = filtered.send(result.is_some());
+                        let _ = release.await;
+                    }
+                    (gate, result)
+                }));
+            }
+            result = async { pending_push.as_mut().expect("pending push").await }, if pending_push.is_some() => {
+                pending_push = None;
+                pending_source = None;
+                let Ok((gate, line)) = result else { break; };
+                // Restore before the gate can continue or break the loop.
+                event_gate = Some(gate);
+                if let Some(line) = line {
+                    socket_output_gate!(false, true);
+                    let Some(json) = sequence.filtered(&line) else { break; };
+                    if sink.send(Message::Text(json.into())).await.is_err() { break; }
                 }
             }
 
@@ -15859,6 +17729,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                 match os_ev {
                     Ok(ev) => {
                         if let Some(payload) = crate::os_events::os_event_push_payload(&ev) {
+                            socket_output_gate!(false, true);
                             let now_ms = conn_start.elapsed().as_millis() as u64;
                             let (allow, new_start, new_count) = crate::os_events::rate_limit_tick(
                                 os_window_start_ms,
@@ -15874,8 +17745,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                     payload,
                                     seq: None,
                                     state_version: None,
+                                    boot_id: None,
                                 };
-                                let text = serde_json::to_string(&push).unwrap_or_default();
+                                let Some(text) = sequence.encode(push) else { break; };
                                 if sink.send(Message::Text(text.into())).await.is_err() { break; }
                             } else {
                                 os_dropped += 1;
@@ -15887,22 +17759,29 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                     );
                                 }
                             }
+                        } else {
+                            socket_output_gate!(false, false);
                         }
                         // Non-OS AutopilotEvent variants (TaskCreated, AgentIdle, ...)
                         // are silently ignored — this tail forwards os_file/os_frontmost only.
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {} // drop missed events
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        output_lost = true;
+                        socket_output_gate!(false, false);
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         // Autopilot event bus torn down — stop polling a dead
                         // receiver instead of hot-looping on repeated `Closed`.
                         os_rx = None;
                         os_events_subscribed = false;
+                        socket_output_gate!(false, false);
                     }
                 }
             }
         }
     }
 
+    run_subscriptions.clear();
     info!("WebSocket connection terminated");
 }
 
@@ -15938,11 +17817,24 @@ fn jwt_account_gate(
 /// Verify a JWT access token and build a UserContext.
 /// Single DB lookup, fail-closed on error (R2 fix for double-lookup + fail-open).
 fn authenticate_jwt(state: &AppState, jwt_str: &str) -> Result<UserContext, String> {
+    // RM-064: a status credential may only call `/api/v1/status/employees`.
+    // Refuse it by type before any verification, so no dashboard surface
+    // (WebSocket handshake, `/api/*` bearer routes) can ever accept one.
+    if duduclaw_auth::status_tokens::is_status_token(jwt_str)
+        || duduclaw_auth::member_keys::is_member_key(jwt_str) {
+        return Err("authentication failed".to_string());
+    }
     let claims = state.jwt_config.verify_access_token(jwt_str)?;
+    if !state.user_db.remember_session_valid(claims.jti.as_deref(), &claims.sub, chrono::Utc::now().timestamp())? {
+        return Err("登入裝置已登出，請重新登入。".into());
+    }
 
     // Single DB lookup — fail-closed: DB error = reject.
     let must_change_password = match state.user_db.get_user(&claims.sub) {
-        Ok(Some(user)) => jwt_account_gate(user.status, user.must_change_password)?,
+        Ok(Some(user)) => {
+            if !duduclaw_auth::mfa::credential_epoch_matches(claims.credential_epoch, user.credential_epoch) { return Err("登入憑證已失效，請重新登入。".into()); }
+            jwt_account_gate(user.status, user.must_change_password)?
+        },
         Ok(None) => return Err("user not found".to_string()),
         Err(_) => return Err("authentication service unavailable".to_string()),
     };
@@ -15953,6 +17845,7 @@ fn authenticate_jwt(state: &AppState, jwt_str: &str) -> Result<UserContext, Stri
     // change-password allowlist until the flag clears (C1's original intent
     // — block all operations — is preserved, just enforced one layer up).
     UserContext::from_claims(&claims, must_change_password)
+        .map(|ctx| crate::machine_employee::without_restricted_access(state.handler.home_dir(), ctx))
 }
 
 /// Check if any users exist in the database (to decide whether auth is needed).
@@ -16018,7 +17911,7 @@ async fn healthz_handler() -> impl IntoResponse {
         start,
     );
     let ok = !cron_stalled && !hb_stalled;
-    let body = Json(serde_json::json!({
+    let body = serde_json::json!({
         "ok": ok,
         "service": "duduclaw-gateway",
         "version": env!("CARGO_PKG_VERSION"),
@@ -16029,7 +17922,14 @@ async fn healthz_handler() -> impl IntoResponse {
             "heartbeat_tick_secs_ago": hb_ago,
             "heartbeat_stalled": hb_stalled,
         },
-    }));
+    });
+    #[cfg(feature = "live-test-mocks")]
+    let body = {
+        let mut body = body;
+        body["live_test_mocks"] = serde_json::json!(true);
+        body
+    };
+    let body = Json(body);
     let status = if ok {
         axum::http::StatusCode::OK
     } else {
@@ -16091,13 +17991,13 @@ async fn handle_reliability_summary_http(
                 .into_response();
         }
     };
-    if state.jwt_config.verify_access_token(token).is_err() {
+    let Ok(caller) = authenticate_jwt(&state, token) else {
         return (
             axum::http::StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": "invalid or expired token"})),
         )
             .into_response();
-    }
+    };
 
     let agent_id = match params.agent_id.as_deref() {
         Some(id) if !id.is_empty() => id.to_owned(),
@@ -16108,6 +18008,11 @@ async fn handle_reliability_summary_http(
             .into_response();
         }
     };
+    // v1.81 P1g: another person's Personal employee's reliability record is
+    // its owner's (HTTP has no step-up path).
+    if caller.hides_agent(&agent_id) {
+        return personal_http_refusal();
+    }
 
     let window_days = params.window_days.unwrap_or(7).clamp(1, 365);
 
@@ -16151,111 +18056,367 @@ async fn handle_reliability_summary_http(
 
 // ── MCP OAuth callback endpoint ─────────────────────────────
 
-/// Query parameters from the OAuth provider redirect.
-#[derive(serde::Deserialize)]
-struct OAuthCallbackParams {
-    code: String,
-    state: String,
-}
-
-/// GET /api/mcp/oauth/callback — Handles the OAuth redirect from the provider.
+/// GET /api/mcp/oauth/callback — fixed redacted result, including malformed,
+/// rejected and code-less replies. Identifiable state is consumed once by host.
 async fn handle_mcp_oauth_callback(
     State(state): State<Arc<AppState>>,
-    axum::extract::Query(params): axum::extract::Query<OAuthCallbackParams>,
-) -> impl IntoResponse {
-    // Look up the pending OAuth flow by state nonce
-    let pending = {
-        let mut map = state.handler.mcp_oauth_pending().write().await;
-        crate::mcp_oauth::cleanup_pending(&mut map);
-        map.remove(&params.state)
-    };
-
-    let pending = match pending {
-        Some(p) => p,
-        None => {
-            warn!("MCP OAuth callback with unknown state parameter");
-            return axum::response::Html(
-                "<html><body><h2>Authentication failed</h2>\
-                 <p>Unknown or expired OAuth state. Please try again from the dashboard.</p>\
-                 </body></html>"
-                    .to_string(),
-            );
-        }
-    };
-
-    // Exchange the authorization code for tokens
-    let token = match crate::mcp_oauth::exchange_code(
-        &pending.config,
-        &params.code,
-        &pending.code_verifier,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> axum::response::Response {
+    let user_db = Arc::clone(&state.user_db);
+    let result = crate::mcp_oauth::complete_callback_query(
+        state.handler.home_dir(),
+        state.handler.mcp_oauth_pending(),
+        query.as_deref().unwrap_or(""),
+        move |actor| {
+            user_db
+                .live_user_context(actor)
+                .is_ok_and(|ctx| ctx.is_some_and(|ctx| ctx.is_admin()))
+                || (actor == "system" && !has_users(&user_db))
+        },
     )
-    .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            warn!(provider = %pending.provider_id, error = %e, "MCP OAuth token exchange failed");
-            return axum::response::Html(format!(
-                "<html><body><h2>Authentication failed</h2>\
-                 <p>Token exchange error: {e}</p>\
-                 <p>Please close this window and try again.</p>\
-                 </body></html>"
-            ));
-        }
-    };
-
-    // Save the token to disk
-    let home_dir = state.handler.home_dir();
-    if let Err(e) = crate::mcp_oauth::upsert_token(home_dir, token) {
-        warn!(error = %e, "Failed to save MCP OAuth token");
-        return axum::response::Html(format!(
-            "<html><body><h2>Authentication failed</h2>\
-             <p>Failed to save token: {e}</p>\
-             </body></html>"
-        ));
-    }
-
-    info!(provider = %pending.provider_id, "MCP OAuth authentication successful");
-
-    // Connecting Google IS the opt-in: flip the `[integrations]
-    // google_workspace` gate so the 19 workspace tools actually reach agents.
-    // Leaving it to a manual config.toml edit made "connected" a lie — the
-    // credential test passed while every tool call dead-ended.
-    if pending.provider_id == "google" {
-        match crate::google_workspace::enable_integration(home_dir) {
-            Ok(true) => info!("enabled [integrations] google_workspace in config.toml"),
-            Ok(false) => {}
-            Err(e) => {
-                warn!(error = %e, "could not auto-enable google_workspace integration; enable it manually in config.toml")
-            }
-        }
-    }
-    // H8 (2026-09 feature audit): GitHub now has the same deny-by-default
-    // gate Google does, so connecting has to open it for the same reason —
-    // otherwise the connection test goes green while every GitHub tool call
-    // dead-ends on the closed gate.
-    if pending.provider_id == "github" {
-        match crate::github_workspace::enable_integration(home_dir) {
+    .await;
+    if matches!(result.as_deref(), Ok("github")) {
+        match crate::github_workspace::enable_integration(state.handler.home_dir()) {
             Ok(true) => info!("enabled [integrations] github in config.toml"),
             Ok(false) => {}
-            Err(e) => {
-                warn!(error = %e, "could not auto-enable github integration; enable it manually in config.toml")
+            Err(_) => {
+                warn!("could not auto-enable github integration; enable it manually in config.toml")
             }
         }
     }
+    // Google master enable already belongs to its same-ticket three-point
+    // publication. A generic enable here would rotate/invalidate its source.
+    let error = result.as_ref().err().and_then(crate::mcp_oauth::CallbackFailure::google_code);
+    // RM-129: link back through the operator-declared public_url (sub-path
+    // included). Unset or invalid → no link, as before; the query/provider
+    // text never influences the target beyond picking a fixed tab.
+    let google = matches!(result.as_deref(), Ok("google")) || error.is_some();
+    let back = mcp_oauth_callback_back_link(state.handler.home_dir(), google);
+    mcp_oauth_callback_html_with_error(result.is_ok(), error, back.as_deref())
+}
+/// `<public_url>/manage/integrations?tab=google|mcp`, or `None` when no valid
+/// `[dashboard] public_url` is configured.
+fn mcp_oauth_callback_back_link(home: &std::path::Path, google: bool) -> Option<String> {
+    let base = crate::deep_link::configured_public_base(home).ok().flatten()?;
+    let tab = if google { "google" } else { "mcp" };
+    Some(format!("{}/manage/integrations?tab={tab}", crate::deep_link::base_prefix(&base)))
+}
+#[cfg(test)]
+fn mcp_oauth_callback_html(success: bool) -> axum::response::Response {
+    mcp_oauth_callback_html_with_error(success, None, None)
+}
+fn mcp_oauth_callback_html_with_error(success: bool, error: Option<&str>, back: Option<&str>) -> axum::response::Response {
+    let text = if success {
+        "<h2>Authentication Successful</h2><p>You can close this window and return to the dashboard.</p>"
+    } else {
+        match error.map(crate::mcp_oauth::google_callback_error) {
+            Some("access_denied") => "<h2>Authentication failed</h2><p>access_denied: Consent was declined. Return to the dashboard, retry, and allow the requested access.</p>",
+            Some("admin_policy_enforced") => "<h2>Authentication failed</h2><p>admin_policy_enforced: Ask your Workspace administrator to allow this app, then retry from the dashboard.</p>",
+            Some("invalid_scope") => "<h2>Authentication failed</h2><p>invalid_scope: Check Data Access scopes in Google Cloud Console, then retry from the dashboard.</p>",
+            _ => "<h2>Authentication failed</h2><p>Please return to the dashboard and start a new connection.</p>",
+        }
+    };
+    let link = back
+        .map(|href| format!("<p><a href=\"{}\">Back to the dashboard</a></p>", html_escape(href)))
+        .unwrap_or_default();
+    let body = format!("<!doctype html><html><body>{text}{link}</body></html>");
+    let mut response = axum::response::Html(body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("referrer-policy"),
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("content-security-policy"),
+        axum::http::HeaderValue::from_static(
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    response
+}
 
-    axum::response::Html(
-        "<html><body style=\"font-family: system-ui, sans-serif; display: flex; \
-         justify-content: center; align-items: center; height: 100vh; margin: 0; \
-         background: #fafaf9;\">\
-         <div style=\"text-align: center;\">\
-         <h2 style=\"color: #1c1917;\">Authentication Successful</h2>\
-         <p style=\"color: #78716c;\">You can close this window and return to the dashboard.</p>\
-         </div></body></html>"
-            .to_string(),
-    )
+#[cfg(test)]
+mod home_callback_response_tests {
+    use super::*;
+    #[tokio::test]
+    async fn google_callback_html_uses_closed_actionable_errors_only() {
+        for (code, expected) in [("access_denied", "Consent was declined"), ("admin_policy_enforced", "Workspace administrator"), ("invalid_scope", "Data Access"), ("<script>private-token</script>", "start a new connection")] {
+            let response = mcp_oauth_callback_html_with_error(false, Some(code), None);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let text = std::str::from_utf8(&body).unwrap();
+            assert!(text.contains(expected));
+            assert!(!text.contains("private-token"));
+            assert!(!text.contains("<script>"));
+        }
+    }
+    #[tokio::test]
+    async fn callback_html_is_fixed_redacted_and_has_no_store_or_referrer() {
+        for success in [false, true] {
+            let response = mcp_oauth_callback_html(success);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&body).unwrap();
+            assert!(!text.contains("error_description"));
+            assert!(!text.contains("owned-code"));
+            assert!(text.contains(if success {
+                "Authentication Successful"
+            } else {
+                "Authentication failed"
+            }));
+        }
+    }
 }
 
 // ── Remote MCP OAuth callback (remote_mcp) ──────────────────
+
+/// Receipt is unauthenticated, but cannot exchange credentials. The redirect
+/// carries only state; the original verified dashboard login must finish it.
+async fn handle_personal_google_callback(
+    State(state): State<Arc<AppState>>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> axum::response::Response {
+    personal_google_callback_response(state.handler.home_dir(), query.as_deref().unwrap_or(""))
+}
+
+fn personal_google_callback_response(
+    home: &std::path::Path,
+    query: &str,
+) -> axum::response::Response {
+    let result =
+        crate::google_personal::pending::callback_values(query).and_then(|(nonce, code)| {
+            crate::google_personal::pending::receive_code(home, &nonce, &code)
+                .map(|(base, _)| (nonce, base))
+        });
+    let mut response = match result {
+        Ok((nonce, base)) => {
+            let target = format!("{base}/me/connections?google_state={nonce}");
+            axum::response::Redirect::to(&target).into_response()
+        }
+        Err(message) => axum::response::Html(format!(
+            "<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\"><title>{product} Google</title></head><body><h1>Google 連結未完成</h1><p>{}</p><p>請回到 {product}「我的連線」。</p></body></html>", html_escape(&message), product = html_escape(&crate::distributor_brand::product_name())
+        )).into_response(),
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("referrer-policy"),
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("content-security-policy"),
+        axum::http::HeaderValue::from_static(
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    response
+}
+
+#[cfg(test)]
+mod personal_google_callback_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn callbacks_use_saved_dashboard_bases_after_config_changes() {
+        let home = tempfile::tempdir().unwrap();
+        for base in ["https://dashboard.example", "https://dashboard.example/agents"] {
+            let nonce = crate::google_personal::pending::insert(crate::google_personal::pending::Pending {
+                home: home.path().into(),
+                user_id: "alice".into(),
+                session_ref: uuid::Uuid::new_v4().to_string(),
+                redirect_uri: format!("{base}/api/me/google/callback"),
+                dashboard_base: base.into(),
+                paste: false,
+                code_verifier: "verifier".into(),
+                client_id: "fixture".into(),
+                client_secret: "secret".into(),
+                epoch: 1,
+                google_data_consent: crate::google_data_consent::Evidence::issue("alice").unwrap(),
+                meeting_recordings: false,
+                drive_tools: false,
+                drive_write: false,
+                chat_read: false,
+        chat_send: false,
+                expected_connection: None,
+                expected_home_write: None,
+                created: std::time::Instant::now(),
+                code: None,
+            });
+            std::fs::write(home.path().join("config.toml"),
+                "[dashboard]\npublic_url = \"https://different.example/changed\"\n").unwrap();
+            let response = personal_google_callback_response(home.path(), &format!("state={nonce}&code=fixture"));
+            assert_eq!(response.headers()[axum::http::header::LOCATION],
+                format!("{base}/me/connections?google_state={nonce}"));
+            for ok in [true, false] {
+                let response = remote_mcp_result_page(ok, "fixture", Some(base));
+                let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+                let html = String::from_utf8(body.to_vec()).unwrap();
+                assert!(html.contains(&format!("href=\"{base}/manage/integrations?tab=mcp&amp;mcp_tab=remote\"")));
+                assert!(!html.contains("different.example"));
+            }
+        }
+    }
+
+    /// RM-129 end to end inside the gateway: a sub-path public_url produces a
+    /// prefixed Google callback URI at start and a prefixed landing redirect,
+    /// even when the browser origin differs; the allowlist is still applied.
+    #[tokio::test]
+    async fn sub_path_public_url_prefixes_google_callback_and_landing() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[dashboard]\npublic_url = \"https://example.com/agents/\"\n").unwrap();
+        let allowed = vec!["example.com".to_string(), "alt.example.com".to_string()];
+        for origin in ["https://example.com", "https://alt.example.com"] {
+            let (plan, base) = crate::remote_mcp::connect::dashboard_redirect_plan(
+                home.path(), origin, &allowed, crate::google_personal::flow::CALLBACK_PATH,
+            ).unwrap();
+            assert_eq!(plan.redirect_uri(), "https://example.com/agents/api/me/google/callback", "{origin}");
+            assert_eq!(base, "https://example.com/agents");
+            let nonce = crate::google_personal::pending::insert(crate::google_personal::pending::Pending {
+                home: home.path().into(),
+                user_id: "alice".into(),
+                session_ref: uuid::Uuid::new_v4().to_string(),
+                redirect_uri: plan.redirect_uri().into(),
+                dashboard_base: base,
+                paste: false,
+                code_verifier: "verifier".into(),
+                client_id: "fixture".into(),
+                client_secret: "secret".into(),
+                epoch: 1,
+                google_data_consent: crate::google_data_consent::Evidence::issue("alice").unwrap(),
+                meeting_recordings: false,
+                drive_tools: false,
+                drive_write: false,
+                chat_read: false,
+        chat_send: false,
+                expected_connection: None,
+                expected_home_write: None,
+                created: std::time::Instant::now(),
+                code: None,
+            });
+            let response = personal_google_callback_response(home.path(), &format!("state={nonce}&code=fixture"));
+            assert_eq!(response.headers()[axum::http::header::LOCATION],
+                format!("https://example.com/agents/me/connections?google_state={nonce}"));
+        }
+        // An unlisted origin is never promoted to a direct redirect.
+        let (plan, _) = crate::remote_mcp::connect::dashboard_redirect_plan(
+            home.path(), "https://evil.example.org", &allowed, crate::google_personal::flow::CALLBACK_PATH,
+        ).unwrap();
+        assert!(matches!(plan, crate::remote_mcp::connect::RedirectPlan::Paste { .. }));
+    }
+
+    #[tokio::test]
+    async fn builtin_oauth_callback_page_links_back_through_public_url() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(mcp_oauth_callback_back_link(home.path(), true), None, "unset → no link");
+        std::fs::write(home.path().join("config.toml"),
+            "[dashboard]\npublic_url = \"https://example.com/agents/\"\n").unwrap();
+        assert_eq!(mcp_oauth_callback_back_link(home.path(), true).as_deref(),
+            Some("https://example.com/agents/manage/integrations?tab=google"));
+        let back = mcp_oauth_callback_back_link(home.path(), false);
+        assert_eq!(back.as_deref(), Some("https://example.com/agents/manage/integrations?tab=mcp"));
+        let response = mcp_oauth_callback_html_with_error(true, None, back.as_deref());
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("href=\"https://example.com/agents/manage/integrations?tab=mcp\""), "{html}");
+        std::fs::write(home.path().join("config.toml"),
+            "[dashboard]\npublic_url = \"https://example.com/agents?x=1\"\n").unwrap();
+        assert_eq!(mcp_oauth_callback_back_link(home.path(), false), None, "invalid → no link");
+    }
+
+    #[tokio::test]
+    async fn callback_has_no_store_no_referrer_and_redirects_without_code() {
+        let home = tempfile::tempdir().unwrap();
+        let nonce =
+            crate::google_personal::pending::insert(crate::google_personal::pending::Pending {
+                home: home.path().into(),
+                user_id: "alice".into(),
+                session_ref: uuid::Uuid::new_v4().to_string(),
+                redirect_uri: "https://dashboard.example/api/me/google/callback".into(),
+                dashboard_base: "https://dashboard.example".into(),
+                paste: false,
+                code_verifier: "VERIFIER_MUST_NOT_LEAK".into(),
+                client_id: "fixture".into(),
+                client_secret: "SECRET_MUST_NOT_LEAK".into(),
+                epoch: 1,
+                google_data_consent: crate::google_data_consent::Evidence::issue("alice").unwrap(),
+                meeting_recordings: false,
+                drive_tools: false,
+                drive_write: false,
+                chat_read: false,
+        chat_send: false,
+                expected_connection: None,
+                expected_home_write: None,
+                created: std::time::Instant::now(),
+                code: None,
+            });
+        let response = personal_google_callback_response(
+            home.path(),
+            &format!("state={nonce}&code=CODE_MUST_NOT_LEAK"),
+        );
+        assert_eq!(response.status(), axum::http::StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[axum::http::header::LOCATION],
+            format!("https://dashboard.example/me/connections?google_state={nonce}")
+        );
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("MUST_NOT_LEAK"));
+        let error = personal_google_callback_response(
+            home.path(),
+            "state=unknown&error=%3Cscript%3Ealert(1)%3C/script%3E",
+        );
+        let body = axum::body::to_bytes(error.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("<script>"));
+    }
+}
+
+async fn handle_company_tool_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(pairs): axum::extract::Query<Vec<(String, String)>>,
+) -> axum::response::Response {
+    use crate::remote_mcp::company_connect;
+    let mut values = std::collections::HashMap::new();
+    for (key, value) in pairs {
+        if values.insert(key, value).is_some() {
+            return remote_mcp_result_page(false, company_connect::REFUSED, None);
+        }
+    }
+    if values.contains_key("error") { return remote_mcp_result_page(false, company_connect::REFUSED, None); }
+    let nonce = values.get("state").map(String::as_str).unwrap_or("");
+    let result = company_connect::receive(state.handler.home_dir(), nonce,
+        values.get("code").map(String::as_str).unwrap_or(""), values.get("iss").map(String::as_str));
+    let Ok((base, paste, mode, server)) = result else { return remote_mcp_result_page(false, company_connect::REFUSED, None); };
+    if paste {
+        return remote_mcp_result_page(true, "授權回應已收到，請回原控制台完成連線。", None);
+    }
+    let page = if mode == duduclaw_core::company_tools::AuthMode::Member { "me/connections" } else { "manage/tools" };
+    let Ok(mut destination) = url::Url::parse(&format!("{base}/{page}")) else {
+        return remote_mcp_result_page(false, company_connect::REFUSED, None);
+    };
+    destination.query_pairs_mut().append_pair("tool_state", nonce).append_pair("tool_server", &server);
+    let mut response = axum::response::Redirect::to(destination.as_str()).into_response();
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("referrer-policy", axum::http::HeaderValue::from_static("no-referrer"));
+    response
+}
 
 fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -16276,21 +18437,28 @@ fn html_escape(s: &str) -> String {
 /// The small page the browser lands on after a remote MCP sign-in. Every
 /// inserted value is HTML-escaped.
 fn remote_mcp_result_page(ok: bool, message: &str, back: Option<&str>) -> axum::response::Response {
-    let title = if ok { "Connected" } else { "Sign-in did not complete" };
+    let title = if ok {
+        "Connected"
+    } else {
+        "Sign-in did not complete"
+    };
     let link = match back {
-        Some(origin) => format!(
-            "<p><a href=\"{}\" style=\"color:#b45309\">Back to the dashboard</a></p>",
-            html_escape(&format!("{origin}/manage/integrations?tab=mcp&mcp_tab=remote"))
+        Some(base) => format!(
+            "<p><a href=\"{}\" style=\"color:#8A5A10\">Back to the dashboard</a></p>",
+            html_escape(&format!(
+                "{base}/manage/integrations?tab=mcp&mcp_tab=remote"
+            ))
         ),
-        None => "<p style=\"color:#78716c\">You can close this window.</p>".to_string(),
+        None => "<p style=\"color:#5B6470\">You can close this window.</p>".to_string(),
     };
     let body = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
-         <title>DuDuClaw</title></head><body style=\"font-family:system-ui,sans-serif;display:flex;justify-content:center;\
-         align-items:center;min-height:100vh;margin:0;background:#fafaf9;color:#1c1917\"><div style=\"max-width:32rem;padding:1.5rem;text-align:center\">\
-         <h2>{}</h2><p style=\"color:#57534e\">{}</p>{link}</div></body></html>",
+         <title>{product}</title></head><body style=\"font-family:system-ui,sans-serif;display:flex;justify-content:center;\
+         align-items:center;min-height:100vh;margin:0;background:#F5F4F0;color:#102B48\"><div style=\"max-width:32rem;padding:1.5rem;text-align:center\">\
+         <h2>{}</h2><p style=\"color:#5B6470\">{}</p>{link}</div></body></html>",
         html_escape(title),
         html_escape(message),
+        product = html_escape(&crate::distributor_brand::product_name()),
     );
     let mut resp = axum::response::Html(body).into_response();
     let headers = resp.headers_mut();
@@ -16309,41 +18477,60 @@ fn remote_mcp_result_page(ok: bool, message: &str, back: Option<&str>) -> axum::
 /// `mcp.remote_connect`.
 async fn handle_remote_mcp_oauth_callback(
     State(state): State<Arc<AppState>>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::Query(pairs): axum::extract::Query<Vec<(String, String)>>,
 ) -> axum::response::Response {
     use crate::remote_mcp;
     let home = state.handler.home_dir().to_path_buf();
-    let st = params.get("state").map(String::as_str).unwrap_or("");
-    if let Some(err) = params.get("error") {
-        let pending = remote_mcp::connect::cancel_pending(st);
-        let back = pending.as_ref().map(|p| p.redirect_origin.clone());
-        if let Some(p) = &pending {
-            remote_mcp::audit(
-                &home,
-                remote_mcp::AUDIT_CONNECT_FAILED,
-                &p.agent_id,
-                serde_json::json!({ "agent_id": p.agent_id, "server": p.server, "error": duduclaw_core::truncate_chars(err, 100) }),
-            );
+    let mut params = std::collections::HashMap::new();
+    for (key, value) in pairs {
+        if params.insert(key.clone(), value).is_some()
+            && matches!(key.as_str(), "state" | "code" | "error" | "iss")
+        {
+            return remote_mcp_result_page(false, "The sign-in response contains repeated parameters.", None);
         }
-        let desc = params.get("error_description").map(String::as_str).unwrap_or("");
-        let msg = duduclaw_core::truncate_chars(&format!("The authorization server answered: {err} {desc}"), 300);
-        return remote_mcp_result_page(false, &msg, back.as_deref());
+    }
+    let st = params.get("state").map(String::as_str).unwrap_or("");
+    let issuer = params.get("iss").map(String::as_str);
+    if let Some(err) = params.get("error") {
+        let pending = match remote_mcp::connect::cancel_pending_with_issuer(st, issuer) {
+            Ok(pending) => pending,
+            Err(error) => return remote_mcp_result_page(false, &error, None),
+        };
+        let back = pending.dashboard_base.clone();
+        remote_mcp::audit(
+            &home,
+            remote_mcp::AUDIT_CONNECT_FAILED,
+            &pending.agent_id,
+            serde_json::json!({ "agent_id": pending.agent_id, "server": pending.server, "error": duduclaw_core::truncate_chars(err, 100) }),
+        );
+        let desc = params
+            .get("error_description")
+            .map(String::as_str)
+            .unwrap_or("");
+        let msg = duduclaw_core::truncate_chars(
+            &format!("The authorization server answered: {err} {desc}"),
+            300,
+        );
+        return remote_mcp_result_page(false, &msg, Some(&back));
     }
     let code = params.get("code").map(String::as_str).unwrap_or("");
-    match remote_mcp::connect::complete_callback(&home, st, code).await {
+    match remote_mcp::connect::complete_callback_with_issuer(&home, st, code, issuer).await {
         Ok(done) => match crate::handlers::finish_remote_sign_in(&home, &done).await {
             Ok(()) => {
                 info!(agent = %done.agent_id, server = %done.server, "remote MCP sign-in completed");
                 remote_mcp_result_page(
                     true,
-                    &format!("{} is connected for {}. Return to the dashboard.", done.server, done.agent_id),
-                    Some(&done.redirect_origin),
+                    &format!(
+                        "{} is connected for {}. Return to the dashboard.",
+                        done.server, done.agent_id
+                    ),
+                    Some(&done.dashboard_base),
                 )
             }
             Err(e) => remote_mcp_result_page(
                 false,
                 &format!("Signed in, but the employee's MCP settings could not be updated: {e}"),
-                Some(&done.redirect_origin),
+                Some(&done.dashboard_base),
             ),
         },
         Err(e) => {
@@ -16392,9 +18579,10 @@ mod owner_verify_tests {
         let (event_tx, _) = broadcast::channel(4);
         Arc::new(AppState {
             auth: AuthManager::new(None),
-            handler: MethodHandler::new(home.clone()).await,
+            handler: Arc::new(MethodHandler::new(home.clone()).await),
             tx,
             event_tx,
+            prepared_events: Default::default(),
             user_db: Arc::new(user_db),
             jwt_config: Arc::new(JwtConfig::new(b"owner-verify-test-secret-32-bytes!!")),
             otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
@@ -16829,7 +19017,7 @@ mod origin_allowlist_tests {
     fn loopback_allowed_by_default_external_blocked() {
         // (a) With an empty extra list, only built-in loopback origins pass.
         assert!(origin_is_allowed_with(
-            &origin_headers("http://localhost:18789"),
+            &origin_headers("http://localhost:18889"),
             &[]
         ));
         assert!(origin_is_allowed_with(
@@ -17110,9 +19298,8 @@ mod pre_auth_handshake_tests {
 }
 
 /// Process-wide A2A signer, initialized once from the on-disk key (generating it
-/// on first use). `None` means key load/generation failed — the card is served
-/// unsigned (fail-open on availability, fail-closed on integrity: an unsigned
-/// card is honest about its lack of a signature). A warning is logged once.
+/// on first use). `None` means key load/generation failed; card endpoints
+/// refuse to serve an unsigned replacement. A warning is logged once.
 fn a2a_signer() -> Option<&'static crate::a2a_signing::A2aSigner> {
     use std::sync::OnceLock;
     static SIGNER: OnceLock<Option<crate::a2a_signing::A2aSigner>> = OnceLock::new();
@@ -17131,51 +19318,12 @@ fn a2a_signer() -> Option<&'static crate::a2a_signing::A2aSigner> {
                     Some(signer)
                 }
                 Err(e) => {
-                    warn!("A2A 簽章金鑰不可用，Agent Card 將以未簽章方式提供：{e}");
+                    warn!("A2A 簽章金鑰不可用，暫停提供 Agent Card：{e}");
                     None
                 }
             }
         })
         .as_ref()
-}
-
-/// Build the unsigned A2A Agent Card body (existing fields, unchanged).
-fn build_agent_card() -> serde_json::Value {
-    serde_json::json!({
-        "name": "DuDuClaw Agent",
-        "description": "AI agent with channel routing, memory, and self-evolution",
-        // Same shared resolver `duduclaw run` uses (env > config.toml
-        // [gateway] port > default) — this used to read `DUDUCLAW_PORT` only
-        // and default to a stale 3000 (the gateway's actual default is
-        // 18789), so an unconfigured A2A client following this card's `url`
-        // with no env var set landed on a dead port.
-        "url": format!(
-            "http://localhost:{}",
-            duduclaw_core::gateway_port_for_home(&duduclaw_core::duduclaw_home()).0
-        ),
-        "version": crate::updater::current_version(),
-        "capabilities": {
-            "streaming": true,
-            "multi_turn": true,
-            "tool_use": true,
-        },
-        "skills": [
-            {"name": "chat", "description": "Multi-turn conversation", "tags": ["conversation"]},
-            {"name": "channel_messaging", "description": "Telegram/LINE/Discord messaging", "tags": ["messaging"]},
-            {"name": "memory", "description": "Search and store memories", "tags": ["memory"]},
-        ],
-    })
-}
-
-async fn well_known_agent_card() -> axum::Json<serde_json::Value> {
-    let mut card = build_agent_card();
-    // A2A v1.0 signature — only added when a signer is available; original
-    // fields are never modified (only-add invariant). Fail-closed on error =>
-    // serve the unsigned card rather than a 500.
-    if let Some(signer) = a2a_signer() {
-        signer.sign_card(&mut card);
-    }
-    axum::Json(card)
 }
 
 /// JWKS endpoint advertising the A2A signing public key (RFC 8037 OKP/Ed25519).
@@ -17322,3 +19470,844 @@ async fn reconcile_workflows_on_boot(home_dir: &std::path::Path) {
         Err(e) => warn!(error = %e, "workflow boot reconciliation unavailable"),
     }
 }
+
+#[cfg(test)]
+mod live_events_socket_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    // Argon2 hashes recovery codes in debug builds, which can be slow under CI load.
+    const SOCKET_FRAME_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn next_json(client: &mut Client) -> Value {
+        tokio::time::timeout(SOCKET_FRAME_DEADLINE, async {
+            loop {
+                match client.next().await.expect("socket open").expect("valid frame") {
+                    ClientMessage::Text(text) => return serde_json::from_str(&text).unwrap(),
+                    ClientMessage::Ping(data) => client.send(ClientMessage::Pong(data)).await.unwrap(),
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        }).await.expect("socket frame deadline")
+    }
+
+    // Observe the real socket task, including panics, and inject output that
+    // already passed authorization to exercise the final-delivery race.
+    pub(super) type PushPause = (tokio::sync::oneshot::Sender<bool>, tokio::sync::oneshot::Receiver<()>);
+    pub(super) type SharedPushPause = Arc<std::sync::Mutex<Option<PushPause>>>;
+    pub(super) type SharedUnsubscribeAfterStage = Arc<std::sync::Mutex<Option<crate::live_events::RunSelector>>>;
+    pub(super) struct SocketProbe {
+        pub(super) steps: tokio::sync::mpsc::Sender<crate::live_events::ReadyRunStep>,
+        pub(super) identity: tokio::sync::watch::Receiver<(u64, UserContext)>,
+        pub(super) subscriptions: crate::live_events::RunSubscriptions,
+        pub(super) events: broadcast::Sender<Arc<crate::handlers::PreparedPush>>,
+        pub(super) push_pause: SharedPushPause,
+        pub(super) handover_pause: SharedPushPause,
+        pub(super) unsubscribe_after_stage: SharedUnsubscribeAfterStage,
+    }
+    pub(super) struct SocketTestHooks {
+        pub(super) ready: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<SocketProbe>>>,
+        pub(super) checked: tokio::sync::mpsc::UnboundedSender<(bool, bool, bool)>,
+        pub(super) push_pause: SharedPushPause,
+        pub(super) handover_pause: SharedPushPause,
+        pub(super) unsubscribe_after_stage: SharedUnsubscribeAfterStage,
+    }
+    tokio::task_local! {
+        pub(super) static SOCKET_TEST_HOOKS: SocketTestHooks;
+    }
+
+    struct MfaSocket {
+        _home: Arc<tempfile::TempDir>,
+        state: Arc<AppState>,
+        user: duduclaw_auth::User,
+        ctx: UserContext,
+        client: Client,
+        probe: SocketProbe,
+        checked: tokio::sync::mpsc::UnboundedReceiver<(bool, bool, bool)>,
+        done: tokio::sync::oneshot::Receiver<Result<(), tokio::task::JoinError>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for MfaSocket {
+        fn drop(&mut self) { self.server.abort(); }
+    }
+    impl MfaSocket {
+        async fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join("config.toml"), "[auth]\nmfa_enforced=false\n").unwrap();
+            let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
+            let user = db.create_user(&format!("socket-{}@example.test", uuid::Uuid::new_v4()), "Socket", "password-test", duduclaw_auth::UserRole::Admin).unwrap();
+            let jwt = Arc::new(JwtConfig::new(b"live-events-test-secret-32-bytes!!"));
+            let handler = MethodHandler::new(home.path().to_path_buf()).await;
+            handler.set_user_db(db.clone(), jwt.clone()).await;
+            handler.set_edition_override(Some(duduclaw_core::EditionProfile::Enterprise)).await;
+            let (tx, _) = broadcast::channel(4);
+            let (event_tx, _) = broadcast::channel(4);
+            let state = Arc::new(AppState {
+                auth: AuthManager::new(None), handler: Arc::new(handler), tx, event_tx,
+                prepared_events: Default::default(), user_db: db, jwt_config: jwt,
+                otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(home.path().to_path_buf(), reqwest::Client::new())),
+                home_dir: home.path().to_path_buf(),
+            });
+            Self::connect(Arc::new(home), state, user).await
+        }
+        async fn connect(home: Arc<tempfile::TempDir>, state: Arc<AppState>, user: duduclaw_auth::User) -> Self {
+            let token = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+            let ctx = authenticate_jwt(&state, &token).unwrap();
+            Self::connect_credential(home, state, user, json!({"jwt":token}), ctx).await
+        }
+        async fn connect_credential(home: Arc<tempfile::TempDir>, state: Arc<AppState>, user: duduclaw_auth::User,
+            params: Value, ctx: UserContext) -> Self {
+            let (ready_tx, ready) = tokio::sync::oneshot::channel();
+            let (checked_tx, checked) = tokio::sync::mpsc::unbounded_channel();
+            let (done_tx, done) = tokio::sync::oneshot::channel();
+            let hooks = Arc::new(std::sync::Mutex::new(Some((SocketTestHooks {
+                ready: std::sync::Mutex::new(Some(ready_tx)), checked: checked_tx,
+                push_pause: Default::default(), handover_pause: Default::default(),
+                unsubscribe_after_stage: Arc::default(),
+            }, done_tx))));
+            let socket_state = state.clone();
+            let app = Router::new().route("/ws", get(move |ws: WebSocketUpgrade| {
+                let state = socket_state.clone();
+                let hooks = hooks.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let (hooks, done) = hooks.lock().unwrap().take().unwrap();
+                        let result = tokio::spawn(SOCKET_TEST_HOOKS.scope(hooks,
+                            handle_socket(socket, state, "127.0.0.1:12345".parse().unwrap()))).await;
+                        let _ = done.send(result);
+                    })
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+            client.send(ClientMessage::Text(json!({"type":"req","id":"connect","method":"connect","params":params}).to_string().into())).await.unwrap();
+            assert_eq!(next_json(&mut client).await["ok"], true);
+            let probe = tokio::time::timeout(std::time::Duration::from_secs(5), ready).await.unwrap().unwrap();
+            probe.subscriptions.update(crate::live_events::RunSelector::Run("test-run".into()), true).unwrap();
+            let mut fixture = Self { _home: home, state, user, ctx, client, probe, checked, done, server };
+            fixture.check((true, false, true)).await;
+            // Drain the initial heartbeat so silence assertions include every frame.
+            assert!(matches!(fixture.client.next().await.unwrap().unwrap(), ClientMessage::Ping(_)));
+            fixture.client.send(ClientMessage::Pong(vec![].into())).await.unwrap();
+            fixture
+        }
+        async fn other_connection(&self) -> Self {
+            let user = self.state.user_db.get_user(&self.user.id).unwrap().unwrap();
+            Self::connect(self._home.clone(), self.state.clone(), user).await
+        }
+        async fn rpc(&mut self, method: &str, params: Value) -> Value {
+            self.client.send(ClientMessage::Text(json!({"type":"req","id":method,"method":method,"params":params})
+                .to_string().into())).await.unwrap();
+            let response = next_json(&mut self.client).await;
+            assert_eq!(response["id"], method, "unexpected frame before RPC response: {response}");
+            response
+        }
+        async fn begin_enrollment(&mut self) -> Value {
+            let response = self.rpc("mfa.enroll_begin", json!({"password":"password-test"})).await;
+            assert_eq!(response["ok"], true, "enrollment begin failed: {response}");
+            let begin = &response["payload"];
+            json!({"enrollment_token":begin["enrollment_token"],"code":totp(begin["secret"].as_str().unwrap())})
+        }
+        async fn enroll(&mut self) -> Value {
+            let params = self.begin_enrollment().await;
+            let response = self.rpc("mfa.enroll_confirm", params).await;
+            assert_eq!(response["ok"], true, "enrollment confirm failed: {response}");
+            response["payload"].clone()
+        }
+        fn pause_next_push(&self) -> (tokio::sync::oneshot::Receiver<bool>, tokio::sync::oneshot::Sender<()>) {
+            let (filtered_tx, filtered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            *self.probe.push_pause.lock().unwrap() = Some((filtered_tx, release_rx));
+            (filtered, release)
+        }
+        async fn subscribe_real_run(&mut self) -> String {
+            let store = crate::run_steps::shared_store(&self.state.home_dir).unwrap();
+            let id = store.record_dispatch_run("sales", "dispatch", "2026-10-31T00:00:00Z",
+                "2026-10-31T00:01:00Z", "completed", "test prompt", "", &[]).unwrap();
+            let run = format!("dispatch:{id}");
+            let response = self.rpc("runs.subscribe", json!({"run_id":run})).await;
+            assert_eq!(response["ok"], true, "run subscription failed: {response}");
+            run
+        }
+        async fn published_step(&mut self, run: &str, seq: u64) {
+            // Exercise BOTH real authorizers, rather than the ready-queue
+            // injection used by the final-delivery-only tests below.
+            crate::live_events::publish_step(&self.state.home_dir, "sales", run, "Read", "started");
+            let step = next_json(&mut self.client).await;
+            assert_eq!(step["event"], "run.step");
+            assert_eq!(step["payload"]["run_id"], run);
+            assert_eq!(step["seq"], seq);
+        }
+        async fn check(&mut self, expected: (bool, bool, bool)) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if self.checked.recv().await.expect("socket task still running") == expected { break; }
+                }
+            }).await.expect("socket gate deadline");
+        }
+        async fn event(&self, id: u64) {
+            self.named_event("system.status_changed", id).await;
+        }
+        async fn identity_event(&self, id: u64) {
+            // Agent rules always re-read identity, bypassing the TTL cache.
+            self.named_event("agent.status_changed", id).await;
+        }
+        async fn named_event(&self, name: &str, id: u64) {
+            let line = serde_json::to_string(&WsFrame::event(name, json!({"id":id,"agent_id":"sales"}))).unwrap();
+            let frame = crate::handlers::PreparedPush::prepare(self.state.home_dir.clone(), line).await.unwrap();
+            assert!(self.probe.events.send(Arc::new(frame)).is_ok(), "socket event receiver alive");
+        }
+        async fn step(&self) {
+            let revision = self.probe.identity.borrow().0;
+            self.probe.steps.send(crate::live_events::ReadyRunStep {
+                revision,
+                step: crate::live_events::RunStep {
+                    agent_id: "sales".into(), run_id: "test-run".into(), tool: "Read".into(), phase: "started",
+                },
+            }).await.unwrap();
+        }
+        async fn silent(&mut self) {
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(100), self.client.next()).await.is_err(),
+                "paused socket delivered a frame or closed");
+        }
+        async fn finish(&mut self) {
+            self.client.close(None).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.done).await
+                .expect("socket task termination").expect("task monitor alive").expect("socket task must not panic");
+        }
+    }
+
+    #[tokio::test]
+    async fn member_key_open_ws_rechecks_every_call_and_heartbeat() {
+        for reason in ["revoke", "expiry", "epoch", "admin", "switch"] {
+            let base = MfaSocket::new().await;
+            std::fs::write(base._home.path().join("config.toml"), "[member_api_keys]\nenabled=true\n").unwrap();
+            let user = base.state.user_db.create_user("member@socket.test", "Member", "password-test", duduclaw_auth::UserRole::Employee).unwrap();
+            let key = base.state.user_db.member_key_create(&user.id, "x", 1, user.credential_epoch, false, &[]).unwrap();
+            let ctx = crate::member_keys::authenticate(base._home.path(), &base.state.user_db, &key.secret).unwrap();
+            let mut socket = MfaSocket::connect_credential(base._home.clone(), base.state.clone(), user.clone(), json!({"member_key":key.secret}), ctx.clone()).await;
+            assert_eq!(socket.rpc("users.me", json!({})).await["ok"], true);
+            match reason {
+                "revoke" => base.state.user_db.member_key_revoke_own(&user.id, &key.info.id).unwrap(),
+                "epoch" => { base.state.user_db.mfa_operator_reset(&user.email).unwrap(); },
+                "switch" => std::fs::write(base._home.path().join("config.toml"), "[member_api_keys]\nenabled=false").unwrap(),
+                cause => {
+                    let db = rusqlite::Connection::open(base._home.path().join("users.db")).unwrap();
+                    if cause == "expiry" { db.execute("UPDATE member_api_keys SET expires_at='2000-01-01T00:00:00Z'", []).unwrap(); }
+                    else { db.execute("UPDATE users SET role='admin' WHERE id=?1", [&user.id]).unwrap(); }
+                }
+            }
+            assert_eq!(server_mfa::socket_validity(&base.state, &ctx, None, false, true).await,
+                crate::handlers::live_context::SocketValidity::Revoked);
+            let _ = socket.client.send(ClientMessage::Text(json!({"type":"req","id":"after","method":"users.me","params":{}}).to_string().into())).await;
+            tokio::time::timeout(SOCKET_FRAME_DEADLINE, async {
+                loop {
+                    match socket.client.next().await {
+                        None | Some(Err(_)) | Some(Ok(ClientMessage::Close(_))) => break,
+                        Some(Ok(ClientMessage::Ping(data))) => { let _ = socket.client.send(ClientMessage::Pong(data)).await; }
+                        other => panic!("invalid member socket delivered data: {other:?}"),
+                    }
+                }
+            }).await.unwrap();
+        }
+    }
+
+    fn totp(secret: &str) -> String {
+        use hmac::{Hmac, Mac};
+        let mut bytes = Vec::new();
+        let (mut acc, mut bits) = (0u32, 0);
+        for c in secret.bytes() {
+            let v = if c.is_ascii_uppercase() { c - b'A' } else { c - b'2' + 26 };
+            acc = (acc << 5) | v as u32;
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push((acc >> bits) as u8);
+            }
+        }
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&bytes).unwrap();
+        mac.update(&((chrono::Utc::now().timestamp() / 30) as u64).to_be_bytes());
+        let hash = mac.finalize().into_bytes();
+        let offset = (hash[19] & 15) as usize;
+        let value = u32::from_be_bytes(hash[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
+        format!("{:06}", value % 1_000_000)
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_enroll_and_disable_keep_events_and_both_run_authorizers_current() {
+        let mut f = MfaSocket::new().await;
+        let run = f.subscribe_real_run().await;
+        f.identity_event(0).await;
+        assert_eq!(next_json(&mut f.client).await["seq"], 1);
+        f.published_step(&run, 2).await;
+        let mut codes = Value::Null;
+        for (method, seq) in [("mfa.enroll_confirm", 3), ("mfa.disable", 5)] {
+            let mut other = f.other_connection().await;
+            let params = if method == "mfa.enroll_confirm" {
+                f.begin_enrollment().await
+            } else { json!({"password":"password-test","code":codes[0]}) };
+            let old_ctx = f.probe.identity.borrow().1.clone();
+            let mut old_gate = crate::handlers::PushGate::new(&f.state.home_dir, &old_ctx, false);
+            let response = f.rpc(method, params).await;
+            assert_eq!(response["ok"], true, "handover failed: {response}");
+            if method == "mfa.enroll_confirm" { codes = response["payload"]["recovery_codes"].clone(); }
+            let identity_line = serde_json::to_string(&WsFrame::event("agent.status_changed", json!({"agent_id":"sales"}))).unwrap();
+            assert!(old_gate.filter(&identity_line).is_none(), "retired epoch must refuse this event");
+            // Neither authorizer may keep the original epoch. This fails
+            // independently of the broadcast gate if either copy is stale.
+            f.published_step(&run, seq).await;
+            f.identity_event(seq).await;
+            let event = next_json(&mut f.client).await;
+            assert_eq!(event["event"], "agent.status_changed");
+            assert_eq!(event["payload"]["id"], seq);
+            assert_eq!(event["seq"], seq + 1);
+            other.client.send(ClientMessage::Text(json!({"type":"req","id":"retired","method":"mfa.status","params":{}})
+                .to_string().into())).await.unwrap();
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), other.client.next())
+                .await.unwrap().unwrap().unwrap();
+            assert!(matches!(frame, ClientMessage::Close(_)), "other connection survived: {frame:?}");
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut other.done).await
+                .expect("other socket termination").expect("task monitor alive").expect("other socket must not panic");
+        }
+        f.silent().await;
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_handover_reauthorizes_in_flight_push_and_restores_gate() {
+        let mut f = MfaSocket::new().await;
+        let mut codes = Value::Null;
+        let mut seq = 0;
+        for method in ["mfa.enroll_confirm", "mfa.disable"] {
+            let params = if method == "mfa.enroll_confirm" {
+                f.begin_enrollment().await
+            } else { json!({"password":"password-test","code":codes[0]}) };
+            let (filtered, release) = f.pause_next_push();
+            f.identity_event(99).await;
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(5), filtered).await.unwrap().unwrap());
+            let response = f.rpc(method, params).await;
+            assert_eq!(response["ok"], true, "handover failed: {response}");
+            if method == "mfa.enroll_confirm" { codes = response["payload"]["recovery_codes"].clone(); }
+            let _ = release.send(());
+            let event = next_json(&mut f.client).await;
+            assert_eq!(event["event"], "agent.status_changed");
+            assert_eq!(event["payload"]["id"], 99);
+            assert_eq!(event["seq"], seq + 1);
+            // A stale gate refuses Agent events after its epoch is retired.
+            // No loss notice or duplicate is allowed before or after this.
+            f.identity_event(2).await;
+            let event = next_json(&mut f.client).await;
+            assert_eq!(event["event"], "agent.status_changed");
+            assert_eq!(event["payload"]["id"], 2);
+            assert_eq!(event["seq"], seq + 2);
+            seq += 2;
+            f.silent().await;
+        }
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_handover_refused_in_flight_push_is_silent() {
+        let mut f = MfaSocket::new().await;
+        let params = f.begin_enrollment().await;
+        let (filtered, release) = f.pause_next_push();
+        // Identity-checked transcript, refused even to an Admin when owned
+        // by someone else. Preparing it must not produce a loss signal.
+        f.named_event("auth.cli_login.output", 99).await;
+        assert!(!tokio::time::timeout(std::time::Duration::from_secs(5), filtered).await.unwrap().unwrap());
+        assert_eq!(f.rpc("mfa.enroll_confirm", params).await["ok"], true);
+        let _ = release.send(());
+        f.silent().await;
+        f.identity_event(1).await;
+        let event = next_json(&mut f.client).await;
+        assert_eq!(event["event"], "agent.status_changed");
+        assert_eq!(event["payload"]["id"], 1);
+        assert_eq!(event["seq"], 1);
+        f.silent().await;
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_handover_revoked_in_flight_push_is_silent() {
+        let mut f = MfaSocket::new().await;
+        // Admins bypass bindings. Make this reader depend on the sales binding
+        // before the old gate authorizes the identity-checked Agent event.
+        f.state.user_db.update_user(&f.user.id, None, Some(duduclaw_auth::UserRole::Employee), None).unwrap();
+        f.state.user_db.bind_agent(&f.user.id, "sales", duduclaw_auth::AccessLevel::Viewer).unwrap();
+        let params = f.begin_enrollment().await;
+        f.event(0).await;
+        assert_eq!(next_json(&mut f.client).await["seq"], 1);
+        let (filtered, release) = f.pause_next_push();
+        f.identity_event(99).await;
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(5), filtered).await.unwrap().unwrap(),
+            "old gate must have allowed the held event before permission revocation");
+        f.state.user_db.unbind_agent(&f.user.id, "sales").unwrap();
+        // Agent events always re-read identity and bindings, bypassing the TTL.
+        assert_eq!(f.rpc("mfa.enroll_confirm", params).await["ok"], true);
+        let _ = release.send(());
+        f.event(2).await;
+        // This must be the first frame after handover: neither the now-forbidden
+        // event nor a loss notice may escape or consume a sequence number.
+        let event = next_json(&mut f.client).await;
+        assert_eq!(event["event"], "system.status_changed");
+        assert_eq!(event["payload"]["id"], 2);
+        assert_eq!(event["seq"], 2);
+        f.silent().await;
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_handover_drops_ready_old_revision_with_one_loss() {
+        let mut f = MfaSocket::new().await;
+        let run = f.subscribe_real_run().await;
+        let params = f.begin_enrollment().await;
+        f.identity_event(0).await;
+        assert_eq!(next_json(&mut f.client).await["seq"], 1);
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *f.probe.handover_pause.lock().unwrap() = Some((entered_tx, release_rx));
+        f.client.send(ClientMessage::Text(json!({"type":"req","id":"handover","method":"mfa.enroll_confirm","params":params})
+            .to_string().into())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered).await.unwrap().unwrap();
+        // The handover hook receives the fully authorized step before release.
+        crate::live_events::publish_step(&f.state.home_dir, "sales", &run, "Read", "started");
+        release.send(()).unwrap();
+        let response = next_json(&mut f.client).await;
+        assert_eq!(response["id"], "handover");
+        assert_eq!(response["ok"], true);
+        let lost = next_json(&mut f.client).await;
+        assert_eq!(lost["event"], "events_lost");
+        assert_eq!(lost["seq"], 2);
+        f.identity_event(3).await;
+        let event = next_json(&mut f.client).await;
+        assert_eq!(event["event"], "agent.status_changed");
+        assert_eq!(event["seq"], 3);
+        f.published_step(&run, 4).await;
+        f.silent().await;
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_handover_unsubscribed_old_revision_is_silent() {
+        let mut f = MfaSocket::new().await;
+        let run = f.subscribe_real_run().await;
+        let params = f.begin_enrollment().await;
+        f.identity_event(0).await;
+        assert_eq!(next_json(&mut f.client).await["seq"], 1);
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *f.probe.handover_pause.lock().unwrap() = Some((entered_tx, release_rx));
+        f.client.send(ClientMessage::Text(json!({"type":"req","id":"handover","method":"mfa.enroll_confirm","params":params})
+            .to_string().into())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered).await.unwrap().unwrap();
+        // The hook waits until authorization is complete and the step is staged,
+        // then unsubscribes before the handover commits.
+        crate::live_events::publish_step(&f.state.home_dir, "sales", &run, "Read", "started");
+        *f.probe.unsubscribe_after_stage.lock().unwrap() = Some(crate::live_events::RunSelector::Run(run));
+        release.send(()).unwrap();
+        let response = next_json(&mut f.client).await;
+        assert_eq!(response["id"], "handover");
+        assert_eq!(response["ok"], true);
+        f.identity_event(2).await;
+        let event = next_json(&mut f.client).await;
+        assert_eq!(event["event"], "agent.status_changed");
+        assert_eq!(event["payload"]["id"], 2);
+        assert_eq!(event["seq"], 2);
+        f.silent().await;
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_failed_handover_preserves_in_flight_push_and_run_identity() {
+        let mut f = MfaSocket::new().await;
+        let run = f.subscribe_real_run().await;
+        let enrollment = f.enroll().await;
+        let (filtered, release) = f.pause_next_push();
+        f.identity_event(1).await;
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(5), filtered).await.unwrap().unwrap());
+        let response = f.rpc("mfa.disable", json!({"password":"wrong-password","code":enrollment["recovery_codes"][0]})).await;
+        assert_eq!(response["ok"], false);
+        release.send(()).unwrap();
+        let event = next_json(&mut f.client).await;
+        assert_eq!(event["event"], "agent.status_changed");
+        assert_eq!(event["payload"]["id"], 1);
+        assert_eq!(event["seq"], 1);
+        f.published_step(&run, 2).await;
+        f.silent().await;
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_revoked_socket_closes_without_event_step_or_loss() {
+        // Each output source must independently retire the socket; no
+        // heartbeat or incoming request is allowed to mask a missing gate.
+        for source in ["event", "step", "loss", "lagged", "pong"] {
+            let mut f = MfaSocket::new().await;
+            f.state.user_db.mfa_operator_reset(&f.user.email).unwrap();
+            assert!(f.state.handler.socket_context(&f.ctx, true).await.is_err());
+            match source {
+                "event" => f.event(1).await,
+                "step" => f.step().await,
+                "loss" => f.probe.subscriptions.mark_authorized_loss_for_test(),
+                "lagged" => {
+                    let frame = Arc::new(crate::handlers::PreparedPush::prepare(f.state.home_dir.clone(),
+                        serde_json::to_string(&WsFrame::event("system.status_changed", json!({}))).unwrap()).await.unwrap());
+                    for _ in 0..2048 { assert!(f.probe.events.send(frame.clone()).is_ok(), "socket event receiver alive"); }
+                }
+                "pong" => f.client.send(ClientMessage::Ping(vec![].into())).await.unwrap(),
+                _ => unreachable!(),
+            }
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), f.client.next()).await.unwrap().unwrap().unwrap();
+            assert!(matches!(frame, ClientMessage::Close(_)), "{source} escaped revocation: {frame:?}");
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut f.done).await
+                .expect("socket termination").expect("task monitor alive").expect("socket task must not panic");
+        }
+    }
+
+    #[tokio::test]
+    async fn mfa_live_events_pause_two_events_and_step_then_recover_once_with_contiguous_sequence() {
+        for heartbeat_recovery in [false, true] {
+            let mut f = MfaSocket::new().await;
+            f.event(0).await;
+            let baseline = next_json(&mut f.client).await;
+            assert_eq!(baseline["seq"], 1);
+            let raw = rusqlite::Connection::open(f.state.home_dir.join("users.db")).unwrap();
+            raw.execute("ALTER TABLE auth_meta RENAME TO saved_auth_meta", []).unwrap();
+            assert!(f.state.handler.socket_context(&f.ctx, true).await.is_err());
+            // Waiting for both observations proves the second event reached
+            // the arm (and that the first drop restored event_gate).
+            for id in 1..=2 {
+                f.event(id).await;
+                f.check((false, true, false)).await;
+            }
+            f.step().await;
+            f.check((false, true, false)).await;
+            f.probe.subscriptions.mark_authorized_loss_for_test();
+            f.check((false, false, false)).await;
+            f.silent().await;
+            raw.execute("ALTER TABLE saved_auth_meta RENAME TO auth_meta", []).unwrap();
+            if heartbeat_recovery {
+                // Idle recovery must report loss without another event/RPC.
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(30)).await;
+                tokio::time::resume();
+                f.check((true, false, true)).await;
+            } else {
+                f.event(3).await;
+            }
+            let lost = next_json(&mut f.client).await;
+            assert_eq!(lost["event"], "events_lost");
+            assert_eq!(lost["seq"], 2);
+            if heartbeat_recovery { f.event(3).await; }
+            let normal = next_json(&mut f.client).await;
+            assert_eq!(normal["event"], "system.status_changed");
+            assert_eq!(normal["payload"]["id"], 3);
+            assert_eq!(normal["seq"], 3);
+            f.step().await;
+            let step = next_json(&mut f.client).await;
+            assert_eq!(step["event"], "run.step");
+            assert_eq!(step["seq"], 4);
+            f.silent().await;
+            f.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_subscribe_filters_per_connection_employee_access() {
+        let mut allowed = MfaSocket::new().await;
+        allowed.state.user_db.update_user(&allowed.user.id, None,
+            Some(duduclaw_auth::UserRole::Employee), None).unwrap();
+        allowed.state.user_db.bind_agent(&allowed.user.id, "sales",
+            duduclaw_auth::AccessLevel::Viewer).unwrap();
+        let user = allowed.state.user_db.create_user("unbound@example.test", "Unbound",
+            "password-test", duduclaw_auth::UserRole::Employee).unwrap();
+        let mut denied = MfaSocket::connect(allowed._home.clone(), allowed.state.clone(), user).await;
+        for connection in [&mut allowed, &mut denied] {
+            assert_eq!(connection.rpc("activity.subscribe", json!({})).await["ok"], true);
+        }
+
+        let activity = json!({"id":"activity-sales", "agent_id":"sales", "summary":"Sales activity"});
+        for frame in [
+            WsFrame::event("activity.new", activity.clone()),
+            // An ordered, universally visible marker proves the denied socket
+            // processed the activity without relying on a silence timeout.
+            WsFrame::event("system.status_changed", json!({"id":"after-activity"})),
+        ] {
+            allowed.state.event_tx.send(serde_json::to_string(&frame).unwrap()).unwrap();
+        }
+        let received = next_json(&mut allowed.client).await;
+        assert_eq!(received["event"], "activity.new");
+        assert_eq!(received["payload"], activity);
+        assert_eq!(received["seq"], 1);
+        let marker = next_json(&mut allowed.client).await;
+        assert_eq!(marker["event"], "system.status_changed");
+        assert_eq!(marker["payload"]["id"], "after-activity");
+        assert_eq!(marker["seq"], 2);
+        let marker = next_json(&mut denied.client).await;
+        assert_eq!(marker["event"], "system.status_changed");
+        assert_eq!(marker["payload"]["id"], "after-activity");
+        assert_eq!(marker["seq"], 1, "denied activity must not consume a sequence number");
+        allowed.finish().await;
+        denied.finish().await;
+    }
+
+    #[tokio::test]
+    async fn broker_database_bridge_reaches_ws_with_filtered_sequence_and_loss() {
+        let home = tempfile::tempdir().unwrap();
+        // Model a booted home with MFA disabled before accepting a system peer.
+        std::fs::write(home.path().join("config.toml"), "[auth]\nmfa_enforced=false\n").unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        assert_eq!(crate::mfa::enforced(home.path(), true), Ok(false));
+        let (tx, _) = broadcast::channel(4);
+        let (event_tx, _) = broadcast::channel(1024);
+        handler.set_event_tx(event_tx.clone()).await;
+        let state = Arc::new(AppState {
+            auth: AuthManager::new(None), handler: Arc::new(handler), tx, event_tx: event_tx.clone(),
+            prepared_events: Default::default(),
+            user_db: Arc::new(UserDb::new(&home.path().join("users.db")).unwrap()),
+            jwt_config: Arc::new(JwtConfig::new(b"live-events-test-secret-32-bytes!!")),
+            otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(home.path().to_path_buf(), reqwest::Client::new())),
+            home_dir: home.path().to_path_buf(),
+        });
+        let app = Router::new().route("/ws", get(ws_handler)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        client.send(ClientMessage::Text(json!({"type":"req","id":"connect","method":"connect","params":{}}).to_string().into())).await.unwrap();
+        let connected = next_json(&mut client).await;
+        assert_eq!(connected["payload"]["boot_id"], crate::live_events::boot_id());
+        // A forbidden run broadcast consumes no per-connection sequence.
+        event_tx.send(serde_json::to_string(&WsFrame::event("run.step", json!({"secret":"must not escape"}))).unwrap()).unwrap();
+
+        // Independently opened broker models mcp-server: SQLite is its only
+        // link to this gateway, no handler or sender is passed to it.
+        let employee_broker = crate::approval::ApprovalBroker::open(home.path()).unwrap();
+        let id = employee_broker.request("sales", "goal_kickoff", "secret prompt",
+            json!({"token":"secret token"}), 300).await.unwrap();
+        let bus = crate::events_store::EventBusStore::open(home.path()).unwrap();
+        let rows = bus.fetch_since(0, 100).await.unwrap();
+        // Drive the production bridge transform deterministically (the
+        // production poller's two-second scheduling is not exercised here).
+        for row in rows {
+            if let Some(frame) = crate::dashboard_feedback::dashboard_push_frame(home.path(), &row.event, &row.payload).await {
+                event_tx.send(frame).unwrap();
+            }
+        }
+        let event = next_json(&mut client).await;
+        assert_eq!(event["event"], "approval.created");
+        assert_eq!(event["payload"]["id"], id.as_str());
+        assert_eq!(event["seq"], 1);
+        assert_eq!(event["boot_id"], connected["payload"]["boot_id"]);
+        assert!(!event.to_string().contains("secret"));
+
+        // Current-thread runtime: this loop cannot schedule the socket reader
+        // until it has overflowed the bounded broadcast receiver.
+        for _ in 0..2048 {
+            event_tx.send(serde_json::to_string(&WsFrame::event("system.status_changed", json!({}))).unwrap()).unwrap();
+        }
+        let lost = next_json(&mut client).await;
+        assert_eq!(lost["event"], "events_lost");
+        assert_eq!(lost["seq"], 2);
+        assert_eq!(lost["payload"], json!({}));
+        client.close(None).await.unwrap();
+        server.abort();
+    }
+}
+
+#[path = "server_mfa.rs"]
+pub(crate) mod server_mfa;
+
+#[cfg(test)]
+mod tts_limit_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_31st_request_and_keeps_users_independent() {
+        let mut limiter = TtsRateLimiter::default();
+        let now = Instant::now();
+        for _ in 0..30 { assert!(limiter.take("user-a", now)); }
+        assert!(!limiter.take("user-a", now));
+        assert!(limiter.take("user-b", now));
+        assert!(limiter.take("user-a", now + std::time::Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn limiter_refuses_new_keys_at_capacity_without_evicting_active_users() {
+        let mut limiter = TtsRateLimiter::default();
+        let now = Instant::now();
+        for id in 0..10_000 { assert!(limiter.take(&format!("user-{id}"), now)); }
+        assert!(!limiter.take("extra", now));
+        assert!(limiter.take("user-0", now));
+        assert!(limiter.take("extra", now + std::time::Duration::from_secs(60)));
+    }
+}
+
+#[path = "remembered_sessions.rs"]
+mod remembered_sessions;
+
+#[path = "server_mfa_email.rs"]
+mod server_mfa_email;
+#[path = "server_mfa_passkey.rs"]
+pub(crate) mod server_mfa_passkey;
+
+#[cfg(test)]
+mod identity_key_startup_tests {
+    use super::prepare_identity_key;
+
+    #[test]
+    fn initial_key_failure_aborts_gateway_preparation() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("identity.key")).unwrap();
+        assert!(prepare_identity_key(home.path()).is_err());
+    }
+
+    #[test]
+    fn missing_initialized_key_and_bad_policy_abort_gateway_preparation() {
+        let home = tempfile::tempdir().unwrap();
+        prepare_identity_key(home.path()).unwrap();
+        std::fs::remove_file(home.path().join("identity.key")).unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[delegation]\nrequire_identity_token = false\n").unwrap();
+        assert!(prepare_identity_key(home.path()).is_err());
+        let fresh = tempfile::tempdir().unwrap();
+        std::fs::write(fresh.path().join("config.toml"),
+            "[delegation]\nrequire_identity_token = 'false'\n").unwrap();
+        assert!(prepare_identity_key(fresh.path()).is_err());
+        assert!(!fresh.path().join("identity.key").exists());
+    }
+}
+
+// RM-147: only normal session-bearing Dashboard JWTs, never admin tokens,
+// member keys, channel OTPs or the authorization ticket itself.
+fn google_authorization_caller(state: &AppState, headers: &axum::http::HeaderMap)
+    -> Result<(String,String), axum::response::Response> {
+    dashboard_ticket_caller(state, headers).map(|(ctx, session)| (ctx.user_id, session))
+}
+fn dashboard_ticket_caller(state: &AppState, headers: &axum::http::HeaderMap)
+    -> Result<(UserContext,String), axum::response::Response> {
+    let ctx = knowledge_caller(state, headers)?;
+    let token = extract_bearer_token(headers).ok_or_else(|| axum::http::StatusCode::UNAUTHORIZED.into_response())?;
+    let claims = state.jwt_config.verify_access_token(token)
+        .map_err(|_| axum::http::StatusCode::UNAUTHORIZED.into_response())?;
+    let session = claims.jti.filter(|s| uuid::Uuid::parse_str(s).is_ok())
+        .ok_or_else(|| axum::http::StatusCode::UNAUTHORIZED.into_response())?;
+    if uuid::Uuid::parse_str(&ctx.user_id).is_err() {
+        return Err(axum::http::StatusCode::UNAUTHORIZED.into_response());
+    }
+    Ok((ctx,session))
+}
+async fn handle_google_authorization_preview(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap)
+    -> axum::response::Response {
+    use crate::google_authorization_requests::routes;
+    if state.handler.resolve_edition_profile().await.is_personal() {
+        return routes::private_response(axum::http::StatusCode::FORBIDDEN.into_response());
+    }
+    let response = match google_authorization_caller(&state,&headers) {
+        Err(response)=>response,
+        Ok((user,_))=> {
+            let ticket=headers.get("x-google-authorization-ticket").and_then(|v|v.to_str().ok()).unwrap_or("");
+            match routes::preview(&state.home_dir,&state.user_db,&user,ticket) {
+                Ok(value)=>Json(value).into_response(),
+                Err(_)=>(axum::http::StatusCode::FORBIDDEN,Json(serde_json::json!({"error":crate::google_authorization_requests::store::REFUSED}))).into_response(),
+            }
+        }
+    };
+    routes::private_response(response)
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoogleAuthorizationConfirmation {
+    ticket: String,
+    acknowledge_google_data: bool,
+    confirm_shared_access: bool,
+    #[serde(default)]
+    acknowledge_write: bool,
+}
+async fn handle_google_authorization_confirm(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap,
+    body: Result<Json<GoogleAuthorizationConfirmation>, axum::extract::rejection::JsonRejection>) -> axum::response::Response {
+    use crate::google_authorization_requests::routes;
+    if state.handler.resolve_edition_profile().await.is_personal() {
+        return routes::private_response(axum::http::StatusCode::FORBIDDEN.into_response());
+    }
+    let response=match google_authorization_caller(&state,&headers) {
+        Err(response)=>response,
+        Ok((user,session))=> {
+            let origin=headers.get(axum::http::header::ORIGIN).and_then(|v|v.to_str().ok()).unwrap_or("");
+            let allowed=allowed_origins_snapshot();
+            // A JSON-only POST, explicit bearer and verified Origin are all
+            // required. Cookies or a preview GET never confirm anything.
+            let origin_ok=routes::valid_origin(origin,&allowed);
+            match body {
+                Ok(Json(body)) if origin_ok => match routes::confirm(&state.home_dir,&state.user_db,&user,&session,
+                    &body.ticket,origin,body.acknowledge_google_data,body.confirm_shared_access,body.acknowledge_write).await {
+                    Ok(value)=>Json(value).into_response(),
+                    Err(_)=>(axum::http::StatusCode::FORBIDDEN,Json(serde_json::json!({"error":crate::google_authorization_requests::store::REFUSED}))).into_response(),
+                },
+                _=>axum::http::StatusCode::FORBIDDEN.into_response(),
+            }
+        }
+    };
+    routes::private_response(response)
+}
+
+// RM-143: same JWT-only authentication as RM-147, plus a live Active Admin.
+// No member-key dispatch, MCP surface, cookie or legacy system-token fallback.
+fn approval_step_up_caller(state: &AppState, headers: &axum::http::HeaderMap)
+    -> Result<(UserContext, String), crate::approval::chat_admin::step_up::Error> {
+    use crate::approval::chat_admin::step_up::Error;
+    let (ctx, session) = dashboard_ticket_caller(state, headers).map_err(|_| Error::unauthenticated())?;
+    let _ = crate::approval::chat_admin::step_up::active_admin(&state.user_db, &ctx, &session)?;
+    Ok((ctx, session))
+}
+
+async fn approval_step_up_env(state: &AppState)
+    -> Result<crate::approval::decision_service::DecisionEnv, crate::approval::chat_admin::step_up::Error> {
+    use crate::approval::chat_admin::step_up::Error;
+    let home = state.home_dir.clone();
+    let broker = tokio::task::spawn_blocking(move || crate::approval::ApprovalBroker::open(&home))
+        .await.map_err(|_| Error::forbidden())?.map_err(|_| Error::forbidden())?;
+    Ok(crate::approval::decision_service::DecisionEnv { home:state.home_dir.clone(),
+        registry:Some(state.handler.registry().clone()), broker, users:Some(state.user_db.clone()) })
+}
+
+async fn handle_approval_step_up_preview(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap)
+    -> axum::response::Response {
+    use crate::approval::chat_admin::step_up::{self, routes};
+    let result = async {
+        let (ctx, session) = approval_step_up_caller(&state, &headers)?;
+        let ticket = headers.get("x-approval-ticket").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let env = approval_step_up_env(&state).await?;
+        routes::preview(&state.handler, &env, &ctx, &session, ticket).await
+    }.await;
+    step_up::response(match result { Ok(value) => Json(value).into_response(), Err(error) => error.into_response() })
+}
+
+async fn handle_approval_step_up_confirm(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap,
+    body: Result<Json<crate::approval::chat_admin::step_up::routes::Decision>, axum::extract::rejection::JsonRejection>)
+    -> axum::response::Response {
+    use crate::approval::chat_admin::step_up::{self, routes, Error};
+    let result = async {
+        let (ctx, session) = approval_step_up_caller(&state, &headers)?;
+        let origin = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !crate::google_authorization_requests::routes::valid_origin(origin, &allowed_origins_snapshot()) {
+            return Err(Error::forbidden());
+        }
+        let Json(input) = body.map_err(|_| Error::invalid())?;
+        let ticket = headers.get("x-approval-ticket").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let env = approval_step_up_env(&state).await?;
+        routes::confirm(&env, &ctx, &session, ticket, input).await
+    }.await;
+    step_up::response(match result { Ok(value) => Json(value).into_response(), Err(error) => error.into_response() })
+}
+
+#[cfg(test)]
+#[path = "server_approval_step_up_tests.rs"]
+mod approval_step_up_tests;

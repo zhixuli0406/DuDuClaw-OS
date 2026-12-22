@@ -60,10 +60,13 @@ use crate::notify_governance::NotifyLevel;
 ///   notice).
 pub fn notify_level(source: DecisionSource) -> NotifyLevel {
     match source {
-        DecisionSource::Goal | DecisionSource::Approval | DecisionSource::Install => {
+        DecisionSource::OwnerAsk | DecisionSource::Goal | DecisionSource::Approval | DecisionSource::Install => {
             NotifyLevel::Act
         }
         DecisionSource::Kickoff | DecisionSource::Autopilot => NotifyLevel::Confirm,
+        // RM-155 / RM235-P7: worth knowing, not worth waking anyone for.
+        // Deferred through quiet hours.
+        DecisionSource::FolderAccess | DecisionSource::LicenseNotice => NotifyLevel::Confirm,
         // A digest is a report: nothing waits on it.
         DecisionSource::Digest => NotifyLevel::Fyi,
     }
@@ -75,12 +78,17 @@ pub fn notify_level(source: DecisionSource) -> NotifyLevel {
 /// than for "decisions" as an undifferentiated lump.
 pub fn notify_type(source: DecisionSource) -> &'static str {
     match source {
+        DecisionSource::OwnerAsk => "owner.question",
         DecisionSource::Goal => "decision.goal",
         DecisionSource::Kickoff => "decision.kickoff",
         DecisionSource::Approval => "decision.approval",
         DecisionSource::Install => "decision.install",
         DecisionSource::Autopilot => "decision.autopilot",
         DecisionSource::Digest => "digest.feedback",
+        DecisionSource::FolderAccess => "system.macos_folder_access",
+        // Not `decision.*`: this source accepts no button, so it stays out of
+        // the decision-namespace stats subset.
+        DecisionSource::LicenseNotice => "license.notice",
     }
 }
 
@@ -90,7 +98,7 @@ pub fn notify_type(source: DecisionSource) -> &'static str {
 pub(crate) fn is_pushable_channel(channel: &str) -> bool {
     matches!(
         channel,
-        "telegram" | "slack" | "discord" | "line" | "whatsapp" | "feishu" | "googlechat" | "teams"
+        "telegram" | "slack" | "discord" | "line" | "whatsapp" | "feishu" | "googlechat" | "teams" | "wecom" | "dingtalk"
     )
 }
 
@@ -110,6 +118,22 @@ pub(crate) fn open_user_db(home_dir: &Path) -> Result<Option<UserDb>, String> {
     }
 }
 
+/// [`open_user_db`] for request-time lookups (per message, turn or reply):
+/// opens the existing `users.db` read-only, with no schema initialisation,
+/// no migration and no write reservation, so it never waits for, or
+/// contends with, another writer. `Ok(None)` when the file is absent; it is
+/// never created. Callers treat `None` and every error as "unknown sender".
+pub(crate) fn open_user_db_read_only(home_dir: &Path) -> Result<Option<UserDb>, String> {
+    let path = home_dir.join("users.db");
+    match std::fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("identity store metadata unavailable".into()),
+        Ok(_) => UserDb::open_read_only(&path)
+            .map(Some)
+            .map_err(|_| "identity store unreadable or corrupt".into()),
+    }
+}
+
 /// New bound decisions distinguish an absent identity deployment from every
 /// database/lookup failure. A configured system never downgrades to solo mode.
 fn bound_decision_authority(
@@ -124,8 +148,7 @@ fn bound_decision_authority(
         .list_users()
         .map_err(|_| "identity list unavailable")?
         .is_empty();
-    let uid = db
-        .find_verified_user_id_by_channel(channel, principal)
+    let uid = crate::googlechat_identity::verified_user_id(home, &db, channel, principal)
         .map_err(|_| "verified identity lookup failed")?;
     let role = match uid {
         Some(uid) => db
@@ -138,9 +161,15 @@ fn bound_decision_authority(
     Ok((role, active))
 }
 
-/// Verified channel identities of every Active Admin/Manager — the humans the
-/// dashboard would let decide. Empty when `users.db` does not exist (a solo
-/// deployment that never onboarded dashboard users).
+/// Where a pending decision may be pushed for the humans the dashboard would
+/// let decide: the verified **DM destinations** of every Active
+/// Admin/Manager. Empty when `users.db` does not exist (a solo deployment
+/// that never onboarded dashboard users).
+///
+/// A notification destination list only — a Google Chat identity
+/// (`users/<id>`) is excluded (`duduclaw_auth::otp::is_dm_destination_channel`)
+/// because Chat messages go to a space, not a person id. Whether approvers
+/// are *recognisable* is [`has_recognisable_approver_identity`], never this.
 pub(crate) fn approver_links(home_dir: &Path) -> Vec<(String, String)> {
     let Ok(Some(db)) = open_user_db(home_dir) else {
         return Vec::new();
@@ -154,7 +183,7 @@ pub(crate) fn approver_links(home_dir: &Path) -> Vec<(String, String)> {
         {
             continue;
         }
-        if let Ok(idents) = db.verified_channels_for_user(&u.id) {
+        if let Ok(idents) = db.verified_dm_destinations_for_user(&u.id) {
             for i in idents {
                 out.push((i.channel, i.channel_user_id));
             }
@@ -175,19 +204,62 @@ pub(crate) fn mapped_role(
     channel_user_id: &str,
 ) -> Option<UserRole> {
     let db = open_user_db(home_dir).ok().flatten()?;
-    let uid = db
-        .find_verified_user_id_by_channel(channel, channel_user_id)
+    let uid = crate::googlechat_identity::verified_user_id(home_dir, &db, channel, channel_user_id)
         .ok()
         .flatten()?;
     let u = db.get_user(&uid).ok().flatten()?;
     (u.status == UserStatus::Active).then_some(u.role)
 }
 
-/// Whether this deployment has any channel-reachable approver identity at
-/// all. When false, the only authority available is the destination the
-/// operator configured — see [`authorize_press`].
-pub(crate) fn identity_system_active(home_dir: &Path) -> bool {
-    open_user_db(home_dir).is_err() || !approver_links(home_dir).is_empty()
+/// Whether this deployment can recognise an approver in a channel at all —
+/// the `identity_system_active` input of [`authorize_press`]. When false, the
+/// only authority available is the destination the operator configured.
+///
+/// True when ANY Active Admin/Manager has
+/// (a) a verified `channel_identities` row on any channel (Google Chat
+///     administrator bindings included — this is about recognition, not
+///     delivery), or
+/// (b) a usable Google-account-derived Chat identity, counted only while
+///     `[google] chat_identity_from_account` is on
+///     (`googlechat_identity::any_derived_identity`).
+///
+/// Fail closed (= true, role rules apply, no destination fallback) on an
+/// unreadable `users.db`, a user-list or channel-row read error, a
+/// linked-Google store read error, and an unreadable or malformed
+/// `[google] chat_identity_from_account` setting (only an absent setting is
+/// "off"; `googlechat_identity::derivation_enabled`). Duplicate Google owners and
+/// administrator-binding/Google disagreements do not reduce (b): an approver
+/// who would be recognised but for a conflict still counts. False only when
+/// `users.db` is absent, or every read succeeded and no Active Admin/Manager
+/// has either kind of identity. Deliberately NOT derived from
+/// [`approver_links`] (a notification-destination list).
+pub(crate) fn has_recognisable_approver_identity(home_dir: &Path) -> bool {
+    let db = match open_user_db(home_dir) {
+        Ok(Some(db)) => db,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    let Ok(users) = db.list_users() else {
+        return true;
+    };
+    let approvers: Vec<&str> = users
+        .iter()
+        .filter(|u| {
+            u.status == UserStatus::Active && matches!(u.role, UserRole::Admin | UserRole::Manager)
+        })
+        .map(|u| u.id.as_str())
+        .collect();
+    for id in &approvers {
+        match db.verified_channels_for_user(id) {
+            Ok(rows) if !rows.is_empty() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    if approvers.is_empty() {
+        return false;
+    }
+    crate::googlechat_identity::any_derived_identity(home_dir, &approvers).unwrap_or(true)
 }
 
 // ── Authorization ───────────────────────────────────────────────
@@ -283,14 +355,16 @@ pub(crate) fn refusal_text(auth: PressAuth, subject: &str) -> String {
 /// with the `<type>:thread:<id>` marker collapsing to `<id>`. Returns `None`
 /// for a malformed value or a non-pushable transport (webchat, dashboard, …) —
 /// the caller then falls through to the next link in the chain.
-pub(crate) fn parse_origin(reply_channel: &str) -> Option<(String, String)> {
-    let rc = reply_channel.trim();
+pub fn parse_origin(reply_channel: &str) -> Option<(String, String)> {
+    if reply_channel.len() > 512 || reply_channel.chars().any(char::is_control) { return None; }
+    // An employee bucket (`#agent:`) is not part of the chat id (B11).
+    let rc = duduclaw_core::session_conversation(reply_channel.trim());
     let parts: Vec<&str> = rc.splitn(3, ':').collect();
     if parts.len() < 2 {
         return None;
     }
     let channel = parts[0].trim();
-    if !is_pushable_channel(channel) {
+    if !duduclaw_core::SUPPORTED_CHANNEL_TYPES.contains(&channel) || !is_pushable_channel(channel) {
         return None;
     }
     let chat_id = if parts.len() == 3 && parts[1] == "thread" {
@@ -406,6 +480,23 @@ pub(crate) async fn deliver_outcome(
     chat_id: &str,
     card: &DecisionCard<'_>,
 ) -> DeliverOutcome {
+    deliver_outcome_as(home_dir, http, channel, token, chat_id, card, None).await
+}
+
+pub(crate) async fn deliver_outcome_as(
+    home_dir: &Path, http: &reqwest::Client, channel: &str, token: &str,
+    chat_id: &str, card: &DecisionCard<'_>, sender: Option<&str>,
+) -> DeliverOutcome {
+    deliver_outcome_guarded(home_dir, http, channel, token, chat_id, card, sender, None).await
+}
+
+/// [`deliver_outcome_as`] for a verified turn-origin destination: a deferred
+/// copy carries `origin_proof` so the drainer re-verifies it at delivery.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_outcome_guarded(
+    home_dir: &Path, http: &reqwest::Client, channel: &str, token: &str,
+    chat_id: &str, card: &DecisionCard<'_>, sender: Option<&str>, origin_proof: Option<&str>,
+) -> DeliverOutcome {
     let level = notify_level(card.source);
     // Cards addressed to a specific agent would ideally use that agent's
     // quiet hours; a `DecisionCard` carries no agent id, so the deployment
@@ -422,7 +513,7 @@ pub(crate) async fn deliver_outcome(
             home_dir,
             crate::notify_governance::DeferredNotice {
                 id: uuid::Uuid::new_v4().to_string(),
-                agent_id: String::new(),
+                agent_id: sender.unwrap_or("").to_string(),
                 channel: channel.to_string(),
                 chat_id: chat_id.to_string(),
                 level: level.as_str().to_string(),
@@ -435,6 +526,7 @@ pub(crate) async fn deliver_outcome(
                 no_button_hint: Some(card.no_button_hint.to_string()),
                 decision_source: Some(card.source.token().to_string()),
                 decision_id: Some(card.decision_id.to_string()),
+                origin_proof: origin_proof.map(str::to_owned),
             },
         );
         return if queued {
@@ -443,7 +535,7 @@ pub(crate) async fn deliver_outcome(
             DeliverOutcome::Failed
         };
     }
-    if deliver_now(home_dir, http, channel, token, chat_id, card).await {
+    if deliver_now_as(home_dir, http, channel, token, chat_id, card, sender).await {
         crate::notify_stats::record_push(
             home_dir,
             notify_type(card.source),
@@ -472,6 +564,129 @@ pub(crate) async fn deliver_now(
     chat_id: &str,
     card: &DecisionCard<'_>,
 ) -> bool {
+    deliver_now_as(home_dir, http, channel, token, chat_id, card, None).await
+}
+
+/// The Google Chat `cardsV2` for a decision, or `None` when this card stays
+/// plain text there: no Chat shape for the source (only goal cards have
+/// one), or the app that would send to `space` as `sender` does not receive
+/// interactions over the HTTP transport. Pub/Sub delivers no click that can
+/// be verified, so a button there could never be honoured.
+pub(crate) async fn googlechat_card_markup(
+    home_dir: &Path,
+    sender: Option<&str>,
+    space: &str,
+    source: DecisionSource,
+    decision_id: &str,
+) -> Option<serde_json::Value> {
+    let markup = crate::channel_format::decision_markup("googlechat", source, decision_id)?;
+    crate::googlechat::sending_app_takes_http_clicks(home_dir, sender, space, false)
+        .await
+        .then_some(markup)
+}
+
+/// Whether a decision card sent now to `(channel, chat_id)` as `sender`
+/// carries buttons — the same choice [`deliver_now_as`] makes.
+pub(crate) async fn card_shows_buttons(
+    home_dir: &Path,
+    channel: &str,
+    chat_id: &str,
+    sender: Option<&str>,
+    source: DecisionSource,
+    decision_id: &str,
+) -> bool {
+    if channel == "googlechat" {
+        return googlechat_card_markup(home_dir, sender, chat_id, source, decision_id)
+            .await
+            .is_some();
+    }
+    crate::channel_format::decision_markup(channel, source, decision_id).is_some()
+}
+
+/// Google Chat delivery: a goal card with buttons when the sending app takes
+/// clicks over HTTP, else the text form with the no-button hint.
+async fn deliver_googlechat_now(
+    home_dir: &Path,
+    chat_id: &str,
+    card: &DecisionCard<'_>,
+    sender: Option<&str>,
+) -> bool {
+    if crate::product_policy::require_channel(home_dir, "googlechat").is_err() {
+        return false;
+    }
+    if let Some(cards) =
+        googlechat_card_markup(home_dir, sender, chat_id, card.source, card.decision_id).await
+    {
+        let cards = if card.source == DecisionSource::Goal {
+            match crate::goal_notify::reply::question_markup(home_dir, card.decision_id, "googlechat").await {
+                Ok(Some(markup)) => markup, Ok(None) => cards, Err(_) => return false,
+            }
+        } else { cards };
+        let body = match card.link {
+            Some(url) => format!("{}\n\n👉 {url}", card.body),
+            None => card.body.to_string(),
+        };
+        return match crate::googlechat::send_card_to_space_as_with_id(home_dir, sender, chat_id, &body, cards)
+            .await
+        {
+            Ok(Some(message)) if card.source == DecisionSource::Goal => {
+                crate::goal_notify::reply::record_delivery(home_dir, card.decision_id, "googlechat", chat_id,
+                    &crate::decision_card::PushedMessage { edit_chat_id: chat_id.into(), message_id: message }).is_ok()
+            }
+            Ok(_) => card.source != DecisionSource::Goal,
+            Err(e) => {
+                tracing::warn!(
+                    decision = %card.decision_id, error = %e,
+                    "decision-notify: googlechat card push failed"
+                );
+                false
+            }
+        };
+    }
+    let text = match card.link {
+        Some(url) => format!("{}\n\n{}\n👉 {url}", card.body, card.no_button_hint),
+        None => format!("{}\n\n{}", card.body, card.no_button_hint),
+    };
+    crate::googlechat::send_text_to_space_as(home_dir, sender, chat_id, &text).await.is_ok()
+}
+
+pub(crate) async fn deliver_now_as(
+    home_dir: &Path, http: &reqwest::Client, channel: &str, token: &str,
+    chat_id: &str, card: &DecisionCard<'_>, sender: Option<&str>,
+) -> bool {
+    if card.source != DecisionSource::Goal {
+        return deliver_now_as_inner(home_dir, http, channel, token, chat_id, card, sender).await;
+    }
+    // Bind to the bot/app that actually sends, including reports_to and shared-app fallback.
+    let account_owner = if channel == "googlechat" {
+        match sender {
+            Some(agent) if crate::agent_channels::store::agent_has_googlechat_section(home_dir, agent) => Some(agent.to_owned()),
+            _ => match crate::agent_channels::gchat_spaces::app_for_space(home_dir, chat_id) {
+                Some(crate::agent_channels::gchat_spaces::SpaceApp::Agent(agent)) => Some(agent),
+                _ => None,
+            },
+        }
+    } else if let Some(agent) = sender {
+        crate::config_crypto::resolve_agent_channel_token_owner_via_reports_to(home_dir, agent, channel).await
+            .and_then(|(owner, secret)| (secret.expose_owned() == token).then_some(owner))
+    } else { None };
+    let Ok(receipt) = crate::goal_notify::reply::prepare(home_dir, card.decision_id, channel, chat_id, account_owner.as_deref()).await else {
+        return false;
+    };
+    let bound = DecisionCard { decision_id: &receipt, source: card.source, body: card.body,
+        link: card.link, no_button_hint: card.no_button_hint };
+    deliver_now_as_inner(home_dir, http, channel, token, chat_id, &bound, sender).await
+}
+
+async fn deliver_now_as_inner(
+    home_dir: &Path, http: &reqwest::Client, channel: &str, token: &str,
+    chat_id: &str, card: &DecisionCard<'_>, sender: Option<&str>,
+) -> bool {
+    // RM-192: Google Chat sends goal cards with buttons only over the HTTP
+    // transport; every other card (and Pub/Sub) keeps the text form below.
+    if channel == "googlechat" {
+        return deliver_googlechat_now(home_dir, chat_id, card, sender).await;
+    }
     // D-S1: a Telegram private-chat approval card also gets a `web_app`
     // button opening the Mini App detail view. `None` in every other case —
     // feature off, wrong channel/source, group chat, no https public URL —
@@ -483,12 +698,14 @@ pub(crate) async fn deliver_now(
         chat_id,
         card.decision_id,
     );
-    match crate::channel_format::decision_markup_with_miniapp(
-        channel,
-        card.source,
-        card.decision_id,
-        miniapp_url.as_deref(),
-    ) {
+    let ordinary = crate::channel_format::decision_markup_with_miniapp(
+        channel, card.source, card.decision_id, miniapp_url.as_deref());
+    let markup = if card.source == DecisionSource::Goal && ordinary.is_some() {
+        match crate::goal_notify::reply::question_markup(home_dir, card.decision_id, channel).await {
+            Ok(Some(markup)) => Some(markup), Ok(None) => ordinary, Err(_) => return false,
+        }
+    } else { ordinary };
+    match markup {
         Some(markup) => {
             // Button-capable channels get the link too, as a fallback for
             // when the buttons themselves fail to render or tap.
@@ -503,6 +720,9 @@ pub(crate) async fn deliver_now(
             {
                 Ok(pushed) => {
                     if let Some(p) = &pushed {
+                        if card.source == DecisionSource::Goal {
+                            return crate::goal_notify::reply::record_delivery(home_dir, card.decision_id, channel, chat_id, p).is_ok();
+                        }
                         crate::decision_message_store::record_card_message(
                             home_dir,
                             card.source.namespace(),
@@ -618,6 +838,7 @@ async fn dispatch_inner(
     action: &DecisionAction,
 ) -> Result<String, String> {
     match action.source {
+        DecisionSource::OwnerAsk => Err(crate::owner_ask::chat::REFUSED.into()),
         DecisionSource::Goal => {
             crate::goal_notify::apply_needs_human(
                 home_dir,
@@ -672,6 +893,10 @@ async fn dispatch_inner(
             )
             .await
         }
+        // Unreachable in practice: `parse` refuses every act for these sources.
+        DecisionSource::FolderAccess | DecisionSource::LicenseNotice => {
+            Err("這則通知沒有可以按的決定。".to_string())
+        }
     }
 }
 
@@ -691,7 +916,7 @@ pub(crate) fn settled_verb(
         (_, DecisionAct::Pause) => DecisionVerb::Paused,
         (_, DecisionAct::Approve) => DecisionVerb::Approved,
         (_, DecisionAct::Takeover) => DecisionVerb::TakenOver,
-        (_, DecisionAct::Up | DecisionAct::Down | DecisionAct::Changes) => {
+        (_, DecisionAct::Up | DecisionAct::Down | DecisionAct::Changes | DecisionAct::Reply) => {
             DecisionVerb::FeedbackRecorded
         }
         (DecisionSource::Install, DecisionAct::Deny) => DecisionVerb::DeclinedInstall,
@@ -709,12 +934,15 @@ pub(crate) fn settled_verb(
 /// read the same by eye (07 §6 H4) rather than importing this function.
 pub fn reason_prefix(source: DecisionSource) -> &'static str {
     match source {
+        DecisionSource::OwnerAsk => "❓ 等你回答",
         DecisionSource::Goal => "🤔 自主任務等你決定",
         DecisionSource::Kickoff => "🚀 新任務要開工",
         DecisionSource::Approval => "⚠️ 高風險動作需要你同意",
         DecisionSource::Install => "📦 安裝申請",
         DecisionSource::Autopilot => "🔁 自動規則已暫停",
-        DecisionSource::Digest => "🐾 你不在的時候",
+        DecisionSource::Digest => "📬 你不在的時候",
+        DecisionSource::FolderAccess => "🔒 macOS 資料夾權限",
+        DecisionSource::LicenseNotice => "🔑 授權提醒",
     }
 }
 
@@ -819,6 +1047,8 @@ mod tests {
 
     #[test]
     fn parse_origin_rejects_non_pushable_and_malformed() {
+        assert_eq!(parse_origin("googlechat:spaces/X\n"), None);
+        assert_eq!(parse_origin("googlechat:"), None);
         assert_eq!(parse_origin("webchat:conn-1"), None);
         assert_eq!(parse_origin("webchat:conn#agent:a#conv:n"), None);
         assert_eq!(parse_origin("dashboard:alice"), None);
@@ -929,6 +1159,7 @@ mod tests {
             DecisionSource::Approval,
             DecisionSource::Install,
             DecisionSource::Autopilot,
+            DecisionSource::Digest,
         ];
         let mut seen = std::collections::HashSet::new();
         for s in all {
@@ -954,6 +1185,7 @@ mod tests {
             reason_prefix(DecisionSource::Autopilot),
             "🔁 自動規則已暫停"
         );
+        assert_eq!(reason_prefix(DecisionSource::Digest), "📬 你不在的時候");
     }
 
     // ── escalation level (W2-4) ────────────────────────────
@@ -1022,7 +1254,7 @@ mod tests {
             source: DecisionSource::Kickoff,
             decision_id: "apv-123",
             body: "🚀 新任務要開工",
-            link: Some("http://localhost:18789/inbox?item=apv-123"),
+            link: Some("http://localhost:18889/inbox?item=apv-123"),
             no_button_hint: "請至儀表板同意或拒絕。",
         };
         let http = reqwest::Client::new();
@@ -1042,7 +1274,7 @@ mod tests {
         assert_eq!(n.text, "🚀 新任務要開工");
         assert_eq!(
             n.link.as_deref(),
-            Some("http://localhost:18789/inbox?item=apv-123")
+            Some("http://localhost:18889/inbox?item=apv-123")
         );
         assert_eq!(n.no_button_hint.as_deref(), Some("請至儀表板同意或拒絕。"));
         assert_eq!(
@@ -1162,6 +1394,16 @@ pub async fn route_bound_text(
     text: &str,
 ) -> Option<Result<String, String>> {
     let command = crate::channel_decision_route::parse_strict_decision(text)?;
+    match crate::owner_ask::chat::reserves_decision_text(home, context) {
+        // Do not fall through with the original command bytes: another
+        // answer could win before the adapter reaches the chat pipeline.
+        Ok(true) => return Some(Err(crate::owner_ask::chat::REFUSED.into())),
+        Ok(false) => {}
+        Err(_) => return Some(Err(crate::owner_ask::chat::REFUSED.into())),
+    }
+    if let Some(reply) = crate::channel_decision_route::refuse_chat_admin_text(home, context, &command.id).await {
+        return Some(Err(reply));
+    }
     if command.is_answer() {
         let Some(answer) = command.rest else {
             return Some(Err("請在請求編號後填寫答案。".into()));
@@ -1202,16 +1444,22 @@ async fn apply_bound_request(
             return Err(DECISION_REFUSED.into());
         }
     };
+    if rec.action_kind == crate::knowledge::add_source_approval::ACTION_KIND {
+        if answer.is_some() { return Err(DECISION_REFUSED.into()); }
+        return crate::knowledge::add_source_chat::decide(home, &rec, context,
+            approve.ok_or(DECISION_REFUSED)?).await;
+    }
     if rec.binding.is_none() {
         if answer.is_some() {
             return Err("這筆舊請求不是可回答的問題".into());
         }
-        return crate::approval_notify::apply_decision(
+        return crate::approval_notify::apply_decision_in_session(
             home,
             &context.channel,
             &context.principal_id,
             id,
             approve.unwrap_or(false),
+            Some(&context.conversation_id),
         )
         .await;
     }
@@ -1222,6 +1470,7 @@ async fn apply_bound_request(
     if &binding.decision_context != context {
         return Err(DECISION_REFUSED.into());
     }
+    if let Some(refusal) = crate::personal_decision::channel_card_refusal(home, &rec, &context.channel, &context.principal_id) { return Err(refusal.into()); }
     let (role, identity_active) =
         bound_decision_authority(home, &context.channel, &context.principal_id)?;
     if rec.request_kind == crate::approval::RequestKind::Question {
@@ -1230,9 +1479,12 @@ async fn apply_bound_request(
         return Ok("已記錄答案；尚未授權任何動作。".into());
     }
     let auth = authorize_press(role, identity_active, true);
-    if auth != PressAuth::Allow {
+    if auth != PressAuth::Allow && !crate::approval::mail_requester::eligible(home, &rec) {
         return Err(refusal_text(auth, "核准"));
     }
+    crate::entry_gate::check_approval_start(
+        home, &rec, approve == Some(true), &context.conversation_id,
+    ).await?;
     broker
         .decide_bound(&request, context, approve.ok_or("請使用確認或取消指令")?)
         .await?;
@@ -1337,8 +1589,25 @@ pub(crate) async fn route_verified_bound_press(
     context: &crate::approval::DecisionContext,
     data: &str,
     scope: DecisionAccessScope<'_>,
-) -> Option<Result<String, String>> {
+    origin: &crate::approval::chat_admin::press::PressOrigin,
+) -> Option<crate::approval::chat_admin::press::PressOutcome> {
+    use crate::approval::chat_admin::press::{self, PressOutcome};
+    if crate::approval::owner_confirm::press::is_owner(data) {
+        return Some(crate::approval::owner_confirm::press::handle(ctx, context, data, origin, scope).await);
+    }
     let action = crate::decision_action::parse(data)?;
+    if action.source == DecisionSource::OwnerAsk {
+        let result = match check_trusted_decision_access(ctx, context, scope, data).await {
+            Ok(()) => crate::owner_ask::channel::press(ctx, context, origin, &action).await,
+            Err(error) => Err(error),
+        };
+        return Some(PressOutcome::from_result(result));
+    }
+    if action.source == DecisionSource::Goal {
+        let checked = check_trusted_decision_access(ctx, context, scope, data).await
+            .and_then(|_| crate::goal_notify::reply::check_origin(&ctx.home_dir, &action.id, context, origin));
+        if let Err(error) = checked { return Some(PressOutcome::from_result(Err(error))); }
+    }
     if action.source == DecisionSource::Digest {
         // P9: a digest feedback press passes the same channel access check
         // as a bound decision (allowed guilds / channels / users, pairing)
@@ -1349,7 +1618,7 @@ pub(crate) async fn route_verified_bound_press(
                 .await
                 .is_err()
         {
-            return Some(Err(crate::channel_decision_route::DECISION_REFUSED.into()));
+            return Some(PressOutcome::from_result(Err(crate::channel_decision_route::DECISION_REFUSED.into())));
         }
     }
     if action.source == DecisionSource::Approval {
@@ -1363,7 +1632,7 @@ pub(crate) async fn route_verified_bound_press(
             .is_ok();
         let broker = match crate::approval::ApprovalBroker::open(&ctx.home_dir) {
             Ok(b) => b,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Some(PressOutcome::from_result(Err(e))),
         };
         let row = match broker
             .get(&crate::approval::ApprovalId::from(action.id.clone()))
@@ -1371,20 +1640,31 @@ pub(crate) async fn route_verified_bound_press(
         {
             Ok(Some(row)) => row,
             Ok(None) => {
-                return Some(Err(crate::channel_decision_route::DECISION_REFUSED.into()));
+                return Some(PressOutcome::from_result(Err(crate::channel_decision_route::DECISION_REFUSED.into())));
             }
             Err(e) => {
                 tracing::warn!(error = %e, "bound press: request row unreadable");
-                return Some(Err(crate::channel_decision_route::DECISION_REFUSED.into()));
+                return Some(PressOutcome::from_result(Err(crate::channel_decision_route::DECISION_REFUSED.into())));
             }
         };
-        if row.binding.is_some() && !access_ok {
-            return Some(Err(crate::channel_decision_route::DECISION_REFUSED.into()));
+        // A different codec cannot turn a delivered owner card into legacy authority.
+        if crate::approval::owner_confirm::press::owns(&ctx.home_dir, &row).await {
+            return Some(crate::approval::owner_confirm::press::refusal(&ctx.home_dir, context,
+                Some(row.id.as_str()), "wrong_action_namespace").await);
+        }
+        // A delivered RM-143 card stays receipt-bound after disabling or
+        // retirement; it must never fall back to legacy decision authority.
+        if press::owns(&ctx.home_dir, &row).await
+            || broker.has_chat_admin_receipt(&row.id).await.unwrap_or(true) {
+            return Some(press::handle(ctx, context, &action, &row, origin, scope).await);
+        }
+        if (row.binding.is_some() || row.action_kind == crate::knowledge::add_source_approval::ACTION_KIND) && !access_ok {
+            return Some(PressOutcome::from_result(Err(crate::channel_decision_route::DECISION_REFUSED.into())));
         }
         // Only the successfully parsed persisted row can identify a legacy
         // domain request. Corrupt/non-NULL bindings never downgrade here.
     }
-    route_bound_press(&ctx.home_dir, context, data).await
+    route_bound_press(&ctx.home_dir, context, data).await.map(PressOutcome::from_result)
 }
 
 /// Strict request replies are control traffic, processed by the authenticated
@@ -1410,6 +1690,11 @@ pub(crate) async fn route_trusted_decision_fastlane_with_scope(
 ) -> Option<Result<String, String>> {
     use crate::channel_decision_route::DECISION_REFUSED;
     let command = crate::channel_decision_route::parse_strict_decision(text)?;
+    match crate::owner_ask::chat::reserves_decision_text(&ctx.home_dir, context) {
+        Ok(true) => return Some(Err(crate::owner_ask::chat::REFUSED.into())),
+        Ok(false) => {}
+        Err(_) => return Some(Err(crate::owner_ask::chat::REFUSED.into())),
+    }
     let refused = || Some(Err(DECISION_REFUSED.to_string()));
     if context.validate().is_err() {
         return refused();
@@ -1438,6 +1723,12 @@ pub(crate) async fn route_trusted_decision_fastlane_with_scope(
             return refused();
         }
     };
+    if let Some(reply) = crate::channel_decision_route::refuse_chat_admin_row(&ctx.home_dir, context, &row).await {
+        return Some(Err(reply));
+    }
+    if row.action_kind == crate::knowledge::add_source_approval::ACTION_KIND {
+        return route_bound_text(&ctx.home_dir, context, text).await;
+    }
     let Some(binding) = &row.binding else {
         return refused();
     };
@@ -1526,7 +1817,9 @@ impl BoundedChannelExecutor {
         self.sender
             .try_send(ChannelWork {
                 key,
-                future: Box::pin(future),
+                // F6fb item 9: a job of a per-employee bot carries the bot's
+                // scope, so the tasks it starts stop with the bot.
+                future: crate::isolation_label_bots::inherit(future),
                 _slot: slot,
             })
             .map_err(|_| "channel work queue unavailable".into())
@@ -1620,6 +1913,7 @@ pub(crate) mod native_loop_fixture {
         use crate::approval::*;
         let payload = serde_json::json!({"action":"native-acl-fixture"});
         let binding = ExecutionBinding {
+            conversation_audience: Default::default(),
             schema_version: 1,
             run_id: uuid::Uuid::new_v4().to_string(),
             run_origin_kind: "workflow".into(),
@@ -1663,7 +1957,7 @@ pub(crate) mod native_loop_fixture {
         mode: &str,
     ) {
         if mode == "binding" {
-            let db = rusqlite::Connection::open(fixture.home.path().join("approvals.db")).unwrap();
+            let db = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(fixture.home.path())).unwrap();
             db.execute("UPDATE approvals SET binding_json='{'", [])
                 .unwrap();
             return;
@@ -1710,7 +2004,7 @@ pub(crate) mod native_loop_fixture {
     ) {
         use crate::approval::*;
         let broker = ApprovalBroker::open(fixture.home.path()).unwrap();
-        let raw = rusqlite::Connection::open(fixture.home.path().join("approvals.db")).unwrap();
+        let raw = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(fixture.home.path())).unwrap();
         let status: String = raw
             .query_row(
                 "SELECT status FROM approvals WHERE id=?1",
@@ -1996,3 +2290,17 @@ mod bounded_execution_tests {
         .unwrap();
     }
 }
+
+/// Human-readable destination names for schedule receipts.
+pub fn channel_display_name(channel: &str) -> &str {
+    match channel {
+        "googlechat" => "Google Chat", "telegram" => "Telegram", "slack" => "Slack",
+        "discord" => "Discord", "line" => "LINE", "whatsapp" => "WhatsApp",
+        "feishu" => "飛書", "teams" => "Microsoft Teams", "wecom" => "企業微信",
+        "dingtalk" => "釘釘", _ => "聊天通道",
+    }
+}
+
+#[cfg(test)]
+#[path = "decision_entry_gate_tests.rs"]
+mod entry_gate_tests;

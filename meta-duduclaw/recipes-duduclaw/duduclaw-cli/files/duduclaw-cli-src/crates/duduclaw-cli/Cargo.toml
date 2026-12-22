@@ -11,8 +11,21 @@ path = "src/lib.rs"
 name = "duduclaw"
 path = "src/bin/duduclaw.rs"
 
+[[test]]
+name = "pid1_reaper"
+path = "tests/pid1_reaper.rs"
+harness = false
+
 [dependencies]
+semver = "1"
+duduclaw-parse-worker = { workspace = true }
 duduclaw-core = { workspace = true }
+duduclaw-isolation = { workspace = true }
+duduclaw-updated = { workspace = true }
+duduclaw-mcp-boundary = { workspace = true }
+duduclaw-auth = { workspace = true }
+duduclaw-tui = { path = "../duduclaw-tui" }
+zeroize.workspace = true
 duduclaw-agent = { workspace = true }
 duduclaw-fork = { workspace = true }
 duduclaw-container = { workspace = true }
@@ -44,7 +57,6 @@ duduclaw-os = { workspace = true }
 reqwest = { version = "0.12", features = ["json"] }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
-iana-time-zone = "0.1"
 cron = { workspace = true }
 uuid = { workspace = true }
 toml = { workspace = true }
@@ -63,6 +75,7 @@ dirs = "6"
 base64 = { workspace = true }
 scraper = "0.22"
 sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 hex = "0.4"
 # WP2.2 R3: registry code-lane signature verification on install
 minisign-verify = "0.2"
@@ -76,22 +89,43 @@ regex = "1"
 subtle = "2"
 # W20-P1: HTTP/SSE transport
 axum = { workspace = true }
+# v1.82: `mcp_http_server::McpHttpApp` implements `tower::Service` (already
+# in the tree through axum and as this crate's dev-dependency).
+tower = { version = "0.5", features = ["util"] }
 futures-util = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite.workspace = true
 async-trait = { workspace = true }
 # WP2.1/WP2.2: expert-pack install/pack (zip read + write). deflate only —
 # matches the gateway's updater dependency; no zip-bomb-prone extra codecs.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+# Legacy zip filename decoding (GBK / Big5) for imported agent packs.
+encoding_rs = "0.8.35"
 # RFC-23 §14.2 (WP-F2): local data-file MCP tools (`csv_read` / `xlsx_read`).
 # `csv` is already a workspace-wide dependency (duduclaw-memory); `calamine`
 # is new — pure Rust, MIT, no C toolchain, reads xlsx/xlsm/xls/ods. Pinned
 # exact: a spreadsheet parser is an attack surface reached by customer files,
 # so the version that was reviewed is the version that ships.
 csv = "1"
-calamine = { version = "=0.36.1", default-features = false, features = ["dates"] }
+calamine = { version = "=0.39.0", default-features = false, features = ["dates"] }
+# Document knowledge base: `knowledge-extract` child, `knowledge eval`.
+duduclaw-knowledge = { workspace = true }
 tempfile = "3"
+unicode-normalization = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+duduclaw-spawnd = { path = "../duduclaw-spawnd" }
+duduclaw-egress = { path = "../duduclaw-egress" }
+duduclaw-migration = { path = "../duduclaw-migration" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+duduclaw-gateway = { workspace = true, features = ["test-support"] }
+duduclaw-license = { workspace = true, features = ["test-support"] }
+# H11: `resources::test_broker::TestWorkBroker` (root work broker double).
+duduclaw-mcp-boundary = { workspace = true, features = ["test-support"] }
 duduclaw-core = { workspace = true, features = ["installation-policy-test-hooks"] }
 # P2-B: `Provenance::test_only` exists only with this feature (never in a
 # production build).
@@ -106,6 +140,8 @@ http-body-util = "0.1"
 axum = { workspace = true }
 
 [features]
+# Protected MCP boot must explicitly install the checked E worker.
+isolation-worker-integration = ["duduclaw-gateway/isolation-worker-integration"]
 # Explicit non-shipping subprocess fault-injection build; never enabled by default.
 workflow-test-checkpoints = []
 # Aligned with `duduclaw-gateway/default = ["dashboard", "desktop"]` so that
@@ -118,6 +154,8 @@ dashboard = ["duduclaw-gateway/dashboard"]
 # feature (see duduclaw-gateway/src/otel.rs). Default OFF: without it the
 # gateway's `otel::try_init_layer` is a no-op stub and no otel deps compile.
 otel = ["duduclaw-gateway/otel"]
+# Isolated live tests only (debug builds; see duduclaw-gateway's feature).
+live-test-mocks = ["duduclaw-gateway/live-test-mocks"]
 # `duduclaw compat` — the OS-only app-compatibility subcommand family
 # (`compat list`, `compat windows-vm …`). DuDuClaw OS's shell spawns
 # `duduclaw compat windows-vm app` to launch a Windows RemoteApp, so the code

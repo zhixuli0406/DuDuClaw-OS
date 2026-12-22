@@ -88,6 +88,12 @@ pub(super) async fn migrate(ctx: &Ctx, source: Option<PathBuf>) -> Result<Report
         }
     }
 
+    let mut profile_bundle = crate::expert::agent_config::adapters::read(
+        crate::expert::agent_config::ConfigKind::Hermes, &profile_root)
+        .map_err(DuDuClawError::Config)?;
+    crate::expert::agent_config::credentials::sanitize_bundle(&mut profile_bundle)?;
+    review_profiles(ctx, &mut report, &profile_bundle.agents)?;
+
     // ── config.yaml → model ──
     let model_default = match std::fs::read_to_string(profile_root.join("config.yaml")) {
         Ok(y) => match parse_hermes_config(&y) {
@@ -115,7 +121,7 @@ pub(super) async fn migrate(ctx: &Ctx, source: Option<PathBuf>) -> Result<Report
 
     let anthropic_key = env.get("ANTHROPIC_API_KEY").cloned().unwrap_or_default();
 
-    let mut config_table = read_config_table(&ctx.home);
+    let (mut config_table,config_expected_hash) = read_config_table(&ctx.home);
     plan_api_key(ctx, &mut report, &mut config_table, &anthropic_key);
     for k in env.keys() {
         if k.ends_with("_API_KEY") && k != "ANTHROPIC_API_KEY" {
@@ -160,13 +166,17 @@ pub(super) async fn migrate(ctx: &Ctx, source: Option<PathBuf>) -> Result<Report
     }
 
     if ctx.apply
-        && let Err(e) = write_config_table(&ctx.home, &config_table)
+        && let Err(e) = write_config_table(&ctx.home,&config_table,&config_expected_hash)
     {
         report.skipped("config", "config.toml", format!("寫入失敗: {e}"));
     }
 
     // ── Single agent (Hermes is a single-agent platform) ──
-    let soul_body = std::fs::read_to_string(profile_root.join("SOUL.md")).ok();
+    let soul_body = scanned_soul(
+        &mut report,
+        "hermes",
+        profile_bundle.agents.first().and_then(|draft| draft.soul.as_ref()).map(|doc| doc.text.clone()),
+    );
     let (preferred, needs_review) = match &model_default {
         Some(m) => {
             let (p, r) = map_model(m);
@@ -175,7 +185,6 @@ pub(super) async fn migrate(ctx: &Ctx, source: Option<PathBuf>) -> Result<Report
         None => (None, false),
     };
 
-    let engine = open_memory(ctx);
     if let Some(agent_id) = scaffold_agent(
         ctx,
         &mut report,
@@ -196,26 +205,10 @@ pub(super) async fn migrate(ctx: &Ctx, source: Option<PathBuf>) -> Result<Report
             );
         }
 
-        // Memory: memories/MEMORY.md + memories/USER.md bullets.
-        let mut facts = Vec::new();
-        for file in ["MEMORY.md", "USER.md"] {
-            if let Ok(c) = std::fs::read_to_string(profile_root.join("memories").join(file)) {
-                facts.extend(extract_bullets(&c));
-            }
-        }
-        import_facts(
-            engine.as_ref(),
-            ctx,
-            &mut report,
-            &agent_id,
-            "memories",
-            &facts,
-            &profile_root.display().to_string(),
-        )
-        .await;
-        for file in ["MEMORY.md", "USER.md"] {
-            let _ =
-                copy_into_agent_memory(ctx, &agent_id, &profile_root.join("memories").join(file));
+        // Persona files → their slots: memories/MEMORY.md → facts (entries
+        // split on `§`), memories/USER.md → the native USER.md data slot.
+        if let Some(draft) = profile_bundle.agents.first() {
+            write_persona_slots(ctx, &mut report, &agent_id, draft, &profile_root).await;
         }
 
         // Skills.

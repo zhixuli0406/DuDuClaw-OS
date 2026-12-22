@@ -9,7 +9,8 @@
 //! Unknown sections and unknown keys stay allowed (forward compatibility,
 //! operator notes); sections with a strict typed struct (`[container.sandbox]`,
 //! `[computer_use]`, `[[tick.sources]]`, `[team]`, `[takeover]`,
-//! `[redaction]`, `[db_sources]`, `[secret_manager]`, `[odoo_livechat]`) are additionally
+//! `[redaction]`, `[db_sources]`, `[secret_manager]`, `[odoo_livechat]`,
+//! `[memory_privacy]`) are additionally
 //! deserialized by `config_raw_rpc::validate_config_table`.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,6 +35,9 @@ const STRICT_REPLY_PARSING_VALUES: &[&str] = &["off", "shadow", "enforce"];
 
 /// `[action_review] mode` values (2026-10).
 const ACTION_REVIEW_MODE_VALUES: &[&str] = &["off", "shadow", "enforce"];
+
+/// `[action_claims] mode` values (`channel_reply::claim_notice`).
+const ACTION_CLAIMS_MODE_VALUES: &[&str] = &["notice", "shadow"];
 
 /// `[goal_loop] criteria_ledger` values (WP-G2).
 const CRITERIA_LEDGER_VALUES: &[&str] = &["off", "report", "enforce"];
@@ -70,10 +74,26 @@ use Ty::*;
 
 /// `(section path, key, type)` for every typed key a reader consumes.
 pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
+    ("googlechat", "read_attachments_as_sender", Bool),
+    ("odoo", "member_credentials", Bool),
+    ("odoo_access", "permission_mode", OneOf(&["engine", "follow_odoo_account"])),
+    ("odoo_access", "permission_mode_ack", Table),
+    ("odoo_access.permission_mode_ack", "by", Str),
+    ("odoo_access.permission_mode_ack", "at", Str),
+    ("odoo_access", "company_key_agents", StrArray),
+    ("odoo_access", "company_key_agents_migrated", Str),
+    ("odoo_access", "upgrade_notice_pending", Bool),
+    ("odoo_access", "always_refuse", StrArray),
+    ("odoo_access", "attachment_max_mb", UInt),
+    ("security", "mail_requester_approval", Bool),
+    ("auth", "mfa_enforced", Bool),
+    ("approval", "skill_ttl_days", UInt),
     ("product", "profile", OneOf(&["standard", "restricted"])),
     ("general", "log_level", Str),
     ("general", "default_agent", Str),
     ("general", "default_language", Str),
+    ("general", "company_timezone", Str),
+    ("general", "company_timezone_source", Str),
     ("general", "inference_mode", Str),
     ("general", "name", Str),
     ("gateway", "bind", Str),
@@ -94,15 +114,49 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("memory", "graph_embed_seed", Bool),
     ("memory", "graph_embed_seed_top_k", UInt),
     ("memory", "supersession_trust_guard", Bool),
+    ("memory", "language", Str),
     ("memory", "recent_actions_enabled", Bool),
     ("memory", "recent_actions_count", UInt),
     ("memory", "working_state_enabled", Bool),
     ("memory", "working_state_handoff_max_bytes", UInt),
+    // RM-039 — value rules (known categories, keyword limits) live in
+    // `memory_privacy::MemoryPrivacyConfig::validate`, run by
+    // `config_raw_rpc::validate_config_table`.
+    ("memory_privacy", "excluded_categories", StrArray),
+    ("memory_privacy", "custom_keywords", Table),
     ("notify", "daily_digest", Bool),
     ("notify", "daily_digest_at", Str),
     ("notify", "quiet_hours", Str),
     ("skills", "gap_digest_enabled", Bool),
     ("miniapp", "enabled", Bool),
+    ("external_status", "enabled", Bool),
+    ("knowledge", "enabled", Bool),
+    ("knowledge", "owner_self_add", Bool),
+    ("knowledge", "max_source_bytes", UInt),
+    ("knowledge", "max_source_chars", UInt),
+    ("knowledge", "max_sources_per_collection", UInt),
+    ("knowledge", "max_collections", UInt),
+    ("knowledge", "max_chunks_total", UInt),
+    ("knowledge", "extract_timeout_secs", UInt),
+    ("knowledge", "extract_memory_mb", UInt),
+    ("knowledge", "access_log_retention_days", UInt),
+    ("knowledge", "max_collection_bytes", UInt),
+    ("knowledge", "max_total_bytes", UInt),
+    ("knowledge", "extract_when_unavailable", OneOf(duduclaw_knowledge::limits::EXTRACT_WHEN_UNAVAILABLE_VALUES)),
+    ("knowledge", "auto_retrieve", Bool),
+    ("knowledge", "inject_budget_chars_max", UInt),
+    ("knowledge", "embedding", Table),
+    ("knowledge.embedding", "provider", OneOf(duduclaw_knowledge::embed::config::PROVIDER_VALUES)),
+    ("knowledge.embedding", "local_model", Str),
+    ("knowledge.embedding", "cloud_model", Str),
+    ("knowledge.embedding", "cloud_account", Str),
+    ("knowledge.embedding", "cloud_base_url", Str),
+    ("knowledge.embedding", "allow_private_endpoint", Bool),
+    ("knowledge.embedding", "batch_size", UInt),
+    ("knowledge.embedding", "threads", UInt),
+    ("knowledge.embedding", "max_vector_rows", UInt),
+    ("knowledge.embedding", "idle_unload_minutes", UInt),
+    ("knowledge.embedding", "cloud_disclosure_ack", Table),
     ("knowledge_guard", "enabled", Bool),
     ("knowledge_guard", "window_secs", UInt),
     ("knowledge_guard", "max_per_subject", UInt),
@@ -138,6 +192,7 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("dispatch", "two_stage_judge", Bool),
     ("dispatch", "strict_reply_parsing", OneOf(STRICT_REPLY_PARSING_VALUES)),
     ("action_review", "mode", OneOf(ACTION_REVIEW_MODE_VALUES)),
+    ("action_claims", "mode", OneOf(ACTION_CLAIMS_MODE_VALUES)),
     ("dispatch", "grounding_precheck_enabled", Bool),
     ("dispatch", "grounding_min_overlap_chars", UInt),
     ("dispatch", "admission", Str),
@@ -166,6 +221,10 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("task_forward_model", "calibration_enabled", Bool),
     ("task_forward_model", "held_out_gate_enabled", Bool),
     ("task_forward_model", "rule_induction", Bool),
+    ("admin_ai", "enabled", Bool),
+    ("admin_ai", "enabled_ack", Table),
+    ("admin_ai.enabled_ack", "by", Str),
+    ("admin_ai.enabled_ack", "at", Str),
     ("delegation", "policy", Str),
     ("delegation", "require_identity_token", Bool),
     ("delegation", "confidence_routing", Bool),
@@ -213,6 +272,19 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("api", "anthropic_api_key", Str),
     ("api", "anthropic_api_key_enc", Str),
     ("runtime", "utility_provider", Str),
+    ("runtime", "default_timeout_secs", UInt),
+    ("runtime", "default_idle_timeout_secs", UInt),
+    ("runtime", "max_timeout_secs", UInt),
+    ("runtime", "default_max_turns", UInt),
+    ("runtime", "max_turns_limit", UInt),
+    ("goal_defaults", "assign_schedule_max_active", UInt),
+    ("goal_defaults", "assign_schedule_min_interval_minutes", UInt),
+    ("agent_files", "review_daily_limit", UInt),
+    ("agent_files", "review_daily_limit_per_user", UInt),
+    ("agent_files", "review_daily_limit_per_agent", UInt),
+    ("agent_files", "checks_per_minute", UInt),
+    ("agent_files", "max_pending_per_user", UInt),
+
     ("runtime", "utility_model", Str),
     ("proactive", "natural_timing", Bool),
     ("evolution", "fault_attribution", Bool),
@@ -226,15 +298,37 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("voice", "stt_api_key", Str),
     ("voice", "stt_api_key_enc", Str),
     ("causal", "audit_ingest", Bool),
+    ("account_budget", "timezone", Str),
     ("account_loading", "inherit_host_credentials", Bool),
     ("goal_defaults", "baseline_boundary", Str),
     ("task_board", "review_wip_limit", UInt),
+    // RM-173 — range (0..=3650) checked by `session_retention::validate_table`.
+    ("sessions", "archive_after_days", UInt),
+    ("sessions", "purge_after_days", UInt),
 ];
 
 /// Check every listed key that is present. `text` is the file the table was
 /// parsed from, used for the line/column of the offending value.
+#[cfg(test)]
 pub(crate) fn check_config_types(text: &str, table: &toml::Table) -> Result<(), String> {
+    check_config_types_with_stored(text, table, None)
+}
+
+pub(crate) fn check_config_types_with_stored(
+    text: &str, table: &toml::Table, stored: Option<&toml::Table>,
+) -> Result<(), String> {
+    // These readers historically clamp legacy values. Only edits to a limit
+    // opt into the new validation, so unrelated raw saves remain possible.
+    let unchanged_legacy_limit = |section: &str, key: &str| {
+        let legacy = matches!((section, key),
+            ("goal_defaults", "assign_schedule_max_active" | "assign_schedule_min_interval_minutes")
+            | ("agent_files", "review_daily_limit" | "review_daily_limit_per_user"
+                | "review_daily_limit_per_agent" | "checks_per_minute" | "max_pending_per_user"));
+        legacy && stored.is_some_and(|old| old.get(section).and_then(|v| v.get(key))
+            == table.get(section).and_then(|v| v.get(key)))
+    };
     for (section, key, ty) in CONFIG_KEY_TYPES {
+        if unchanged_legacy_limit(section, key) { continue; }
         let mut cur = Some(table);
         for seg in section.split('.') {
             cur = cur.and_then(|t| t.get(seg)).and_then(|v| v.as_table());
@@ -248,6 +342,30 @@ pub(crate) fn check_config_types(text: &str, table: &toml::Table) -> Result<(), 
             ));
         }
     }
+    for (section, key, min, max) in [
+        ("approval", "skill_ttl_days", 1, 30),
+        ("runtime", "default_timeout_secs", 30, 14400),
+        ("runtime", "max_timeout_secs", 60, 14400),
+        ("runtime", "default_max_turns", 1, 10000),
+        ("runtime", "max_turns_limit", 1, 10000),
+        ("goal_defaults", "assign_schedule_max_active", 0, 200),
+        ("goal_defaults", "assign_schedule_min_interval_minutes", 60, 10080),
+        ("agent_files", "review_daily_limit", 0, 100000),
+        ("agent_files", "review_daily_limit_per_user", 0, 100000),
+        ("agent_files", "review_daily_limit_per_agent", 0, 100000),
+        ("agent_files", "checks_per_minute", 1, 1000),
+        ("agent_files", "max_pending_per_user", 1, 200),
+    ] {
+        if unchanged_legacy_limit(section, key) { continue; }
+        if let Some(value) = table.get(section).and_then(|v| v.get(key)) {
+            if !value.as_integer().is_some_and(|n| (min..=max).contains(&n)) {
+                return Err(format!("[{section}] {key} must be between {min} and {max}"));
+            }
+        }
+    }
+    crate::runtime_config::idle_policy_from_table(table)?;
+    crate::runtime_config::TimeoutPolicy::from_table(table)?;
+    duduclaw_core::turn_limits::TurnPolicy::validate(table)?;
     Ok(())
 }
 
@@ -277,8 +395,32 @@ fn location(text: &str, section: &str, key: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn account_budget_timezone_requires_string() {
+        check("[account_budget]\ntimezone = 'Asia/Taipei'\n").unwrap();
+        let error = check("[account_budget]\ntimezone = 42\n").unwrap_err();
+        assert!(error.contains("[account_budget] timezone") && error.contains("line 2"), "{error}");
+    }
+
+    #[test]
+    fn odoo_member_credentials_is_boolean() {
+        check("[odoo]\nmember_credentials=true\n").unwrap();
+        check("[odoo]\nmember_credentials=false\n").unwrap();
+        assert!(check("[odoo]\nmember_credentials='true'\n").is_err());
+    }
+
     fn check(text: &str) -> Result<(), String> {
         check_config_types(text, &text.parse().unwrap())
+    }
+
+    #[test]
+    fn skill_ttl_schema_requires_integer_in_range() {
+        for value in ["1", "30"] {
+            check(&format!("[approval]\nskill_ttl_days = {value}\n")).unwrap();
+        }
+        for value in ["0", "31", "1.5", "\"7\"", "true"] {
+            assert!(check(&format!("[approval]\nskill_ttl_days = {value}\n")).is_err());
+        }
     }
 
     #[test]
@@ -289,6 +431,9 @@ mod tests {
         assert!(check("[night]\nllm_enabled = \"nah\"\n").is_err());
         assert!(check("[gateway]\nport = 70000\n").is_err());
         assert!(check("[dispatch.team_budget]\nmax_spawns_per_task = -1\n").is_err());
+        // RM-064: a quoted "true" would silently read as off — refuse it.
+        assert!(check("[external_status]\nenabled = \"true\"\n").is_err());
+        check("[external_status]\nenabled = true\n").unwrap();
     }
 
     #[test]
@@ -313,7 +458,61 @@ mod tests {
     }
 
     #[test]
-    fn right_types_and_unknown_keys_pass() {
-        check("[gateway]\nport = 18789\nfuture_key = \"x\"\n[belief]\nflat_band_pct = 1\n[mystery]\nx = 1\n").unwrap();
+    fn action_claims_mode_is_an_optional_string_enum() {
+        for v in ["notice", "shadow"] {
+            check(&format!("[action_claims]\nmode = \"{v}\"\n")).unwrap();
+        }
+        check("[action_claims]\n").unwrap();
+        let e = check("[action_claims]\nmode = \"enforce\"\n").unwrap_err();
+        assert!(e.contains("[action_claims] mode") && e.contains("\"notice\""), "{e}");
+        assert!(check("[action_claims]\nmode = false\n").is_err());
     }
+
+    #[test]
+    fn right_types_and_unknown_keys_pass() {
+        check("[gateway]\nport = 18889\nfuture_key = \"x\"\n[belief]\nflat_band_pct = 1\n[mystery]\nx = 1\n").unwrap();
+    }
+
+    #[test]
+    fn unchanged_legacy_limits_do_not_block_unrelated_raw_edits() {
+        let old = "[goal_defaults]\nassign_schedule_min_interval_minutes=5\n[agent_files]\nreview_daily_limit=100001\nchecks_per_minute=0\n";
+        let stored: toml::Table = old.parse().unwrap();
+        let text = format!("{old}[gateway]\nport=18889\n");
+        check_config_types_with_stored(&text, &text.parse().unwrap(), Some(&stored)).unwrap();
+        for (key, invalid, replacement) in [
+            ("assign_schedule_min_interval_minutes", "5", "6"),
+            ("review_daily_limit", "100001", "100002"),
+            ("checks_per_minute", "0", "1001"),
+        ] {
+            let changed = text.replace(&format!("{key}={invalid}"), &format!("{key}={replacement}"));
+            assert!(check_config_types_with_stored(&changed, &changed.parse().unwrap(), Some(&stored)).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn run_schedule_and_review_limit_ranges_are_checked() {
+        for (section, key, min, max) in [
+            ("runtime", "max_timeout_secs", 60, 14400),
+        ("runtime", "default_max_turns", 1, 10000),
+        ("runtime", "max_turns_limit", 1, 10000),
+            ("goal_defaults", "assign_schedule_max_active", 0, 200),
+            ("goal_defaults", "assign_schedule_min_interval_minutes", 60, 10080),
+            ("agent_files", "review_daily_limit", 0, 100000),
+            ("agent_files", "review_daily_limit_per_user", 0, 100000),
+            ("agent_files", "review_daily_limit_per_agent", 0, 100000),
+            ("agent_files", "checks_per_minute", 1, 1000),
+            ("agent_files", "max_pending_per_user", 1, 200),
+        ] {
+            let paired = match key {
+                "default_max_turns" => "max_turns_limit=10000\n",
+                "max_turns_limit" => "default_max_turns=1\n",
+                _ => "",
+            };
+            for n in [min, max] { check(&format!("[{section}]\n{key}={n}\n{paired}")).unwrap(); }
+            for n in [min - 1, max + 1] { assert!(check(&format!("[{section}]\n{key}={n}\n{paired}")).is_err()); }
+        }
+        assert!(check("[runtime]\ndefault_timeout_secs=3601\n").is_err());
+        assert!(check("[runtime]\nmax_timeout_secs=600\ndefault_timeout_secs=601\n").is_err());
+    }
+
 }

@@ -32,6 +32,36 @@
 //! must confirm. `verified: false` is surfaced to the dashboard so the UI can
 //! say "尚未實機驗證" rather than pretending.
 
+/// Runtime identifiers retained only to refuse stale configuration explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemovedRuntime {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub removed_in: &'static str,
+}
+
+/// Removed runtimes and their former aliases. Never used for runtime selection.
+pub const REMOVED_RUNTIMES: &[RemovedRuntime] = &[
+    RemovedRuntime { id: "gemini", display_name: "Gemini CLI", removed_in: "v1.75.0" },
+    RemovedRuntime { id: "antigravity", display_name: "Antigravity (agy)", removed_in: "v1.77.1" },
+    RemovedRuntime { id: "agy", display_name: "Antigravity (agy)", removed_in: "v1.77.1" },
+];
+
+/// Match the normalization accepted by runtime configuration parsers.
+pub fn removed_runtime(id: &str) -> Option<&'static RemovedRuntime> {
+    REMOVED_RUNTIMES.iter().find(|removed| removed.id.eq_ignore_ascii_case(id.trim()))
+}
+
+impl RemovedRuntime {
+    /// Explain the refusal without selecting a replacement vendor or model.
+    pub fn refusal(&self, location: &str) -> String {
+        format!(
+            "{location} still selects the removed {} runtime (removed in {}); choose a supported runtime and model",
+            self.display_name, self.removed_in
+        )
+    }
+}
+
 /// A short human-facing string in the three locales DuDuClaw ships.
 ///
 /// Any localized string in this table is either absent entirely or present in
@@ -303,12 +333,20 @@ pub struct AuthSpec {
     /// first. Presence + mtime only are ever read; content never is.
     pub credential_paths: &'static [&'static str],
     /// Vendor terms-of-service caveat the dashboard must show BEFORE a
-    /// subscription login (decision §1-1: consumer-subscription tokens used
-    /// by third-party products are server-side blocked by some vendors and
-    /// have gotten accounts suspended). `None` ⇒ nothing special to say.
+    /// subscription login (decision §1-1, corrected 2026-10-16: cite only
+    /// what the vendor's own terms say, e.g. third-party access may get the
+    /// account suspended or terminated). `None` ⇒ nothing special to say.
     pub tos_note: Option<LocaleText>,
     /// Short zh-TW/en/ja instruction shown next to the login button.
     pub login_hint: Option<LocaleText>,
+}
+
+/// Answer streaming supported by the generic print-mode adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerStreamMode {
+    None,
+    /// Each complete JSONL assistant message is one answer block.
+    MessageLevel,
 }
 
 /// One runtime's complete description.
@@ -318,12 +356,14 @@ pub struct RuntimeSpec {
     /// `agent.toml [runtime] provider` value, and the `runtime.detect` /
     /// `runtime.install` RPC key.
     pub id: &'static str,
+    /// Billing vendor; API-only compat accounts use their configured preset instead.
+    pub vendor: &'static str,
     /// Vendor's product name, for UI. Not translated (product names aren't).
     pub display_name: &'static str,
     /// Primary binary name on PATH.
     pub binary: &'static str,
     /// Accepted alternative identifiers for [`spec_for`] / `RuntimeType::parse`
-    /// (e.g. `agy` → antigravity). NOT binary names — see
+    /// (e.g. `grok-cli` → grok). NOT binary names — see
     /// [`Self::binary_aliases`].
     pub aliases: &'static [&'static str],
     /// Additional binary names probed after [`Self::binary`], for CLIs shipped
@@ -331,6 +371,7 @@ pub struct RuntimeSpec {
     pub binary_aliases: &'static [&'static str],
     pub install: InstallChannel,
     pub headless: HeadlessSpec,
+    pub answer_stream: AnswerStreamMode,
     pub auth: AuthSpec,
     /// Native MCP server support (the CLI can be handed a `duduclaw` MCP
     /// server definition and will call its tools).
@@ -395,6 +436,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── Claude Code ──────────────────────────────────────────────────────
     RuntimeSpec {
         id: "claude",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "anthropic",
         display_name: "Claude Code",
         binary: "claude",
         // No `claude-code` alias on purpose: that is the npm package's tail,
@@ -429,9 +472,12 @@ pub const CATALOG: &[RuntimeSpec] = &[
             },
             credential_paths: &[".claude/.credentials.json"],
             tos_note: Some(LocaleText {
-                en: "Anthropic blocks consumer Claude Pro/Max subscription tokens used by third-party products server-side (since 2026-03); accounts have been suspended. The API key path is the supported one.",
-                zh_tw: "Anthropic 自 2026-03 起在伺服器端封鎖第三方產品使用消費者 Claude Pro/Max 訂閱 token，已有帳號被停權。建議走 API key。",
-                ja_jp: "Anthropic は 2026-03 以降、サードパーティ製品による消費者向け Claude Pro/Max のサブスクリプション トークン利用をサーバー側でブロックしています（アカウント停止の事例あり）。API キーの利用を推奨します。",
+                // Policy wording, not a technical claim: OAuth `claude -p`
+                // still works (CHANGELOG v1.66.0). Source and rationale:
+                // `crate::subscription_risk`.
+                en: "Anthropic's policy does not permit third-party products to collect, store or route requests through Claude Free/Pro/Max subscription credentials, and Anthropic may enforce this without notice; users have reported suspended accounts. The API key path is the supported one.",
+                zh_tw: "Anthropic 的規範不允許第三方產品收集、保存 Claude Free/Pro/Max 訂閱憑證，或用它轉送請求，可能不經通知就執行；有使用者回報帳號被停權。建議走 API key。",
+                ja_jp: "Anthropic の規約では、サードパーティ製品が Claude Free/Pro/Max のサブスクリプション認証情報を収集・保存したり、それでリクエストを中継したりすることは認められておらず、予告なく執行される場合があります（アカウント停止の報告あり）。API キーの利用を推奨します。",
             }),
             login_hint: Some(LocaleText {
                 en: "Approve at the opened URL, then paste the verification code below and press Enter.",
@@ -453,6 +499,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── OpenAI Codex ─────────────────────────────────────────────────────
     RuntimeSpec {
         id: "codex",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "openai",
         display_name: "OpenAI Codex CLI",
         binary: "codex",
         aliases: &[],
@@ -471,152 +519,51 @@ pub const CATALOG: &[RuntimeSpec] = &[
         },
         auth: AuthSpec {
             api_key_env: Some("OPENAI_API_KEY"),
-            login: LoginMethod::BrowserOauth { args: &["login"] },
+            login: LoginMethod::DeviceCode {
+                args: &["login", "--device-auth"],
+            },
             credential_paths: &[".codex/auth.json"],
             tos_note: Some(LocaleText {
-                en: "OpenAI's policy on third-party products driving a ChatGPT subscription login is unclear (TODO 2026-09 §1-1). The API key path is the supported one.",
-                zh_tw: "OpenAI 對「第三方產品驅動 ChatGPT 訂閱登入」的政策不明（TODO 2026-09 §1-1），建議走 API key。",
-                ja_jp: "サードパーティ製品が ChatGPT サブスクリプションのログインを利用することについて、OpenAI の方針は不明です（TODO 2026-09 §1-1）。API キーの利用を推奨します。",
+                // Cited terms only (openai.com/policies/sign-in-with-chatgpt-terms,
+                // developers.openai.com/siwc/quickstart, read 2026-10-16); see
+                // `crate::subscription_risk::OPENAI_SIWC_TERMS_URL`.
+                en: "OpenAI runs an official Sign in with ChatGPT program: using a ChatGPT plan in third-party apps is offered to open-source partners and to selected commercial partners, and a commercial product needs OpenAI's approval. Its terms require auth tokens to stay local and under the user's control, not in remote or managed environments (openai.com/policies/sign-in-with-chatgpt-terms). Use an API key for anything you rely on.",
+                zh_tw: "OpenAI 有官方的 Sign in with ChatGPT 計畫：在第三方應用程式使用 ChatGPT 方案，開放給開源合作夥伴與 OpenAI 選定的商業合作夥伴，商業產品要先取得 OpenAI 同意。條款要求驗證 token 只存在使用者自己掌控的本機，不能放在遠端或託管環境（openai.com/policies/sign-in-with-chatgpt-terms）。要穩定使用請走 API key。",
+                ja_jp: "OpenAI には公式の Sign in with ChatGPT プログラムがあります。サードパーティのアプリで ChatGPT プランを使えるのはオープンソースのパートナーと OpenAI が選んだ商用パートナーで、商用製品には OpenAI の承認が必要です。規約では、認証トークンはユーザーが管理するローカル環境に保存し、リモートやマネージド環境には置かないこととされています（openai.com/policies/sign-in-with-chatgpt-terms）。安定して使う場合は API キーをご利用ください。",
             }),
             login_hint: Some(LocaleText {
-                en: "Complete the OpenAI sign-in in a browser on this machine (localhost callback). Use an API key when remote.",
-                zh_tw: "於同機瀏覽器完成 OpenAI 登入（localhost 回呼）。遠端請改用 API key。",
-                ja_jp: "同一マシンのブラウザで OpenAI にサインインしてください（localhost コールバック）。リモートの場合は API キーをご利用ください。",
+                en: "Open the displayed device authorization URL and enter its code in your browser. An API key is also available.",
+                zh_tw: "在瀏覽器開啟畫面上的裝置授權網址並輸入驗證碼；也可使用 API key。",
+                ja_jp: "表示されたデバイス認証 URL をブラウザで開き、コードを入力してください。API キーも利用できます。",
             }),
         },
         mcp: true,
         model_prefixes: &["gpt-", "o1", "o3", "codex"],
         fallback_models: &[
+            ("gpt-6.2-sol", "GPT-6.2 Sol"),
+            ("gpt-6.2-astra", "GPT-6.2 Astra"),
+            ("gpt-6.1-terra", "GPT-6.1 Terra"),
+            ("gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("gpt-6-astra", "GPT-6 Astra"),
+            ("gpt-6-sol", "GPT-6 Sol"),
+            ("gpt-6-luna", "GPT-6 Luna"),
             ("gpt-5.6-sol", "GPT-5.6 Sol"),
             ("gpt-5.6-terra", "GPT-5.6 Terra"),
             ("gpt-5.6-luna", "GPT-5.6 Luna"),
             ("gpt-5.5", "GPT-5.5"),
             ("gpt-5.4", "GPT-5.4"),
-            ("gpt-5.4-mini", "GPT-5.4 mini"),
+            ("gpt-5.4-mini", "GPT-5.4 Mini"),
             ("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark"),
         ],
         vendor_url: "https://github.com/openai/codex",
         verified: true,
         deprecation: None,
     },
-    // ── Google Gemini CLI ────────────────────────────────────────────────
-    RuntimeSpec {
-        id: "gemini",
-        display_name: "Gemini CLI",
-        binary: "gemini",
-        aliases: &[],
-        binary_aliases: &[],
-        install: InstallChannel::Npm {
-            package: "@google/gemini-cli",
-        },
-        headless: HeadlessSpec {
-            // Verified in `runtime/gemini.rs` (live-tested): `gemini -p
-            // --output-format stream-json <prompt>`, model via `-m`.
-            args_template: &["-p", "--output-format", "stream-json", "{prompt}"],
-            output: OutputFormat::Jsonl,
-            model_flag: Some("-m"),
-            model_env: None,
-            extra_env: &[],
-        },
-        auth: AuthSpec {
-            api_key_env: Some("GEMINI_API_KEY"),
-            login: LoginMethod::BrowserOauth {
-                args: &["auth", "login"],
-            },
-            credential_paths: &[".gemini/oauth_creds.json"],
-            tos_note: Some(LocaleText {
-                en: "Google blocks consumer subscription tokens used by third-party products server-side (since 2026-03). The API key path is the supported one.",
-                zh_tw: "Google 自 2026-03 起在伺服器端封鎖第三方產品使用消費者訂閱 token，建議走 API key。",
-                ja_jp: "Google は 2026-03 以降、サードパーティ製品による消費者向けサブスクリプション トークンの利用をサーバー側でブロックしています。API キーの利用を推奨します。",
-            }),
-            login_hint: Some(LocaleText {
-                en: "Complete the Google sign-in in a browser on this machine (localhost callback).",
-                zh_tw: "於同機瀏覽器完成 Google 登入（localhost 回呼）。",
-                ja_jp: "同一マシンのブラウザで Google にサインインしてください（localhost コールバック）。",
-            }),
-        },
-        mcp: true,
-        model_prefixes: &["gemini"],
-        fallback_models: &[
-            ("gemini-3-pro-preview", "Gemini 3 Pro"),
-            ("gemini-3-flash-preview", "Gemini 3 Flash"),
-            ("gemini-2.5-pro", "Gemini 2.5 Pro"),
-            ("gemini-2.5-flash", "Gemini 2.5 Flash"),
-        ],
-        vendor_url: "https://github.com/google-gemini/gemini-cli",
-        verified: true,
-        // R1 (2026-10): Google stopped serving personal accounts through the
-        // Gemini CLI on 2026-06-18; Antigravity (`agy`) takes over. The value
-        // keeps parsing and running for the deprecation window.
-        deprecation: Some(RuntimeDeprecation {
-            since: "v1.67.0",
-            remove_in: "v1.74.0",
-            replacement: "antigravity",
-        }),
-    },
-    // ── Google Antigravity (`agy`) ───────────────────────────────────────
-    RuntimeSpec {
-        id: "antigravity",
-        display_name: "Google Antigravity",
-        binary: "agy",
-        aliases: &["agy"],
-        binary_aliases: &[],
-        // The official installer drops `agy` in `$HOME/.local/bin`, the FIRST
-        // candidate `which_cli_in_home` probes — so post-install re-detect
-        // turns green with no PATH surgery.
-        install: InstallChannel::PosixScript {
-            url: "https://antigravity.google/cli/install.sh",
-        },
-        headless: HeadlessSpec {
-            // Re-verified on agy 1.2.10–1.2.14 (`runtime/antigravity.rs`):
-            // `agy -p <prompt>` (the prompt is `-p`'s value and must be last),
-            // model via `--model` taking the DISPLAY name. The runtime module
-            // adds `--output-format stream-json` itself.
-            args_template: &["-p", "{prompt}"],
-            output: OutputFormat::Text,
-            model_flag: Some("--model"),
-            model_env: None,
-            extra_env: &[],
-        },
-        auth: AuthSpec {
-            // agy 1.1.13+ reads `GEMINI_API_KEY`, but ONLY together with
-            // `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json`;
-            // the runtime writes that when `config.toml [antigravity] auth =
-            // "api_key"`. (`ANTIGRAVITY_API_KEY`, used here until 2026-10, never
-            // existed — the binary does not contain the string.)
-            api_key_env: Some("GEMINI_API_KEY"),
-            // There is no `agy login` subcommand (1.2.14: `unexpected argument
-            // "login"`, exit 2). Sign-in happens inside the interactive TUI
-            // started by bare `agy`, which cannot be driven headlessly.
-            login: LoginMethod::None,
-            // `agy` has no documented single credential file; presence is
-            // inferred from the CLI itself, so the credential-store card is
-            // skipped for this runtime.
-            credential_paths: &[],
-            tos_note: Some(LocaleText {
-                en: "Same Google consumer-subscription restriction as Gemini CLI. For remote or container deployments use API-key mode (config.toml [antigravity] auth = \"api_key\" plus a Gemini API key).",
-                zh_tw: "與 Gemini CLI 相同的 Google 消費者訂閱限制。遠端或容器部署請改用 API key 模式（config.toml [antigravity] auth = \"api_key\"，並提供 Gemini API key）。",
-                ja_jp: "Gemini CLI と同じ Google の消費者向けサブスクリプション制限が適用されます。リモートやコンテナでの運用では API キー モード（config.toml [antigravity] auth = \"api_key\" と Gemini API キー）をご利用ください。",
-            }),
-            login_hint: Some(LocaleText {
-                en: "Sign in by running `agy` in a terminal on this machine and following the prompts. For remote or container deployments use API-key mode: config.toml [antigravity] auth = \"api_key\" plus a Gemini API key.",
-                zh_tw: "請在這台主機的終端機執行 `agy`，依畫面提示完成登入。遠端或容器部署請改用 API key 模式：config.toml [antigravity] auth = \"api_key\"，並提供 Gemini API key。",
-                ja_jp: "このマシンのターミナルで `agy` を実行し、画面の案内に従ってサインインしてください。リモートやコンテナでの運用では API キー モード（config.toml [antigravity] auth = \"api_key\" と Gemini API キー）をご利用ください。",
-            }),
-        },
-        mcp: true,
-        model_prefixes: &["gemini"],
-        fallback_models: &[
-            ("Gemini 3.1 Pro (High)", "Gemini 3.1 Pro (High)"),
-            ("Gemini 3.5 Flash (Medium)", "Gemini 3.5 Flash (Medium)"),
-        ],
-        vendor_url: "https://antigravity.google/docs/cli",
-        verified: true,
-        deprecation: None,
-    },
     // ── xAI Grok Build ───────────────────────────────────────────────────
     RuntimeSpec {
         id: "grok",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "xai",
         display_name: "Grok Build",
         binary: "grok",
         aliases: &["grok-cli"],
@@ -686,6 +633,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     in-CLI `/auth` dialog is explicitly unsupported headless.
     RuntimeSpec {
         id: "qwen",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "qwen",
         display_name: "Qwen Code",
         binary: "qwen",
         aliases: &["qwen-code"],
@@ -754,6 +703,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     product, whose `--print` flag does not exist here.
     RuntimeSpec {
         id: "kimi",
+        answer_stream: AnswerStreamMode::MessageLevel,
+        vendor: "moonshot",
         display_name: "Kimi Code",
         binary: "kimi",
         aliases: &["kimi-code"],
@@ -812,6 +763,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     REMOVED with no deprecation period — do not reach for it.
     RuntimeSpec {
         id: "copilot",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "copilot",
         display_name: "GitHub Copilot CLI",
         binary: "copilot",
         aliases: &["github-copilot"],
@@ -882,6 +835,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     `None` and the runtime reports that rather than pretending.
     RuntimeSpec {
         id: "kiro",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "kiro",
         display_name: "Kiro CLI",
         binary: "kiro-cli",
         aliases: &["kiro-cli", "amazon-q"],
@@ -908,10 +863,10 @@ pub const CATALOG: &[RuntimeSpec] = &[
             login: LoginMethod::DeviceCode {
                 args: &["login", "--use-device-flow"],
             },
-            // The settings paths are documented; where the token itself lands
-            // is not, so only the directory that certainly exists after a
-            // login is listed.
-            credential_paths: &[".kiro/settings/cli.json"],
+            // The documented settings file is not proof of authentication.
+            // Verify with `kiro-cli whoami` instead of exposing a false
+            // credential-present signal.
+            credential_paths: &[],
             tos_note: Some(LocaleText {
                 en: "BLOCKING: Kiro's FAQ states that use through third-party automation harnesses that route requests outside Kiro's native interfaces is not permitted. Driving Kiro from DuDuClaw is exactly that. Calling kiro-cli directly from your own CI is allowed. Verify the current terms before enabling this runtime.",
                 zh_tw: "阻礙事項：Kiro FAQ 明文寫著「不允許透過第三方自動化 harness、將請求繞過 Kiro 原生介面」。用 DuDuClaw 驅動 Kiro 正屬此類。自行在 CI 直接呼叫 kiro-cli 則被允許。啟用本 runtime 前請自行確認最新條款。",
@@ -948,6 +903,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //   * `--model <id>` (space-separated).
     RuntimeSpec {
         id: "cursor",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "cursor",
         display_name: "Cursor CLI",
         binary: "cursor-agent",
         aliases: &["cursor-agent"],
@@ -1016,6 +973,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     directory's project settings are silently ignored.
     RuntimeSpec {
         id: "vibe",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "mistral",
         display_name: "Mistral Vibe",
         binary: "vibe",
         aliases: &["mistral-vibe"],
@@ -1082,6 +1041,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     aliases and are deliberately not used.)
     RuntimeSpec {
         id: "opencode",
+        answer_stream: AnswerStreamMode::MessageLevel,
+        vendor: "opencode",
         display_name: "OpenCode",
         binary: "opencode",
         aliases: &[],
@@ -1133,6 +1094,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── OpenAI-compatible HTTP (no CLI) ──────────────────────────────────
     RuntimeSpec {
         id: "openai_compat",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "compat",
         display_name: "OpenAI-compatible endpoint",
         // Not a CLI: `runtime/openai_compat.rs` speaks HTTP. The binary name
         // is never probed (see `which_runtime`, which short-circuits on an
@@ -1202,12 +1165,22 @@ pub fn spec_for(id: &str) -> Option<&'static RuntimeSpec> {
         .find(|s| s.id == key || s.aliases.contains(&key.as_str()))
 }
 
+/// Billing vendor for an exact runtime id or a documented alias.
+pub fn vendor_for_runtime(runtime: &str) -> Option<&'static str> {
+    spec_for(runtime).map(|spec| spec.vendor)
+}
+
+/// All runtimes billed by a vendor (not the model's original publisher).
+pub fn runtimes_for_vendor(vendor: &str) -> impl Iterator<Item = &'static RuntimeSpec> + '_ {
+    CATALOG.iter().filter(move |spec| spec.vendor == vendor)
+}
+
 /// Every runtime id, in catalog order.
 pub fn all_ids() -> impl Iterator<Item = &'static str> {
     CATALOG.iter().map(|s| s.id)
 }
 
-/// `"claude|codex|gemini|…"` — the vendor list embedded in error strings, so
+/// `"claude|codex|grok|…"` — the vendor list embedded in error strings, so
 /// a new runtime never has to be remembered in a message somewhere.
 pub fn id_list_pipe() -> String {
     CATALOG
@@ -1224,6 +1197,18 @@ pub fn cli_specs() -> impl Iterator<Item = &'static RuntimeSpec> {
     CATALOG.iter().filter(|s| !s.binary.is_empty())
 }
 
+/// The Claude CLI's bare `--model` family aliases (the dashboard offers them
+/// for Claude employees). Matched by EXACT, case-insensitive equality on an
+/// unqualified id — never as prefixes — so another vendor's `opus-foo` or a
+/// qualified `vendor/opus` is not claimed for Claude.
+pub const CLAUDE_CLI_MODEL_ALIASES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+
+/// Is `model` one of [`CLAUDE_CLI_MODEL_ALIASES`] (exact, case-insensitive)?
+pub fn is_claude_cli_model_alias(model: &str) -> bool {
+    let model = model.trim();
+    CLAUDE_CLI_MODEL_ALIASES.iter().any(|alias| model.eq_ignore_ascii_case(alias))
+}
+
 /// Best-effort model-family → runtime, by the longest matching prefix in
 /// [`RuntimeSpec::model_prefixes`]. `None` for an unknown family — never a
 /// guess.
@@ -1232,10 +1217,15 @@ pub fn cli_specs() -> impl Iterator<Item = &'static RuntimeSpec> {
 ///   * **Longest prefix wins.** `codex` and `gpt-` both belong to the codex
 ///     entry, but an entry claiming a longer, more specific prefix must beat a
 ///     broad one.
-///   * **On an equal-length tie, the FIRST catalog entry wins.** `gemini` and
-///     `antigravity` both serve `gemini-*`; catalog order is preference order,
-///     so `gemini-3-pro` resolves to the Gemini CLI, not to `agy`.
+///   * **On an equal-length tie, the FIRST catalog entry wins.** Catalog order
+///     is preference order for any future overlap.
+///
+/// The bare Claude CLI aliases ([`CLAUDE_CLI_MODEL_ALIASES`]) belong to the
+/// Claude family by exact equality, checked before any prefix.
 pub fn runtime_for_model(model: &str) -> Option<&'static RuntimeSpec> {
+    if is_claude_cli_model_alias(model) {
+        return CATALOG.iter().find(|spec| spec.id == "claude");
+    }
     let lower = model.trim().to_ascii_lowercase();
     // Accept the qualified `provider/model` form — take the model part.
     let m = lower.rsplit('/').next().unwrap_or(&lower);
@@ -1264,6 +1254,21 @@ pub fn runtime_for_model(model: &str) -> Option<&'static RuntimeSpec> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vendor_map_covers_every_runtime_and_alias() {
+        for (runtime, vendor) in [("claude", "anthropic"), ("codex", "openai"), ("grok", "xai"),
+            ("qwen", "qwen"), ("kimi", "moonshot"), ("copilot", "copilot"), ("kiro", "kiro"),
+            ("cursor", "cursor"), ("vibe", "mistral"), ("opencode", "opencode"), ("openai_compat", "compat")] {
+            assert_eq!(super::vendor_for_runtime(runtime), Some(vendor));
+            assert!(super::runtimes_for_vendor(vendor).any(|spec| spec.id == runtime));
+            for alias in super::spec_for(runtime).unwrap().aliases {
+                assert_eq!(super::vendor_for_runtime(alias), Some(vendor));
+            }
+        }
+        assert_eq!(super::vendor_for_runtime("codex.evil"), None);
+        assert_eq!(super::vendor_for_runtime("gemini"), None);
+    }
+
     use super::*;
     use std::collections::HashSet;
 
@@ -1505,12 +1510,23 @@ mod tests {
     }
 
     #[test]
-    fn equal_length_prefix_ties_go_to_the_earlier_catalog_entry() {
-        // `gemini` and `antigravity` both declare the `gemini` prefix. Catalog
-        // order is preference order, so the Gemini CLI wins — otherwise every
-        // `gemini-*` model would auto-align onto `agy`.
-        assert_eq!(runtime_for_model("gemini-3-pro-preview").unwrap().id, "gemini");
-        assert_eq!(runtime_for_model("gemini-2.5-flash").unwrap().id, "gemini");
+    fn bare_claude_cli_aliases_belong_to_claude_by_exact_equality_only() {
+        for alias in ["opus", "sonnet", "haiku", "fable", "OPUS", " Sonnet "] {
+            assert_eq!(runtime_for_model(alias).unwrap().id, "claude", "{alias}");
+            assert!(is_claude_cli_model_alias(alias), "{alias}");
+        }
+        // Never a prefix: another vendor's names stay unknown.
+        for other in ["opus-foo", "sonnet2", "haikus", "fable-x", "my-opus", "vendor/opus", "opus[1m]", ""] {
+            assert!(!is_claude_cli_model_alias(other), "{other}");
+            assert!(runtime_for_model(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn gemini_models_have_no_cli_runtime() {
+        for model in ["gemini-3-pro-preview", "gemini-2.5-flash", "google/gemini-3.1-pro"] {
+            assert!(runtime_for_model(model).is_none(), "{model}");
+        }
     }
 
     #[test]
@@ -1565,68 +1581,50 @@ mod tests {
         }
     }
 
-    /// 2026-10 (agy 1.2.14, measured): `ANTIGRAVITY_API_KEY` does not exist and
-    /// there is no `agy login`. The key route is `GEMINI_API_KEY` + the
-    /// `[antigravity] auth = "api_key"` setting; sign-in is the bare `agy` TUI.
+    /// OpenAI publishes a Sign in with ChatGPT program.
     #[test]
-    fn antigravity_names_the_real_key_and_has_no_scripted_login() {
-        let spec = spec_for("antigravity").unwrap();
-        assert_eq!(spec.auth.api_key_env, Some("GEMINI_API_KEY"));
-        assert_eq!(spec.auth.login, LoginMethod::None);
-        assert!(spec.auth.login.args().is_empty());
-        for text in [spec.auth.tos_note, spec.auth.login_hint].into_iter().flatten() {
-            for t in [text.en, text.zh_tw, text.ja_jp] {
-                assert!(!t.contains("ANTIGRAVITY_API_KEY"), "stale variable in {t:?}");
-                assert!(t.contains("[antigravity] auth"), "API-key mode not named in {t:?}");
+    fn codex_tos_note_cites_current_vendor_page() {
+        let codex = spec_for("codex").unwrap().auth.tos_note.unwrap();
+        for t in [codex.en, codex.zh_tw, codex.ja_jp] {
+            assert!(t.contains("Sign in with ChatGPT"), "{t}");
+            let terms = crate::subscription_risk::OPENAI_SIWC_TERMS_URL
+                .trim_start_matches("https://")
+                .trim_end_matches('/');
+            assert!(t.contains(terms), "{t}");
+            for stale in ["unclear", "不明"] {
+                assert!(!t.contains(stale), "stale wording {stale:?} in {t}");
             }
         }
-        let hint = spec.auth.login_hint.unwrap();
-        assert!(hint.zh_tw.contains("`agy`"), "{}", hint.zh_tw);
     }
 
-    /// R1 (2026-10): only the Gemini CLI carries a deprecation window, and it
-    /// points at a real, non-deprecated replacement.
+    /// No active runtime is currently deprecated.
     #[test]
-    fn only_gemini_is_deprecated_and_its_replacement_is_live() {
+    fn no_active_runtime_is_deprecated() {
         for spec in CATALOG {
-            if spec.id == "gemini" {
-                let dep = spec.deprecation.expect("gemini is deprecated");
-                assert_eq!(dep.since, "v1.67.0");
-                assert_eq!(dep.remove_in, "v1.74.0");
-                assert_eq!(dep.replacement, "antigravity");
-                let repl = spec_for(dep.replacement).expect("replacement is a catalog id");
-                assert!(repl.deprecation.is_none(), "replacement must not itself be deprecated");
-            } else {
-                assert!(spec.deprecation.is_none(), "{} unexpectedly deprecated", spec.id);
-            }
+            assert!(
+                spec.deprecation.is_none(),
+                "{} unexpectedly deprecated",
+                spec.id
+            );
         }
     }
 
     #[test]
-    fn deprecation_notice_names_replacement_version_and_doc() {
-        let dep = spec_for("gemini").unwrap().deprecation.unwrap();
-        let n = dep.notice("gemini");
-        assert!(n.contains("\"gemini\""), "{n}");
-        assert!(n.contains("\"antigravity\""), "{n}");
-        assert!(n.contains("v1.74.0"), "{n}");
-        assert!(n.contains(DEPRECATIONS_DOC), "{n}");
+    fn removed_runtimes_are_not_selectable() {
+        for removed in REMOVED_RUNTIMES {
+            assert!(spec_for(removed.id).is_none());
+            assert!(crate::types::RuntimeType::parse(removed.id).is_none());
+            assert!(!all_ids().any(|id| id == removed.id));
+            assert_eq!(removed_runtime(&format!(" {} ", removed.id.to_uppercase())), Some(removed));
+            let message = removed.refusal("agent.toml [runtime] provider");
+            assert!(message.contains(removed.display_name));
+            assert!(message.contains(removed.removed_in));
+            assert!(message.contains("choose a supported runtime and model"));
+        }
+        assert!(removed_runtime("codex").is_none());
+        assert!(runtime_for_model("gemini-3-pro-preview").is_none());
     }
 
-    /// Deprecation changes nothing about resolution: order, model tie-break
-    /// and alias lookup are exactly what they were.
-    #[test]
-    fn deprecation_does_not_change_resolution() {
-        assert_eq!(runtime_for_model("gemini-3-pro-preview").unwrap().id, "gemini");
-        assert_eq!(spec_for("gemini").unwrap().id, "gemini");
-        assert!(all_ids().any(|id| id == "gemini"));
-        assert_eq!(
-            crate::types::RuntimeType::parse("gemini"),
-            Some(crate::types::RuntimeType::Gemini)
-        );
-        assert!(crate::types::RuntimeType::Gemini.is_deprecated());
-        assert!(!crate::types::RuntimeType::Antigravity.is_deprecated());
-        assert!(!crate::types::RuntimeType::Claude.is_deprecated());
-    }
 }
 
 /// The installation-aware view of the same immutable CLI catalog.

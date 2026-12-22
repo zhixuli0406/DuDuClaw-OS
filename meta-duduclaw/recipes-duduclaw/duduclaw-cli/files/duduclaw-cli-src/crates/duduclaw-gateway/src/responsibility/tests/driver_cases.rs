@@ -298,6 +298,8 @@ async fn enqueued_but_unmarked_intent_is_repaired_not_resent() {
         panic!("intent refused");
     };
     let msg = crate::message_queue::QueueMessage {
+        autopilot_department: None,
+        autopilot_rule_id: None,
         id: intent.intent_id.clone(),
         sender: "goal-loop-driver".into(),
         target: OWNER.into(),
@@ -317,6 +319,7 @@ async fn enqueued_but_unmarked_intent_is_repaired_not_resent() {
         session_id: None,
         upstream_unknown: false,
         lane: None,
+        on_behalf_of: None,
     };
     env.queue.enqueue(&msg).await.unwrap();
     let fresh = env.driver();

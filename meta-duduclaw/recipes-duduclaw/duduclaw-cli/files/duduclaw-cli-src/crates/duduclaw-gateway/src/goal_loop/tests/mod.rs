@@ -9,6 +9,7 @@ mod escalate_cases;
 mod kickoff_cases;
 mod notify_cases;
 mod tick_cases;
+mod cost_cap_cases;
 
 use super::*;
 
@@ -28,6 +29,14 @@ fn home_with_agent(agent_id: &str, body: &str) -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("agents").join(agent_id);
     std::fs::create_dir_all(&dir).unwrap();
+    let body = if body.contains("[agent]") {
+        body.to_string()
+    } else {
+        format!("[agent]\nname = \"{agent_id}\"\nstatus = \"active\"\n{body}")
+    };
+    let body = if body.contains("[model]") { body } else {
+        format!("{body}\n[model]\npreferred = \"claude-sonnet-4-6\"\n")
+    };
     std::fs::write(dir.join("agent.toml"), body).unwrap();
     home
 }
@@ -56,6 +65,8 @@ fn small_cfg() -> GoalLoopConfig {
         progress_report_minutes: 0,
         resume_on_restart: "auto".to_string(),
         tool_streak_advisory: true,
+        default_cost_cap_cents: 0,
+        tool_streak_pause: 8,
     }
 }
 
@@ -76,6 +87,19 @@ fn goal_task(id: &str, agent: &str) -> TaskRow {
 }
 
 async fn open_stores(dir: &Path) -> (Arc<TaskStore>, Arc<MessageQueue>) {
+    // Multi-employee cases need a real operational recipient under the gate.
+    let bob_dir = dir.join("agents/bob");
+    std::fs::create_dir_all(&bob_dir).unwrap();
+    let bob_config = bob_dir.join("agent.toml");
+    if !bob_config.exists() {
+        std::fs::write(bob_config, "[agent]\nname = \"bob\"\nstatus = \"active\"\n[model]\npreferred = \"claude-sonnet-4-6\"\n").unwrap();
+    }
+    let agent_dir = dir.join("agents/alice");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let path = agent_dir.join("agent.toml");
+    if !path.exists() {
+        std::fs::write(path, "[agent]\nname = \"alice\"\nstatus = \"active\"\n[model]\npreferred = \"claude-sonnet-4-6\"\n").unwrap();
+    }
     let store = Arc::new(TaskStore::open(dir).unwrap());
     let queue = Arc::new(MessageQueue::open(dir).unwrap());
     (store, queue)
@@ -91,7 +115,7 @@ fn write_enabled_team(home: &Path) {
         "[team]\nenabled = true\n\
              [team.roles.planner]\nruntime = \"claude\"\nmodel = \"claude-fable-5-1\"\n\
              [team.roles.executor]\nruntime = \"codex\"\nmodel = \"gpt-5.5\"\n\
-             [team.roles.verifier]\nruntime = \"gemini\"\nmodel = \"gemini-3.7-flash\"\n",
+             [team.roles.verifier]\nruntime = \"grok\"\nmodel = \"grok-4.3\"\n",
     )
     .unwrap();
 }
@@ -210,6 +234,14 @@ async fn agent_round_then_reject(
 fn write_agent_toml(home: &Path, agent: &str, body: &str) {
     let dir = home.join("agents").join(agent);
     std::fs::create_dir_all(&dir).unwrap();
+    let body = if body.contains("[agent]") {
+        body.to_string()
+    } else {
+        format!("[agent]\nname = \"{agent}\"\nstatus = \"active\"\n{body}")
+    };
+    let body = if body.contains("[model]") { body } else {
+        format!("{body}\n[model]\npreferred = \"claude-sonnet-4-6\"\n")
+    };
     std::fs::write(dir.join("agent.toml"), body).unwrap();
 }
 

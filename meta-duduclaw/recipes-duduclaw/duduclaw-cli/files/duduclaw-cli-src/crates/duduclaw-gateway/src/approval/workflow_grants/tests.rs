@@ -3,6 +3,101 @@ use crate::workflow::*;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+async fn chat_admin_acceptance(evidence: super::super::chat_admin::ledger::consumer_test_support::Evidence) -> Result<(), String> {
+    let (_home, broker, _store, accepted, _run) = fixture().await;
+    {
+        let conn = broker.store.conn.lock().await;
+        super::super::chat_admin::ledger::consumer_test_support::install(&conn, &accepted.acceptance_id, evidence);
+    }
+    let grant = broker.prepare_revision_grant(&accepted).await?;
+    broker.activate_revision_grant(&grant).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn decided_by_without_ledger_refused() {
+    use super::super::chat_admin::ledger::consumer_test_support::Evidence;
+    assert_eq!(chat_admin_acceptance(Evidence::Missing).await.unwrap_err(),
+        "activation must be accepted by an Admin in the dashboard");
+}
+
+#[tokio::test]
+async fn chat_admin_acceptance_requires_matching_ledger_and_step() {
+    use super::super::chat_admin::ledger::consumer_test_support::CASES;
+    for &(evidence, accepted) in CASES {
+        let result = chat_admin_acceptance(evidence).await;
+        if accepted {
+            assert!(result.is_ok(), "{evidence:?}: {result:?}");
+        } else {
+            assert_eq!(result.unwrap_err(), "activation must be accepted by an Admin in the dashboard", "{evidence:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_purchase_delete_workflow_grants_cannot_authorize_calls() {
+    let (_home, broker, store, accepted, run) = fixture().await;
+    let (_, _, binding) = operation(&broker, &store, &accepted, run).await;
+    for tool in ["odoo_sale_confirm", "shared_wiki_delete"] {
+        let mut spec = accepted.spec.clone();
+        spec.activation_id = uuid::Uuid::new_v4().to_string();
+        spec.templates.values_mut().next().unwrap().tool = tool.into();
+        spec.creator_grant.allowed_tools.insert(tool.into());
+        assert!(spec
+            .validate()
+            .unwrap_err()
+            .contains("single-call approval"));
+        let reference = GrantRef {
+            grant_id: uuid::Uuid::new_v4().to_string(),
+            epoch: 1,
+            spec_hash: spec.hash(),
+        };
+        // An existing on-disk grant remains stored; every authority read
+        // applies today's restriction without relying on a migration.
+        broker.store.conn.lock().await.execute(
+            "INSERT INTO workflow_revision_grants(grant_id,activation_id,workflow_id,workflow_revision,
+                revision_hash,skill_hash,fixtures_digest,activation_acceptance_id,grant_spec_json,grant_spec_hash,
+                actor_principal,audience_hash,authority_epoch,state,expires_at,created_at)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1,'active',?13,?14)",
+            params![reference.grant_id, spec.activation_id, spec.workflow_id, spec.workflow_revision,
+                spec.revision_hash, spec.skill_hash, spec.fixtures_digest, accepted.acceptance_id,
+                serde_json::to_string(&spec).unwrap(), reference.spec_hash, spec.actor,
+                payload_hash(&json!(spec.audience)), spec.expires_at, Utc::now().to_rfc3339()],
+        ).unwrap();
+        assert!(broker
+            .inspect_revision_grant(&reference)
+            .await
+            .unwrap_err()
+            .contains("single-call approval"));
+        assert!(broker
+            .current_revision_grant(&spec.activation_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("single-call approval"));
+        let payload = json!({"name": tool, "arguments": {"task_id": "owned", "status": "done"}});
+        let mut changed = binding.clone();
+        changed.payload_hash = payload_hash(&payload);
+        assert!(broker
+            .prepare_granted_operation(&reference, "update", &payload, &changed, None)
+            .await
+            .unwrap_err()
+            .contains("single-call approval"));
+        let count: i64 = broker
+            .store
+            .conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_revision_grants WHERE grant_id=?1",
+                params![reference.grant_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
 #[tokio::test]
 async fn broker_premint_revocation_survives_reopen_and_refuses_prepare() {
     let (home, broker, _store, accepted, _run) = fixture().await;
@@ -148,6 +243,30 @@ async fn approved_human_step_is_still_fenced_by_activation_revocation_after_reop
     assert!(reopened.inspect_revision_grant(&grant).await.is_err());
 }
 
+/// SR5 round 3 N1: the workflow `bound_human_approval` validity checks the
+/// card's employee incarnation in the operation's own transaction.
+#[tokio::test]
+async fn sr5r3_bound_human_operation_refuses_a_card_of_another_incarnation() {
+    let (_home, broker, store, accepted, run) = fixture().await;
+    let (_grant, id, binding) = human_operation(&broker, &store, &accepted, run).await;
+    let approval: String = broker.store.conn.lock().await
+        .query_row("SELECT approval_id FROM approval_operations WHERE operation_id=?1", params![id], |r| r.get(0))
+        .unwrap();
+    // The card names an incarnation the confirmed index does not hold.
+    broker.store.conn.lock().await
+        .execute("UPDATE approvals SET employee_incarnation=3 WHERE id=?1", params![approval]).unwrap();
+    let error = broker.claim_operation(&id, &binding, "human-worker", 60).await.err().expect("refused");
+    assert!(error.contains("employee_incarnation_changed"), "{error}");
+    // The refusal is deterministic (re-checked on every claim) ...
+    assert!(broker.claim_operation(&id, &binding, "human-worker", 60).await.is_err());
+    // ... and a card without an incarnation of a label with no confirmed row
+    // is unaffected.
+    broker.store.conn.lock().await
+        .execute("UPDATE approvals SET employee_incarnation=NULL WHERE id=?1", params![approval]).unwrap();
+    let claimed = broker.claim_operation(&id, &binding, "human-worker", 60).await;
+    assert!(claimed.is_ok(), "{:?}", claimed.err());
+}
+
 #[tokio::test]
 async fn human_begin_winner_retains_receipt_and_is_reported_by_revoke() {
     let (_home, broker, store, accepted, run) = fixture().await;
@@ -190,15 +309,22 @@ async fn fixture() -> (
     WorkflowRun,
 ) {
     let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
+    let (broker, store, accepted, run) = fixture_at(home.path(), true).await;
+    (home, broker, store, accepted, run)
+}
+
+pub(crate) async fn fixture_at(home: &Path, decide: bool) -> (
+    ApprovalBroker, WorkflowStore, AcceptedRevisionGrant, WorkflowRun,
+) {
+    std::fs::create_dir_all(home.join("agents/alice")).unwrap();
     std::fs::write(
-        home.path().join("agents/alice/agent.toml"),
+        home.join("agents/alice/agent.toml"),
         "[capabilities]\nallowed_tools=['tasks_update']\n",
     )
     .unwrap();
-    let broker = ApprovalBroker::open(home.path()).unwrap();
-    let store = WorkflowStore::open(home.path()).unwrap();
-    let policy = policy_revision(home.path(), "alice").unwrap();
+    let broker = ApprovalBroker::open(home).unwrap();
+    let store = WorkflowStore::open(home).unwrap();
+    let policy = policy_revision(home, "alice").unwrap();
     let context = DecisionContext {
         channel: "line".into(),
         account_id: "bot".into(),
@@ -283,6 +409,7 @@ async fn fixture() -> (
         "fixtures_digest": spec.fixtures_digest
     });
     let binding = ExecutionBinding {
+        conversation_audience: Default::default(),
         schema_version: 1,
         run_id: uuid::Uuid::new_v4().to_string(),
         run_origin_kind: "workflow".into(),
@@ -311,10 +438,12 @@ async fn fixture() -> (
         .await
         .unwrap();
     // U3 (F1b): activations are accepted by an Admin in the dashboard.
+    if decide {
     broker
         .decide_bound_dashboard(&id, &duduclaw_auth::UserContext::admin_fallback(), true)
         .await
         .unwrap();
+    }
     let revision = ApprovedWorkflowRevision {
         definition,
         revision_hash: spec.revision_hash.clone(),
@@ -352,6 +481,7 @@ async fn fixture() -> (
         request_id: uuid::Uuid::new_v4().to_string(),
     };
     let run = WorkflowRun {
+        on_behalf_of: None,
         run_id: uuid::Uuid::new_v4().to_string(),
         trigger_key: trigger.key("weekly", 1).unwrap(),
         trigger,
@@ -380,7 +510,7 @@ async fn fixture() -> (
         failure_class: None,
         cancelled_by: None,
     };
-    (home, broker, store, accepted, run)
+    (broker, store, accepted, run)
 }
 async fn operation(
     broker: &ApprovalBroker,
@@ -424,6 +554,7 @@ async fn operation(
         .unwrap();
     let payload = json!({"name":"tasks_update","arguments":run.input});
     let binding = ExecutionBinding {
+        conversation_audience: Default::default(),
         schema_version: 1,
         run_id: run.run_id,
         run_origin_kind: "workflow".into(),

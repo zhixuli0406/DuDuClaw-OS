@@ -20,6 +20,7 @@
 //! The user can be on their phone — all interaction happens in-channel,
 //! not via a Dashboard.
 
+use crate::isolation_http::LiveRequest;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -49,7 +50,7 @@ impl std::error::Error for ChannelSendError {}
 /// `Result<Response, reqwest::Error>` transport check would miss — a revoked
 /// token, an unknown chat id, or a bot that was kicked from a channel still
 /// completes the HTTP round-trip (status 4xx/5xx), so callers that only
-/// `map_err` the `.send()` future and ignore the response report every one of
+/// `map_err` the `.send_authorized()` future and ignore the response report every one of
 /// these as a successful delivery (the exact false-positive `channels.test`
 /// exists to close — W0-2). Returns the response body text on success (some
 /// callers need it for further platform-specific validation, e.g. Slack/
@@ -296,6 +297,18 @@ pub trait ChannelSender: Send + Sync {
     /// Send a text message to the channel.
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError>;
 
+    /// Attach the originating operation to failure telemetry.
+    async fn send_text_context(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<(), ChannelSendError> {
+        self.send_text(text).await
+    }
+
+    /// Return ledger receipt keys after successful delivery, when supported.
+    /// LINE and WhatsApp keys include the sending account scope.
+    async fn send_text_receipt(&self, text: &str, kind: &str, ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
+        self.send_text_context(text, kind, ref_id).await?;
+        Ok(Vec::new())
+    }
+
     /// Send a photo (PNG bytes) with an optional caption.
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError>;
 
@@ -325,8 +338,9 @@ pub trait ChannelSender: Send + Sync {
             "send_document: no native override, degrading to text notice",
         );
         let kb = data.len() / 1024;
+        let filename = delivery_filename(filename);
         self.send_text(&format!(
-            "📎 已生成檔案「{filename}」（約 {kb} KB）。此通道不支援直接傳送檔案，請至 Dashboard 檔案面板下載。"
+            "📎 已生成檔案「{filename}」（約 {kb} KB）。此通道不支援直接傳送檔案，請向管理員索取檔案，或改用可傳檔的通道。"
         ))
         .await
     }
@@ -403,6 +417,7 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
     }
     match target.channel_type.as_str() {
         "telegram" => Box::new(TelegramSender {
+            home_dir: home_dir.to_path_buf(),
             bot_token: target.token.clone(),
             chat_id: target.chat_id.clone(),
             http,
@@ -452,12 +467,12 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
         // / `create_teams_sender` directly — this arm closes it for every
         // other caller of the generic factory, e.g. cron_scheduler.rs).
         "googlechat" => create_googlechat_sender(
-            duduclaw_core::platform::duduclaw_home(),
+            home_dir.to_path_buf(),
             target.chat_id.clone(),
             target.extra_id.clone().unwrap_or_default(),
         ),
         "teams" => create_teams_sender(
-            duduclaw_core::platform::duduclaw_home(),
+            home_dir.to_path_buf(),
             target.chat_id.clone(),
             target.extra_id.clone().unwrap_or_default(),
         ),
@@ -494,7 +509,9 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
 // in `goal_notify.rs`, which made every other notifier import the goal module
 // to reach them; the capability is a channel transport, so it lives with the
 // channel transports. `channel_capabilities::interactive_buttons` mirrors
-// exactly the set of channels `send_with_markup` has an arm for.
+// the set of channels `send_with_markup` has an arm for, plus Google Chat,
+// whose goal cards are sent by `decision_notify::deliver_now_as` through
+// `googlechat::send_card_to_space_as` (HTTP transport only).
 // ---------------------------------------------------------------------------
 
 /// Send a message carrying inline buttons on one of the four button-capable
@@ -516,6 +533,56 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
 /// extra, not required for delivery). Callers persist it via
 /// `decision_message_store::record_card_message` so a later decide can edit
 /// this exact card in place.
+/// The exact JSON passed to providers for button cards. Untrusted cards use
+/// plain text where supported, disable mentions, and suppress URL previews.
+pub(crate) fn card_message_payload(
+    channel: &str, chat_id: &str, text: &str, markup: serde_json::Value, untrusted: bool,
+) -> Result<serde_json::Value, String> {
+    let mut body = match channel {
+        "telegram" => json!({ "chat_id": chat_id, "text": text, "reply_markup": markup }),
+        "slack" => json!({ "channel": chat_id, "text": text, "blocks": [
+            { "type": "section", "text": { "type": "mrkdwn", "text": text } }, markup,
+        ] }),
+        "discord" => json!({ "content": text, "components": if markup.is_array() { markup } else { json!([markup]) } }),
+        "line" => json!({ "to": chat_id, "messages": [{ "type": "text", "text": text, "quickReply": markup }] }),
+        "googlechat" if untrusted => json!({ "text": text }),
+        _ => return Err("unsupported card channel".into()),
+    };
+    if untrusted {
+        match channel {
+            "telegram" => body["link_preview_options"] = json!({ "is_disabled": true }),
+            "slack" => {
+                body["blocks"][0]["text"] = json!({ "type": "plain_text", "text": text, "emoji": false });
+                body["mrkdwn"] = json!(false);
+                body["parse"] = json!("none");
+                body["unfurl_links"] = json!(false);
+                body["unfurl_media"] = json!(false);
+            }
+            "discord" => {
+                body["allowed_mentions"] = json!({ "parse": [], "users": [], "roles": [], "replied_user": false });
+                body["flags"] = json!(4); // SUPPRESS_EMBEDS
+            }
+            _ => {}
+        }
+    }
+    Ok(body)
+}
+
+pub(crate) async fn send_untrusted_card(
+    home: &Path, http: &reqwest::Client, channel: &str, token: &str, chat_id: &str,
+    text: &str, markup: Option<serde_json::Value>,
+) -> Result<Option<crate::decision_card::PushedMessage>, String> {
+    if channel == "googlechat" {
+        let body = card_message_payload(channel, chat_id, text, serde_json::Value::Null, true)?;
+        let name = crate::googlechat::send_untrusted_card(home, chat_id, body).await?;
+        return Ok(name.map(|message_id| crate::decision_card::PushedMessage {
+            edit_chat_id: chat_id.to_owned(), message_id,
+        }));
+    }
+    let markup = markup.ok_or_else(|| "unsupported card channel".to_string())?;
+    send_with_markup_inner(http, channel, token, chat_id, text, markup, true).await
+}
+
 pub(crate) async fn send_with_markup(
     http: &reqwest::Client,
     channel: &str,
@@ -524,14 +591,53 @@ pub(crate) async fn send_with_markup(
     text: &str,
     markup: serde_json::Value,
 ) -> Result<Option<crate::decision_card::PushedMessage>, String> {
+    send_with_markup_inner(http, channel, token, chat_id, text, markup, false).await
+}
+
+async fn send_with_markup_inner(
+    http: &reqwest::Client, channel: &str, token: &str, chat_id: &str, text: &str,
+    markup: serde_json::Value, untrusted: bool,
+) -> Result<Option<crate::decision_card::PushedMessage>, String> {
+    send_question_inner(http, channel, token, chat_id, text, Some(markup), untrusted, None, false, false).await
+}
+
+/// Owner-question delivery must never reinterpret a user id as a channel id
+/// after a failed Discord DM lookup. Preserve private Slack thread placement.
+pub(crate) async fn send_owner_question(
+    http: &reqwest::Client, channel: &str, token: &str, chat_id: &str, text: &str,
+    markup: Option<serde_json::Value>, thread: Option<&str>, direct: bool,
+) -> Result<Option<crate::decision_card::PushedMessage>, String> {
+    send_question_inner(http, channel, token, chat_id, text, markup, true, thread, true, direct).await
+}
+
+async fn send_question_inner(
+    http: &reqwest::Client, channel: &str, token: &str, chat_id: &str, text: &str,
+    markup: Option<serde_json::Value>, untrusted: bool, thread: Option<&str>, strict_dm: bool, direct: bool,
+) -> Result<Option<crate::decision_card::PushedMessage>, String> {
+    let plain = markup.is_none();
+    let mut body = card_message_payload(channel, chat_id, text, markup.unwrap_or(serde_json::Value::Null), untrusted)?;
+    if plain {
+        match channel {
+            "slack" => { body.as_object_mut().unwrap().remove("blocks"); }
+            "discord" => { body.as_object_mut().unwrap().remove("components"); }
+            "telegram" => { body.as_object_mut().unwrap().remove("reply_markup"); }
+            "line" => { body["messages"][0].as_object_mut().unwrap().remove("quickReply"); }
+            _ => {}
+        }
+    }
+    if channel == "slack" {
+        if let Some(thread) = thread {
+            if thread.is_empty() || !thread.bytes().all(|b| b.is_ascii_digit() || b == b'.') { return Err("invalid Slack thread".into()); }
+            body["thread_ts"] = json!(thread);
+        }
+    }
     match channel {
         "telegram" => {
-            let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-            let body = json!({ "chat_id": chat_id, "text": text, "reply_markup": markup });
+            let url = format!("{}/sendMessage", crate::telegram::telegram_poll_api_base(token));
             let resp = http
                 .post(&url)
                 .json(&body)
-                .send()
+                .send_authorized()
                 .await
                 // WP12: reqwest's Display embeds the URL, which carries the bot token.
                 .map_err(|e| crate::secret_redact::redact_secrets(&e.to_string()).into_owned())?;
@@ -549,19 +655,11 @@ pub(crate) async fn send_with_markup(
             }))
         }
         "slack" => {
-            let body = json!({
-                "channel": chat_id,
-                "text": text,
-                "blocks": [
-                    { "type": "section", "text": { "type": "mrkdwn", "text": text } },
-                    markup,
-                ],
-            });
             let resp = http
                 .post("https://slack.com/api/chat.postMessage")
                 .bearer_auth(token)
                 .json(&body)
-                .send()
+                .send_authorized()
                 .await
                 .map_err(|e| e.to_string())?;
             let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -574,19 +672,33 @@ pub(crate) async fn send_with_markup(
                 ));
             }
             let ts = data.get("ts").and_then(|v| v.as_str()).map(str::to_string);
+            let edit_chat_id = data.get("channel").and_then(|v| v.as_str()).unwrap_or(chat_id).to_owned();
             Ok(ts.map(|t| crate::decision_card::PushedMessage {
-                edit_chat_id: chat_id.to_string(),
+                edit_chat_id,
                 message_id: t,
             }))
         }
         "discord" => {
             // The linked id is the USER id — open (or reuse) the bot↔user DM
             // channel first; fall back to treating it as a channel id.
-            let dm_channel = match http
+            let dm_channel = if strict_dm && direct {
+                chat_id.to_owned()
+            } else if strict_dm {
+                let result = http.post("https://discord.com/api/v10/users/@me/channels")
+                    .header("Authorization", format!("Bot {token}"))
+                    .json(&json!({"recipient_id":chat_id})).send_authorized().await.map_err(|e| e.to_string())?;
+                if !result.status().is_success() { return Err("Discord DM lookup refused".into()); }
+                let data: serde_json::Value = result.json().await.map_err(|e| e.to_string())?;
+                if data["type"].as_u64() != Some(1)
+                    || !data["recipients"].as_array().is_some_and(|people| people.len() == 1 && people[0]["id"].as_str() == Some(chat_id)) {
+                    return Err("Discord recipient is not the owner's DM".into());
+                }
+                data["id"].as_str().filter(|id| !id.is_empty()).ok_or("Discord DM id missing")?.to_owned()
+            } else { match http
                 .post("https://discord.com/api/v10/users/@me/channels")
                 .header("Authorization", format!("Bot {token}"))
                 .json(&json!({ "recipient_id": chat_id }))
-                .send()
+                .send_authorized()
                 .await
             {
                 Ok(resp) if resp.status().is_success() => resp
@@ -596,24 +708,13 @@ pub(crate) async fn send_with_markup(
                     .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string))
                     .unwrap_or_else(|| chat_id.to_string()),
                 _ => chat_id.to_string(),
-            };
+            } };
             let url = format!("https://discord.com/api/v10/channels/{dm_channel}/messages");
-            // W1-5: `decision_markup` returns EITHER one action-row object
-            // (every source but goal) or an array of them (goal's
-            // primary+secondary two-row layout, `discord_goal_buttons`) — an
-            // array is already shaped as Discord's `components` list, an
-            // object needs wrapping in one.
-            let components = if markup.is_array() {
-                markup
-            } else {
-                json!([markup])
-            };
-            let body = json!({ "content": text, "components": components });
             let resp = http
                 .post(&url)
                 .header("Authorization", format!("Bot {token}"))
                 .json(&body)
-                .send()
+                .send_authorized()
                 .await
                 .map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
@@ -627,15 +728,11 @@ pub(crate) async fn send_with_markup(
             }))
         }
         "line" => {
-            let body = json!({
-                "to": chat_id,
-                "messages": [{ "type": "text", "text": text, "quickReply": markup }],
-            });
             let resp = http
-                .post("https://api.line.me/v2/bot/message/push")
+                .post(crate::line::line_api_url("/message/push"))
                 .bearer_auth(token)
                 .json(&body)
-                .send()
+                .send_authorized()
                 .await
                 .map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
@@ -686,6 +783,15 @@ pub(crate) async fn send_plain_text(
     chat_id: &str,
     text: &str,
 ) -> bool {
+    if channel == "telegram" {
+        if crate::product_policy::require_channel(home_dir, channel).is_err() { return false; }
+        return match crate::telegram_send::send(http, &crate::telegram::telegram_poll_api_base(token),
+            chat_id, text, crate::telegram_send::Format::Plain,
+            crate::telegram_send::Options::new(home_dir, "notify", chat_id)).await {
+            Ok(()) => true,
+            Err(error) => { warn!(%error, "channel-sender: plain send failed"); false }
+        };
+    }
     let sender: Box<dyn ChannelSender> = match channel {
         "googlechat" => create_googlechat_sender(
             home_dir.to_path_buf(),
@@ -769,11 +875,12 @@ pub async fn resolve_channel_target(
     if sender_self_configures(channel) {
         let marker = self_config_marker_field(channel)
             .expect("self-configuring channel must declare a marker field");
-        let present =
+        let present = if channel == "googlechat" {
+            crate::agent_channels::gchat_spaces::has_sending_app(home_dir, None, chat_id).await
+        } else {
             crate::config_crypto::read_encrypted_config_field(home_dir, "channels", marker)
-                .await
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
+                .await.map(|v| !v.is_empty()).unwrap_or(false)
+        };
         if !present {
             return Err(format!(
                 "channel {channel} is not configured (missing `{marker}` in config.toml [channels])"
@@ -838,10 +945,11 @@ pub async fn resolve_channel_target(
         // not hot enough to need caching, mirrors dispatcher.rs's identical
         // forward-path fetch).
         let http = reqwest::Client::new();
+        crate::egress_client::builtin_dispatch_started();
         let resp = http
             .post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal")
             .json(&serde_json::json!({ "app_id": app_id, "app_secret": app_secret }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| format!("feishu token: {e}"))?;
         let body: serde_json::Value = resp
@@ -890,6 +998,7 @@ pub async fn resolve_channel_target(
 
 /// Telegram channel sender — Bot API `sendMessage` / `sendPhoto`.
 pub struct TelegramSender {
+    pub(crate) home_dir: std::path::PathBuf,
     pub(crate) bot_token: String,
     pub(crate) chat_id: String,
     pub(crate) http: reqwest::Client,
@@ -898,29 +1007,19 @@ pub struct TelegramSender {
 #[async_trait]
 impl ChannelSender for TelegramSender {
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({
-                "chat_id": self.chat_id,
-                "text": text,
-                "parse_mode": "Markdown"
-            }))
-            .send()
-            .await
-            .map_err(|e| {
-                ChannelSendError(format!(
-                    "Telegram sendMessage: {}",
-                    crate::secret_redact::redact_secrets(&e.to_string())
-                ))
-            })?;
-        require_api_success("Telegram", resp).await?;
-        Ok(())
+        self.send_text_context(text, "notify", &self.chat_id).await
+    }
+
+    async fn send_text_context(&self, text: &str, kind: &str, ref_id: &str) -> Result<(), ChannelSendError> {
+        crate::telegram_send::send(&self.http, &crate::telegram::telegram_poll_api_base(&self.bot_token),
+            &self.chat_id, text, if kind == "otp" { crate::telegram_send::Format::Plain }
+                else { crate::telegram_send::Format::MarkdownHtml },
+            crate::telegram_send::Options::new(&self.home_dir, kind, ref_id))
+            .await.map_err(|e| ChannelSendError(e.to_string()))
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
-        let url = format!("https://api.telegram.org/bot{}/sendPhoto", self.bot_token);
+        let url = format!("{}/sendPhoto", crate::telegram::telegram_poll_api_base(&self.bot_token));
         let part = reqwest::multipart::Part::bytes(png_data.to_vec())
             .file_name("screenshot.png")
             .mime_str("image/png")
@@ -932,7 +1031,7 @@ impl ChannelSender for TelegramSender {
         self.http
             .post(&url)
             .multipart(form)
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| {
                 ChannelSendError(format!(
@@ -950,8 +1049,8 @@ impl ChannelSender for TelegramSender {
         mime: &str,
     ) -> Result<(), ChannelSendError> {
         let url = format!(
-            "https://api.telegram.org/bot{}/sendDocument",
-            self.bot_token
+            "{}/sendDocument",
+            crate::telegram::telegram_poll_api_base(&self.bot_token)
         );
         let part = reqwest::multipart::Part::bytes(data.to_vec())
             .file_name(filename.to_string())
@@ -963,7 +1062,7 @@ impl ChannelSender for TelegramSender {
         self.http
             .post(&url)
             .multipart(form)
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| {
                 ChannelSendError(format!(
@@ -1007,19 +1106,26 @@ pub struct LineSender {
 #[async_trait]
 impl ChannelSender for LineSender {
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
+        self.send_text_receipt(text, "notify", "").await.map(|_| ())
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
         let resp = self
             .http
-            .post("https://api.line.me/v2/bot/message/push")
+            .post(crate::line::line_api_url("/message/push"))
             .bearer_auth(&self.access_token)
             .json(&serde_json::json!({
                 "to": self.user_id,
                 "messages": [{"type": "text", "text": text}]
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("LINE push: {e}")))?;
-        require_api_success("LINE", resp).await?;
-        Ok(())
+        let body = require_api_success("LINE", resp).await?;
+        let ids: Vec<String> = text_receipt_ids("line", &body).into_iter().map(|id|
+            crate::conversation_ledger::quote::account_message_id("line", &self.access_token, &id)).collect();
+        crate::conversation_ledger::delivery::note_receipts(&ids);
+        Ok(ids)
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -1031,7 +1137,7 @@ impl ChannelSender for LineSender {
             .bearer_auth(&self.access_token)
             .header("Content-Type", "image/png")
             .body(png_data.to_vec())
-            .send()
+            .send_authorized()
             .await;
 
         match req_resp {
@@ -1045,7 +1151,7 @@ impl ChannelSender for LineSender {
                 if !content_url.is_empty() {
                     // Send as image message with the uploaded URL
                     self.http
-                        .post("https://api.line.me/v2/bot/message/push")
+                        .post(crate::line::line_api_url("/message/push"))
                         .bearer_auth(&self.access_token)
                         .json(&serde_json::json!({
                             "to": self.user_id,
@@ -1055,7 +1161,7 @@ impl ChannelSender for LineSender {
                                 "previewImageUrl": content_url,
                             }]
                         }))
-                        .send()
+                        .send_authorized()
                         .await
                         .map_err(|e| ChannelSendError(format!("LINE sendImage: {e}")))?;
 
@@ -1100,13 +1206,13 @@ impl ChannelSender for LineSender {
         });
 
         self.http
-            .post("https://api.line.me/v2/bot/message/push")
+            .post(crate::line::line_api_url("/message/push"))
             .bearer_auth(&self.access_token)
             .json(&serde_json::json!({
                 "to": self.user_id,
                 "messages": [confirm_msg]
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("LINE confirm: {e}")))?;
 
@@ -1143,12 +1249,14 @@ impl ChannelSender for DiscordSender {
             "https://discord.com/api/v10/channels/{}/messages",
             self.channel_id
         );
+        #[cfg(test)]
+        let url = crate::discord::test_sender_url(&self.bot_token, &url);
         let resp = self
             .http
             .post(&url)
             .header("Authorization", format!("Bot {}", self.bot_token))
             .json(&serde_json::json!({"content": text}))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Discord send: {e}")))?;
         require_api_success("Discord", resp).await?;
@@ -1175,7 +1283,7 @@ impl ChannelSender for DiscordSender {
             .post(&url)
             .header("Authorization", format!("Bot {}", self.bot_token))
             .multipart(form)
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Discord sendPhoto: {e}")))?;
         Ok(())
@@ -1191,6 +1299,8 @@ impl ChannelSender for DiscordSender {
             "https://discord.com/api/v10/channels/{}/messages",
             self.channel_id
         );
+        #[cfg(test)]
+        let url = crate::discord::test_sender_url(&self.bot_token, &url);
         let file_part = reqwest::multipart::Part::bytes(data.to_vec())
             .file_name(filename.to_string())
             .mime_str(mime)
@@ -1206,7 +1316,7 @@ impl ChannelSender for DiscordSender {
             .post(&url)
             .header("Authorization", format!("Bot {}", self.bot_token))
             .multipart(form)
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Discord sendDocument: {e}")))?;
         Ok(())
@@ -1261,11 +1371,12 @@ impl ChannelSender for SlackSender {
                 "channel": self.channel_id,
                 "text": text
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack postMessage: {e}")))?;
         let body = require_api_success("Slack", resp).await?;
         require_slack_ok(&body)?;
+        crate::conversation_ledger::delivery::note_receipts(&text_receipt_ids("slack", &body));
         Ok(())
     }
 
@@ -1280,7 +1391,7 @@ impl ChannelSender for SlackSender {
                 "filename": "screenshot.png",
                 "length": png_data.len(),
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack getUploadURL: {e}")))?;
 
@@ -1307,7 +1418,7 @@ impl ChannelSender for SlackSender {
         self.http
             .put(upload_url)
             .body(png_data.to_vec())
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack file upload: {e}")))?;
 
@@ -1320,7 +1431,7 @@ impl ChannelSender for SlackSender {
                 "channel_id": self.channel_id,
                 "initial_comment": caption,
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack completeUpload: {e}")))?;
 
@@ -1339,7 +1450,7 @@ impl ChannelSender for SlackSender {
             .post("https://slack.com/api/files.getUploadURLExternal")
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .json(&serde_json::json!({ "filename": filename, "length": data.len() }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack getUploadURL: {e}")))?;
         let resp_json: serde_json::Value = get_url_resp
@@ -1361,7 +1472,7 @@ impl ChannelSender for SlackSender {
         self.http
             .put(upload_url)
             .body(data.to_vec())
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack file upload: {e}")))?;
         self.http
@@ -1371,7 +1482,7 @@ impl ChannelSender for SlackSender {
                 "files": [{"id": file_id, "title": filename}],
                 "channel_id": self.channel_id,
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack completeUpload: {e}")))?;
         Ok(())
@@ -1417,6 +1528,10 @@ pub struct WhatsAppSender {
 #[async_trait]
 impl ChannelSender for WhatsAppSender {
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
+        self.send_text_receipt(text, "notify", "").await.map(|_| ())
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
         let url = format!(
             "https://graph.facebook.com/v20.0/{}/messages",
             self.phone_number_id
@@ -1431,11 +1546,14 @@ impl ChannelSender for WhatsAppSender {
                 "type": "text",
                 "text": {"body": text}
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("WhatsApp send: {e}")))?;
-        require_api_success("WhatsApp", resp).await?;
-        Ok(())
+        let body = require_api_success("WhatsApp", resp).await?;
+        let ids: Vec<String> = text_receipt_ids("whatsapp", &body).into_iter().map(|id|
+            crate::conversation_ledger::quote::account_message_id("whatsapp", &self.phone_number_id, &id)).collect();
+        crate::conversation_ledger::delivery::note_receipts(&ids);
+        Ok(ids)
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -1458,7 +1576,7 @@ impl ChannelSender for WhatsAppSender {
             .post(&upload_url)
             .bearer_auth(&self.access_token)
             .multipart(form)
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("WhatsApp media upload: {e}")))?;
 
@@ -1488,7 +1606,7 @@ impl ChannelSender for WhatsAppSender {
                     "caption": caption,
                 }
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("WhatsApp sendImage: {e}")))?;
 
@@ -1519,7 +1637,7 @@ impl ChannelSender for WhatsAppSender {
             .post(&upload_url)
             .bearer_auth(&self.access_token)
             .multipart(form)
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("WhatsApp media upload: {e}")))?;
         let resp_json: serde_json::Value = upload_resp
@@ -1543,7 +1661,7 @@ impl ChannelSender for WhatsAppSender {
                 "type": "document",
                 "document": { "id": media_id, "filename": filename }
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("WhatsApp sendDocument: {e}")))?;
         Ok(())
@@ -1594,11 +1712,12 @@ impl ChannelSender for FeishuSender {
                 "msg_type": "text",
                 "content": serde_json::json!({"text": text}).to_string(),
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Feishu send: {e}")))?;
         let body = require_api_success("Feishu", resp).await?;
         require_feishu_code_zero(&body)?;
+        crate::conversation_ledger::delivery::note_receipts(&text_receipt_ids("feishu", &body));
         Ok(())
     }
 
@@ -1618,7 +1737,7 @@ impl ChannelSender for FeishuSender {
             .post("https://open.feishu.cn/open-apis/im/v1/images")
             .bearer_auth(&self.access_token)
             .multipart(form)
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Feishu image upload: {e}")))?;
 
@@ -1641,7 +1760,7 @@ impl ChannelSender for FeishuSender {
                 "msg_type": "image",
                 "content": serde_json::json!({"image_key": image_key}).to_string(),
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Feishu sendImage: {e}")))?;
 
@@ -1688,7 +1807,7 @@ impl ChannelSender for FeishuSender {
             .post("https://open.feishu.cn/open-apis/im/v1/files")
             .bearer_auth(&self.access_token)
             .multipart(form)
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Feishu file upload: {e}")))?;
         let resp_json: serde_json::Value = upload_resp
@@ -1708,7 +1827,7 @@ impl ChannelSender for FeishuSender {
                 "msg_type": "file",
                 "content": serde_json::json!({"file_key": file_key}).to_string(),
             }))
-            .send()
+            .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Feishu sendFile: {e}")))?;
         Ok(())
@@ -1737,6 +1856,9 @@ impl ChannelSender for FeishuSender {
 // 7. Google Chat
 // ===========================================================================
 
+#[path = "channel_sender_googlechat_files.rs"]
+pub(crate) mod googlechat_files;
+
 /// Google Chat sender — REST `spaces.messages.create` with service-account
 /// auth (credentials read from global config; the space must already
 /// contain the Chat app).
@@ -1744,8 +1866,16 @@ pub struct GoogleChatSender {
     pub(crate) home_dir: std::path::PathBuf,
     /// Space resource name (`spaces/AAAA…`).
     pub(crate) space: String,
+    pub(crate) thread: Option<String>,
+    /// Existing turn credentials let a settings-read failure still send a notice.
+    pub(crate) file_creds: Option<std::sync::Arc<crate::googlechat::GoogleChatCreds>>,
     /// Requesting user's Chat id (`users/…`) for confirmation scoping.
     pub(crate) user_id: String,
+    /// The AI employee whose own Chat app sends (falls back to the shared
+    /// app when that employee has none). `None` = shared app.
+    pub(crate) agent: Option<String>,
+    /// Actual answering employee for file delivery/audit, independent of app identity.
+    pub(crate) delivery_agent: Option<String>,
 }
 
 /// Create a Google Chat sender (dedicated constructor — needs `home_dir`
@@ -1755,34 +1885,51 @@ pub fn create_googlechat_sender(
     space: String,
     user_id: String,
 ) -> Box<dyn ChannelSender> {
+    create_googlechat_sender_for(home_dir, space, user_id, None)
+}
+
+/// [`create_googlechat_sender`] sending as `agent`'s own Chat app.
+pub fn create_googlechat_sender_for(
+    home_dir: std::path::PathBuf,
+    space: String,
+    user_id: String,
+    agent: Option<String>,
+) -> Box<dyn ChannelSender> {
     Box::new(GoogleChatSender {
         home_dir,
         space,
+        thread: None,
+        file_creds: None,
         user_id,
+        delivery_agent: agent.clone(),
+        agent,
     })
+}
+
+/// Keep user-visible filenames independent of the host's path syntax.
+pub(crate) fn delivery_filename(filename: &str) -> &str {
+    filename.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("document")
 }
 
 #[async_trait]
 impl ChannelSender for GoogleChatSender {
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
-        crate::googlechat::send_text_to_space(&self.home_dir, &self.space, text)
+        crate::googlechat::send_text_to_space_as(&self.home_dir, self.agent.as_deref(), &self.space, text)
             .await
-            .map_err(ChannelSendError)
+            .map_err(|e| ChannelSendError(e.user_message(&self.home_dir)))
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
+        crate::googlechat::send_text_to_space_receipt_as(&self.home_dir, self.agent.as_deref(), &self.space, text)
+            .await.map_err(|e| ChannelSendError(e.user_message(&self.home_dir)))
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
-        // Chat attachment upload needs a multi-step media API; deliver the
-        // caption + a size note (fail-soft, consistent with LINE's fallback).
-        crate::channel_capabilities::log_unsupported(
-            self.channel_type(),
-            crate::channel_capabilities::Capability::PhotoUpload,
-            "send_photo: no native image-upload API, degrading to text notice",
-        );
-        let msg = format!(
-            "{caption}\n(📸 截圖已擷取，共 {} KB — Google Chat 附件上傳尚未支援)",
-            png_data.len() / 1024
-        );
-        self.send_text(&msg).await
+        googlechat_files::send(self, png_data, "image.png", "image/png", caption).await
+    }
+
+    async fn send_document(&self, data: &[u8], filename: &str, mime: &str) -> Result<(), ChannelSendError> {
+        googlechat_files::send(self, data, filename, mime, "").await
     }
 
     async fn request_confirmation(
@@ -2150,6 +2297,7 @@ impl ChannelSender for NullSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("channel_sender_googlechat_tests.rs");
 
     #[tokio::test]
     async fn null_sender_deny_by_default() {
@@ -2201,6 +2349,28 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].contains("report.docx"), "{}", msgs[0]);
         assert!(msgs[0].contains("2 KB"), "{}", msgs[0]);
+    }
+
+    #[tokio::test]
+    async fn fallback_filename_never_includes_host_directories() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sender = TextOnlySender { seen: seen.clone() };
+        for filename in ["/private/operator/報告.pdf", r"C:\Users\operator\報告.pdf"] {
+            sender.send_document(b"data", filename, "application/pdf").await.unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let io = FakeFileIo::default();
+            googlechat_files::deliver(home.path(), None, "spaces/A", &io, b"data", filename, "application/pdf", "").await.unwrap();
+            let notes = io.messages.lock().unwrap();
+            let note = &notes[0];
+            assert!(note.contains("「報告.pdf」"));
+            assert!(!note.contains("operator"));
+            assert!(!note.contains("Dashboard"));
+            assert!(note.contains("已停止上傳"));
+        }
+        for note in seen.lock().unwrap().iter() {
+            assert!(note.contains("報告.pdf"));
+            assert!(!note.contains("operator"));
+        }
     }
 
     #[test]
@@ -2614,4 +2784,121 @@ impl ChannelSender for PolicyBlockedSender {
     async fn send_photo(&self, _: &[u8], _: &str) -> Result<(), ChannelSendError> { Err(ChannelSendError(self.message.clone())) }
     async fn request_confirmation(&self, _: &str, _: Option<&[u8]>, _: u64) -> Result<bool, ChannelSendError> { Err(ChannelSendError(self.message.clone())) }
     fn channel_type(&self) -> &'static str { "policy_blocked" }
+}
+
+/// A successful send without a parseable receipt must never be retried.
+pub(crate) fn text_receipt_ids(channel: &str, body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { return Vec::new(); };
+    // Thread quotes require the complete provider scope, never a bare ts/id.
+    // Reuse ingress validation so send and quote receipt keys cannot diverge.
+    if channel == "slack" {
+        if value["ok"] != true { return Vec::new(); }
+        let Some(team) = value["message"]["team"].as_str() else { return Vec::new(); };
+        let payload = serde_json::json!({"team_id":team,"event":{
+            "team":team,"channel":value["channel"],"ts":value["ts"],
+            "thread_ts":value["message"]["thread_ts"]}});
+        return crate::slack::slack_thread_receipt(&payload, team).into_iter().collect();
+    }
+    if channel == "feishu" {
+        if value["code"] != 0 { return Vec::new(); }
+        let event = serde_json::json!({"sender":value["data"]["sender"],"message":value["data"]});
+        return crate::feishu::feishu_thread_receipt(&event).into_iter().collect();
+    }
+    if channel == "googlechat" {
+        return value.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()]).unwrap_or_default();
+    }
+    let field = match channel { "line" => "sentMessages", "whatsapp" => "messages", _ => return Vec::new() };
+    value.get(field).and_then(|v| v.as_array()).into_iter().flatten()
+        .filter_map(|v| v.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned)).collect()
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    struct ContextSender(std::sync::Mutex<Vec<String>>);
+    #[async_trait]
+    impl ChannelSender for ContextSender {
+        async fn send_text(&self, _: &str) -> Result<(), ChannelSendError> { panic!("context override must be used") }
+        async fn send_text_context(&self, text: &str, kind: &str, reference: &str) -> Result<(), ChannelSendError> {
+            self.0.lock().unwrap().push(format!("{kind}:{reference}:{text}"));
+            if text == "fail" { return Err(ChannelSendError("failed".into())); }
+            Ok(())
+        }
+        async fn send_photo(&self, _: &[u8], _: &str) -> Result<(), ChannelSendError> { Ok(()) }
+        async fn request_confirmation(&self, _: &str, _: Option<&[u8]>, _: u64) -> Result<bool, ChannelSendError> { Ok(false) }
+        fn channel_type(&self) -> &'static str { "test" }
+    }
+    #[tokio::test]
+    async fn default_receipt_preserves_context_and_send_errors() {
+        let sender = ContextSender(std::sync::Mutex::new(Vec::new()));
+        assert!(sender.send_text_receipt("hello", "cron", "job").await.unwrap().is_empty());
+        assert!(sender.send_text_receipt("fail", "cron", "job").await.is_err());
+        assert_eq!(*sender.0.lock().unwrap(), vec!["cron:job:hello", "cron:job:fail"]);
+    }
+
+    #[test]
+    fn text_receipts_three_platforms_and_missing_ids() {
+        for (platform, body, expected) in [
+            ("line", r#"{"sentMessages":[{"id":"1"},{"id":"2"}]}"#, vec!["1", "2"]),
+            ("whatsapp", r#"{"messages":[{"id":"wamid.1"}]}"#, vec!["wamid.1"]),
+            ("googlechat", r#"{"name":"spaces/a/messages/b"}"#, vec!["spaces/a/messages/b"]),
+            ("line", "invalid", vec![]), ("line", r#"{"sentMessages":[{}, {"id":""}]}"#, vec![]),
+            ("unknown", r#"{"messages":[{"id":"1"}]}"#, vec![]),
+        ] { assert_eq!(text_receipt_ids(platform, body), expected); }
+    }
+
+    #[test]
+    fn slack_and_feishu_text_receipts_preserve_quote_scope() {
+        let slack = serde_json::json!({"ok":true,"channel":"C123","ts":"1760000000.000001",
+            "message":{"team":"T123","text":"notice"}});
+        let feishu = serde_json::json!({"code":0,"data":{"message_id":"om_notice","chat_id":"oc_chat",
+            "sender":{"tenant_key":"tenant1","sender_type":"app","id":"app1"}}});
+        assert_eq!(text_receipt_ids("slack", &slack.to_string()),
+            [serde_json::json!(["T123","C123","1760000000.000001","1760000000.000001"]).to_string()]);
+        assert_eq!(text_receipt_ids("feishu", &feishu.to_string()),
+            [serde_json::json!(["tenant1","oc_chat","om_notice","","om_notice"]).to_string()]);
+        for (platform, original, changes) in [
+            ("slack", slack, vec![("/ok", serde_json::json!(false)),
+                ("/message/team", serde_json::Value::Null), ("/channel", serde_json::json!("C123:other")),
+                ("/ts", serde_json::json!(""))]),
+            ("feishu", feishu, vec![("/code", serde_json::json!(999)),
+                ("/data/sender/tenant_key", serde_json::Value::Null),
+                ("/data/chat_id", serde_json::json!("oc_chat:other")), ("/data/message_id", serde_json::json!(""))]),
+        ] {
+            for (path, value) in changes {
+                let mut response = original.clone();
+                *response.pointer_mut(path).unwrap() = value;
+                assert!(text_receipt_ids(platform, &response.to_string()).is_empty(), "{platform}/{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_and_feishu_notice_receipts_reach_thread_quote_ledger() {
+        use crate::conversation_ledger::{delivery, quote, resolve_landing};
+        use crate::session_notice::NoticeKind;
+        for (channel, chat, session, response) in [
+            ("slack", "C123", "slack:group:C123#agent:bot", serde_json::json!({"ok":true,
+                "channel":"C123","ts":"1760000000.000001","message":{"team":"T123"}})),
+            ("feishu", "oc_chat", "feishu:oc_chat#agent:bot", serde_json::json!({"code":0,
+                "data":{"message_id":"om_notice","chat_id":"oc_chat","sender":{"tenant_key":"tenant1"}}})),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            delivery::tests::seed(home.path(), "bot", session).await;
+            let landing = resolve_landing(home.path(), channel, chat, None, Some("bot"), "bot", None).await.unwrap();
+            let ids = text_receipt_ids(channel, &response.to_string());
+            assert_eq!(ids.len(), 1);
+            delivery::record_delivery(home.path(), Some(&landing), channel, NoticeKind::Reminder, "reminder", "", async {
+                delivery::note_receipts(&ids);
+                Ok::<_, ()>("已送出的提醒".into())
+            }).await.unwrap();
+            let context = quote::THREAD_QUOTE.scope(Some(quote::ThreadQuote {
+                session: quote::base_conversation(session).into(), channel,
+                receipt_id: ids[0].clone(), row: None, unavailable: true,
+            }), quote::thread_context(home.path(), session)).await;
+            assert!(context.contains("已送出的提醒"));
+            assert!(context.contains(crate::channel_format::QUOTED_SELF_LABEL));
+        }
+    }
 }

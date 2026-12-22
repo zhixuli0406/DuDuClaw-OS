@@ -17,6 +17,9 @@ impl MethodHandler {
 
     /// Atomic write of a TOML table to `path` (temp + rename).
     pub(crate) async fn atomic_write_toml(&self, path: &Path, table: &toml::Table) -> Result<(), String> {
+        if path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            return Err("config.toml requires the original read snapshot".into());
+        }
         let tmp = path.with_extension("toml.tmp");
         if let Err(e) = self.write_config_table(&tmp, table).await {
             return Err(format!("Failed to write {}: {e}", path.display()));
@@ -26,6 +29,34 @@ impl MethodHandler {
             return Err(format!("Failed to commit {}: {e}", path.display()));
         }
         Ok(())
+    }
+
+    pub(crate) async fn read_toml_write_snapshot(
+        &self,
+        path: &Path,
+    ) -> Result<(toml::Table, super::config_commit::HomeTableSnapshot), String> {
+        if path != self.home_dir.join("config.toml").as_path() {
+            return Err("Home snapshot target must be this handler's config.toml".into());
+        }
+        super::config_commit::read_home_table_snapshot(path)
+    }
+
+    pub(crate) async fn atomic_write_toml_snapshot(
+        &self,
+        path: &Path,
+        table: &toml::Table,
+        snapshot: super::config_commit::HomeTableSnapshot,
+    ) -> Result<(), String> {
+        if path != self.home_dir.join("config.toml").as_path() {
+            return Err("Home snapshot target must be this handler's config.toml".into());
+        }
+        let path = path.to_path_buf();
+        let table = table.clone();
+        tokio::task::spawn_blocking(move || {
+            super::config_commit::commit_home_table_snapshot(&path, snapshot, &table)
+        })
+        .await
+        .map_err(|e| format!("config write task failed: {e}"))?
     }
 
     // ── CON: CONTRACT.toml (per-agent) ────────────────────────────────────────
@@ -47,47 +78,12 @@ impl MethodHandler {
         let mut resp = contract_table_to_response(&table);
         if let Some(obj) = resp.as_object_mut() {
             obj.insert("agent_id".into(), json!(agent_id));
+            // Send back as `base_hash` on `contract.update`.
+            let text = crate::agent_files::read_or_empty(&path).unwrap_or_default();
+            obj.insert("hash".into(), json!(crate::agent_files::hash_of(&text)));
         }
         WsFrame::ok_response("", resp)
     }
-
-    /// `contract.update` — atomic write of `agents/<id>/CONTRACT.toml`.
-    /// Params: `{ agent_id, must_not[], must_always[], max_tool_calls_per_turn }`.
-    /// Response: `{ success, agent_id, must_not[], must_always[], max_tool_calls_per_turn }`.
-    pub(crate) async fn handle_contract_update(&self, params: Value) -> WsFrame {
-        let agent_id = match params.get("agent_id").and_then(|v| v.as_str()) {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => return WsFrame::error_response("", "Missing 'agent_id' parameter"),
-        };
-        let dir = match self.resolve_agent_dir(&agent_id).await {
-            Ok(d) => d,
-            Err(e) => return WsFrame::error_response("", &e),
-        };
-        let table = match build_contract_table(&params) {
-            Ok(t) => t,
-            Err(e) => return WsFrame::error_response("", &e),
-        };
-        let path = dir.join("CONTRACT.toml");
-        if let Err(e) = self.atomic_write_toml(&path, &table).await {
-            return WsFrame::error_response("", &e);
-        }
-        info!(agent_id = agent_id.as_str(), "contract.update completed");
-        // The channel-side FYI — the boundary changed but only applies
-        // starting the agent's next turn (see the `message` field below), so
-        // mark it pending; the channel reply pipeline appends a one-line
-        // notice once, then clears it (`pending_agent_notice`).
-        crate::pending_agent_notice::mark_contract_changed(&self.home_dir, &agent_id);
-        let mut resp = contract_table_to_response(&table);
-        if let Some(obj) = resp.as_object_mut() {
-            obj.insert("success".into(), json!(true));
-            obj.insert("agent_id".into(), json!(agent_id));
-            // The contract is loaded per-invocation from disk by the agent
-            // runner, so the next turn picks up the new boundaries automatically.
-            obj.insert(
-                "message".into(),
-                json!("Contract updated — applies on the agent's next turn"),
-            );
-        }
-        WsFrame::ok_response("", resp)
-    }
+    // `contract.update` lives in `agent_files_rpc.rs` (the profile file writer
+    // and the strict check).
 }

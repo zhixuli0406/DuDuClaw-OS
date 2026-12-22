@@ -37,6 +37,15 @@ const UI_LOCALE: &str = "zh-TW";
 
 #[derive(Subcommand)]
 pub enum PackCommands {
+    /// Write MANIFEST.sha256; sign it separately with minisign -Sm MANIFEST.sha256.
+    Manifest {
+        dir: PathBuf,
+        #[arg(long)]
+        publisher: String,
+    },
+    /// Print verified, unsigned or invalid origin state without installing.
+    Verify { dir: PathBuf },
+
     /// List packs — installed ones first, then what is available to install
     /// from the built-in catalog and the local preset store.
     List {
@@ -71,6 +80,9 @@ pub enum PackCommands {
         /// Preview the plan without writing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Digest shown by the Agent File preview; confirms that exact content.
+        #[arg(long)]
+        confirm_profile: Option<String>,
         /// Team packs: import under a `-imported` suffix on agent-id clashes.
         #[arg(long)]
         rename: bool,
@@ -84,6 +96,26 @@ pub enum PackCommands {
         /// Preset packs: overwrite an existing preset of the same id.
         #[arg(long)]
         force: bool,
+        /// Write the machine-readable import report to this file (used by
+        /// the dashboard upload).
+        #[arg(long, hide = true)]
+        report_json: Option<PathBuf>,
+        /// Team packs and agent imports: replace the earlier import with
+        /// this name (it is moved to a backup first, and back on failure).
+        #[arg(long, value_name = "SLUG", conflicts_with = "as_copy")]
+        replace: Option<String>,
+        /// With --replace: also replace employees that were edited after
+        /// the earlier import (their edits go to the backup).
+        #[arg(long, requires = "replace")]
+        accept_edits: bool,
+        /// Team packs and agent imports: keep the earlier import and add
+        /// this one as a copy under a new name.
+        #[arg(long)]
+        as_copy: bool,
+        /// Agent-count cap decided by the gateway (dashboard imports). Only
+        /// narrows the cap resolved from the license.
+        #[arg(long, hide = true)]
+        agent_cap: Option<usize>,
     },
 }
 
@@ -91,6 +123,20 @@ pub enum PackCommands {
 pub async fn run(cmd: PackCommands) -> Result<()> {
     let home = crate::duduclaw_home();
     match cmd {
+        PackCommands::Manifest { dir, publisher } => {
+            let pack = load_pack_dir(&dir).map_err(|e| crate::expert::bad_content(e.to_string()))?;
+            duduclaw_core::pack::signatures::write_manifest(&dir, &pack, &publisher).map_err(crate::expert::bad_content)?;
+            println!("已寫入 MANIFEST.sha256；請在 pack 目錄執行 minisign -Sm MANIFEST.sha256");
+            Ok(())
+        }
+        PackCommands::Verify { dir } => {
+            let pack = load_pack_dir(&dir).map_err(|e| crate::expert::bad_content(e.to_string()))?;
+            let (status, reason) = duduclaw_core::pack::signatures::verify(&dir, &pack, &duduclaw_core::publishers::TrustStore::load(&home).map_err(crate::expert::bad_content)?);
+            println!("{}", serde_json::to_string(&status).map_err(|e| crate::expert::bad_content(e.to_string()))?);
+            if let Some(reason) = reason { return Err(crate::expert::bad_content(reason)); }
+            Ok(())
+        }
+
         PackCommands::List { json } => cmd_list(&home, json),
         PackCommands::Inspect {
             source,
@@ -100,23 +146,47 @@ pub async fn run(cmd: PackCommands) -> Result<()> {
         PackCommands::Install {
             source,
             dry_run,
+            confirm_profile,
             rename,
             trust_hooks,
             attach_under,
             force,
+            report_json,
+            replace,
+            accept_edits,
+            as_copy,
+            agent_cap,
         } => {
-            install_pack(
+            let reimport = match (replace, as_copy) {
+                (Some(slug), _) => crate::expert::ReimportMode::Replace { slug, accept_edits },
+                (None, true) => crate::expert::ReimportMode::Copy,
+                (None, false) => crate::expert::ReimportMode::Fresh,
+            };
+            let result = install_pack(
                 &home,
                 &source,
                 InstallOptions {
                     dry_run,
+                    confirm_profile,
                     rename,
                     trust_hooks,
                     attach_under,
                     force,
+                    report_json,
+                    reimport,
+                    agent_cap,
                 },
             )
-            .await
+            .await;
+            if let Err(e) = &result {
+                if let Some(hint) = crate::expert::import_cli_hint(e) {
+                    eprintln!("  {} {hint}", style("→").cyan());
+                }
+                // One machine-readable line for callers without a report
+                // file (the dashboard's one-click installs).
+                eprintln!("{}", crate::expert::import_marker_line(e));
+            }
+            result
         }
     }
 }
@@ -129,10 +199,14 @@ pub async fn run(cmd: PackCommands) -> Result<()> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InstallOptions {
     pub dry_run: bool,
+    pub confirm_profile: Option<String>,
     pub rename: bool,
     pub trust_hooks: bool,
     pub attach_under: Option<String>,
     pub force: bool,
+    pub report_json: Option<PathBuf>,
+    pub reimport: crate::expert::ReimportMode,
+    pub agent_cap: Option<usize>,
 }
 
 /// **The** pack install front door.
@@ -144,51 +218,159 @@ pub(crate) struct InstallOptions {
 /// falls through to the expert pipeline unchanged — those importers are the
 /// reason the detection there stays fail-closed and is not duplicated here.
 pub(crate) async fn install_pack(home: &Path, source: &str, opts: InstallOptions) -> Result<()> {
+    let outcome = install_pack_inner(home, source, &opts).await;
+    // A failure before the pipeline opened its report (source resolution,
+    // tier gate, …) still leaves a report with the coded error, so the
+    // dashboard can explain it. The pipeline's own report is never replaced.
+    if let (Err(e), Some(path)) = (&outcome, &opts.report_json)
+        && !path.exists()
+    {
+        crate::expert::write_failure_report(path, opts.dry_run, e);
+    }
+    outcome
+}
+
+async fn install_pack_inner(home: &Path, source: &str, opts: &InstallOptions) -> Result<()> {
+    refuse_in_ai_session(&crate::ai_session_guard::command_markers())?;
+    let trust_store = duduclaw_core::publishers::TrustStore::load(home).map_err(crate::expert::bad_content)?;
     let staging = std::env::temp_dir().join(format!("duduclaw-pack-{}", uuid::Uuid::new_v4()));
     let _cleanup = StagingCleanup(staging.clone());
 
-    let dir = crate::expert::resolve_pack_source(source, &staging).await?;
-    let root = crate::expert::resolve_pack_root(&dir);
+    let resolved = crate::expert::resolve_pack_source_full(source, &staging).await?;
+    let root = crate::expert::resolve_pack_root(&resolved.dir);
+    let source_premium = resolved.original_dir.as_deref().is_some_and(path_is_under_premium_tree);
+    let mut pipeline = crate::expert::PipelineOpts {
+        dry_run: opts.dry_run,
+        confirm_profile: opts.confirm_profile.clone(),
+        signature_status: None,
+        source_is_github: source.starts_with("github:"),
+        rename: opts.rename,
+        trust_hooks: opts.trust_hooks,
+        attach_under: opts.attach_under.clone(),
+        report_json: opts.report_json.clone(),
+        zip_summary: resolved.zip,
+        reimport: opts.reimport.clone(),
+        agent_cap: opts.agent_cap,
+        extract_root: Some(resolved.dir.clone()),
+        #[cfg(test)]
+        fail_after_dispatch: false,
+        #[cfg(test)]
+        abandon_after_dispatch: false,
+    };
 
     match load_pack_dir(&root) {
-        Ok(pack) => {
+        Ok(mut pack) => {
+            if source_premium { pack.tier = PackTier::Premium; }
+            let status = if source.starts_with("github:") {
+                duduclaw_core::publishers::SignatureStatus::unsigned(None)
+            } else {
+                let (status, reason) = duduclaw_core::pack::signatures::verify(&root, &pack, &trust_store);
+                if let Some(reason) = reason { return Err(crate::expert::bad_content(format!("pack 簽章狀態 invalid：{reason}"))); }
+                status
+            };
+            println!("來源簽章：{}", serde_json::to_string(&status).map_err(|e| crate::expert::bad_content(e.to_string()))?);
+            if status.state == duduclaw_core::publishers::SignatureState::Unsigned {
+                eprintln!("⚠ 未簽章：無法證明發布者來源；安全掃描、隔離與核准照常執行");
+            }
+            pipeline.signature_status = Some(status.clone());
             tier_gate(&pack, premium_unlocked())?;
             for problem in pack.lint() {
                 eprintln!("  {} {problem}", style("⚠").yellow());
             }
             match pack.kind {
                 PackKind::Preset => {
+                    confirm_preset(home, &pack, &root, opts, &status)?;
                     install_preset_pack(home, &pack, Some(&root), opts.force, opts.dry_run)
                 }
                 PackKind::Team | PackKind::Template => {
-                    crate::expert::install_via_expert_pipeline(
-                        home,
-                        &root.to_string_lossy(),
-                        opts.dry_run,
-                        opts.rename,
-                        opts.trust_hooks,
-                        opts.attach_under,
-                    )
-                    .await
+                    crate::expert::install_via_expert_pipeline_with(home, &root.to_string_lossy(), pipeline)
+                        .await
                 }
             }
         }
-        // Not a pack dialect (plugin / single skill / unrecognised): the
-        // expert pipeline owns those, including the fail-closed rejection
-        // message for an unrecognised layout.
+        // Not a pack dialect (plugin / single skill / another platform's
+        // agent definition / unrecognised): the expert pipeline owns those,
+        // including the fail-closed rejection message for an unrecognised
+        // layout.
         Err(PackError::NotFound(_)) => {
-            crate::expert::install_via_expert_pipeline(
-                home,
-                &root.to_string_lossy(),
-                opts.dry_run,
-                opts.rename,
-                opts.trust_hooks,
-                opts.attach_under,
-            )
-            .await
+            crate::expert::install_via_expert_pipeline_with(home, &root.to_string_lossy(), pipeline).await
         }
-        Err(e) => Err(cfg_err(e.to_string())),
+        Err(e) => Err(crate::expert::bad_content(e.to_string())),
     }
+}
+
+/// Installing a pack creates employees, writes their persona and prompt
+/// files and files approval requests — an operator action. Refused inside an
+/// AI employee's process (any DuDuClaw session marker present), like the
+/// other operator commands that change state (`ai_session_guard`). A first
+/// line only: the dashboard RPC spawns this command from the gateway, whose
+/// environment carries no employee markers.
+pub(crate) fn refuse_in_ai_session(markers: &[&str]) -> Result<()> {
+    if markers.is_empty() {
+        return Ok(());
+    }
+    Err(crate::expert::import_err(
+        "import.ai_session",
+        serde_json::json!({}),
+        format!(
+            "AI 員工不能安裝或匯入 AI 團隊，請由管理者在儀表板或自己的終端機操作（偵測到 {}）",
+            markers.join("、")
+        ),
+    ))
+}
+
+fn preset_body(pack: &Pack, src_dir: Option<&Path>) -> Result<String> {
+    let verbatim = src_dir
+        .map(|d| d.join(duduclaw_core::pack::LEGACY_PRESET_FILE))
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(&p).ok());
+    let body = match verbatim {
+        Some(text) => text,
+        None => match pack.to_legacy_preset_toml() {
+            Some(b) => b,
+            None => return Err(cfg_err("無法輸出 preset.toml 內容".into())),
+        },
+    };
+    Ok(body)
+}
+
+/// Presets use the same explicit content review token as roster imports.
+fn confirm_preset(home: &Path, pack: &Pack, root: &Path, opts: &InstallOptions, status: &duduclaw_core::publishers::SignatureStatus) -> Result<()> {
+    let body = preset_body(pack, Some(root))?;
+    let dest = duduclaw_core::preset::preset_file_path(home, pack.id.trim());
+    let prior = match std::fs::read(&dest) {
+        Ok(bytes) => Some(crate::expert::registry::sha256_hex(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_err(e.to_string())),
+    };
+    let plan = serde_json::json!({
+        "version": 1, "signature": status,
+        "destination": crate::expert::registry::sha256_hex(dest.as_os_str().as_encoded_bytes()),
+        "body_sha256": crate::expert::registry::sha256_hex(body.as_bytes()),
+        "prior_sha256": prior, "force": opts.force,
+        "product_policy": duduclaw_core::product_profile::load(home).map_err(cfg_err)?,
+    });
+    let digest = crate::expert::registry::sha256_hex(plan.to_string().as_bytes());
+    let needs_confirmation = !opts.dry_run && !(dest.is_file() && !opts.force)
+        && opts.confirm_profile.as_deref() != Some(digest.as_str());
+    let confirmation_error = needs_confirmation.then(|| cfg_err("請先預覽職務組合，再使用 --confirm-profile 確認；來源簽章狀態或內容改變後須重新預覽".into()));
+    let report = serde_json::json!({"dry_run": opts.dry_run,
+        "meta": {"format": "preset", "slug": pack.id},
+        "error": confirmation_error.as_ref().map(crate::expert::import_error_json),
+        "counts": {"imported": 0, "skipped": 0, "conflict": 0, "warning": 0, "ignored": 0}, "items": [],
+        "details": {
+        "profile_preview": [], "profile_install_plan": plan,
+        "profile_confirmation": digest, "signature": status,
+    }});
+    if let Some(path) = &opts.report_json {
+        use std::io::Write;
+        let mut file = crate::expert::open_import_report(path)?;
+        file.write_all(&serde_json::to_vec_pretty(&report).map_err(|e| cfg_err(e.to_string()))?).map_err(|e| io_err(e.to_string()))?;
+    }
+    eprintln!("{}", serde_json::to_string_pretty(&report).map_err(|e| cfg_err(e.to_string()))?);
+    eprintln!("確認上述職務組合與來源狀態後，使用 --confirm-profile {digest}");
+    if let Some(error) = confirmation_error { return Err(error); }
+    Ok(())
 }
 
 /// Install a job preset into `<home>/presets/<id>/preset.toml`.
@@ -218,17 +400,7 @@ fn install_preset_pack(
             id.escape_debug()
         )));
     }
-    let verbatim = src_dir
-        .map(|d| d.join(duduclaw_core::pack::LEGACY_PRESET_FILE))
-        .filter(|p| p.is_file())
-        .and_then(|p| std::fs::read_to_string(&p).ok());
-    let body = match verbatim {
-        Some(text) => text,
-        None => match pack.to_legacy_preset_toml() {
-            Some(b) => b,
-            None => return Err(cfg_err("無法輸出 preset.toml 內容".into())),
-        },
-    };
+    let body = preset_body(pack, src_dir)?;
     let dest = duduclaw_core::preset::preset_file_path(home, id);
     if dest.is_file() && !force {
         println!(
@@ -275,11 +447,15 @@ fn install_preset_pack(
 /// license file.
 pub(crate) fn tier_gate(pack: &Pack, unlocked: bool) -> Result<()> {
     if pack.tier == PackTier::Premium && !unlocked {
-        return Err(cfg_err(format!(
-            "「{}」屬於付費方案的內建內容，目前的授權未開放（premium_templates）。\
-             升級方案後再安裝，或改用免費的包。",
-            pack.display(UI_LOCALE)
-        )));
+        return Err(crate::expert::import_err(
+            "import.premium_locked",
+            serde_json::json!({ "name": pack.display(UI_LOCALE) }),
+            format!(
+                "「{}」屬於付費方案的內建內容，目前的授權未開放（premium_templates）。\
+                 升級方案後再安裝，或改用免費的包。",
+                pack.display(UI_LOCALE)
+            ),
+        ));
     }
     Ok(())
 }
@@ -324,9 +500,10 @@ async fn cmd_inspect(source: &str, json: bool, emit_canonical: bool) -> Result<(
     let staging = std::env::temp_dir().join(format!("duduclaw-pack-{}", uuid::Uuid::new_v4()));
     let _cleanup = StagingCleanup(staging.clone());
 
-    let dir = crate::expert::resolve_pack_source(source, &staging).await?;
-    let root = crate::expert::resolve_pack_root(&dir);
-    let pack = load_pack_dir(&root).map_err(|e| cfg_err(e.to_string()))?;
+    let resolved = crate::expert::resolve_pack_source_full(source, &staging).await?;
+    let root = crate::expert::resolve_pack_root(&resolved.dir);
+    let mut pack = load_pack_dir(&root).map_err(|e| cfg_err(e.to_string()))?;
+    if resolved.original_dir.as_deref().is_some_and(path_is_under_premium_tree) { pack.tier = PackTier::Premium; }
 
     if emit_canonical {
         println!("{}", canonical_toml(&pack));
@@ -456,6 +633,7 @@ fn canonical_toml(pack: &Pack) -> String {
     p.insert("kind".into(), s(pack.kind.as_str()));
     p.insert("tier".into(), s(pack.tier.as_str()));
     p.insert("version".into(), s(pack.version_or_zero()));
+    if !pack.publisher.is_empty() { p.insert("publisher".into(), s(&pack.publisher)); }
     p.insert("description".into(), s(&pack.description));
     if !pack.author.is_empty() {
         p.insert("author".into(), s(&pack.author));
@@ -594,6 +772,7 @@ fn pack_json(pack: &Pack, installed: bool) -> serde_json::Value {
         "kind": pack.kind.as_str(),
         "tier": pack.tier.as_str(),
         "version": pack.version_or_zero(),
+        "publisher": pack.publisher,
         "display_name": pack.display(UI_LOCALE),
         "description": pack.description,
         "category": pack.category,
@@ -978,6 +1157,43 @@ preferred = "claude-haiku-4-5"
         assert!(checked >= 2, "expected at least two premium packs, saw {checked}");
     }
 
+    #[test]
+    fn preset_confirmation_binds_origin_state() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let report = root.path().join("preview.json");
+        let mut pack = Pack::default();
+        pack.id = "preset-fixture".into();
+        pack.kind = PackKind::Preset;
+        let unsigned = duduclaw_core::publishers::SignatureStatus::unsigned(Some("fixture"));
+        confirm_preset(home.path(), &pack, root.path(), &InstallOptions {
+            dry_run: true, report_json: Some(report.clone()), ..Default::default()
+        }, &unsigned).unwrap();
+        let preview: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+        let opts = InstallOptions {
+            confirm_profile: preview["details"]["profile_confirmation"].as_str().map(str::to_string), ..Default::default()
+        };
+        assert!(confirm_preset(home.path(), &pack, root.path(), &opts, &unsigned).is_ok());
+        let verified = duduclaw_core::publishers::SignatureStatus {
+            state: duduclaw_core::publishers::SignatureState::Verified, publisher: Some("fixture".into()),
+        };
+        let failure_path = root.path().join("failure.json");
+        let changed_opts = InstallOptions { report_json: Some(failure_path.clone()), ..opts };
+        assert!(confirm_preset(home.path(), &pack, root.path(), &changed_opts, &verified).is_err());
+        let failure: serde_json::Value = serde_json::from_slice(&std::fs::read(failure_path).unwrap()).unwrap();
+        assert!(!failure["error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn invalid_publisher_store_refuses_all_pack_sources_before_resolution() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(duduclaw_core::publishers::TRUST_STORE_FILE), "[broken").unwrap();
+        for source in ["github:example/pack", "registry:example", "/missing-local-pack"] {
+            let err = install_pack_inner(home.path(), source, &InstallOptions::default()).await.unwrap_err();
+            assert!(err.to_string().contains("trusted_publishers.toml"), "{err}");
+        }
+    }
+
     #[tokio::test]
     async fn install_pack_copies_a_legacy_preset_verbatim() {
         let tmp = tempfile::tempdir().unwrap();
@@ -992,10 +1208,15 @@ preferred = "claude-haiku-4-5"
         std::fs::write(src.join("preset.toml"), body).unwrap();
 
         let home = tempfile::tempdir().unwrap();
+        let preview_path = tmp.path().join("preview.json");
+        install_pack(home.path(), src.to_str().unwrap(), InstallOptions {
+            dry_run: true, report_json: Some(preview_path.clone()), ..Default::default()
+        }).await.expect("legacy preset previews");
+        let preview: serde_json::Value = serde_json::from_slice(&std::fs::read(preview_path).unwrap()).unwrap();
         install_pack(
             home.path(),
             src.to_str().unwrap(),
-            InstallOptions::default(),
+            InstallOptions { confirm_profile: preview["details"]["profile_confirmation"].as_str().map(str::to_string), ..Default::default() },
         )
         .await
         .expect("legacy preset installs");
@@ -1055,7 +1276,8 @@ reports_to = "front"
 
     /// Every regular file under `root`, as (relative path, bytes), sorted.
     /// `experts/` is excluded: its `install.json` records a wall-clock
-    /// `installed_at`, the one field that cannot be equal across two runs.
+    /// `installed_at`. Profile history and audit are validated before their
+    /// wall-clock timestamps, version IDs and derived audit chain are normalized.
     fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
         fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
             let Ok(rd) = std::fs::read_dir(dir) else {
@@ -1076,14 +1298,151 @@ reports_to = "front"
                     if rel.starts_with("experts/") {
                         continue;
                     }
-                    out.push((rel, std::fs::read(&p).unwrap_or_default()));
+                    out.push((rel, std::fs::read(&p).unwrap()));
                 }
             }
         }
         let mut out = Vec::new();
         walk(root, root, &mut out);
         out.sort();
+        assert_eq!(
+            duduclaw_security::audit_chain::verify_chain(&root.join("security_audit.jsonl")).unwrap(),
+            duduclaw_security::audit_chain::ChainVerifyResult::Intact { lines_checked: 4 },
+        );
+        // D12 gives every installation an independent revocation generation.
+        // Validate the live namespace before normalizing only its random epoch.
+        let epoch = duduclaw_core::authority_coordinator::AuthorityCoordinator::new(root).epoch().unwrap();
+        let (_, bytes) = out.iter_mut().find(|(path, _)| path == ".google-authority/epoch")
+            .expect("installation must initialize its authority epoch");
+        assert_eq!(bytes.as_slice(), epoch.as_bytes());
+        *bytes = b"<authority-epoch>".to_vec();
+        normalize_history_snapshot(&mut out);
+        out.sort();
         out
+    }
+
+    fn normalize_history_snapshot(files: &mut [(String, Vec<u8>)]) {
+        let mut version_paths = std::collections::BTreeMap::new();
+        let mut indexes = std::collections::BTreeMap::new();
+        let mut history_rows = std::collections::BTreeMap::new();
+        for (path, content) in files.iter().filter(|(path, _)| {
+            path.starts_with("agent_file_history/") && path.ends_with("/index.jsonl")
+        }) {
+            let dir = Path::new(path).parent().unwrap();
+            let mut normalized = String::new();
+            for (ordinal, line) in std::str::from_utf8(content).unwrap().lines().enumerate() {
+                let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let version = row["version_id"].as_str().unwrap();
+                let (millis, short_hash) = version.split_once('-').unwrap();
+                let millis: i64 = millis.parse().unwrap();
+                let at = chrono::DateTime::parse_from_rfc3339(row["at"].as_str().unwrap()).unwrap();
+                assert_eq!(at.timestamp_millis(), millis, "history timestamp: {path}");
+                let key = row["file"].as_str().unwrap();
+                assert_eq!(dir.file_name().unwrap().to_str().unwrap(), key);
+                let ext = match key {
+                    "agent_toml" | "contract" => "toml",
+                    "soul" | "identity" | "instructions" | "user" => "md",
+                    _ => panic!("unexpected history slot: {key}"),
+                };
+                let body_path = dir.join(format!("{version}.{ext}")).to_string_lossy().replace('\\', "/");
+                let body = &files.iter().find(|(p, _)| p == &body_path)
+                    .unwrap_or_else(|| panic!("missing indexed history body: {body_path}")).1;
+                let hash = crate::expert::registry::sha256_hex(body);
+                assert_eq!(row["sha256"].as_str().unwrap(), hash, "history digest: {body_path}");
+                assert_eq!(short_hash, hash.chars().take(12).collect::<String>());
+                assert_eq!(row["size"].as_u64().unwrap(), body.len() as u64);
+                let stable_id = format!("version-{ordinal}-{short_hash}");
+                let agent = dir.parent().unwrap().file_name().unwrap().to_str().unwrap();
+                assert!(history_rows.insert(
+                    (agent.to_owned(), key.to_owned(), version.to_owned()),
+                    (stable_id.clone(), row.clone()),
+                ).is_none());
+                let stable_path = dir.join(format!("{stable_id}.{ext}")).to_string_lossy().replace('\\', "/");
+                assert!(version_paths.insert(body_path, stable_path).is_none(), "duplicate history version");
+                row["version_id"] = serde_json::json!(stable_id);
+                row["at"] = serde_json::json!("<wall-clock>");
+                normalized.push_str(&serde_json::to_string(&row).unwrap());
+                normalized.push('\n');
+            }
+            assert!(!normalized.is_empty(), "history index must contain a version");
+            indexes.insert(path.clone(), normalized.into_bytes());
+        }
+        for (path, content) in files.iter().filter(|(path, _)| {
+            path.starts_with("soul_hashes/") && path.ends_with(".established")
+        }) {
+            chrono::DateTime::parse_from_rfc3339(std::str::from_utf8(content).unwrap()).unwrap();
+            let agent = Path::new(path).file_stem().unwrap().to_str().unwrap();
+            let soul = &files.iter().find(|(path, _)| path == &format!("agents/{agent}/SOUL.md"))
+                .expect("baseline marker must name an installed SOUL").1;
+            let baseline = &files.iter().find(|(path, _)| path == &format!("soul_hashes/{agent}.hash"))
+                .expect("baseline marker must have its protected hash").1;
+            assert_eq!(std::str::from_utf8(baseline).unwrap(), crate::expert::registry::sha256_hex(soul));
+            indexes.insert(path.clone(), b"<wall-clock>".to_vec());
+        }
+        let audit = &files.iter().find(|(path, _)| path == "security_audit.jsonl")
+            .expect("import must write the security audit").1;
+        indexes.insert("security_audit.jsonl".into(), normalize_import_audit(audit, history_rows));
+        let mut soul_versions = std::collections::BTreeMap::<String, usize>::new();
+        for (path, content) in files {
+            if let Some(normalized) = indexes.remove(path) {
+                *content = normalized;
+            } else if path.starts_with("agent_file_history/") && !path.ends_with(".lock") {
+                *path = version_paths.remove(path)
+                    .unwrap_or_else(|| panic!("unindexed history body: {path}"));
+            } else if path.contains("/.soul_history/") {
+                let file = Path::new(path);
+                let stamp = file.file_name().unwrap().to_str().unwrap()
+                    .strip_prefix("SOUL_").unwrap().strip_suffix(".md").unwrap();
+                chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d_%H%M%S_%3f").unwrap();
+                let dir = file.parent().unwrap().to_string_lossy().replace('\\', "/");
+                let ordinal = soul_versions.entry(dir.clone()).or_default();
+                *path = format!("{dir}/SOUL_version-{ordinal}.md");
+                *ordinal += 1;
+            }
+        }
+        assert!(version_paths.is_empty() && indexes.is_empty());
+    }
+
+    fn normalize_import_audit(
+        audit: &[u8],
+        mut history: std::collections::BTreeMap<(String, String, String), (String, serde_json::Value)>,
+    ) -> Vec<u8> {
+        let mut raw_previous = duduclaw_security::audit_chain::genesis_hash();
+        let mut normalized_previous = raw_previous.clone();
+        let mut normalized = String::new();
+        for line in std::str::from_utf8(audit).unwrap().lines() {
+            let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["_prev_hash"].as_str().unwrap(), raw_previous);
+            raw_previous = crate::expert::registry::sha256_hex(line.as_bytes());
+            assert_eq!(row["event_type"], "agent_file_changed");
+            assert_eq!(row["severity"], "info");
+            let details = &row["details"];
+            assert_eq!(row["agent_id"], details["agent_id"]);
+            let key = (
+                row["agent_id"].as_str().unwrap().to_owned(),
+                details["file"].as_str().unwrap().to_owned(),
+                details["version_id"].as_str().unwrap().to_owned(),
+            );
+            let (stable_id, version) = history.remove(&key)
+                .unwrap_or_else(|| panic!("audit must reference exactly one recorded version: {key:?}"));
+            assert_eq!(details["after_sha"], version["sha256"]);
+            assert_eq!(details["size_after"], version["size"]);
+            for field in ["user_id", "source", "verdict", "reason_categories", "confirm_reason", "approval_id", "decided_by"] {
+                assert_eq!(details[field], version[field], "audit/history metadata: {field}");
+            }
+            let at = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str().unwrap()).unwrap();
+            let recorded = chrono::DateTime::parse_from_rfc3339(version["at"].as_str().unwrap()).unwrap();
+            assert!(at >= recorded, "audit must follow the recorded version");
+            row["timestamp"] = serde_json::json!("<wall-clock>");
+            row["details"]["version_id"] = serde_json::json!(stable_id);
+            row["_prev_hash"] = serde_json::json!(normalized_previous);
+            let serialized = serde_json::to_string(&row).unwrap();
+            normalized_previous = crate::expert::registry::sha256_hex(serialized.as_bytes());
+            normalized.push_str(&serialized);
+            normalized.push('\n');
+        }
+        assert!(history.is_empty(), "every recorded import version needs its audit event");
+        normalized.into_bytes()
     }
 
     #[tokio::test]
@@ -1109,9 +1468,22 @@ reports_to = "front"
         .expect("legacy pipeline installs");
 
         let new_home = tempfile::tempdir().unwrap();
-        install_pack(new_home.path(), &src, InstallOptions::default())
+        let preview_report = tmp.path().join("preview.json");
+        install_pack(new_home.path(), &src, InstallOptions {
+            dry_run: true, report_json: Some(preview_report.clone()), ..Default::default()
+        })
+        .await
+        .expect("unified front door previews");
+        assert!(!new_home.path().join("agents").exists());
+        let preview: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(preview_report).unwrap(),
+        ).unwrap();
+        let confirmation = preview["details"]["profile_confirmation"].as_str().unwrap().to_owned();
+        install_pack(new_home.path(), &src, InstallOptions {
+            confirm_profile: Some(confirmation), ..Default::default()
+        })
             .await
-            .expect("unified front door installs");
+            .expect("unified front door installs the confirmed preview");
 
         let a = snapshot(old_home.path());
         let b = snapshot(new_home.path());
@@ -1119,14 +1491,22 @@ reports_to = "front"
         let names_a: Vec<&str> = a.iter().map(|(p, _)| p.as_str()).collect();
         let names_b: Vec<&str> = b.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(names_a, names_b, "the two routes must write the same files");
+        for agent in ["front", "helper"] {
+            for slot in ["soul", "agent_toml"] {
+                let index = format!("agent_file_history/{agent}/{slot}/index.jsonl");
+                assert!(names_a.contains(&index.as_str()), "missing history index: {index}");
+            }
+            let legacy = format!("agents/{agent}/.soul_history/SOUL_version-0.md");
+            assert!(names_a.contains(&legacy.as_str()), "missing SOUL backup: {legacy}");
+        }
         assert!(
             names_a.iter().any(|p| p.starts_with("agents/front/")),
             "sanity: the pack actually installed something: {names_a:?}"
         );
         for ((pa, ba), (_, bb)) in a.iter().zip(b.iter()) {
             assert_eq!(
-                String::from_utf8_lossy(ba),
-                String::from_utf8_lossy(bb),
+                ba,
+                bb,
                 "content differs for {pa}"
             );
         }
@@ -1229,4 +1609,21 @@ reports_to = "front"
         let err = install_preset_pack(home.path(), &pack, None, true, false).unwrap_err();
         assert!(err.to_string().contains("非合法 slug"), "{err}");
     }
+
+#[cfg(test)]
+mod ai_session_tests {
+    #[tokio::test(flavor = "current_thread")]
+    async fn pack_install_is_refused_inside_an_ai_session() {
+        let home = tempfile::tempdir().unwrap();
+        let missing = home.path().join("missing");
+        for &marker in crate::ai_session_guard::AI_SESSION_ENV_VARS {
+            let _session = crate::ai_session_guard::test_session(&[(marker, "")]);
+            let err = super::install_pack(
+                &missing, missing.to_str().unwrap(), super::InstallOptions::default(),
+            ).await.unwrap_err();
+            assert_eq!(crate::expert::import_error::failure_of(&err).unwrap().code, "import.ai_session", "{marker}");
+            assert!(!missing.exists());
+        }
+    }
+}
 }

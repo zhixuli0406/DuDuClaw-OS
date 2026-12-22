@@ -397,6 +397,31 @@ impl DistributorStore {
         .flatten()
     }
 
+    /// Read and sign a refresh under the same writer lock as revocation.
+    /// The callback must finish both artifact and envelope signing before this
+    /// transaction commits. A revoke that committed first is visible here;
+    /// a competing revoke cannot commit between this read and either signature.
+    pub(crate) fn with_refresh_license<T>(
+        &self,
+        subscription_id: &str,
+        sign: impl FnOnce(&IssuedLicense) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let mut conn = self.open_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin license refresh: {e}"))?;
+        let rec = tx.query_row(
+            "SELECT id, distributor_id, subscription_id, customer_id, tier,
+                    machine_fingerprint, issued_at, expires_at, status,
+                    revoked_at, license_blob, last_refresh_at
+             FROM issued_licenses WHERE subscription_id = ?1",
+            params![subscription_id],
+            row_to_license,
+        ).optional().map_err(|e| format!("read refresh license: {e}"))?;
+        let result = rec.as_ref().map(sign).transpose()?;
+        tx.commit().map_err(|e| format!("commit license refresh: {e}"))?;
+        Ok(result)
+    }
+
     /// Record a successful control-plane refresh (P2 phone-home) for a license,
     /// stamping `last_refresh_at = now`. Best-effort ledger update — never
     /// blocks the re-signed response. Returns `Err` only on a DB failure.
@@ -594,7 +619,8 @@ pub fn issue_signed_distributor_license(
         key_id,
     );
     // §10.5: bake the owner-gateway URL into the key so the client phones home
-    // without needing DUDUCLAW_CONTROL_URL. Not part of the signed payload.
+    // as an untrusted hint. Custom hosts need client-local DUDUCLAW_CONTROL_URL.
+    // Not part of the signed payload.
     license.control_url = control_url.map(str::to_string);
     // P-License: the signed per-license agent-count quota. `None` = no override
     // (tier default applies); `Some(n)` = grant exactly N (`Some(0)` = unlimited).
@@ -702,6 +728,9 @@ fn resign_license_preserving(
         // NFR marker survives refresh/upgrade — a re-signed test license must
         // never come back clean.
         nfr: prev.as_ref().is_some_and(|l| l.nfr),
+        // The owner-gateway issuer has no installation-key approval flow; keep
+        // its OEM output byte-identical to pre-key licenses.
+        installation_pubkey: None,
     };
     sign_and_self_verify(signing_seed, verify_registry, "v2", license)
 }
@@ -856,7 +885,11 @@ mod tests {
     #[test]
     fn sign_and_self_verify_roundtrip() {
         // Generate a throwaway issuer keypair and trust its public half under "v2".
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
         let pubkey = signing.verifying_key().to_bytes().to_vec();
         let registry = PublicKeyRegistry::new().with_key("v2", pubkey);
@@ -892,7 +925,11 @@ mod tests {
         // P-License: a "sell 5 agents" OEM key must (a) carry a verifiable signed
         // quota of 5, and (b) still be 5 after a phone-home refresh re-sign — the
         // quota must never silently drop back to the tier default.
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
         let registry =
             PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes().to_vec());
@@ -944,7 +981,11 @@ mod tests {
     fn upgrade_resigns_new_max_agents_and_refresh_carries_it() {
         // P-License upgrade: issue 5 → upgrade to 8 (new blob verifies + carries
         // 8) → a subsequent phone-home refresh must keep 8, not drop it.
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
         let registry =
             PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes().to_vec());
@@ -1011,7 +1052,11 @@ mod tests {
     fn update_license_blob_swaps_and_refresh_reads_new() {
         // Store-level: upgrade path persists the new blob; the row then re-signs
         // (refresh) off the upgraded blob.
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
         let registry =
             PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes().to_vec());
@@ -1074,9 +1119,17 @@ mod tests {
     fn sign_self_verify_fails_for_mismatched_pubkey() {
         // Sign with one key, trust a DIFFERENT key → self-verify must reject and
         // NOT return a blob (guards issuer-key ↔ baked-pubkey pairing).
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
-        let other = SigningKey::generate(&mut OsRng);
+        let other = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry =
             PublicKeyRegistry::new().with_key("v2", other.verifying_key().to_bytes().to_vec());
 
@@ -1172,7 +1225,11 @@ mod tests {
     #[test]
     fn resign_preserves_validity_only_updates_phone_home() {
         // Throwaway issuer keypair trusted under "v2".
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
         let registry =
             PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes().to_vec());
@@ -1219,9 +1276,17 @@ mod tests {
 
     #[test]
     fn resign_fails_for_mismatched_pubkey() {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
-        let other = SigningKey::generate(&mut OsRng);
+        let other = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry =
             PublicKeyRegistry::new().with_key("v2", other.verifying_key().to_bytes().to_vec());
 

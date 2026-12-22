@@ -5,17 +5,19 @@ use super::*;
 
 impl GoalLoopDriver {
     pub fn new(store: Arc<TaskStore>, queue: Arc<MessageQueue>, config: GoalLoopConfig) -> Self {
+        let home_dir = store.home_dir().unwrap_or_else(|| Path::new(".")).to_path_buf();
         Self {
             store,
             queue,
             config,
-            home_dir: PathBuf::from("."),
+            home_dir,
             broker: None,
             policy: None,
             inflight: Mutex::new(HashMap::new()),
             dispatch_failures: Mutex::new(HashMap::new()),
             kickoff: Mutex::new(HashMap::new()),
             notified_needs_human: Mutex::new(HashSet::new()),
+            needs_human_swept: std::sync::atomic::AtomicBool::new(false),
             operator_skipped: Mutex::new(HashSet::new()),
             progress_seen: Mutex::new(HashMap::new()),
             progress_retry: Mutex::new(HashMap::new()),

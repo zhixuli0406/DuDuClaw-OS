@@ -17,8 +17,12 @@ use super::KNOWN_MCP_SCOPES;
 /// (§14.2 local data-file tools) and WP-D's `db:read` (§13.7 read-only
 /// SQL data sources).
 #[test]
-fn known_mcp_scopes_has_all_26_entries() {
-    assert_eq!(KNOWN_MCP_SCOPES.len(), 26);
+fn known_mcp_scopes_has_all_31_entries() {
+    assert_eq!(KNOWN_MCP_SCOPES.len(), 31);
+    assert!(KNOWN_MCP_SCOPES.contains(&"tasks:read"));
+    assert!(KNOWN_MCP_SCOPES.contains(&"agents:status"));
+    assert!(KNOWN_MCP_SCOPES.contains(&"knowledge:read"));
+    assert!(KNOWN_MCP_SCOPES.contains(&"knowledge:write"));
     assert!(KNOWN_MCP_SCOPES.contains(&"discovery:execute"));
     let unique: std::collections::HashSet<_> = KNOWN_MCP_SCOPES.iter().collect();
     assert_eq!(unique.len(), KNOWN_MCP_SCOPES.len(), "duplicate MCP scope");

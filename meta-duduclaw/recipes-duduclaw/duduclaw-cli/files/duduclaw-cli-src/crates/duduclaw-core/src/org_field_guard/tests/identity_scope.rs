@@ -21,6 +21,11 @@ fn classifies_the_three_identity_surfaces() {
         classify_identity_surface(&h.join("identity.key"), &h),
         Some(ProtectedSurface::IdentityKey)
     );
+    for name in [crate::identity_token::IDENTITY_INITIALIZED_FILE, crate::identity_token::IDENTITY_LOCK_FILE] {
+        assert_eq!(classify_identity_surface(&h.join(name), &h), Some(ProtectedSurface::IdentityKey));
+        assert!(matches!(check_identity_surface_write(&h.join(name), &h, None, Some("x")),
+            GuardDecision::BlockedIdentitySurface { .. }));
+    }
     // Out of scope: a user project's own files, and a settings.json that
     // is not under an agent's `.claude/`.
     for p in [
@@ -163,8 +168,8 @@ fn hook_settings_and_identity_key_are_refused_outright() {
         GuardDecision::BlockedIdentitySurface { .. }
     ));
 
-    // A wrong-length identity.key silently downgrades strict mode to
-    // `Disabled` — the cheapest possible disable of the whole feature.
+    // Corrupting identity.key must remain blocked even though verification
+    // now rejects a corrupt key in both strict and soft modes.
     let k = home().join("identity.key");
     assert!(matches!(
         check_identity_surface_write(&k, &home(), None, Some("x")),
@@ -567,6 +572,80 @@ fn bash_write_or_delete_of_the_org_store_is_blocked() {
     );
 }
 
+// ── RM-027: the org mutation lock and the org-change journal ──────
+
+#[test]
+fn org_lock_and_journal_are_protected_on_the_write_lane() {
+    let h = home();
+    for p in [
+        h.join("locks/org-mutation.lock"),
+        h.join("locks/org-mutation"),
+        // RM-149 round 2: the seat admission lock.
+        h.join("locks/agent-seat-admission.lock"),
+        h.join("locks/agent-seat-admission"),
+        h.join("org_change_journal"),
+        h.join("org_change_journal/abc.json"),
+    ] {
+        assert_eq!(classify_identity_surface(&p, &h), Some(ProtectedSurface::OrgStore), "{}", p.display());
+        for caller in [HookCaller::Absent, agent("sales-rep")] {
+            assert!(
+                matches!(
+                    check_identity_surface_write_as(&p, &h, &caller, None, Some("x")),
+                    GuardDecision::BlockedIdentitySurface { .. }
+                ),
+                "{}",
+                p.display()
+            );
+        }
+    }
+    // Other locks and unrelated paths stay out of scope.
+    for p in [
+        h.join("locks/gateway.lock"),
+        PathBuf::from("/Users/alice/Project/app/locks/org-mutation.lock"),
+        PathBuf::from("/Users/alice/Project/app/org_change_journal/x.json"),
+    ] {
+        assert_eq!(classify_identity_surface(&p, &h), None, "{}", p.display());
+    }
+}
+
+#[test]
+fn bash_cannot_hold_or_tamper_the_org_lock_or_journal() {
+    // Holding the lock needs no write verb (`flock … sleep`), so any
+    // command naming it is refused.
+    for cmd in [
+        "flock /Users/alice/.duduclaw/locks/org-mutation.lock sleep 3600",
+        "exec 9>~/.duduclaw/locks/org-mutation.lock && flock 9",
+        "rm ~/.duduclaw/locks/org-mutation.lock",
+        "cat ~/.duduclaw/locks/org-mutation.lock",
+        "flock /Users/alice/.duduclaw/locks/agent-seat-admission.lock sleep 3600",
+        "exec 9>~/.duduclaw/locks/agent-seat-admission.lock && flock 9",
+    ] {
+        assert!(
+            matches!(
+                check_bash_protected_write(cmd, &home(), &HookCaller::Absent),
+                GuardDecision::BlockedBashProtectedWrite { .. }
+            ),
+            "not blocked: {cmd}"
+        );
+    }
+    for cmd in [
+        "rm -rf /Users/alice/.duduclaw/org_change_journal",
+        "echo '{}' > ~/.duduclaw/org_change_journal/x.json",
+    ] {
+        assert!(
+            matches!(
+                check_bash_protected_write(cmd, &home(), &agent("sales-rep")),
+                GuardDecision::BlockedBashProtectedWrite { .. }
+            ),
+            "not blocked: {cmd}"
+        );
+    }
+    assert_eq!(
+        check_bash_protected_write("ls ~/.duduclaw/org_change_journal", &home(), &HookCaller::Absent),
+        GuardDecision::NotAgentFile
+    );
+}
+
 #[test]
 fn bash_mentions_other_agent_dir_does_not_false_positive_on_similar_words() {
     // `myagents/` must not match the `agents/` boundary check.
@@ -912,4 +991,261 @@ fn bash_relative_spellings_that_leave_the_agent_dir_are_not_own() {
         check_bash_protected_write("echo x > ./CONTRACT.toml", &home(), &HookCaller::Absent),
         GuardDecision::NotAgentFile
     );
+}
+
+// ── Instructions lock: INSTRUCTIONS.md self-write guard ─────────
+
+#[test]
+fn own_instructions_write_is_blocked_on_both_lanes() {
+    let p = home().join("agents/sales-rep/INSTRUCTIONS.md");
+    match check_own_instructions_write(&p, &home(), &agent("sales-rep")) {
+        GuardDecision::BlockedOwnInstructionsWrite { caller, attempted_path } => {
+            assert_eq!(caller, "sales-rep");
+            assert_eq!(attempted_path, p);
+        }
+        other => panic!("expected BlockedOwnInstructionsWrite, got {other:?}"),
+    }
+    let mixed = PathBuf::from("/users/ALICE/.duduclaw/agents/Sales-Rep/x/../instructions.MD");
+    assert!(matches!(
+        check_own_instructions_write(&mixed, &home(), &agent("sales-rep")),
+        GuardDecision::BlockedOwnInstructionsWrite { .. }
+    ));
+    for cmd in ["echo '' > INSTRUCTIONS.md", "rm instructions.md", "mv INSTRUCTIONS.md /tmp/x"] {
+        assert!(
+            matches!(
+                check_bash_protected_write(cmd, &home(), &agent("sales-rep")),
+                GuardDecision::BlockedOwnInstructionsWrite { .. }
+            ),
+            "not blocked: {cmd}"
+        );
+    }
+    assert_eq!(
+        check_bash_protected_write("cat INSTRUCTIONS.md", &home(), &agent("sales-rep")),
+        GuardDecision::NotAgentFile
+    );
+    // Operator, other files and project paths are not this rule's business.
+    assert_eq!(
+        check_own_instructions_write(&p, &home(), &HookCaller::Absent),
+        GuardDecision::NotAgentFile
+    );
+    assert_eq!(
+        check_own_instructions_write(
+            &PathBuf::from("/Users/alice/Project/app/INSTRUCTIONS.md"),
+            &home(),
+            &agent("sales-rep")
+        ),
+        GuardDecision::NotAgentFile
+    );
+    // The location guard knows the file as an agent-structure file.
+    assert!(crate::AGENT_STRUCTURE_FILES.contains(&"INSTRUCTIONS.md"));
+}
+
+// ── RM-166 round 2: the identity-transition record ─────────────
+
+#[test]
+fn rm166b_identity_transition_record_is_refused_on_both_lanes() {
+    let h = home();
+    let name = crate::identity_token::IDENTITY_TRANSITION_FILE;
+    let p = h.join(name);
+    assert_eq!(classify_identity_surface(&p, &h), Some(ProtectedSurface::IdentityKey));
+    let untrusted = HookCaller::Untrusted("sales-rep".to_string());
+    for caller in [HookCaller::Absent, agent("sales-rep"), untrusted.clone()] {
+        assert!(matches!(
+            check_identity_surface_write_as(&p, &h, &caller, None, Some("{}")),
+            GuardDecision::BlockedIdentitySurface { .. }
+        ));
+    }
+    // Write/Edit by an employee is also refused by the `<home>` state rule.
+    assert_ne!(check_caller_scope(&p, &h, &agent("sales-rep")), GuardDecision::NotAgentFile);
+    // Bash: rewrite or delete, any caller.
+    for cmd in [
+        format!("echo '{{}}' > /Users/alice/.duduclaw/{name}"),
+        format!("rm ~/.duduclaw/{name}"),
+    ] {
+        assert!(
+            matches!(
+                check_bash_protected_write(&cmd, &h, &HookCaller::Absent),
+                GuardDecision::BlockedBashProtectedWrite { .. }
+            ),
+            "not blocked: {cmd}"
+        );
+        for caller in [agent("sales-rep"), untrusted.clone()] {
+            assert_ne!(check_bash_protected_write(&cmd, &h, &caller), GuardDecision::NotAgentFile, "{cmd}");
+        }
+    }
+    // Reading it, or a same-named file elsewhere, is not this rule's business.
+    assert_eq!(
+        check_bash_protected_write(&format!("cat ~/.duduclaw/{name}"), &h, &HookCaller::Absent),
+        GuardDecision::NotAgentFile
+    );
+    for other in [h.join("agents").join(name), PathBuf::from("/Users/alice/Project/app").join(name)] {
+        assert_eq!(classify_identity_surface(&other, &h), None, "{}", other.display());
+    }
+}
+
+// ── v1.84.0 (RM-200): own `wiki/auto/**` and `.auto-pages*` ────
+
+/// Write / edit / create (Write/Edit lane — one path rule for all three),
+/// under every spelling a file system opens as `auto/`, plus the directory
+/// itself and the legacy in-wiki lock / sidecars.
+#[test]
+fn own_auto_wiki_foreign_separators_streams_and_short_names_are_blocked() {
+    let h = home();
+    for rel in [r"wiki\auto\sop\x.md", r"wiki/auto\sop\x.md", r"wiki\.\AUTO\x.md", r"wiki\a\..\auto\x.md", "wiki/auto:stream/x.md", "wiki/AUTO~1/x.md"] {
+        let path = h.join("agents/sales-rep").join(rel);
+        assert!(matches!(check_own_auto_wiki_write(&path, &h, &agent("sales-rep")), GuardDecision::BlockedOwnAutoWikiWrite { .. }), "{rel}");
+    }
+}
+
+#[test]
+fn own_auto_wiki_write_edit_and_create_are_blocked() {
+    let h = home();
+    for rel in [
+        "wiki/auto/sop/refunds.md",
+        "wiki/auto/charter/brand-new.md",
+        "wiki/auto",
+        "wiki/AUTO/sop/x.md",
+        "WIKI/Auto/sop/x.md",
+        "wiki/auto./sop/x.md",
+        "wiki/auto /sop/x.md",
+        "wiki/au\u{200d}to/sop/x.md",
+        "wiki/\u{feff}auto/sop/x.md",
+        "wiki/./auto/sop/x.md",
+        "wiki/concepts/../auto/sop/x.md",
+        "wiki/.auto-pages.lock",
+        "wiki/.AUTO-PAGES.lock",
+        "wiki/.auto-pages",
+        "wiki/.auto-pages.lock.tmp",
+    ] {
+        let p = h.join("agents/sales-rep").join(rel);
+        match check_own_auto_wiki_write(&p, &h, &agent("sales-rep")) {
+            GuardDecision::BlockedOwnAutoWikiWrite { caller, .. } => assert_eq!(caller, "sales-rep"),
+            other => panic!("{rel:?}: expected BlockedOwnAutoWikiWrite, got {other:?}"),
+        }
+    }
+    // Ephemeral scaffold: same rule for its own wiki.
+    let eph = h.join("agents/.ephemeral/tmp-1/wiki/auto/sop/x.md");
+    assert!(matches!(
+        check_own_auto_wiki_write(&eph, &h, &agent("tmp-1")),
+        GuardDecision::BlockedOwnAutoWikiWrite { .. }
+    ));
+    let msg = check_own_auto_wiki_write(&h.join("agents/sales-rep/wiki/auto/x.md"), &h, &agent("sales-rep"))
+        .block_message()
+        .unwrap();
+    assert!(msg.contains("auto/") && msg.contains("策展台"), "{msg}");
+}
+
+#[test]
+fn own_auto_wiki_rule_leaves_other_paths_operators_and_foreign_dirs_alone() {
+    let h = home();
+    for rel in [
+        "wiki/concepts/notes.md",
+        "wiki/automation/x.md",
+        "wiki/entities/auto/x.md",
+        "wiki/auto.md",
+        "wiki/_index.md",
+        "auto/sop/x.md",
+        "notes/wiki/auto/x.md",
+    ] {
+        let p = h.join("agents/sales-rep").join(rel);
+        assert_eq!(check_own_auto_wiki_write(&p, &h, &agent("sales-rep")), GuardDecision::NotAgentFile, "{rel}");
+    }
+    let own = h.join("agents/sales-rep/wiki/auto/sop/x.md");
+    assert_eq!(check_own_auto_wiki_write(&own, &h, &HookCaller::Absent), GuardDecision::NotAgentFile);
+    // Foreign: Stage 0 owns that refusal.
+    let foreign = h.join("agents/ceo/wiki/auto/sop/x.md");
+    assert_eq!(check_own_auto_wiki_write(&foreign, &h, &agent("sales-rep")), GuardDecision::NotAgentFile);
+    assert!(matches!(
+        check_caller_scope(&foreign, &h, &agent("sales-rep")),
+        GuardDecision::BlockedForeignAgentDir { .. }
+    ));
+    // A project file outside `<home>`.
+    let project = PathBuf::from("/Users/alice/Project/app/wiki/auto/x.md");
+    assert_eq!(check_own_auto_wiki_write(&project, &h, &agent("sales-rep")), GuardDecision::NotAgentFile);
+}
+
+/// The gateway-owned auto-page registry (`<home>/state/wiki-auto/<id>.json`)
+/// and lock (`<home>/locks/wiki-auto/<id>.lock`) sit outside every employee
+/// directory and are refused by the `<home>`-state rule on both lanes.
+#[test]
+fn auto_page_registry_and_lock_are_home_state() {
+    let h = home();
+    for rel in ["state/wiki-auto/sales-rep.json", "state/wiki-auto/sales-rep.json.lock", "locks/wiki-auto/sales-rep.lock"] {
+        let p = h.join(rel);
+        assert!(
+            matches!(check_caller_scope(&p, &h, &agent("sales-rep")), GuardDecision::BlockedHomeStateWrite { .. }),
+            "{rel}"
+        );
+        let cmd = format!("echo '{{}}' > /Users/alice/.duduclaw/{rel}");
+        assert!(!check_bash_protected_write(&cmd, &h, &agent("sales-rep")).is_allowed(), "{cmd}");
+    }
+}
+
+/// Rename into / delete / overwrite through Bash (a speed bump, like the
+/// other own-file rules); reads stay allowed.
+#[test]
+fn bash_own_auto_wiki_rename_into_and_delete_are_blocked() {
+    for cmd in [
+        "echo forged > wiki/auto/sop/refunds.md",
+        "mv /tmp/forged.md wiki/auto/sop/refunds.md",
+        "mv notes.md ./wiki/Auto/sop/notes.md",
+        "cp x.md /Users/alice/.duduclaw/agents/sales-rep/wiki/auto/sop/x.md",
+        "rm wiki/auto/sop/refunds.md",
+        "rm -rf wiki/auto",
+        "mv wiki/auto wiki/old-auto",
+        "rm wiki/.auto-pages.lock",
+        "touch wiki/.auto-pages.lock",
+    ] {
+        assert!(
+            matches!(
+                check_bash_protected_write(cmd, &home(), &agent("sales-rep")),
+                GuardDecision::BlockedOwnAutoWikiWrite { .. }
+            ),
+            "not blocked: {cmd}"
+        );
+    }
+    for cmd in [
+        "cat wiki/auto/sop/refunds.md",
+        "ls wiki/auto",
+        "echo x > wiki/concepts/notes.md",
+        "echo x > wiki/automation/x.md",
+        "echo x > /Users/alice/myagents/sales-rep/wiki/auto/x.md",
+    ] {
+        assert_eq!(check_bash_protected_write(cmd, &home(), &agent("sales-rep")), GuardDecision::NotAgentFile, "{cmd}");
+    }
+    assert_eq!(
+        check_bash_protected_write("rm wiki/auto/sop/x.md", &home(), &HookCaller::Absent),
+        GuardDecision::NotAgentFile
+    );
+    // Another employee's auto pages take the cross-agent rule.
+    assert!(matches!(
+        check_bash_protected_write(
+            "rm /Users/alice/.duduclaw/agents/ceo/wiki/auto/sop/x.md",
+            &home(),
+            &agent("sales-rep")
+        ),
+        GuardDecision::BlockedForeignAgentDir { .. }
+    ));
+}
+
+#[test]
+fn user_and_identity_are_operator_owned_even_in_own_directory() {
+    for name in ["USER.md", "IDENTITY.md", "user.md", "identity.md"] {
+        let path = home().join("agents/sales-rep").join(name);
+        assert!(matches!(
+            check_own_instructions_write(&path, &home(), &agent("sales-rep")),
+            GuardDecision::BlockedOwnInstructionsWrite { .. }
+        ));
+        assert_eq!(
+            check_own_instructions_write(&path, &home(), &HookCaller::Absent),
+            GuardDecision::NotAgentFile
+        );
+    }
+    for name in ["USER.md", "IDENTITY.md"] {
+        assert!(crate::AGENT_STRUCTURE_FILES.contains(&name));
+        assert!(matches!(
+            check_bash_protected_write(&format!("echo changed > {name}"), &home(), &agent("sales-rep")),
+            GuardDecision::BlockedOwnInstructionsWrite { .. }
+        ));
+    }
 }

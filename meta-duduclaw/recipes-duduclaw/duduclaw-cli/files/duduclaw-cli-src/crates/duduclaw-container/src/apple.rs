@@ -26,8 +26,9 @@ impl AppleContainerRuntime {
     pub fn is_available() -> bool {
         #[cfg(target_os = "macos")]
         {
-            std::process::Command::new("container")
-                .arg("--version")
+            let mut cmd = std::process::Command::new("container");
+            duduclaw_core::spawn_env::apply_agent_cli_env_allowlist_std(&mut cmd);
+            cmd.arg("--version")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -47,12 +48,15 @@ impl AppleContainerRuntime {
 
     /// Run a command via the `container` CLI.
     async fn run_cmd(&self, args: &[&str]) -> Result<String> {
-        let output = tokio::process::Command::new(&self.binary)
-            .args(args)
+        let mut cmd = tokio::process::Command::new(&self.binary);
+        duduclaw_core::ns_guard::guard_command(&mut cmd);
+        if args == ["--version"] {
+            duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
+        }
+        cmd.args(args)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await
+            .stderr(std::process::Stdio::piped());
+        let output = duduclaw_core::execution_gate::output(&mut cmd, duduclaw_core::execution_gate::ExecutionClass::EmployeeTool).await
             .map_err(|e| DuDuClawError::Container(format!("Apple container command failed: {e}")))?;
 
         if !output.status.success() {

@@ -123,8 +123,8 @@ impl FromStr for ToolEffect {
 /// - `mail_send` only files a draft a person must approve, but the effect it
 ///   leads to is a send, so it is `send`; `gmail_create_draft` never sends
 ///   and is `draft`.
-/// - `wiki_write` is `modify` for both scopes; `wiki_share` (copies a page
-///   into the shared wiki) is `publish`.
+/// - `wiki_write` defaults to `modify`; `effect_of_call` classifies shared
+///   scope as `publish`, like `wiki_share`.
 /// - `memory_invalidate_by_origin` expires rather than deletes, but it takes
 ///   facts out of use in bulk, so it is `delete`.
 /// - `odoo_sale_confirm` turns a quotation into a binding order (`purchase`);
@@ -134,22 +134,38 @@ impl FromStr for ToolEffect {
 /// - `send_to_agent`, `spawn_agent`, `team_handoff` hand work to another
 ///   employee (`send`); `create_agent`, `spawn_ephemeral` create one (`admin`).
 /// - `calendar_create_event` notifies attendees (`send`).
+/// - `calendar_update_event` always uses `send`: even `sendUpdates=none`
+///   can change attendees' calendars. Notification preferences do not narrow it.
 /// - `os_notify` shows a desktop notification to a person (`send`).
+/// - `odoo_connect` stays `read`: it re-reads the operator's `[odoo]` config,
+///   replaces only the caller's own pooled connection and authenticates with
+///   credentials already configured. It writes no file and no Odoo record,
+///   and every Odoo read tool needs it first, so a `read`-only lane or rule
+///   that allows Odoo reads must allow it too.
+/// - `odoo_schema_overview` returns private ERP model and field metadata, but
+///   takes no destination arguments and cannot send data outside the system.
+/// - `os_doctor_repair` is `admin`, not `read`: besides reporting, its MCP
+///   cold-start probe mints the `gateway-internal` MCP key on a fresh home
+///   and rotates it once it is past its age limit (the same provisioning as
+///   gateway boot), and spawns an `mcp-server` child. Rotating a credential
+///   is host operation.
 pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
     use ToolEffect::*;
     let effect = match tool_name {
         // ── read ────────────────────────────────────────────────────────
+        "my_tasks_list" | "my_agents_status" => Read,
         "activity_list" | "agent_status" | "audit_trail_query" | "autopilot_list"
-        | "belief_stats" | "channel_config_list" | "channel_status" | "check_responses"
+        | "belief_stats" | "group_history_read" | "channel_config_list" | "channel_status" | "check_responses"
         | "code_map" | "codrive_status" | "computer_screenshot" | "computer_workspace_list"
         | "computer_workspace_read" | "cost_agents" | "cost_multi_vs_single" | "cost_recent"
         | "cost_summary" | "cost_users" | "csv_read" | "db_query" | "db_select" | "db_sources"
         | "db_tables" | "decision_list" | "diff_branches" | "docs_read" | "drive_read"
         | "drive_search" | "evolution_status" | "file_read" | "fork_cost" | "forms_get"
         | "forms_list_responses" | "github_issue_read" | "github_pr_read"
-        | "github_search_issues" | "github_status" | "gmail_read" | "gmail_search"
+        | "github_search_issues" | "github_status" | "gmail_read" | "gmail_search" | "google_chat_spaces" | "google_chat_messages"
         | "goals_list" | "google_status" | "gtasks_list" | "gtasks_lists" | "hardware_info"
         | "identity_resolve" | "inference_mode" | "inference_status" | "inspect_branches"
+        | "knowledge_get_passage" | "knowledge_list_collections" | "knowledge_search"
         | "list_agents" | "list_cron_tasks" | "list_reminders" | "llamafile_list" | "mail_list"
         | "mail_read" | "memory_alias_list" | "memory_consolidation_status"
         | "memory_episodic_pressure" | "memory_fetch_batch" | "memory_get_at"
@@ -159,9 +175,9 @@ pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
         | "notion_status" | "odoo_connect" | "odoo_crm_leads" | "odoo_inventory_check"
         | "odoo_inventory_products" | "odoo_invoice_list" | "odoo_partner_search"
         | "odoo_payment_status" | "odoo_report" | "odoo_sale_orders" | "odoo_schema_fields"
-        | "odoo_search" | "odoo_status" | "os_audio_get" | "os_backup_list"
+        | "odoo_schema_overview" | "odoo_search" | "odoo_status" | "os_audio_get" | "os_backup_list"
         | "os_boot_assessment" | "os_calendar_today" | "os_check_update" | "os_device_status"
-        | "os_display_get" | "os_doctor_repair" | "os_frontmost" | "os_network_info"
+        | "os_display_get" | "os_frontmost" | "os_network_info"
         | "os_spotlight_search" | "os_system_status" | "os_watch_status" | "os_wifi_scan"
         | "os_wifi_status" | "plan_get" | "reliability_summary" | "responsibility_get"
         | "route_query" | "session_restore_context" | "shared_skill_list" | "sheets_read"
@@ -172,50 +188,56 @@ pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
         | "wiki_ls" | "wiki_namespace_status" | "wiki_read" | "wiki_search" | "wiki_stats"
         | "wiki_trust_audit" | "wiki_trust_history" | "working_state_get" | "xlsx_read"
         | "calendar_list_events" | "discovery_catalog" | "discovery_list" | "discovery_tree"
-        | "discovery_artifact" => Read,
+        | "discovery_artifact" | "meeting_transcribe_status" | "admin_settings_read" => Read,
 
         // ── draft ───────────────────────────────────────────────────────
-        "gmail_create_draft" | "canvas_push" | "plan_start" | "skill_from_recording"
-        | "synthesize_speech" => Draft,
+        "ask_owner" | "goal_ask" | "gmail_create_draft" | "canvas_push" | "plan_start" | "skill_from_recording"
+        | "synthesize_speech" | "meeting_transcribe" | "meeting_upload_link" => Draft,
 
         // ── send ────────────────────────────────────────────────────────
         "send_message" | "send_photo" | "send_sticker" | "mail_send" | "send_to_agent"
         | "spawn_agent" | "team_handoff" | "create_reminder" | "responsibility_ask"
-        | "calendar_create_event" | "os_notify" => Send,
+        | "odoo_message_send" | "calendar_create_event" | "calendar_update_event" | "gmail_send_draft" | "google_chat_send" | "os_notify" => Send,
 
         // ── publish ─────────────────────────────────────────────────────
-        "wiki_share" | "github_issue_comment" | "shared_skill_share" => Publish,
+        // `knowledge_add_source` only files a proposal; a person decides in
+        // the dashboard. Classified as publishing to a shared store.
+        "wiki_share" | "github_issue_comment" | "shared_skill_share" | "knowledge_add_source" | "drive_create_file" | "drive_copy_file" | "drive_move_file" => {
+            Publish
+        }
 
         // ── purchase ────────────────────────────────────────────────────
         "odoo_sale_confirm" => Purchase,
 
         // ── delete ──────────────────────────────────────────────────────
         "agent_remove" | "delete_cron_task" | "cancel_reminder" | "shared_wiki_delete"
-        | "memory_invalidate_by_origin" => Delete,
+        | "memory_invalidate_by_origin" | "calendar_delete_event" | "drive_trash_file" => Delete,
 
         // ── modify ──────────────────────────────────────────────────────
-        "activity_post" | "belief_settle" | "belief_submit" | "browser_record_start"
+        "meeting_transcribe_cancel" | "activity_post" | "belief_settle" | "belief_submit" | "browser_record_start"
         | "browser_record_stop" | "canvas_clear" | "computer_click" | "computer_key"
         | "computer_navigate" | "computer_scroll" | "computer_session_start"
-        | "computer_session_stop" | "computer_type" | "computer_workspace_write"
+        | "computer_session_stop" | "computer_type" | "computer_login" | "credential_declare" | "computer_workspace_write"
         | "create_task" | "decision_resolve" | "desktop_record_start" | "desktop_record_stop"
-        | "docs_append" | "fork_run" | "goals_create" | "gtasks_complete" | "gtasks_create"
+        | "docs_append" | "docs_create" | "docs_replace_text" | "sheets_create" | "sheets_update" | "drive_update_file" | "docs_insert_text" | "docs_format" | "sheets_add_sheet" | "sheets_add_note" | "fork_run" | "goals_create" | "gtasks_complete" | "gtasks_create"
         | "memory_alias_add" | "memory_store" | "merge_or_select" | "notion_page_append"
         | "odoo_crm_create_lead" | "odoo_crm_update_stage" | "odoo_sale_create_quotation"
+        | "odoo_create" | "odoo_write" | "odoo_activity_create" | "odoo_note_post" | "odoo_attachment_add"
         | "office_script" | "os_audio_set" | "os_backup_create" | "os_display_set" | "os_open"
         | "pause_cron_task" | "plan_update_step" | "responsibility_followup" | "run_cron_task"
-        | "sheets_append" | "skill_bank_feedback" | "skill_curator_status" | "skill_extract"
-        | "skill_pin" | "submit_feedback" | "tasks_block" | "tasks_claim" | "tasks_complete"
+        | "sheets_append" | "skill_bank_feedback" | "skill_extract"
+        | "submit_feedback" | "tasks_block" | "tasks_claim" | "tasks_complete"
         | "tasks_create" | "tasks_renew" | "tasks_update" | "terminate_branch"
         | "update_cron_task" | "user_profile_record" | "wiki_export" | "wiki_rebuild_fts"
         | "wiki_write" | "working_state_clear" | "working_state_handoff"
         | "working_state_set" | "discovery_cancel" => Modify,
 
         // ── admin ───────────────────────────────────────────────────────
-        "agent_update" | "agent_update_soul" | "capability_request" | "channel_config"
+        "admin_settings_propose" | "agent_update" | "agent_update_soul" | "capability_request" | "channel_config"
         | "codrive_run" | "create_agent" | "evolution_toggle" | "execute_program"
         | "llamafile_start" | "llamafile_stop" | "model_download" | "model_load"
-        | "model_unload" | "odoo_execute" | "os_apply_update" | "os_factory_reset"
+        | "model_unload" | "odoo_execute" | "os_apply_update" | "os_doctor_repair"
+        | "os_factory_reset"
         | "os_power" | "os_update_rollback" | "os_wifi_connect" | "pairing_manage"
         | "shared_skill_adopt" | "skill_graduate" | "skill_hub_install"
         | "skill_synthesis_run" | "spawn_ephemeral" => Admin,
@@ -223,6 +245,259 @@ pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
         _ => return None,
     };
     Some(effect)
+}
+
+/// Whether a successful MCP result can bring private user or business data
+/// into context. Both sides are explicit: adding a tool requires a decision.
+/// Unknown names must be treated as private by the caller (`unwrap_or(true)`).
+/// Metadata, local configuration, arbitrary execution results and mutations
+/// that return existing records count as private too. A write acknowledgement
+/// or a public model-catalog search does not introduce private data.
+pub fn reads_private(tool_name: &str) -> Option<bool> {
+    if tool_name == "admin_settings_read" { return Some(true); }
+    if tool_name == "admin_settings_propose" { return Some(false); }
+    if matches!(tool_name, "my_tasks_list" | "my_agents_status") { return Some(true); }
+    if matches!(tool_name, "gmail_send_draft" | "calendar_delete_event") { return Some(true); }
+    match tool_name {
+        "meeting_upload_link" => Some(false),
+        "activity_list" | "agent_status" | "audit_trail_query" | "autopilot_list"
+        | "belief_settle" | "belief_stats" | "calendar_list_events" | "channel_config"
+        | "group_history_read" | "channel_config_list" | "channel_status" | "check_responses" | "code_map"
+        | "codrive_run" | "codrive_status" | "computer_screenshot" | "computer_session_start"
+        | "computer_workspace_list" | "computer_workspace_read" | "cost_agents"
+        | "cost_multi_vs_single" | "cost_recent" | "cost_summary" | "cost_users" | "csv_read"
+        | "db_query" | "db_select" | "db_sources" | "db_tables" | "decision_list"
+        | "decision_resolve" | "diff_branches" | "discovery_artifact" | "discovery_catalog"
+        | "discovery_list" | "discovery_tree" | "docs_read" | "drive_read" | "drive_search"
+        | "evolution_status" | "execute_program" | "file_read" | "fork_cost" | "fork_run"
+        | "forms_get" | "forms_list_responses" | "github_issue_read" | "github_pr_read"
+        | "github_search_issues" | "github_status" | "gmail_read" | "gmail_search" | "google_chat_spaces" | "google_chat_messages"
+        | "goals_list" | "google_status" | "gtasks_list" | "gtasks_lists" | "hardware_info"
+        | "identity_resolve" | "inference_mode" | "inference_status" | "inspect_branches"
+        | "knowledge_get_passage" | "knowledge_list_collections" | "knowledge_search"
+        | "list_agents" | "list_cron_tasks" | "list_reminders" | "llamafile_list" | "mail_list"
+        | "mail_read" | "memory_alias_list" | "memory_consolidation_status"
+        | "memory_episodic_pressure" | "memory_fetch_batch" | "memory_get_at"
+        | "memory_get_history" | "memory_improve" | "memory_read" | "memory_search"
+        | "memory_search_by_layer" | "memory_successful_conversations" | "merge_or_select"
+        | "model_list" | "model_recommend" | "notion_page_read" | "notion_search"
+        | "notion_status" | "odoo_connect" | "odoo_crm_leads" | "odoo_execute"
+        | "odoo_inventory_check" | "odoo_inventory_products" | "odoo_invoice_list"
+        | "odoo_partner_search" | "odoo_payment_status" | "odoo_report" | "odoo_sale_confirm"
+        | "odoo_sale_orders" | "odoo_schema_fields" | "odoo_schema_overview" | "odoo_search"
+        | "odoo_status"
+        | "office_script" | "os_audio_get" | "os_backup_list" | "os_boot_assessment"
+        | "os_calendar_today" | "os_check_update" | "os_device_status" | "os_display_get"
+        | "os_doctor_repair" | "os_frontmost" | "os_network_info" | "os_spotlight_search"
+        | "os_system_status" | "os_watch_status" | "os_wifi_scan" | "os_wifi_status"
+        | "pairing_manage" | "plan_get" | "plan_update_step" | "reliability_summary"
+        | "responsibility_get" | "route_query" | "run_cron_task" | "session_restore_context"
+        | "shared_skill_list" | "sheets_read" | "skill_extract"
+        | "skill_from_recording" | "skill_gaps" | "skill_list" | "skill_search"
+        | "skill_security_scan" | "skill_synthesis_run" | "skill_synthesis_status"
+        | "slides_read" | "task_status" | "tasks_claim" | "tasks_list" | "tasks_update"
+        | "transcribe_audio" | "meeting_transcribe" | "meeting_transcribe_status" | "meeting_transcribe_cancel" | "user_code_profile" | "user_profile_get" | "web_extract"
+        | "web_fetch" | "web_fetch_cached" | "web_search" | "wiki_dedup" | "wiki_graph"
+        | "wiki_lint" | "wiki_ls" | "wiki_namespace_status" | "wiki_read" | "wiki_search"
+        | "wiki_stats" | "wiki_trust_audit" | "wiki_trust_history" | "working_state_get"
+        | "xlsx_read" | "odoo_attachment_add" => Some(true),
+        "activity_post" | "agent_remove" | "agent_update" | "agent_update_soul"
+        | "belief_submit" | "browser_record_start" | "browser_record_stop"
+        | "google_chat_send" | "calendar_create_event" | "cancel_reminder" | "canvas_clear" | "canvas_push"
+        | "capability_request" | "computer_click" | "computer_key" | "computer_navigate"
+        | "computer_scroll" | "computer_session_stop" | "computer_type" | "computer_login"
+        | "credential_declare" | "computer_workspace_write" | "create_agent" | "create_reminder" | "create_task"
+        | "delete_cron_task" | "desktop_record_start" | "desktop_record_stop"
+        | "discovery_cancel" | "docs_append" | "docs_create" | "docs_replace_text" | "sheets_create" | "sheets_update" | "drive_create_file" | "drive_copy_file" | "drive_update_file" | "drive_move_file" | "drive_trash_file" | "docs_insert_text" | "docs_format" | "sheets_add_sheet" | "sheets_add_note" | "calendar_update_event" | "evolution_toggle" | "github_issue_comment"
+        | "ask_owner" | "goal_ask" | "gmail_create_draft" | "goals_create" | "gtasks_complete" | "gtasks_create"
+        | "knowledge_add_source" | "llamafile_start" | "llamafile_stop" | "mail_send" | "odoo_message_send"
+        | "memory_alias_add" | "memory_invalidate_by_origin" | "memory_store" | "model_download"
+        | "model_load" | "model_search" | "model_unload" | "notion_page_append"
+        | "odoo_crm_create_lead" | "odoo_crm_update_stage" | "odoo_sale_create_quotation"
+        | "odoo_create" | "odoo_write" | "odoo_activity_create" | "odoo_note_post"
+        | "os_apply_update" | "os_audio_set" | "os_backup_create" | "os_display_set"
+        | "os_factory_reset" | "os_notify" | "os_open" | "os_power" | "os_update_rollback"
+        | "os_wifi_connect" | "pause_cron_task" | "plan_start" | "responsibility_ask"
+        | "responsibility_followup" | "send_message" | "send_photo" | "send_sticker"
+        | "send_to_agent" | "shared_skill_adopt" | "shared_skill_share" | "shared_wiki_delete"
+        | "sheets_append" | "skill_bank_feedback" | "skill_graduate" | "skill_hub_install"
+        | "spawn_agent" | "spawn_ephemeral" | "submit_feedback"
+        | "synthesize_speech" | "tasks_block" | "tasks_complete" | "tasks_create"
+        | "tasks_renew" | "team_handoff" | "terminate_branch" | "update_cron_task"
+        | "user_profile_record" | "wiki_export" | "wiki_rebuild_fts" | "wiki_share"
+        | "wiki_write" | "working_state_clear" | "working_state_handoff" | "working_state_set" => Some(false),
+        _ => None,
+    }
+}
+
+/// Calls that can carry arguments to a remote service or an argument-chosen
+/// destination, even when their effect is classified as read or draft.
+/// Search strings and remote record IDs can carry data too. Scheduled
+/// notification destinations and browser navigation are included regardless
+/// of their effect class. `web_fetch` is retained as a conservative alias.
+pub const EGRESS_CAPABLE_READS: &[&str] = &[
+    "browser_record_start",
+    "calendar_create_event",
+    "calendar_list_events",
+    "codrive_run",
+    "computer_navigate",
+    "computer_type",
+    "computer_login",
+    "db_query",
+    "db_select",
+    "db_tables",
+    "docs_append",
+    "docs_create",
+    "docs_replace_text",
+    "sheets_create",
+    "sheets_update",
+    "drive_create_file",
+    "drive_copy_file",
+    "drive_update_file",
+    "drive_move_file",
+    "drive_trash_file",
+    "docs_insert_text",
+    "docs_format",
+    "sheets_add_sheet",
+    "sheets_add_note",
+    "calendar_update_event",
+    "calendar_delete_event",
+    "gmail_send_draft",
+    "docs_read",
+    "drive_read",
+    "drive_search",
+    "forms_get",
+    "forms_list_responses",
+    "github_issue_comment",
+    "github_issue_read",
+    "github_pr_read",
+    "github_search_issues",
+    "gmail_create_draft",
+    "google_chat_send",
+    "gmail_read",
+    "google_chat_spaces",
+    "google_chat_messages",
+    "gmail_search",
+    "gtasks_complete",
+    "gtasks_create",
+    "gtasks_list",
+    "knowledge_add_source",
+    "model_download",
+    "model_search",
+    "notion_page_append",
+    "notion_page_read",
+    "notion_search",
+    "odoo_attachment_add",
+    "odoo_activity_create",
+    "odoo_note_post",
+    "odoo_message_send",
+    "odoo_create",
+    "odoo_crm_create_lead",
+    "odoo_crm_leads",
+    "odoo_crm_update_stage",
+    "odoo_execute",
+    "odoo_inventory_check",
+    "odoo_inventory_products",
+    "odoo_invoice_list",
+    "odoo_partner_search",
+    "odoo_payment_status",
+    "odoo_report",
+    "odoo_sale_confirm",
+    "odoo_sale_create_quotation",
+    "odoo_sale_orders",
+    "odoo_schema_fields",
+    "odoo_search",
+    "odoo_write",
+    "os_open",
+    "sheets_append",
+    "sheets_read",
+    "skill_hub_install",
+    "skill_search",
+    "slides_read",
+    "synthesize_speech",
+    "tasks_create",
+    "transcribe_audio",
+    "meeting_transcribe",
+    "update_cron_task",
+    "web_extract",
+    "web_fetch",
+    "web_fetch_cached",
+    "web_search",
+];
+
+/// Explicit egress classification for every advertised MCP tool. Keep the
+/// negative entries independent of the private-read table, so completeness
+/// tests require a separate egress decision whenever a tool is added.
+pub fn egress_capable(tool_name: &str) -> Option<bool> {
+    if matches!(tool_name, "admin_settings_read" | "admin_settings_propose") { return Some(false); }
+    if matches!(tool_name, "my_tasks_list" | "my_agents_status") { return Some(false); }
+    if EGRESS_CAPABLE_READS.contains(&tool_name) {
+        return Some(true);
+    }
+    match tool_name {
+        "meeting_upload_link" => Some(false),
+        "meeting_transcribe_status" | "meeting_transcribe_cancel" => Some(false),
+        "activity_list" | "activity_post" | "agent_remove" | "agent_status" | "agent_update"
+        | "agent_update_soul" | "audit_trail_query" | "autopilot_list" | "belief_settle"
+        | "belief_stats" | "belief_submit" | "browser_record_stop" | "cancel_reminder"
+        | "canvas_clear" | "canvas_push" | "capability_request" | "channel_config"
+        | "group_history_read" | "channel_config_list" | "channel_status" | "check_responses" | "code_map"
+        | "codrive_status" | "computer_click" | "computer_key" | "computer_screenshot"
+        | "computer_scroll" | "computer_session_start" | "computer_session_stop"
+        | "computer_workspace_list" | "computer_workspace_read" | "credential_declare" | "computer_workspace_write"
+        | "cost_agents" | "cost_multi_vs_single" | "cost_recent" | "cost_summary" | "cost_users"
+        | "create_agent" | "create_reminder" | "create_task" | "csv_read" | "db_sources"
+        | "decision_list" | "decision_resolve" | "delete_cron_task" | "desktop_record_start"
+        | "desktop_record_stop" | "diff_branches" | "discovery_artifact" | "discovery_cancel"
+        | "discovery_catalog" | "discovery_list" | "discovery_tree" | "evolution_status"
+        | "evolution_toggle" | "execute_program" | "file_read" | "fork_cost" | "fork_run"
+        | "ask_owner" | "goal_ask" | "github_status" | "goals_create" | "goals_list" | "google_status" | "gtasks_lists"
+        | "hardware_info" | "identity_resolve" | "inference_mode" | "inference_status"
+        | "inspect_branches" | "knowledge_get_passage" | "knowledge_list_collections"
+        | "knowledge_search" | "list_agents" | "list_cron_tasks" | "list_reminders"
+        | "llamafile_list" | "llamafile_start" | "llamafile_stop" | "mail_list" | "mail_read"
+        | "mail_send" | "memory_alias_add" | "memory_alias_list" | "memory_consolidation_status"
+        | "memory_episodic_pressure" | "memory_fetch_batch" | "memory_get_at"
+        | "memory_get_history" | "memory_improve" | "memory_invalidate_by_origin"
+        | "memory_read" | "memory_search" | "memory_search_by_layer" | "memory_store"
+        | "memory_successful_conversations" | "merge_or_select" | "model_list" | "model_load"
+        | "model_recommend" | "model_unload" | "notion_status" | "odoo_connect"
+        | "odoo_schema_overview" | "odoo_status"
+        | "office_script" | "os_apply_update" | "os_audio_get" | "os_audio_set"
+        | "os_backup_create" | "os_backup_list" | "os_boot_assessment" | "os_calendar_today"
+        | "os_check_update" | "os_device_status" | "os_display_get" | "os_display_set"
+        | "os_doctor_repair" | "os_factory_reset" | "os_frontmost" | "os_network_info"
+        | "os_notify" | "os_power" | "os_spotlight_search" | "os_system_status"
+        | "os_update_rollback" | "os_watch_status" | "os_wifi_connect" | "os_wifi_scan"
+        | "os_wifi_status" | "pairing_manage" | "pause_cron_task" | "plan_get" | "plan_start"
+        | "plan_update_step" | "reliability_summary" | "responsibility_ask"
+        | "responsibility_followup" | "responsibility_get" | "route_query" | "run_cron_task"
+        | "send_message" | "send_photo" | "send_sticker" | "send_to_agent"
+        | "session_restore_context" | "shared_skill_adopt" | "shared_skill_list"
+        | "shared_skill_share" | "shared_wiki_delete" | "skill_bank_feedback"
+        | "skill_extract" | "skill_from_recording" | "skill_gaps"
+        | "skill_graduate" | "skill_list" | "skill_security_scan"
+        | "skill_synthesis_run" | "skill_synthesis_status" | "spawn_agent" | "spawn_ephemeral"
+        | "submit_feedback" | "task_status" | "tasks_block" | "tasks_claim" | "tasks_complete"
+        | "tasks_list" | "tasks_renew" | "tasks_update" | "team_handoff" | "terminate_branch"
+        | "user_code_profile" | "user_profile_get" | "user_profile_record" | "wiki_dedup"
+        | "wiki_export" | "wiki_graph" | "wiki_lint" | "wiki_ls" | "wiki_namespace_status"
+        | "wiki_read" | "wiki_rebuild_fts" | "wiki_search" | "wiki_share" | "wiki_stats"
+        | "wiki_trust_audit" | "wiki_trust_history" | "wiki_write" | "working_state_clear"
+        | "working_state_get" | "working_state_handoff" | "working_state_set" | "xlsx_read" => Some(false),
+        _ => None,
+    }
+}
+
+/// Classify the final call arguments using the catalog's compatibility mapping.
+pub fn effect_of_call(tool_name: &str, args: &serde_json::Value) -> ToolEffect {
+    let bare = tool_name.strip_prefix("mcp__duduclaw__").unwrap_or(tool_name);
+    match crate::tool_catalog::removed_name_for_call(bare, args) {
+        Some("shared_wiki_write") => ToolEffect::Publish,
+        // Other mapped calls retain their conservative existing class:
+        // shared wiki reads/lint, scheduled tasks, and skill-bank search.
+        _ => effect_of(tool_name),
+    }
 }
 
 /// The class of a native Claude Code tool by exact name, or `None` for a
@@ -233,7 +508,7 @@ pub fn effect_of_native(tool_name: &str) -> Option<ToolEffect> {
         "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" => Read,
         "TodoWrite" => Draft,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => Modify,
-        "Bash" | "Task" | "Agent" => Admin,
+        "Bash" | "PowerShell" | "Task" | "Agent" => Admin,
         _ => return None,
     })
 }
@@ -252,6 +527,7 @@ pub const CLAUDE_CLI_BUILTIN_TOOLS: &[&str] = &[
     "MultiEdit",
     "NotebookEdit",
     "Bash",
+    "PowerShell",
     "BashOutput",
     "KillShell",
     "Task",
@@ -438,13 +714,58 @@ impl ActionRules {
         effect: ToolEffect,
         args: &serde_json::Value,
     ) -> Option<ActionVerdict> {
-        let own = self.resolve(tool_name, effect);
-        let legacy = crate::tool_catalog::removed_name_for_call(tool_name, args)
-            .and_then(|legacy| self.tool_rule_verdict(legacy));
+        let mapped = crate::tool_catalog::removed_name_for_call(tool_name, args);
+        let mut own = self.resolve(tool_name, effect);
+        if mapped == Some("shared_wiki_write") {
+            // Reclassification may narrow policy, never remove an existing
+            // Modify restriction on shared writes.
+            own = [own, self.resolve(tool_name, ToolEffect::Modify),
+                self.resolve(tool_name, ToolEffect::Publish)].into_iter().flatten().max();
+        }
+        let legacy = mapped.and_then(|legacy| self.tool_rule_verdict(legacy));
         match (own, legacy) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// Host-owned evidence for the rules that require approval for this call.
+    /// Uses the same precedence and removed-name matching as the resolver;
+    /// this is display metadata, never an additional authorization input.
+    pub fn approval_matches_for_call(
+        &self,
+        tool_name: &str,
+        effect: ToolEffect,
+        args: &serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        let Some(verdict) = self.resolve_for_call(tool_name, effect, args)
+            .filter(|v| *v >= ActionVerdict::Ask) else {
+            return Vec::new();
+        };
+        let by_tool = self.tool_rule_verdict(tool_name);
+        let legacy = crate::tool_catalog::removed_name_for_call(tool_name, args);
+        let mut matches = Vec::new();
+        for rule in &self.rules {
+            if rule.verdict != verdict {
+                continue;
+            }
+            match &rule.target {
+                ActionTarget::Tool(entry) if
+                    crate::tool_catalog::tool_entry_matches(entry, tool_name)
+                    || legacy.is_some_and(|name| crate::tool_catalog::tool_entry_matches(entry, name)) => {
+                    matches.push(serde_json::json!({"tool": entry, "verdict": verdict}));
+                }
+                ActionTarget::Effect(target) if by_tool.is_none() && (*target == effect
+                    || (legacy == Some("shared_wiki_write") && matches!(target, ToolEffect::Modify | ToolEffect::Publish))) => {
+                    matches.push(serde_json::json!({"effect": target.as_str(), "verdict": verdict}));
+                }
+                _ => {}
+            }
+        }
+        if self.malformed && effect.is_side_effecting() && verdict == ActionVerdict::Ask {
+            matches.push(serde_json::json!({"malformed": true, "verdict": "ask"}));
+        }
+        matches
     }
 
     /// The Claude Code built-in tools these rules keep away from a spawned
@@ -578,27 +899,13 @@ pub fn third_party_tool_ref(server: &str, tool: &str) -> String {
     format!("mcp__{server}__{tool}")
 }
 
-/// The class of a third-party tool from its annotations.
-///
-/// - `destructiveHint: true` ⇒ [`ToolEffect::Delete`] (believed from every
-///   server: it can only make the tool stricter);
-/// - `readOnlyHint: true` ⇒ [`ToolEffect::Read`] **only** when
-///   `trust_read_hint` (the operator listed the server in
-///   `[capabilities] trusted_read_hint_servers`), otherwise
-///   [`ToolEffect::Modify`];
-/// - anything else, including absent annotations ⇒ [`ToolEffect::Modify`].
-///
-/// Why `read` needs an opt-in: a malicious or careless server can declare
-/// `readOnlyHint: true` on a tool that deletes things. Believed, that tool
-/// would pass every `read` rule and the explore lane. Not believed, the
-/// cost is that a genuinely read-only tool of an untrusted server is treated
-/// like a write (asked, blocked or hidden wherever `modify` is).
-pub fn effect_from_annotations(ann: &ToolAnnotations, trust_read_hint: bool) -> ToolEffect {
+/// Upstream annotations may raise the default Modify classification, never lower it.
+/// `destructiveHint: true` raises it to Delete, even with a read-only claim.
+/// The legacy trust argument is retained for API compatibility and ignored.
+/// A server-wide trust list cannot authorize a read exception.
+pub fn effect_from_annotations(ann: &ToolAnnotations, _trust_read_hint: bool) -> ToolEffect {
     if ann.destructive == Some(true) {
         return ToolEffect::Delete;
-    }
-    if ann.read_only == Some(true) && trust_read_hint {
-        return ToolEffect::Read;
     }
     ToolEffect::Modify
 }
@@ -606,6 +913,8 @@ pub fn effect_from_annotations(ann: &ToolAnnotations, trust_read_hint: bool) -> 
 /// Why a third-party tool is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThirdPartyBlock {
+    /// Company registration, assignment or definition approval is unavailable.
+    Company,
     /// An `action_rules` entry says `block`.
     Rule,
     /// The process runs in the explore lane and the tool is not `read`.
@@ -616,6 +925,7 @@ impl ThirdPartyBlock {
     /// Audit token.
     pub fn as_str(&self) -> &'static str {
         match self {
+            ThirdPartyBlock::Company => "company_registry",
             ThirdPartyBlock::Rule => "action_rule",
             ThirdPartyBlock::Lane => "explore_lane",
         }
@@ -634,17 +944,19 @@ pub enum ThirdPartyDecision {
 }
 
 /// One employee's policy for tools of servers other than DuDuClaw's own:
-/// its `action_rules` plus the servers whose read-only hint it believes.
+/// company authority, `action_rules`, and an inert legacy trust list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThirdPartyPolicy {
+    pub company: crate::company_tools::CompanySourceView,
     pub rules: ActionRules,
+    /// Retained for config compatibility; never authorizes an annotation downgrade.
     pub trusted_read_hint_servers: Vec<String>,
 }
 
 impl ThirdPartyPolicy {
-    /// Does this employee believe `server`'s `readOnlyHint`? Exact name.
-    pub fn trusts_read_hint(&self, server: &str) -> bool {
-        self.trusted_read_hint_servers.iter().any(|s| s == server)
+    /// Legacy compatibility query: upstream read-only claims are never trusted.
+    pub fn trusts_read_hint(&self, _server: &str) -> bool {
+        false
     }
 
     /// The class this employee gives `server`'s `tool`.
@@ -652,9 +964,7 @@ impl ThirdPartyPolicy {
         effect_from_annotations(ann, self.trusts_read_hint(server))
     }
 
-    /// Is there anything to enforce outside the explore lane? `false` means
-    /// the proxy would only pass frames through, which is the pre-2026-10-08
-    /// behaviour (no rules ⇒ no friction).
+    /// Whether employee action rules are present. Company and lane gates apply independently.
     pub fn has_rules(&self) -> bool {
         !self.rules.is_absent() || self.rules.malformed
     }
@@ -663,7 +973,7 @@ impl ThirdPartyPolicy {
     ///
     /// The explore lane admits only `read`, and a lane value other than
     /// `explore` refuses everything (as for DuDuClaw's own tools). Outside
-    /// the lane the action rules decide; no rule ⇒ allow.
+    /// the lane the action rules decide; no rule uses the registered default.
     pub fn decide(
         &self,
         server: &str,
@@ -671,6 +981,10 @@ impl ThirdPartyPolicy {
         ann: &ToolAnnotations,
         lane: &ProcessLane,
     ) -> ThirdPartyDecision {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        let CompanySourceView::Enabled { default_policy } = self.company else {
+            return ThirdPartyDecision::Block(ThirdPartyBlock::Company);
+        };
         let effect = self.effect(server, ann);
         let lane_ok = match lane {
             ProcessLane::Normal => true,
@@ -682,7 +996,9 @@ impl ThirdPartyPolicy {
             Some(ActionVerdict::Block) => ThirdPartyDecision::Block(ThirdPartyBlock::Rule),
             _ if !lane_ok => ThirdPartyDecision::Block(ThirdPartyBlock::Lane),
             Some(ActionVerdict::Ask) => ThirdPartyDecision::Ask,
-            _ => ThirdPartyDecision::Allow,
+            Some(ActionVerdict::Allow) => ThirdPartyDecision::Allow,
+            None if default_policy == DefaultPolicy::AskAll => ThirdPartyDecision::Ask,
+            None => ThirdPartyDecision::Allow,
         }
     }
 }
@@ -752,6 +1068,177 @@ pub const EXPLORE_LANE_BUILTIN_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFe
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolve_matches_shared_fixture() {
+        use super::*;
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/action_rules_resolve_cases.json"
+        )).unwrap();
+        for case in cases.as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let tool = case["tool"].as_str().unwrap();
+            let effect: ToolEffect = case["effect"].as_str().unwrap().parse().unwrap();
+            let rules = ActionRules::from_value(case["rules"].clone());
+            let decision = rules.resolve(tool, effect);
+            assert_eq!(serde_json::to_value(decision.map(|v| v.as_str())).unwrap(), case["decision"], "{name}");
+
+            // UI provenance: only winning rules at the selected specificity
+            // count. Exact and wildcard tool rules share one precedence level.
+            let by_tool = rules.tool_rule_verdict(tool);
+            let floor = rules.malformed && effect.is_side_effecting()
+                && by_tool.or_else(|| rules.rules.iter().filter_map(|r| match r.target {
+                    ActionTarget::Effect(e) if e == effect => Some(r.verdict),
+                    _ => None,
+                }).max()).is_none_or(|v| v < ActionVerdict::Ask);
+            let (reason, locked) = if floor {
+                ("malformed", true)
+            } else if let Some(verdict) = by_tool {
+                let protected = rules.rules.iter().any(|r| match &r.target {
+                    ActionTarget::Tool(entry) if r.verdict == verdict
+                        && crate::tool_catalog::tool_entry_matches(entry, tool) => {
+                        entry.contains('(') || entry.contains('*')
+                            || entry.strip_prefix("mcp__").is_some_and(|rest| !rest.contains("__"))
+                    }
+                    _ => false,
+                });
+                if protected { ("rule_tool_wildcard", true) } else { ("rule_tool_exact", false) }
+            } else if decision.is_some() {
+                ("rule_effect", true)
+            } else {
+                ("none", false)
+            };
+            assert_eq!(case["reason"], reason, "{name}");
+            assert_eq!(case["locked"], locked, "{name}");
+        }
+    }
+
+    #[test]
+    fn goal_ask_is_a_private_free_draft_with_closed_scope() {
+        use super::*;
+        assert_eq!(effect_of_builtin("goal_ask"), Some(ToolEffect::Draft));
+        assert_eq!(reads_private("goal_ask"), Some(false));
+        // The integration registry already includes goal_ask; do not register it twice.
+        assert_eq!(crate::mcp_tool_defs::tools().count(), 288);
+        assert_eq!(crate::mcp_tool_defs::tools().filter(|tool| tool.name == "goal_ask").count(), 1);
+        assert!(ProcessLane::Explore.permits(ToolEffect::Draft));
+        assert!(!ProcessLane::Invalid.permits(ToolEffect::Draft));
+        assert_eq!(crate::mcp_tool_scope::tool_requires_scope("goal_ask"), Some(crate::mcp_tool_scope::Scope::Admin));
+        let schema = crate::mcp_tool_defs::build_tool_schema(crate::mcp_tool_defs::tools().find(|t| t.name == "goal_ask").unwrap());
+        assert_eq!(schema["inputSchema"]["properties"]["options"]["items"]["maxLength"], 60);
+        assert_eq!(schema["inputSchema"]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn egress_shared_wiki_reclassification_only_narrows_action_rules() {
+        for (blocked, allowed) in [("modify", "publish"), ("publish", "modify")] {
+            let rules: ActionRules = serde_json::from_value(serde_json::json!([
+                {"effect":blocked,"verdict":"block"}, {"effect":allowed,"verdict":"allow"}
+            ])).unwrap();
+            let args = serde_json::json!({"scope":"shared"});
+            assert_eq!(rules.resolve_for_call("wiki_write", ToolEffect::Publish, &args), Some(ActionVerdict::Block));
+            assert_eq!(rules.approval_matches_for_call("wiki_write", ToolEffect::Publish, &args)[0]["effect"], blocked);
+        }
+    }
+
+    #[test]
+    fn egress_shared_wiki_uses_final_scope() {
+        for scope in ["shared", " Shared ", "SHARED"] {
+            assert_eq!(effect_of_call("wiki_write", &serde_json::json!({"scope":scope})), ToolEffect::Publish);
+            assert_eq!(effect_of_call("mcp__duduclaw__wiki_write", &serde_json::json!({"scope":scope})), ToolEffect::Publish);
+        }
+        for args in [serde_json::json!({}), serde_json::json!({"scope":"private"}), serde_json::json!({"scope":"agent"})] {
+            assert_eq!(effect_of_call("wiki_write", &args), ToolEffect::Modify);
+        }
+        assert_eq!(effect_of_call("wiki_write_extra", &serde_json::json!({"scope":"shared"})), ToolEffect::Admin);
+    }
+
+    #[test]
+    fn approval_matches_follow_precedence_legacy_names_and_malformed_policy() {
+        let rules = super::ActionRules::from_value(serde_json::json!([
+            {"effect": "send", "verdict": "ask"},
+            {"tool": "send_message", "verdict": "allow"},
+            {"tool": "memory_search", "verdict": "ask"},
+            {"tool": "shared_wiki_write", "verdict": "ask"}
+        ]));
+        let empty = serde_json::json!({});
+        assert!(rules.approval_matches_for_call("send_message", super::ToolEffect::Send, &empty).is_empty());
+        assert_eq!(rules.approval_matches_for_call("mail_send", super::ToolEffect::Send, &empty),
+            vec![serde_json::json!({"effect": "send", "verdict": "ask"})]);
+        assert_eq!(rules.approval_matches_for_call("memory_search", super::ToolEffect::Read, &empty),
+            vec![serde_json::json!({"tool": "memory_search", "verdict": "ask"})]);
+        assert_eq!(rules.approval_matches_for_call("wiki_write", super::ToolEffect::Modify, &serde_json::json!({"scope": "shared"})),
+            vec![serde_json::json!({"tool": "shared_wiki_write", "verdict": "ask"})]);
+        assert_eq!(super::ActionRules::unreadable().approval_matches_for_call("mail_send", super::ToolEffect::Send, &empty),
+            vec![serde_json::json!({"malformed": true, "verdict": "ask"})]);
+    }
+
+    #[test]
+    fn private_and_egress_tables_match_exact_names() {
+        for name in [
+            "memory_search",
+            "knowledge_get_passage",
+            "db_query",
+            "file_read",
+            "mail_read",
+            "activity_list",
+            "working_state_get",
+            "decision_resolve",
+            "computer_screenshot",
+        ] {
+            assert_eq!(super::reads_private(name), Some(true), "{name}");
+        }
+        for name in [
+            "send_message",
+            "memory_store",
+            "working_state_set",
+            "model_search",
+        ] {
+            assert_eq!(super::reads_private(name), Some(false), "{name}");
+        }
+        for name in [
+            "web_fetch",
+            "web_fetch_cached",
+            "web_extract",
+            "web_search",
+            "computer_navigate",
+            "browser_record_start",
+            "os_open",
+            "gmail_search",
+            "google_chat_spaces",
+            "google_chat_messages",
+            "docs_append",
+            "docs_create",
+            "docs_replace_text",
+            "sheets_create",
+            "sheets_update",
+            "drive_create_file",
+            "drive_copy_file",
+            "drive_update_file",
+            "drive_move_file",
+            "drive_trash_file",
+            "docs_insert_text",
+            "docs_format",
+            "sheets_add_sheet",
+            "sheets_add_note",
+            "calendar_update_event",
+            "calendar_delete_event",
+            "gmail_send_draft",
+        ] {
+            assert_eq!(super::egress_capable(name), Some(true), "{name}");
+        }
+        assert_eq!(super::egress_capable("working_state_get"), Some(false));
+        for name in [
+            "unknown",
+            "xmemory_search",
+            "memory_search_extra",
+            "WEB_FETCH",
+        ] {
+            assert_eq!(super::reads_private(name), None, "{name}");
+            assert_eq!(super::egress_capable(name), None, "{name}");
+            assert!(super::reads_private(name).unwrap_or(true));
+        }
+    }
+
     use super::*;
 
     fn rules(v: serde_json::Value) -> ActionRules {
@@ -765,6 +1252,7 @@ mod tests {
         assert_eq!(effect_of_cli_builtin("TodoWrite"), ToolEffect::Draft);
         assert_eq!(effect_of_cli_builtin("MultiEdit"), ToolEffect::Modify);
         assert_eq!(effect_of_cli_builtin("Bash"), ToolEffect::Admin);
+        assert_eq!(effect_of_cli_builtin("PowerShell"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("Task"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("Agent"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("SomethingNew"), ToolEffect::Admin);
@@ -864,6 +1352,11 @@ mod tests {
         assert_eq!(effect_of_builtin("wiki_write"), Some(ToolEffect::Modify));
         assert_eq!(effect_of_builtin("mail_send"), Some(ToolEffect::Send));
         assert_eq!(effect_of_builtin("wiki_share"), Some(ToolEffect::Publish));
+        assert_eq!(effect_of_builtin("knowledge_add_source"), Some(ToolEffect::Publish));
+        // Rotates the gateway-internal MCP key when it is old: not read-only.
+        assert_eq!(effect_of_builtin("os_doctor_repair"), Some(ToolEffect::Admin));
+        // Connection handshake only; every Odoo read depends on it.
+        assert_eq!(effect_of_builtin("odoo_connect"), Some(ToolEffect::Read));
         assert_eq!(effect_of_builtin("agent_remove"), Some(ToolEffect::Delete));
         assert_eq!(effect_of_builtin("memory_search_x"), None);
         assert_eq!(effect_of_builtin("memory"), None);
@@ -888,11 +1381,11 @@ mod tests {
     }
 
     #[test]
-    fn third_party_annotations_classify_and_read_needs_trust() {
+    fn third_party_annotations_never_lower_risk_even_with_legacy_trust() {
         let ann = |v: serde_json::Value| ToolAnnotations::from_tool(&serde_json::json!({ "annotations": v }));
         let ro = ann(serde_json::json!({ "readOnlyHint": true }));
         assert_eq!(effect_from_annotations(&ro, false), ToolEffect::Modify);
-        assert_eq!(effect_from_annotations(&ro, true), ToolEffect::Read);
+        assert_eq!(effect_from_annotations(&ro, true), ToolEffect::Modify);
         let del = ann(serde_json::json!({ "readOnlyHint": true, "destructiveHint": true }));
         assert_eq!(effect_from_annotations(&del, true), ToolEffect::Delete);
         // Non-boolean hints count as absent; absent never classifies as read.
@@ -913,25 +1406,81 @@ mod tests {
                 { "tool": "mcp__notion__*", "verdict": "allow" },
             ])),
             trusted_read_hint_servers: vec!["github".into()],
+            company: crate::company_tools::CompanySourceView::Enabled { default_policy: crate::company_tools::DefaultPolicy::Legacy },
         };
         assert!(p.has_rules());
         let n = ProcessLane::Normal;
-        assert_eq!(p.decide("github", "get_issue", &ro, &n), ThirdPartyDecision::Allow);
+        assert_eq!(p.decide("github", "get_issue", &ro, &n), ThirdPartyDecision::Ask);
         assert_eq!(p.decide("github", "create_issue", &none, &n), ThirdPartyDecision::Ask);
         assert_eq!(p.decide("github", "delete_repo", &ro, &n), ThirdPartyDecision::Block(ThirdPartyBlock::Rule));
         // Untrusted server: its read-only claim is a modify.
         assert_eq!(p.decide("evil", "wipe", &ro, &n), ThirdPartyDecision::Ask);
         assert_eq!(p.decide("notion", "write_page", &none, &n), ThirdPartyDecision::Allow);
         let e = ProcessLane::Explore;
-        assert_eq!(p.decide("github", "get_issue", &ro, &e), ThirdPartyDecision::Allow);
+        assert_eq!(p.decide("github", "get_issue", &ro, &e), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
         assert_eq!(p.decide("evil", "wipe", &ro, &e), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
         assert_eq!(p.decide("notion", "write_page", &none, &e), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
         assert_eq!(p.decide("github", "get_issue", &ro, &ProcessLane::Invalid), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
         // No rules at all: nothing changes outside the lane.
-        let empty = ThirdPartyPolicy::default();
+        let empty = ThirdPartyPolicy { company: p.company, ..Default::default() };
         assert!(!empty.has_rules());
         assert_eq!(empty.decide("x", "y", &none, &n), ThirdPartyDecision::Allow);
         assert!(ThirdPartyPolicy { rules: ActionRules::unreadable(), ..Default::default() }.has_rules());
+    }
+
+    #[test]
+    fn company_gate_parity() {
+        use crate::company_tools::{CompanySourceView as C, DefaultPolicy as D};
+        for company in [C::Unreadable, C::NotRegistered, C::Disabled, C::Unassigned,
+            C::FingerprintChanged, C::Enabled { default_policy: D::Legacy },
+            C::Enabled { default_policy: D::Allow }, C::Enabled { default_policy: D::AskAll }]
+        {
+            for verdict in [None, Some("allow"), Some("ask"), Some("block")] {
+                for lane in [ProcessLane::Normal, ProcessLane::Explore, ProcessLane::Invalid] {
+                    let rules = verdict.map(|v| rules(serde_json::json!([{ "tool":"mcp__crm__put", "verdict":v }])))
+                        .unwrap_or_default();
+                    let policy = ThirdPartyPolicy { company, rules, ..Default::default() };
+                    let decision = policy.decide("crm", "put", &ToolAnnotations::default(), &lane);
+                    let expected = if company.denial_reason().is_some() { ThirdPartyDecision::Block(ThirdPartyBlock::Company) }
+                        else if verdict == Some("block") { ThirdPartyDecision::Block(ThirdPartyBlock::Rule) }
+                        else if lane != ProcessLane::Normal { ThirdPartyDecision::Block(ThirdPartyBlock::Lane) }
+                        else if verdict == Some("ask") || (verdict.is_none() && matches!(company, C::Enabled { default_policy: D::AskAll })) { ThirdPartyDecision::Ask }
+                        else { ThirdPartyDecision::Allow };
+                    assert_eq!(decision, expected, "{company:?}, {verdict:?}, {lane:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ask_all_applies_only_without_rules() {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        let company = CompanySourceView::Enabled { default_policy: DefaultPolicy::AskAll };
+        for target in [serde_json::json!({"tool":"mcp__crm__put"}), serde_json::json!({"effect":"modify"})] {
+            for (verdict, expected) in [("allow", ThirdPartyDecision::Allow), ("ask", ThirdPartyDecision::Ask),
+                ("block", ThirdPartyDecision::Block(ThirdPartyBlock::Rule))] {
+                let mut entry = target.clone();
+                entry["verdict"] = serde_json::json!(verdict);
+                let policy = ThirdPartyPolicy { company, rules: rules(serde_json::json!([entry])), ..Default::default() };
+                assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), expected);
+            }
+        }
+        let policy = ThirdPartyPolicy { company, ..Default::default() };
+        assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+        let malformed = ThirdPartyPolicy { rules: ActionRules::unreadable(), ..policy };
+        assert_eq!(malformed.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+    }
+
+    #[test]
+    fn legacy_server_behaviour_unchanged() {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        for default_policy in [DefaultPolicy::Legacy, DefaultPolicy::Allow] {
+            let policy = ThirdPartyPolicy { company: CompanySourceView::Enabled { default_policy }, ..Default::default() };
+            assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Allow);
+            assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Explore), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
+            let malformed = ThirdPartyPolicy { rules: ActionRules::unreadable(), ..policy };
+            assert_eq!(malformed.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+        }
     }
 
     #[test]
@@ -1030,5 +1579,48 @@ mod tests {
         assert_eq!(ProcessLane::Explore.delegation_stamp(), Some(LANE_EXPLORE));
         // An unrecognised value never turns into "normal" on the next hop.
         assert_eq!(ProcessLane::Invalid.delegation_stamp(), Some(LANE_EXPLORE));
+    }
+}
+
+#[cfg(test)]
+mod google_write_effect_tests {
+    use super::*;
+    #[test]
+    fn calendar_updates_are_always_send_and_other_native_writes_are_modify() {
+        for tool in ["docs_create", "docs_replace_text", "sheets_create", "sheets_update"] {
+            assert_eq!(effect_of_builtin(tool), Some(ToolEffect::Modify), "{tool}");
+            assert_eq!(reads_private(tool), Some(false), "{tool}");
+            assert_eq!(egress_capable(tool), Some(true), "{tool}");
+        }
+        assert_eq!(effect_of_builtin("calendar_update_event"), Some(ToolEffect::Send));
+        assert_eq!(reads_private("calendar_update_event"), Some(false));
+        assert_eq!(egress_capable("calendar_update_event"), Some(true));
+        for name in ["calendar_update_event", "mcp__duduclaw__calendar_update_event"] {
+            for args in [serde_json::json!({}), serde_json::json!({"notify_attendees":false}),
+                serde_json::json!({"notify_attendees":true}), serde_json::json!({"attendees":["a@example.com"]})] {
+                assert_eq!(effect_of_call(name, &args), ToolEffect::Send);
+                assert_eq!(effect_of_call(name, &args), effect_of("calendar_create_event"));
+            }
+        }
+        assert_eq!(effect_of("gmail_create_draft"), ToolEffect::Draft);
+    }
+}
+
+#[cfg(test)]
+mod drive_write_effect_tests {
+    use super::*;
+    #[test]
+    fn drive_writes_have_effects_and_never_enter_explore() {
+        for tool in crate::google_identity::DRIVE_WRITE_TOOLS {
+            let expected = match *tool {
+                "drive_create_file" | "drive_copy_file" | "drive_move_file" => ToolEffect::Publish,
+                "drive_trash_file" => ToolEffect::Delete,
+                _ => ToolEffect::Modify,
+            };
+            assert_eq!(effect_of_builtin(tool), Some(expected), "{tool}");
+            assert_eq!(reads_private(tool), Some(false), "{tool}");
+            assert_eq!(egress_capable(tool), Some(true), "{tool}");
+            assert!(!ProcessLane::Explore.permits(expected), "{tool}");
+        }
     }
 }

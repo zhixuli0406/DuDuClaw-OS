@@ -14,9 +14,7 @@
 //! |---|---|---|---|
 //! | claude | 2.1.258 | `--effort <level>` | `low medium high xhigh max` |
 //! | codex | 0.156.1 | `-c model_reasoning_effort=<v>` | `low medium high xhigh` |
-//! | antigravity (`agy`) | 1.2.10 | `--effort <v>` | `low medium high` |
 //! | grok | 1.0.41 | `--reasoning-effort <v>` (alias `--effort`) | *not enumerated by `--help`* |
-//! | gemini | — | **no flag exists** | — |
 //!
 //! ## Cache note
 //!
@@ -64,8 +62,7 @@ impl Effort {
     ];
 
     /// The strongest effort `runtime` is known to accept, or `None` when the
-    /// runtime has no effort knob at all (gemini, and every runtime driven
-    /// through the generic print-mode path).
+    /// runtime has no effort knob at all (for example, generic print-mode CLIs).
     ///
     /// Grok is deliberately capped at [`Effort::High`]: `grok --help` names the
     /// flag (`--reasoning-effort <EFFORT>`) but does **not** enumerate its
@@ -75,7 +72,6 @@ impl Effort {
         match runtime {
             RuntimeType::Claude => Some(Effort::Max),
             RuntimeType::Codex => Some(Effort::XHigh),
-            RuntimeType::Antigravity => Some(Effort::High),
             RuntimeType::Grok => Some(Effort::High),
             // API-level compat surface (`reasoning_effort` on
             // chat/completions), spanning 8 heterogeneous presets
@@ -83,10 +79,8 @@ impl Effort {
             // `low|medium|high` is the set they broadly agree on, so cap there
             // rather than 400-ing a preset with `xhigh`/`max`.
             RuntimeType::OpenAiCompat => Some(Effort::High),
-            // Gemini CLI has no thinking/reasoning flag (probe §2: the full
-            // 25-flag reference lists none), and the generic print-mode
-            // runtimes (qwen/kimi/copilot/…) were never probed. Both ignore
-            // effort rather than guessing a flag.
+            // Generic print-mode runtimes (qwen/kimi/copilot/…) were never
+            // probed. Ignore effort rather than guessing a flag.
             _ => None,
         }
     }
@@ -154,9 +148,60 @@ pub fn read_agent_effort(agent_dir: &Path) -> Option<Effort> {
     }
 }
 
+/// Read overrides from the admitted document. Invalid entries never disable
+/// other valid overrides; unsupported runtimes have no effort knob.
+pub fn read_effort_by_runtime(doc: &toml::Value) -> std::collections::BTreeMap<RuntimeType, Effort> {
+    let mut result = std::collections::BTreeMap::new();
+    let Some(value) = doc.get("model").and_then(|m| m.get("effort_by_runtime")) else { return result; };
+    let Some(entries) = value.as_table() else {
+        tracing::warn!("model.effort_by_runtime must be a table — ignoring");
+        return result;
+    };
+    for (key, value) in entries {
+        let Some(runtime) = RuntimeType::parse(key) else {
+            tracing::warn!(runtime = key, "unknown effort runtime — ignoring");
+            continue;
+        };
+        if !Effort::is_supported_by(runtime) {
+            tracing::debug!(runtime = key, "runtime has no effort knob — ignoring");
+            continue;
+        }
+        match value.as_str().and_then(|v| v.parse::<Effort>().ok()) {
+            Some(effort) => { result.insert(runtime, effort); }
+            None => tracing::warn!(runtime = key, "invalid runtime effort — ignoring"),
+        }
+    }
+    result
+}
+
+/// Strict save-time validation, shared by dashboard and management AI.
+pub fn validate_effort_by_runtime(value: &serde_json::Value) -> Result<(), String> {
+    let entries = value.as_object().ok_or("model.effort_by_runtime must be an object")?;
+    for (key, value) in entries {
+        RuntimeType::parse(key).filter(|rt| Effort::is_supported_by(*rt))
+            .ok_or_else(|| format!("model.effort_by_runtime: unsupported runtime {key}"))?;
+        if !value.as_str().is_some_and(|v| Effort::ALL.iter().any(|e| e.as_str() == v)) {
+            return Err(format!("model.effort_by_runtime.{key} must be low, medium, high, xhigh or max"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_map_reads_known_values_and_ignores_bad_entries() {
+        let doc = "[model.effort_by_runtime]\ncodex='xhigh'\nclaude='max'\ngrok='invalid'\nqwen='high'\nunknown='low'\nopenai_compat=3\n"
+            .parse::<toml::Value>().unwrap();
+        let map = read_effort_by_runtime(&doc);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&RuntimeType::Codex], Effort::XHigh);
+        assert_eq!(map[&RuntimeType::Claude], Effort::Max);
+        assert!(read_effort_by_runtime(&"[model]\neffort_by_runtime=3".parse().unwrap()).is_empty());
+        assert!(read_effort_by_runtime(&"[model]\neffort='high'".parse().unwrap()).is_empty());
+    }
 
     #[test]
     fn parses_every_canonical_spelling() {
@@ -192,22 +237,18 @@ mod tests {
         assert_eq!(Effort::Max.clamp_for(RuntimeType::Codex), Effort::XHigh);
         assert_eq!(Effort::XHigh.clamp_for(RuntimeType::Codex), Effort::XHigh);
         assert_eq!(Effort::Low.clamp_for(RuntimeType::Codex), Effort::Low);
-        // Antigravity and Grok top out at high.
-        for rt in [RuntimeType::Antigravity, RuntimeType::Grok] {
-            assert_eq!(Effort::Max.clamp_for(rt), Effort::High);
-            assert_eq!(Effort::XHigh.clamp_for(rt), Effort::High);
-            assert_eq!(Effort::Medium.clamp_for(rt), Effort::Medium);
-        }
+        // Grok tops out at high.
+        let rt = RuntimeType::Grok;
+        assert_eq!(Effort::Max.clamp_for(rt), Effort::High);
+        assert_eq!(Effort::XHigh.clamp_for(rt), Effort::High);
+        assert_eq!(Effort::Medium.clamp_for(rt), Effort::Medium);
     }
 
     #[test]
     fn runtimes_without_an_effort_knob_report_unsupported() {
-        assert!(!Effort::is_supported_by(RuntimeType::Gemini));
-        assert!(Effort::ceiling_for(RuntimeType::Gemini).is_none());
         for rt in [
             RuntimeType::Claude,
             RuntimeType::Codex,
-            RuntimeType::Antigravity,
             RuntimeType::Grok,
         ] {
             assert!(Effort::is_supported_by(rt), "{rt:?} should support effort");

@@ -5,6 +5,25 @@
 use super::*;
 
 impl GoalLoopDriver {
+    /// Check only a completed round's evidence window. The ledger survives a
+    /// review/rejection between ticks and a restart; its pause stamp prevents
+    /// re-pausing the same round after a human explicitly retries it.
+    pub(super) async fn tool_streak_pause_detail(
+        &self,
+        task: &TaskRow,
+    ) -> Result<Option<String>, String> {
+        if self.config.tool_streak_pause == 0 || !self.has_real_home() {
+            return Ok(None);
+        }
+        super::signals::tool_streak_pause_detail(
+            &self.home_dir,
+            &self.store,
+            task,
+            self.config.tool_streak_pause,
+        )
+        .await
+    }
+
     /// P5: push one progress line to the goal's source conversation, deduped by
     /// `phase_key` so the same phase never double-posts. Best-effort — a
     /// transient send failure is retried (bounded) on later ticks rather than
@@ -21,10 +40,21 @@ impl GoalLoopDriver {
         phase_key: &str,
         progress: crate::goal_notify::GoalProgress,
     ) -> bool {
+        self.push_progress_reporting(task, phase_key, progress).await.0
+    }
+
+    /// [`Self::push_progress`], also returning this attempt's outcome
+    /// (`None` when the phase was already handled and nothing was sent).
+    pub(super) async fn push_progress_reporting(
+        &self,
+        task: &TaskRow,
+        phase_key: &str,
+        progress: crate::goal_notify::GoalProgress,
+    ) -> (bool, Option<crate::goal_notify::NotifyOutcome>) {
         {
             let seen = self.progress_seen.lock().await;
             if seen.get(&task.id).map(|s| s == phase_key).unwrap_or(false) {
-                return true; // already delivered (or given up) for this phase
+                return (true, None); // already delivered (or given up) for this phase
             }
         }
         let retry_key = format!("{}::{phase_key}", task.id);
@@ -39,7 +69,7 @@ impl GoalLoopDriver {
             if outcome == crate::goal_notify::NotifyOutcome::NoTarget {
                 debug!(task = %task.id, phase = %phase_key, "goal loop: progress push has no notify target");
             }
-            return true;
+            return (true, Some(outcome));
         }
         // SendFailed — bounded retry.
         let mut retries = self.progress_retry.lock().await;
@@ -54,11 +84,11 @@ impl GoalLoopDriver {
                 .lock()
                 .await
                 .insert(task.id.clone(), phase_key.to_string());
-            true
+            (true, Some(outcome))
         } else {
             warn!(task = %task.id, phase = %phase_key, attempt = *count,
                   "goal loop: progress push failed, will retry next tick");
-            false
+            (false, Some(outcome))
         }
     }
 
@@ -372,6 +402,14 @@ impl GoalLoopDriver {
 
     /// Best-effort append to the dashboard Activity Feed. A failure here must not
     /// break the loop — it is progress telemetry, not control flow.
+    /// Invalidation only: never put autonomous transitions on autopilot's
+    /// task.updated bus and never include title, judge output or task prose.
+    pub(super) fn emit_goal_event(&self, event: &str, task: &TaskRow) {
+        crate::dashboard_feedback::emit_live(&self.home_dir, event,
+            serde_json::json!({ "task_id": task.id, "agent_id": task.assigned_to,
+                "status": task.status }));
+    }
+
     pub(super) async fn post_activity(
         &self,
         event_type: &str,

@@ -102,64 +102,187 @@ impl MethodHandler {
     /// injected into managed tenant containers), and the cap is already
     /// reached. Self-hosted deployments (Apache 2.0) are NEVER capped; a
     /// `max` of 0 in features.toml means unlimited.
+    ///
+    /// The agent cap does not go through here: every create / restore path
+    /// calls [`Self::admit_agent_seats`] (RM-149), which counts the seat
+    /// holders on disk, under the seat admission lock, instead of taking a
+    /// caller's own count.
     pub(crate) async fn tier_limit_message(&self, kind: &str, current: usize) -> Option<String> {
-        // Personal-edition agent cap. B+C decision (2026-07-16): UNLIMITED by
-        // default (`personal_max_agents()` = 0, honoring the self-host
-        // promise); the dashboard shows a soft upgrade hint above the
-        // recommended size instead. `DUDUCLAW_PERSONAL_MAX_AGENTS` lets a
-        // managed/hosted deployment opt into a hard cap. Enterprise edition
-        // falls through to the license-tier logic below.
-        if kind == "agent" && self.resolve_edition_profile().await.is_personal() {
-            let cap = duduclaw_core::EditionProfile::personal_max_agents();
-            if crate::license_runtime::cap_exceeded(cap, current) {
-                return Some(format!(
-                    "個人版最多可建立 {cap} 個 AI 員工。\
-                     如需調整授權範圍，請聯絡總經銷：\
-                     https://futurecorp.tw"
-                ));
+        if kind == "agent" {
+            let cap = self.effective_agent_cap().await;
+            if !crate::license_runtime::cap_exceeded(cap, current) {
+                return None;
             }
-            // Under the personal cap → allow, without consulting license tiers.
-            return None;
+            return Some(self.agent_cap_text(cap).await);
         }
 
         let rt = crate::license_runtime::global()?;
-
-        // P-License §7 decision (b): a signed per-license `max_agents` override is
-        // the issuer's EXPLICIT intent to cap this seat count, so it overrides the
-        // "self-host is never limited" default (an OEM/self-host distributor who
-        // sells "system + N agents" must actually be held to N). Only the agent
-        // cap participates in this override — channels keep the pure self-host
-        // exemption.
-        let agent_override = kind == "agent" && rt.snapshot().await.max_agents.is_some();
-
-        // Apache 2.0 promise: never limit self-host. Default deployment is
-        // self-host, so the limit only ever bites managed Cloud tenants — UNLESS
-        // an explicit signed agent-count override says otherwise (§7(b)). Channels
-        // keep the pure self-host exemption.
-        let is_self_host = crate::license_runtime::is_self_host_deployment();
-        let enforce = match kind {
-            "agent" => crate::license_runtime::agent_cap_enforced(is_self_host, agent_override),
-            _ => !is_self_host,
-        };
-        if !enforce {
+        // Apache 2.0 promise: never limit self-host. Channels keep the pure
+        // self-host exemption (only the agent cap has a signed override).
+        if crate::license_runtime::is_self_host_deployment() {
             return None;
         }
         let tier = rt.current_tier().await;
         let max = match kind {
-            // Uses the effective (override > tier) limit so a per-license quota
-            // actually bites, not just the tier default.
-            "agent" => rt.effective_max_agents().await,
             "channel" => rt.feature_gate().max_channels(tier),
             _ => 0,
         };
         if !crate::license_runtime::cap_exceeded(max, current) {
             return None;
         }
-        let noun = if kind == "agent" { "Agent" } else { "通道" };
         Some(format!(
-            "您的方案（{tier}）最多可建立 {max} 個{noun}。\
+            "您的方案（{tier}）最多可建立 {max} 個通道。\
              如需調整授權範圍，請聯絡總經銷：https://futurecorp.tw"
         ))
+    }
+
+    /// Test seam: pin the agent cap (`None` = resolve normally).
+    #[cfg(test)]
+    pub(crate) async fn set_agent_cap_fixture(&self, cap: Option<usize>) {
+        *self.agent_cap_fixture.write().await = cap;
+    }
+
+    /// The zh-TW agent-cap refusal for this gateway's edition / tier.
+    pub(crate) async fn agent_cap_text(&self, cap: usize) -> String {
+        if self.resolve_edition_profile().await.is_personal() {
+            return crate::license_runtime::agent_cap_text(cap, None);
+        }
+        let tier = match crate::license_runtime::global() {
+            Some(rt) => rt.current_tier().await.to_string(),
+            None => "目前方案".to_string(),
+        };
+        crate::license_runtime::agent_cap_text(cap, Some(&tier))
+    }
+
+    /// RM-149 — the one licence-seat admission of every dashboard create /
+    /// restore path (`agents.create`, `templates.create_agent`,
+    /// `templates.apply`, `agents.unarchive`): take the cross-process seat
+    /// admission lock ([`duduclaw_core::agent_seats::SeatAdmission`]), then —
+    /// inside it — resolve the cap, re-scan the seats and decide
+    /// ([`Self::seat_refusal_under`]). `Ok` hands the held admission back:
+    /// the caller keeps it until the new employee (or the whole batch) is
+    /// published, so two creates can no longer both pass and end over the
+    /// cap. `Err` is the structured refusal, with the lock already released.
+    ///
+    /// Lock order: this is taken **before** the global org lock, any
+    /// `agent.toml` lock and the lifecycle barrier (see
+    /// [`duduclaw_core::agent_seats`]). Not re-entrant: a batch takes it once
+    /// and passes it down. A lock that cannot be taken within
+    /// [`duduclaw_core::agent_seats::SEAT_ADMISSION_WAIT`] refuses (fail
+    /// closed).
+    pub(crate) async fn admit_agent_seats(
+        &self,
+        adding: usize,
+        already_counted: Option<&str>,
+    ) -> Result<duduclaw_core::agent_seats::SeatAdmission, Value> {
+        let admission = self.acquire_seat_admission().await?;
+        match self.seat_refusal_under(&admission, adding, already_counted).await {
+            None => Ok(admission),
+            Some(refusal) => Err(refusal),
+        }
+    }
+
+    /// Take the seat admission lock (bounded wait, polled without holding a
+    /// blocking thread — the holder needs those to publish). Fails closed
+    /// with the `agent_seat_count_unavailable` refusal.
+    pub(crate) async fn acquire_seat_admission(&self) -> Result<duduclaw_core::agent_seats::SeatAdmission, Value> {
+        match duduclaw_core::agent_seats::SeatAdmission::acquire_async(&self.home_dir).await {
+            Ok(admission) => Ok(admission),
+            Err(e) => {
+                warn!(error = %e, "agent seat admission lock not acquired; refusing (fail closed)");
+                Err(seat_count_unavailable_error())
+            }
+        }
+    }
+
+    /// The seat decision taken **under** a held admission: the cap is
+    /// resolved and the seats re-scanned now. Returns the structured refusal
+    /// (`{code, message, max, current, adding, seat_holders}`) when adding
+    /// `adding` employees would go over the cap, `None` when allowed.
+    ///
+    /// Seat holders come from [`duduclaw_core::agent_seats::seat_holders`]:
+    /// every employee whose status is not `deleted`, archived and unreadable
+    /// ones included. `already_counted` is the **directory name** of an
+    /// employee that already holds a seat and is being brought back
+    /// (unarchive), so it is not counted twice. A seat count that cannot be
+    /// read refuses (fail closed) whenever a cap is in force. The holder list
+    /// goes only to these Admin-only dashboard RPCs (sanitised, see
+    /// [`duduclaw_core::agent_seats::seat_holders_json`]); MCP never gets it.
+    pub(crate) async fn seat_refusal_under(
+        &self,
+        admission: &duduclaw_core::agent_seats::SeatAdmission,
+        adding: usize,
+        already_counted: Option<&str>,
+    ) -> Option<Value> {
+        use duduclaw_core::agent_seats::{decide, SeatDecision};
+        let cap = self.effective_agent_cap().await;
+        if cap == 0 || adding == 0 {
+            return None;
+        }
+        let home = admission.home().to_path_buf();
+        let scan = match tokio::task::spawn_blocking(move || duduclaw_core::agent_seats::seat_holders(&home)).await {
+            Ok(scan) => scan,
+            Err(e) => {
+                warn!(error = %e, "agent seat count task failed; refusing (fail closed)");
+                return Some(seat_count_unavailable_error());
+            }
+        };
+        match decide(cap, adding, already_counted, scan) {
+            SeatDecision::Admitted => None,
+            SeatDecision::Unverifiable(e) => {
+                warn!(error = %e, "agent seat count unreadable; refusing (fail closed)");
+                Some(seat_count_unavailable_error())
+            }
+            SeatDecision::Full { max, current, holders } => {
+                let message = crate::license_runtime::with_agent_seat_note(
+                    &self.agent_cap_text(max).await, "\n",
+                );
+                Some(json!({
+                    "code": duduclaw_core::agent_seats::SEAT_LIMIT_ERROR_CODE,
+                    "message": message,
+                    "max": max,
+                    "current": current,
+                    "adding": adding,
+                    "seat_holders": duduclaw_core::agent_seats::seat_holders_json(&holders),
+                }))
+            }
+        }
+    }
+
+    /// Test helper: the admission decision without keeping the lock.
+    #[cfg(test)]
+    pub(crate) async fn agent_seat_refusal(&self, adding: usize, already_counted: Option<&str>) -> Option<Value> {
+        self.admit_agent_seats(adding, already_counted).await.err()
+    }
+
+    /// The agent-count cap in force for this gateway (`0` = unlimited) —
+    /// the one decision `agents.create`, `templates.create` and the pack
+    /// importer (`experts.install` passes it as `--agent-cap`) all use.
+    ///
+    /// Personal edition: `personal_max_agents()` (unlimited by default per
+    /// the B+C decision of 2026-07-16; `DUDUCLAW_PERSONAL_MAX_AGENTS` opts a
+    /// hosted deployment into a hard cap), without consulting license tiers.
+    /// Otherwise the license: a signed per-license `max_agents` override is
+    /// the issuer's explicit intent to cap the seat count and applies even
+    /// self-hosted (P-License §7(b)); without one, self-host is never capped.
+    pub(crate) async fn effective_agent_cap(&self) -> usize {
+        #[cfg(test)]
+        if let Some(cap) = *self.agent_cap_fixture.read().await {
+            return cap;
+        }
+        if self.resolve_edition_profile().await.is_personal() {
+            return duduclaw_core::EditionProfile::personal_max_agents();
+        }
+        let Some(rt) = crate::license_runtime::global() else {
+            return 0;
+        };
+        let agent_override = rt.snapshot().await.max_agents.is_some();
+        let is_self_host = crate::license_runtime::is_self_host_deployment();
+        if !crate::license_runtime::agent_cap_enforced(is_self_host, agent_override) {
+            return 0;
+        }
+        // Effective limit (override > tier) so a per-license quota bites.
+        rt.effective_max_agents().await
     }
 
     /// Count configured channels across global config.toml + every agent's
@@ -218,4 +341,29 @@ impl MethodHandler {
         }
         n
     }
+}
+
+/// `error.code` of a create / restore refused because the seat count could
+/// not be read while a cap is in force (fail closed).
+pub(crate) const SEAT_COUNT_UNAVAILABLE_ERROR_CODE: &str = "agent_seat_count_unavailable";
+
+pub(crate) fn seat_count_unavailable_error() -> Value {
+    json!({
+        "code": SEAT_COUNT_UNAVAILABLE_ERROR_CODE,
+        "message": "目前無法確認已使用的 AI 員工名額，為了安全先不建立或恢復。請稍後再試，或請管理員檢查 AI 員工資料夾的讀取權限。",
+    })
+}
+
+/// Member creation must never forward an Admin seat report or its message.
+/// Unknown/unreadable admission errors remain refusals without claiming fullness.
+pub(crate) fn member_seat_refusal_code(error: &Value) -> &'static str {
+    match error.get("code").and_then(Value::as_str) {
+        Some(duduclaw_core::agent_seats::SEAT_LIMIT_ERROR_CODE) => "self_create_company_full",
+        _ => "self_create_retry",
+    }
+}
+
+/// The error frame carrying an Admin-only structured seat refusal.
+pub(crate) fn seat_refusal_frame(error: Value) -> WsFrame {
+    WsFrame::Response { id: String::new(), ok: false, payload: None, error: Some(error) }
 }

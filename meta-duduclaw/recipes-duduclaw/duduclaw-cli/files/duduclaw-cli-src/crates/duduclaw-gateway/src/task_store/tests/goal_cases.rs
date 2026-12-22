@@ -400,3 +400,149 @@ async fn reject_review_routes_to_revising_and_bumps_round() {
     assert_eq!(iters[0].verdict.as_deref(), Some("rejected"));
     assert_eq!(iters[0].judge_feedback.as_deref(), Some("missing summary"));
 }
+
+#[tokio::test]
+async fn goal_cost_cap_roundtrips_raises_and_rejects_invalid_values() {
+    let (store, _dir) = temp_store();
+    let mut goal = pending_task("cost-goal");
+    goal.goal_mode = true;
+    goal.status = "needs_human".into();
+    goal.cost_cap_cents = Some(100);
+    store.insert_task(&goal).await.unwrap();
+    assert_eq!(
+        store
+            .get_task(&goal.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cost_cap_cents,
+        Some(100)
+    );
+    let raised = store
+        .update_task(&goal.id, &serde_json::json!({"cost_cap_cents": 250}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raised.cost_cap_cents, Some(250));
+    assert!(raised.authority_revision > goal.authority_revision);
+    assert_eq!(raised.status, "needs_human");
+    for value in [
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(1.5),
+        serde_json::json!("100"),
+        serde_json::Value::Null,
+        serde_json::json!(u64::MAX),
+    ] {
+        assert!(store
+            .update_task(&goal.id, &serde_json::json!({"cost_cap_cents": value}))
+            .await
+            .is_err());
+    }
+    let ordinary = pending_task("no-cap");
+    store.insert_task(&ordinary).await.unwrap();
+    assert_eq!(
+        store
+            .get_task(&ordinary.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cost_cap_cents,
+        None
+    );
+    assert!(store
+        .update_task(&ordinary.id, &serde_json::json!({"cost_cap_cents": 100}))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn employee_cost_policy_checks_the_stored_ceiling_in_the_write_transaction() {
+    let (store, _dir) = temp_store();
+    let mut goal = pending_task("cost-policy");
+    goal.goal_mode = true;
+    goal.cost_cap_cents = Some(100);
+    store.insert_task(&goal).await.unwrap();
+    assert!(store
+        .update_task_with_cost_policy(
+            &goal.id,
+            &serde_json::json!({"cost_cap_cents": 101}),
+            Some(1000)
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        store
+            .update_task_with_cost_policy(
+                &goal.id,
+                &serde_json::json!({"cost_cap_cents": 50}),
+                Some(1000)
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .cost_cap_cents,
+        Some(50)
+    );
+}
+
+#[tokio::test]
+async fn goal_cost_cap_migration_leaves_old_rows_uncapped() {
+    let (store, dir) = temp_store();
+    let mut old_goal = pending_task("old-goal");
+    old_goal.goal_mode = true;
+    store.insert_task(&old_goal).await.unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(dir.path().join("tasks.db")).unwrap();
+    conn.execute_batch("DROP TRIGGER task_authority_revision_v1; ALTER TABLE tasks DROP COLUMN cost_cap_cents;").unwrap();
+    drop(conn);
+    let store = TaskStore::open(dir.path()).unwrap();
+    assert_eq!(store.get_task("old-goal").await.unwrap().unwrap().cost_cap_cents, None);
+}
+
+#[tokio::test]
+async fn goal_timeout_roundtrips_and_only_goals_in_range_are_stored() {
+    let (store, _dir) = temp_store();
+    let mut goal = pending_task("timeout-goal");
+    goal.goal_mode = true;
+    goal.timeout_secs = Some(1800);
+    store.insert_task(&goal).await.unwrap();
+    assert_eq!(store.get_task(&goal.id).await.unwrap().unwrap().timeout_secs, Some(1800));
+
+    let mut plain = pending_task("timeout-plain");
+    plain.timeout_secs = Some(600);
+    assert!(store.insert_task(&plain).await.is_err(), "only goals carry a run limit");
+
+    for secs in [0, 29, 3601] {
+        let mut bad = pending_task(&format!("timeout-bad-{secs}"));
+        bad.goal_mode = true;
+        bad.timeout_secs = Some(secs);
+        assert!(store.insert_task(&bad).await.is_err(), "{secs} is outside 30..=3600");
+    }
+
+    let mut old = pending_task("timeout-none");
+    old.goal_mode = true;
+    store.insert_task(&old).await.unwrap();
+    assert_eq!(store.get_task(&old.id).await.unwrap().unwrap().timeout_secs, None);
+}
+
+#[tokio::test]
+async fn handing_a_goal_to_another_employee_drops_its_run_limit() {
+    let (store, _dir) = temp_store();
+    let mut goal = pending_task("timeout-handoff");
+    goal.goal_mode = true;
+    goal.timeout_secs = Some(3600);
+    store.insert_task(&goal).await.unwrap();
+    store
+        .update_task(&goal.id, &serde_json::json!({"title": "renamed"}))
+        .await
+        .unwrap();
+    assert_eq!(store.get_task(&goal.id).await.unwrap().unwrap().timeout_secs, Some(3600));
+    let moved = store
+        .update_task(&goal.id, &serde_json::json!({"assigned_to": "someone-else"}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.assigned_to, "someone-else");
+    assert_eq!(moved.timeout_secs, None, "the new assignee runs under its own limit");
+}

@@ -2,6 +2,13 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::history_privacy::{self as privacy, Mode, Class, handles, read};
+
+/// v1.81 P1: the Admin break-glass CSRF token (`step_up_csrf`), if any.
+fn run_step_up(params: &Value) -> Option<[u8; 32]> {
+    params.get(super::personal_data_gate::STEP_UP_FIELD)
+        .and_then(|raw| serde_json::from_value(raw.clone()).ok())
+}
 
 impl MethodHandler {
     // ── Run inspector (G12) ─────────────────────────────────
@@ -35,6 +42,22 @@ impl MethodHandler {
             .unwrap_or(RUNS_LIST_DEFAULT_LIMIT as u64)
             .min(RUNS_LIST_MAX_LIMIT as u64) as usize;
 
+        let live = match self.bound_history_live(ctx) { Ok(c)=>c, Err(e)=>return WsFrame::error_response("",&e) };
+        if !live.has_agent_access(&agent_filter, AccessLevel::Viewer)
+            && team_visibility::may_monitor(&live, &agent_filter)
+        {
+            return match self.team_runs_metadata(&live, &agent_filter, limit) {
+                Ok(runs) => WsFrame::ok_response("", json!({"runs": runs, "read_only": true})),
+                Err(e) => WsFrame::error_response("", &e),
+            };
+        }
+        let initial = if agent_filter.is_empty() {
+            if live.is_admin() { Mode::Full } else { return WsFrame::error_response("","agent_id required"); }
+        } else { match privacy::mode(&self.home_dir,&live,&agent_filter) { Ok(m)=>m,Err(_)=>return WsFrame::error_response("","permission denied") } };
+        let restricted = if initial == Mode::Filtered {
+            match self.bound_runs_list(&live,&agent_filter,limit).await { Ok(r)=>Some(r),Err(e)=>return WsFrame::error_response("",&e) }
+        } else { None };
+
         let reader = match self
             .task_list_reader(ctx, Some(agent_filter.as_str()).filter(|a| !a.is_empty()))
         {
@@ -50,7 +73,7 @@ impl MethodHandler {
             Err(e) => return WsFrame::error_response("", &format!("open sessions db: {e}")),
         };
 
-        let mut rows = match query_run_msg_rows(&conn, &agent_filter, RUNS_SCAN_MSG_CAP) {
+        let mut rows = match if initial == Mode::Filtered { Ok(vec![]) } else { query_run_msg_rows(&conn, &agent_filter, RUNS_SCAN_MSG_CAP) } {
             Ok(r) => r,
             Err(e) => return WsFrame::error_response("", &format!("runs query: {e}")),
         };
@@ -58,6 +81,7 @@ impl MethodHandler {
         rows.sort_by(|a, b| (&a.session_id, a.rowid).cmp(&(&b.session_id, b.rowid)));
         let now = Utc::now();
         let mut runs = fold_session_runs(&rows, now);
+        apply_channel_run_failures(&self.home_dir, &mut runs);
         runs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         runs.truncate(limit);
 
@@ -94,6 +118,8 @@ impl MethodHandler {
             })
             .collect();
 
+        if let Some(restricted) = restricted { runs_json = restricted; }
+
         // Cron/dispatch runs (dispatch_runs in run_steps.db) — the scheduled
         // twin of the session-folded channel runs above. Previously these
         // invocations left zero rows anywhere runs.list could read (LWM D4:
@@ -115,7 +141,9 @@ impl MethodHandler {
             let ok = reader.can_read_owned(task_id, owner.as_deref());
             readable.insert(task_id.to_string(), ok);
         }
-        runs_json.extend(dispatch_runs.iter().map(|r| {
+        runs_json.extend(dispatch_runs.iter().filter(|r| r.task_id.as_deref().is_none_or(|id| {
+            task_privacy::a2a_owner_allows(&self.home_dir, reader.live(), id)
+        })).map(|r| {
             // A round prompt of a task the reader may not read: no preview.
             let preview = match r.task_id.as_deref() {
                 Some(t) if !readable.get(t).copied().unwrap_or(false) => None,
@@ -141,11 +169,25 @@ impl MethodHandler {
                 .unwrap_or("")
                 .cmp(a["started_at"].as_str().unwrap_or(""))
         });
+        // v1.81 P1: an unscoped (Admin) listing hides Personal employees the
+        // caller does not own; a scoped one was gated at dispatch.
+        if agent_filter.is_empty() {
+            match self.personal_hidden_agents(&live).await {
+                Ok(hidden) if !hidden.is_empty() => runs_json
+                    .retain(|r| r["agent_id"].as_str().is_none_or(|agent| !hidden.contains(agent))),
+                Ok(_) => {}
+                Err(e) => return WsFrame::error_response("", e),
+            }
+        }
         runs_json.truncate(limit);
+        let valid = if agent_filter.is_empty() { self.bound_history_live(&live).is_ok_and(|c|c.is_admin()) } else { self.bound_history_recheck(&live,&agent_filter,initial).is_ok() };
+        if !valid { return WsFrame::error_response("","history authority changed; refresh"); }
         WsFrame::ok_response("", json!({ "runs": runs_json }))
     }
 
     pub(crate) async fn handle_runs_get(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        let live_ctx=match self.bound_history_live(ctx) {Ok(c)=>c,Err(_)=>return WsFrame::error_response("","Run not found")};
+        let ctx=&live_ctx;
         let run_id = params.get("run_id").and_then(|v| v.as_str()).unwrap_or("");
 
         // Cron/dispatch run (`dispatch:<id>`) — served entirely from
@@ -162,6 +204,21 @@ impl MethodHandler {
             let Ok(Some(run)) = store.get_dispatch_run(id) else {
                 return WsFrame::error_response("", "Run not found");
             };
+            if run.task_id.as_deref().is_some_and(|id| !task_privacy::a2a_owner_allows(&self.home_dir, ctx, id)) {
+                return WsFrame::error_response("", PERMISSION_DENIED);
+            }
+            if let Err(e) = self.personal_data_gate(ctx, super::personal_data_gate::Target {
+                method: "runs.get",
+                category: crate::personal_visibility::DataCategory::Sessions,
+                agent: &run.agent_id,
+            }, run_step_up(&params)).await {
+                return WsFrame::error_response("", e);
+            }
+            if !ctx.has_agent_access(&run.agent_id, AccessLevel::Viewer)
+                && team_visibility::may_monitor(ctx, &run.agent_id)
+            {
+                return self.team_run_metadata_response(ctx, &run.agent_id, run_id);
+            }
             if !ctx.is_admin() {
                 if let Err(e) = acl::require_agent_access(ctx, &run.agent_id, AccessLevel::Viewer) {
                     return WsFrame::error_response("", &e);
@@ -226,6 +283,9 @@ impl MethodHandler {
             );
         }
 
+        let live = match self.bound_history_live(ctx) { Ok(c)=>c, Err(_)=>return WsFrame::error_response("","Run not found") };
+        let resolved = match handles::resolve_run(&self.home_dir,&live.user_id,run_id).await { Ok(r)=>r, Err(_)=>return WsFrame::error_response("","Run not found") };
+        let run_id=resolved.as_str();
         let Some((session_id, rowid_str)) = run_id.rsplit_once('#') else {
             return WsFrame::error_response("", "Missing or invalid 'run_id' parameter");
         };
@@ -242,19 +302,42 @@ impl MethodHandler {
             Err(e) => return WsFrame::error_response("", &format!("open sessions db: {e}")),
         };
 
+        let owner=match conn.query_row("SELECT agent_id FROM sessions WHERE id=?1",[session_id],|r|r.get::<_,String>(0)) {Ok(a)=>a,Err(_)=>return WsFrame::error_response("","Run not found")};
+        // v1.81 P1: a Personal employee's transcript (owner, or audited
+        // Admin break-glass). The head row below re-reads the same session.
+        if let Err(e) = self.personal_data_gate(&live, super::personal_data_gate::Target {
+            method: "runs.get",
+            category: crate::personal_visibility::DataCategory::Sessions,
+            agent: &owner,
+        }, run_step_up(&params)).await {
+            return WsFrame::error_response("", e);
+        }
+        if !live.has_agent_access(&owner, AccessLevel::Viewer)
+            && team_visibility::may_monitor(&live, &owner)
+        {
+            return self.team_run_metadata_response(&live, &owner, run_id);
+        }
+        let initial=match privacy::mode(&self.home_dir,&live,&owner) { Ok(m)=>m, Err(_)=>return WsFrame::error_response("","Run not found") };
+        if initial==Mode::Filtered {
+            let metadata=match read::metadata(&conn,&live.user_id,session_id) { Ok(Some(m))=>m, _=>return WsFrame::error_response("","Run not found") };
+            if metadata.class==Class::Hidden { return WsFrame::error_response("","Run not found"); }
+            drop(conn);
+            return match self.bound_run_get(&live,run_id,&metadata.agent,metadata.class).await { Ok(v)=>WsFrame::ok_response("",v),Err(e)=>WsFrame::error_response("",&e) };
+        }
+
         // Resolve the run's user turn + owning agent. Fail closed: an unknown
         // run id yields "not found" BEFORE any payload is exposed.
         //
         // 2026-07 MED: honour the /undo //rollback tombstones like runs.list
         // does (`query_run_msg_rows`) — runs.get is the user-facing transcript
         // view, not an audit surface, so undone turns must not resolve.
-        // Pre-migration DBs (no hidden/undone_at columns) fall back to the
-        // plain query, mirroring `query_run_msg_rows`.
+        // DBs without undone_at use a hidden-filtered fallback, mirroring
+        // `query_run_msg_rows`; missing hidden fails closed.
         let head_row = |row: &rusqlite::Row<'_>| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                crate::session_notice::display_envelope(&row.get::<_, String>(2)?),
                 row.get::<_, String>(3)?,
             ))
         };
@@ -268,11 +351,11 @@ impl MethodHandler {
                 head_row,
             )
             .or_else(|e| match e {
-                // Older DB without the tombstone columns → plain query.
+                // Older DB without undone_at; hidden remains mandatory.
                 rusqlite::Error::SqliteFailure(..) => conn.query_row(
                     "SELECT s.agent_id, m.role, m.content, m.timestamp
                      FROM session_messages m JOIN sessions s ON s.id = m.session_id
-                     WHERE m.id = ?1 AND m.session_id = ?2",
+                     WHERE m.id = ?1 AND m.session_id = ?2 AND COALESCE(m.hidden, 0) = 0",
                     params![rowid, session_id],
                     head_row,
                 ),
@@ -307,7 +390,7 @@ impl MethodHandler {
             .or_else(|e| match e {
                 rusqlite::Error::SqliteFailure(..) => conn.query_row(
                     "SELECT id, timestamp FROM session_messages
-                     WHERE session_id = ?1 AND id > ?2 AND role = 'user'
+                     WHERE session_id = ?1 AND id > ?2 AND role = 'user' AND COALESCE(hidden, 0) = 0
                      ORDER BY id LIMIT 1",
                     params![session_id, rowid],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
@@ -323,22 +406,22 @@ impl MethodHandler {
                    AND COALESCE(hidden, 0) = 0 AND undone_at IS NULL
                  ORDER BY id LIMIT 1",
                 params![session_id, rowid, bound_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| Ok((crate::session_notice::display_envelope(&row.get::<_, String>(0)?), row.get::<_, String>(1)?)),
             )
             .or_else(|e| match e {
                 rusqlite::Error::SqliteFailure(..) => conn.query_row(
                     "SELECT content, timestamp FROM session_messages
-                     WHERE session_id = ?1 AND id > ?2 AND id < ?3 AND role = 'assistant'
+                     WHERE session_id = ?1 AND id > ?2 AND id < ?3 AND role = 'assistant' AND COALESCE(hidden, 0) = 0
                      ORDER BY id LIMIT 1",
                     params![session_id, rowid, bound_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    |row| Ok((crate::session_notice::display_envelope(&row.get::<_, String>(0)?), row.get::<_, String>(1)?)),
                 ),
                 other => Err(other),
             })
             .ok();
 
         let now = Utc::now();
-        let (status, ended_at) = match &assistant {
+        let (mut status, mut ended_at) = match &assistant {
             Some((_, ts)) => ("completed".to_string(), Some(ts.clone())),
             None => {
                 if next_user.is_some() {
@@ -348,6 +431,13 @@ impl MethodHandler {
                 }
             }
         };
+
+        if let Some(end) = crate::run_steps::shared_store(&self.home_dir)
+            .and_then(|s| s.channel_failure_end(session_id, rowid))
+        {
+            status = "failed".into();
+            ended_at = Some(end);
+        }
 
         // Tool events (MCP audit trail) inside the run window.
         let window_end: Option<chrono::DateTime<Utc>> = match &ended_at {
@@ -436,6 +526,7 @@ impl MethodHandler {
             })
         });
 
+        if let Err(e)=self.bound_history_recheck(&live,&agent_id,initial) {return WsFrame::error_response("",&e);}
         let run = json!({
             "id": run_id,
             "session_id": session_id,
@@ -452,13 +543,14 @@ impl MethodHandler {
                 "events": events,
                 // Honest provenance: which store produced which event kind,
                 // and which live-stream kinds are NOT persisted anywhere.
-                // Thinking summaries are still only counted (never captured)
-                // by the stream parser, so they remain unpersisted.
+                // Thinking keeps one row per turn with seconds and tokens
+                // only; the summary text itself is never stored.
                 "event_sources": {
                     "text": "sessions.db",
                     "tool_use": "tool_calls.jsonl (MCP audit)",
                     "tool_step": "run_steps.db",
                     "todo_update": "run_steps.db",
+                    "thinking": "run_steps.db (seconds and tokens only)",
                 },
                 "not_persisted": ["thinking_summaries"],
             }),

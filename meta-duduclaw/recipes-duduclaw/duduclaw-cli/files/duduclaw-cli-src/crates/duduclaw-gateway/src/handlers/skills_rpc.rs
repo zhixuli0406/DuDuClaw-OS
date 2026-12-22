@@ -2,247 +2,35 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::dept_grants::{department_grant_allows, DeptGrantView, GrantAction, GrantGroup};
 
 impl MethodHandler {
     // ── Skills ──────────────────────────────────────────────
 
-    /// Seed the bundled skills (docx / xlsx / pptx / pdf / …) into a freshly
-    /// created staffer's `SKILLS/`.
-    ///
-    /// This used to happen on exactly one of the five agent-creation paths —
-    /// the MCP `create_agent` tool. Anyone who onboarded through the dashboard,
-    /// `duduclaw onboard`, or the industry wizard got an empty `SKILLS/` and,
-    /// since nothing else ever writes `<home>/skills/` either, a permanently
-    /// blank Skills page. "The skill library shows nothing" was literally true
-    /// and had nothing to do with the page's read path.
-    ///
-    /// Best-effort by design: seeding is a nicety, and an unwritable skills dir
-    /// must not fail agent creation. `install_builtin_skills` never overwrites
-    /// an existing `<name>/SKILL.md`, so calling it again is a no-op.
-    pub(crate) fn seed_builtin_skills(skills_dir: &std::path::Path) {
-        match duduclaw_agent::builtin_skills::install_builtin_skills(skills_dir) {
-            Ok(names) if !names.is_empty() => {
-                info!(dir = %skills_dir.display(), skills = ?names, "seeded built-in skills");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warn!(dir = %skills_dir.display(), error = %e, "failed to seed built-in skills");
-            }
-        }
+    /// Run the one-time company-wide backfill, never seed the employee layer.
+    pub(crate) fn seed_builtin_skills(home: &std::path::Path) {
+        crate::builtin_skills_seed_migration::run(home);
     }
 
-    /// One entry of the `scanned` diagnostic block returned by `skills.list`.
-    ///
-    /// The "技能庫什麼都看不到" support loop is unfalsifiable without this: an
-    /// empty list is indistinguishable from "the directory I expected does not
-    /// exist" / "it exists but holds zero `.md` files". Returning the exact
-    /// paths that were walked plus their per-layer counts lets the dashboard
-    /// empty state answer the question on screen instead of requiring shell
-    /// access to the customer's machine.
-    pub(crate) fn skill_layer_diag(layer: &str, dir: &std::path::Path, count: usize) -> Value {
-        json!({
-            "layer": layer,
-            "path": dir.display().to_string(),
-            "exists": dir.is_dir(),
-            "count": count,
-        })
+    /// Installed skills matching `query` (name or content), only on the
+    /// employees `viewer` may view.
+    #[cfg(test)]
+    pub(crate) async fn local_skill_hits(&self, viewer: &UserContext, query: &str) -> Vec<Value> {
+        self.local_skill_hits_with_grants(viewer, query, &DeptGrantView::empty()).await
     }
 
-    /// Re-read an agent's department + per-agent skill layers from disk and
-    /// compose them over the (already re-read) global layer.
-    ///
-    /// Extracted from the single-agent branch so the aggregate branch
-    /// (`agent_id` absent) can use the exact same disk-truth path — before this
-    /// it fell back to the cached `agent.skills` snapshot and therefore showed
-    /// a *different* skill set than the per-agent view, missing every skill
-    /// written out-of-band (MCP `skill_graduate` / synthesis pipeline) and the
-    /// whole department layer.
-    pub(crate) async fn read_agent_skill_layers(
-        &self,
-        agent: &duduclaw_agent::registry::LoadedAgent,
-        global_skills: &[duduclaw_agent::registry::SkillFile],
-    ) -> (Vec<Value>, Vec<Value>) {
-        let local_dir = agent.dir.join("SKILLS");
-        let local_skills = duduclaw_agent::registry::AgentRegistry::load_skills(&local_dir).await;
-
-        let dept = agent.config.agent.department.trim();
-        let dept_dir = if !dept.is_empty() && duduclaw_core::is_valid_department(dept) {
-            Some(duduclaw_agent::skill_loader::department_skills_dir(
-                &self.home_dir,
-                dept,
-            ))
-        } else {
-            None
-        };
-        let dept_skills = match &dept_dir {
-            Some(d) => duduclaw_agent::registry::AgentRegistry::load_skills(d).await,
-            None => Vec::new(),
-        };
-
-        // Layer membership decides the badge. Deriving it from "is this name
-        // also in the global layer?" mislabelled an agent-local override of a
-        // global skill as `global`.
-        let local_names: std::collections::HashSet<String> =
-            local_skills.iter().map(|s| s.name.clone()).collect();
-        let dept_names: std::collections::HashSet<String> =
-            dept_skills.iter().map(|s| s.name.clone()).collect();
-
-        let mut diag = vec![Self::skill_layer_diag(
-            "agent",
-            &local_dir,
-            local_skills.len(),
-        )];
-        if let Some(d) = &dept_dir {
-            diag.push(Self::skill_layer_diag("department", d, dept_skills.len()));
-        }
-
-        let verdicts = self.load_skill_scan_verdicts();
-        let composed = duduclaw_agent::registry::AgentRegistry::compose_skill_layers(
-            global_skills,
-            dept_skills,
-            local_skills,
-        );
-        let skills: Vec<Value> = composed
-            .iter()
-            .map(|s| {
-                let scope = if local_names.contains(&s.name) {
-                    "agent"
-                } else if dept_names.contains(&s.name) {
-                    "department"
-                } else {
-                    "global"
-                };
-                // Include `content` so the dashboard "My Skills" tab can render a
-                // preview — the SkillInfo frontend contract requires it, and omitting
-                // it made `skill.content.slice(...)` throw whenever an agent had skills.
-                let mut obj = json!({
-                    "name": s.name,
-                    "size": s.content.len(),
-                    "scope": scope,
-                    "content": s.content,
-                    "agent_id": agent.config.agent.name,
-                });
-                if let Some(v) = verdicts.get(&s.name) {
-                    obj["security_status"] = v.clone();
-                }
-                obj
-            })
-            .collect();
-        (skills, diag)
-    }
-
-    pub(crate) async fn handle_skills_list(&self, params: Value) -> WsFrame {
-        let agent_id = params.get("agent_id").and_then(|v| v.as_str());
-        let reg = self.registry.read().await;
-
-        // WP6: re-read the GLOBAL layer from disk rather than trusting
-        // `reg.global_skills()`. A skill graduated by the synthesis pipeline
-        // lands in `<home>/skills/` without a `registry.scan()`, so the cached
-        // list would both hide it and mislabel its `scope` badge as "agent".
-        let global_dir = self.home_dir.join("skills");
-        let global_skills = duduclaw_agent::registry::AgentRegistry::load_skills(&global_dir).await;
-        let global_diag = Self::skill_layer_diag("global", &global_dir, global_skills.len());
-
-        // Scan verdicts recorded at install-approval time (Bug#9) — attach as
-        // `security_status` so the "My Skills" security column shows the real
-        // verdict rather than "Not scanned". Absent entry ⇒ field omitted.
-        let verdicts = self.load_skill_scan_verdicts();
-        let verdict_of = |name: &str| verdicts.get(name).cloned();
-
-        match agent_id {
-            Some(id) => {
-                match reg.get(id) {
-                    Some(agent) => {
-                        // WP6: re-read from disk instead of trusting the
-                        // in-memory `agent.skills` snapshot. `registry.scan()`
-                        // only runs on dashboard-side installs, so a skill
-                        // written out-of-band — the MCP `skill_from_recording` /
-                        // `skill_graduate` tools, or the in-gateway synthesis
-                        // pipeline — stayed invisible here until a gateway
-                        // restart. That was a *read* failure, not just a
-                        // staleness one: no amount of refetching would have
-                        // surfaced it.
-                        //
-                        // All THREE layers are re-read and recomposed through
-                        // the same `compose_skill_layers` the scan uses (WP7:
-                        // global < department < per-agent, nearest wins).
-                        // Listing only the agent's own `SKILLS/` would fix the
-                        // freshness bug by deleting global and department
-                        // skills from the view — a worse lie than the stale one.
-                        let (skills, mut scanned) =
-                            self.read_agent_skill_layers(agent, &global_skills).await;
-                        scanned.push(global_diag);
-                        WsFrame::ok_response(
-                            "",
-                            json!({ "agent_id": id, "skills": skills, "scanned": scanned }),
-                        )
-                    }
-                    None => WsFrame::error_response("", &format!("Agent not found: {id}")),
-                }
-            }
-            None => {
-                // Global skills — the freshly-read layer, same reason as above.
-                let global: Vec<Value> = global_skills
-                    .iter()
-                    .map(|s| {
-                        let mut obj = json!({
-                            "name": s.name,
-                            "size": s.content.len(),
-                            "scope": "global",
-                            "content": s.content,
-                        });
-                        if let Some(v) = verdict_of(&s.name) {
-                            obj["security_status"] = v;
-                        }
-                        obj
-                    })
-                    .collect();
-
-                // Per-agent skills — re-read from disk, exactly like the
-                // single-agent branch. `agent.skills` is the scan-time snapshot
-                // and silently omits anything written out-of-band.
-                let mut all_skills = Vec::new();
-                let mut scanned = vec![global_diag];
-                for agent in reg.list() {
-                    let (skills, diag) = self.read_agent_skill_layers(agent, &global_skills).await;
-                    // The aggregate view already lists the global layer once
-                    // under `global_skills`; repeating it per agent would show
-                    // the same skill N times.
-                    let own: Vec<Value> = skills
-                        .into_iter()
-                        .filter(|s| s["scope"] != "global")
-                        .collect();
-                    scanned.extend(diag);
-                    all_skills.push(json!({
-                        "agent_id": agent.config.agent.name,
-                        "display_name": agent.config.agent.display_name,
-                        "skills": own,
-                    }));
-                }
-                WsFrame::ok_response(
-                    "",
-                    json!({
-                        "global_skills": global,
-                        "agents": all_skills,
-                        "scanned": scanned,
-                    }),
-                )
-            }
-        }
-    }
-
-    pub(crate) async fn handle_skills_search(&self, params: Value) -> WsFrame {
-        let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
-        if query.is_empty() {
-            return WsFrame::error_response("", "Missing 'query' parameter");
-        }
-
+    async fn local_skill_hits_with_grants(
+        &self, viewer: &UserContext, query: &str, view: &DeptGrantView,
+    ) -> Vec<Value> {
         let lower = query.to_lowercase();
         let reg = self.registry.read().await;
         let mut results = Vec::new();
-
-        // Search across all agents' installed skills
-        for agent in reg.list() {
+        for agent in reg
+            .list()
+            .into_iter()
+            .filter(|a| viewer.has_agent_access(&a.config.agent.name, AccessLevel::Viewer)
+                || department_grant_allows(view, &a.config.agent.name, GrantGroup::Skills, GrantAction::Read))
+        {
             for skill in &agent.skills {
                 let name_match = skill.name.to_lowercase().contains(&lower);
                 let content_match = skill.content.to_lowercase().contains(&lower);
@@ -258,6 +46,23 @@ impl MethodHandler {
                 }
             }
         }
+        results
+    }
+
+    pub(crate) async fn handle_skills_search(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        if query.is_empty() {
+            return WsFrame::error_response("", "Missing 'query' parameter");
+        }
+        // B8: installed skills are searched only on employees the caller may
+        // view (read live); admins see every employee.
+        let fresh = match crate::review_evidence::audience::fresh_dashboard_context(&self.home_dir, ctx) {
+            Ok(f) => f,
+            Err(_) => return WsFrame::error_response("", "permission denied"),
+        };
+
+        let view = DeptGrantView::load(self, ctx).await;
+        let mut results = self.local_skill_hits_with_grants(&fresh, query, &view).await;
 
         // Search the skill market via the multi-hub aggregator — the same
         // HubRegistry the MCP `skill_search` tool uses, so the dashboard and
@@ -593,6 +398,9 @@ impl MethodHandler {
         match self.run_skill_install(&scope, &content, &skill_name).await {
             Ok(installed_name) => {
                 info!(skill = %installed_name, scope = %scope, url = %url, "Skill installed via dashboard");
+                // B8: the direct admin path records its verdict too (it used
+                // to show "Not scanned" although the scan above just ran).
+                self.record_skill_scan_verdict(&scope, &installed_name, scan.risk_level);
                 WsFrame::ok_response(
                     "",
                     json!({
@@ -616,6 +424,13 @@ impl MethodHandler {
         content: &str,
         skill_name: &str,
     ) -> Result<String, String> {
+        // SR5 item 1: an employee scope must name a live employee (F6h gate +
+        // lifecycle read) BEFORE anything is written; `agents/<label>` is
+        // never created for an unknown, tombstoned or quarantined label.
+        let employee_dir = match super::skills_install_target::scope_employee(scope) {
+            Some(label) => Some(super::skills_install_target::live_employee_dir(&self.home_dir, label)?),
+            None => None,
+        };
         let tmp_dir = std::env::temp_dir().join("duduclaw-skill-install");
         std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create temp dir: {e}"))?;
         // `skill_name` may come from user-supplied frontmatter — sanitize so a
@@ -626,6 +441,7 @@ impl MethodHandler {
         ));
         std::fs::write(&tmp_file, content).map_err(|e| format!("write temp file: {e}"))?;
 
+        crate::approval::standing_send::lifecycle::invalidate(&self.home_dir, "skill", skill_name, "技能已安裝或更新")?;
         let quarantine_dir = self.home_dir.join("quarantine");
         let install_result = if scope == "global" {
             duduclaw_agent::skill_loader::install_skill_global(
@@ -643,14 +459,14 @@ impl MethodHandler {
             )
             .await
         } else {
-            if !is_valid_agent_id(scope) {
+            let Some(employee_dir) = employee_dir else {
                 let _ = std::fs::remove_file(&tmp_file);
-                return Err("Invalid agent_id for scope".into());
-            }
-            let agent_skills_dir = self.home_dir.join("agents").join(scope).join("SKILLS");
-            duduclaw_agent::skill_loader::install_skill(
+                return Err(super::skills_install_target::INVALID_TARGET.into());
+            };
+            // SR5 round 3 N8: only SKILLS/ inside the checked tree is created.
+            duduclaw_agent::skill_loader::install_skill_into_employee(
                 &tmp_file,
-                &agent_skills_dir,
+                &employee_dir,
                 &quarantine_dir,
             )
             .await

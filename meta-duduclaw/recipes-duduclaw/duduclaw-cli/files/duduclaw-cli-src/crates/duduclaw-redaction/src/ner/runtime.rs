@@ -39,6 +39,7 @@ use super::decode::{self, LabelInfo, RawSpan, TransitionBias};
 use super::install::{self, InstallDirs};
 use super::{NerConfig, manifest};
 use crate::error::{RedactionError, Result};
+use crate::rules::ScanBudget;
 
 /// How many recent latencies feed the rolling average shown in the dashboard.
 const LATENCY_WINDOW: usize = 100;
@@ -156,28 +157,11 @@ pub fn global_stats() -> &'static Arc<NerStats> {
 
 /// Load `libonnxruntime` from the installed path, once per process.
 ///
-/// With ort's `load-dynamic` feature the binary carries no ONNX Runtime; the
-/// library is whatever the install step put under
-/// `<home>/lib/onnxruntime/<ver>/`. Initialising twice is an error in ort, so
-/// the outcome (including the failure text) is memoised.
+/// The one-time initialisation lives in `duduclaw-onnx` so the redaction NER
+/// model and the knowledge-base embedding models share it (ort may be
+/// initialised only once per process).
 fn init_ort(lib_path: &Path) -> std::result::Result<(), String> {
-    static INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    INIT.get_or_init(|| {
-        if !lib_path.exists() {
-            return Err(format!(
-                "ONNX Runtime 執行庫不存在：{}",
-                lib_path.display()
-            ));
-        }
-        let builder = ort::init_from(lib_path)
-            .map_err(|e| format!("載入 ONNX Runtime 失敗（{}）：{e}", lib_path.display()))?;
-        // `commit` returns false when an environment is already installed —
-        // harmless (another part of the process got there first), and not a
-        // reason to refuse to run.
-        let _ = builder.commit();
-        Ok(())
-    })
-    .clone()
+    duduclaw_onnx::runtime::init_ort(lib_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +293,7 @@ impl NerEngine {
     /// `[redaction.ner]` takes effect on the next reload; an edit made while a
     /// long request still holds the old engine lands one reload later.
     pub fn open(dirs: &InstallDirs, config: &NerConfig) -> Result<Self> {
+        duduclaw_onnx::refuse_in_process_models().map_err(RedactionError::config)?;
         if let Some(problem) = install::installed_problem(dirs) {
             return Err(RedactionError::config(problem));
         }
@@ -347,8 +332,19 @@ impl NerEngine {
     /// Entity spans over the whole of `text`, in byte offsets into `text`.
     ///
     /// Chunks longer inputs on paragraph boundaries and maps each chunk's
-    /// spans back. Results are cached on the full text.
+    /// spans back. Only complete results within the fixed ScanBudget candidate
+    /// limit are cached on the full text; a limit failure never caches a prefix.
     pub fn spans(&self, text: &str, max_chars: usize) -> Result<Arc<Vec<RawSpan>>> {
+        self.spans_with(text, |span_cap| self.run_blocking(text, max_chars, span_cap))
+    }
+
+    /// Keep cache admission testable without loading ONNX. Every inference
+    /// uses the same cap, so it need not be part of the cache key.
+    fn spans_with(
+        &self,
+        text: &str,
+        infer: impl FnOnce(usize) -> Result<Vec<RawSpan>>,
+    ) -> Result<Arc<Vec<RawSpan>>> {
         let key = cache_key(text);
         if let Some(hit) = self
             .inner
@@ -360,7 +356,10 @@ impl NerEngine {
             return Ok(hit);
         }
 
-        let spans = self.run_blocking(text, max_chars)?;
+        let spans = infer(ScanBudget::MAX_CANDIDATES)?;
+        if spans.len() > ScanBudget::MAX_CANDIDATES {
+            return Err(RedactionError::config("NER span budget exceeded"));
+        }
         let spans = Arc::new(spans);
         self.inner
             .cache
@@ -371,21 +370,19 @@ impl NerEngine {
     }
 
     /// Run inference, yielding the Tokio worker when we are on one.
-    fn run_blocking(&self, text: &str, max_chars: usize) -> Result<Vec<RawSpan>> {
+    fn run_blocking(&self, text: &str, max_chars: usize, span_cap: usize) -> Result<Vec<RawSpan>> {
         let multi_thread = matches!(
             tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
             Ok(tokio::runtime::RuntimeFlavor::MultiThread)
         );
         if multi_thread {
-            tokio::task::block_in_place(|| self.run_all_chunks(text, max_chars))
+            tokio::task::block_in_place(|| self.run_all_chunks(text, max_chars, span_cap))
         } else {
-            self.run_all_chunks(text, max_chars)
+            self.run_all_chunks(text, max_chars, span_cap)
         }
     }
 
-    fn run_all_chunks(&self, text: &str, max_chars: usize) -> Result<Vec<RawSpan>> {
-        let chunks = super::chunk_text(text, max_chars);
-        let mut out: Vec<RawSpan> = Vec::new();
+    fn run_all_chunks(&self, text: &str, max_chars: usize, span_cap: usize) -> Result<Vec<RawSpan>> {
         let mut guard = self
             .inner
             .loaded
@@ -398,9 +395,9 @@ impl NerEngine {
         }
         let loaded = guard.as_mut().expect("just loaded");
 
-        for (offset, chunk) in chunks {
+        let out = collect_chunk_spans(text, max_chars, span_cap, |chunk, remaining| {
             let started = Instant::now();
-            let spans = infer_chunk(loaded, chunk)?;
+            let spans = infer_chunk(loaded, chunk, remaining)?;
             let elapsed = started.elapsed();
             self.inner.stats.record(elapsed);
             tracing::debug!(
@@ -410,24 +407,17 @@ impl NerEngine {
                 ms = elapsed.as_millis(),
                 "ner chunk scored"
             );
-            for mut s in spans {
-                // Map chunk-local byte offsets back onto the full text, then
-                // snap to char boundaries against the ORIGINAL string.
-                let (a, b) = super::safe_bounds(text, offset + s.start, offset + s.end);
-                if b <= a {
-                    continue;
-                }
-                s.start = a;
-                s.end = b;
-                out.push(s);
-            }
-        }
+            Ok(spans)
+        })?;
         loaded.last_used = Instant::now();
         Ok(out)
     }
 
     fn load(&self) -> Result<Loaded> {
+        duduclaw_onnx::refuse_in_process_models().map_err(RedactionError::config)?;
         let t0 = Instant::now();
+        #[cfg(test)]
+        tests::ORT_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         init_ort(&self.inner.ort_lib_path).map_err(RedactionError::config)?;
 
         let dir = &self.inner.model_dir;
@@ -459,7 +449,9 @@ impl NerEngine {
         let threads = self.inner.threads;
         let graph = dir.join("onnx").join("model_q4.onnx");
         let build = || -> std::result::Result<Session, String> {
-            let b = Session::builder().map_err(|e| e.to_string())?;
+            #[cfg(test)]
+            tests::ORT_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let b = duduclaw_onnx::runtime::session_builder().map_err(|e| e.to_string())?;
             let b = b
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| e.to_string())?;
@@ -566,8 +558,37 @@ impl NerEngine {
     }
 }
 
+/// Share one span allowance across the full text, not one allowance per chunk.
+fn collect_chunk_spans(
+    text: &str,
+    max_chars: usize,
+    span_cap: usize,
+    mut infer: impl FnMut(&str, usize) -> Result<Vec<RawSpan>>,
+) -> Result<Vec<RawSpan>> {
+    let mut out: Vec<RawSpan> = Vec::new();
+    for (offset, chunk) in super::chunk_text(text, max_chars) {
+        let remaining = span_cap - out.len();
+        let spans = infer(chunk, remaining)?;
+        if spans.len() > remaining {
+            return Err(RedactionError::config("NER span budget exceeded"));
+        }
+        for mut s in spans {
+            // Map chunk-local byte offsets back onto the full text, then
+            // snap to char boundaries against the ORIGINAL string.
+            let (a, b) = super::safe_bounds(text, offset + s.start, offset + s.end);
+            if b <= a {
+                continue;
+            }
+            s.start = a;
+            s.end = b;
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
 /// One forward pass over one chunk.
-fn infer_chunk(loaded: &mut Loaded, text: &str) -> Result<Vec<RawSpan>> {
+fn infer_chunk(loaded: &mut Loaded, text: &str, span_cap: usize) -> Result<Vec<RawSpan>> {
     let enc = loaded
         .tokenizer
         // `false`: the model takes raw token ids, no special tokens (verified
@@ -625,12 +646,134 @@ fn infer_chunk(loaded: &mut Loaded, text: &str) -> Result<Vec<RawSpan>> {
         emissions.push(decode::log_softmax_row(&data[i * n_lab..(i + 1) * n_lab]));
     }
     let path = decode::viterbi(&emissions, &loaded.labels, &loaded.transitions, &loaded.bias);
-    Ok(decode::path_to_spans(&path, &loaded.labels, offsets))
+    decode::path_to_spans(&path, &loaded.labels, offsets, span_cap)
+        .map_err(RedactionError::config)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) static ORT_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn engine_without_model() -> NerEngine {
+        NerEngine { inner: Arc::new(EngineInner {
+            model_dir: PathBuf::new(),
+            ort_lib_path: PathBuf::new(),
+            threads: 1,
+            idle_unload: None,
+            loaded: Mutex::new(None),
+            cache: Mutex::new(Lru::new(2)),
+            stats: Arc::new(NerStats::default()),
+            watchdog: AtomicBool::new(false),
+        }) }
+    }
+
+    fn synthetic_spans(text: &str, cap: usize) -> Result<Vec<RawSpan>> {
+        let labels = [LabelInfo {
+            name: "S-private_person".into(),
+            tag: decode::Tag::S,
+            entity: "private_person".into(),
+        }];
+        let offsets: Vec<_> = text.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+        decode::path_to_spans(&vec![0; offsets.len()], &labels, &offsets, cap)
+            .map_err(RedactionError::config)
+    }
+
+    #[test]
+    fn span_cap_decode_failure_never_enters_cache() {
+        let engine = engine_without_model();
+        let text = "王".repeat(ScanBudget::MAX_CANDIDATES + 1);
+        for _ in 0..2 {
+            let error = engine.spans_with(&text, |cap| synthetic_spans(&text, cap)).unwrap_err();
+            assert!(error.to_string().contains("span budget"));
+            assert_eq!(engine.cache_len(), 0);
+        }
+        assert!(engine.inner.cache.lock().unwrap().get(&cache_key(&text)).is_none());
+    }
+
+    #[test]
+    fn span_cap_cache_preserves_complete_results_at_the_limit() {
+        let engine = engine_without_model();
+        let text = "王".repeat(ScanBudget::MAX_CANDIDATES);
+        let first = engine.spans_with(&text, |cap| synthetic_spans(&text, cap)).unwrap();
+        assert_eq!(first.len(), ScanBudget::MAX_CANDIDATES);
+        assert_eq!(first.last().unwrap().end, text.len());
+        let second = engine.spans_with(&text, |_| panic!("complete result must be cached")).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(engine.cache_len(), 1);
+    }
+
+    #[test]
+    fn span_cap_rejects_oversized_inference_results_before_caching() {
+        let engine = engine_without_model();
+        let error = engine.spans_with("a", |cap| {
+            Ok(vec![RawSpan { label: "private_person".into(), start: 0, end: 1 }; cap + 1])
+        }).unwrap_err();
+        assert!(error.to_string().contains("span budget"));
+        assert_eq!(engine.cache_len(), 0);
+    }
+
+    #[test]
+    fn span_cap_is_shared_across_chunks_and_failure_is_not_cached() {
+        let engine = engine_without_model();
+        let text = "王".repeat(ScanBudget::MAX_CANDIDATES + 1);
+        let mut remaining = Vec::new();
+        let error = engine.spans_with(&text, |cap| {
+            collect_chunk_spans(&text, ScanBudget::MAX_CANDIDATES, cap, |chunk, left| {
+                remaining.push(left);
+                synthetic_spans(chunk, left)
+            })
+        }).unwrap_err();
+        assert!(error.to_string().contains("span budget"));
+        assert_eq!(remaining, vec![ScanBudget::MAX_CANDIDATES, 0]);
+        assert_eq!(engine.cache_len(), 0);
+    }
+
+    #[test]
+    fn span_cap_chunk_collection_preserves_utf8_offsets() {
+        let spans = collect_chunk_spans("王小明", 1, 3, synthetic_spans).unwrap();
+        assert_eq!(spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(),
+            vec![(0, 3), (3, 6), (6, 9)]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn root_key_refuses_models_before_ort() {
+        // OnceLock cannot be reset: run only this test in a fresh process.
+        const CHILD: &str = "DUDUCLAW_ONNX_REFUSAL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ner::runtime::tests::root_key_refuses_models_before_ort", "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "child must run exactly this test");
+            return;
+        }
+        duduclaw_core::root_key::test_hold_root_key();
+        assert!(duduclaw_core::root_key::is_held());
+        let expected = "獨立金鑰模式下不在主程式內載入 ONNX 模型（隱私偵測、本機知識庫向量、Kokoro 語音暫停使用）";
+        let home = tempfile::tempdir().unwrap();
+        let dirs = InstallDirs::under_home(home.path());
+        let err = NerEngine::open(&dirs, &NerConfig::default()).unwrap_err();
+        assert!(matches!(err, RedactionError::Config(ref message) if message == expected));
+        // Exercise the lazy reload separately, without needing an installed model.
+        let engine = NerEngine { inner: Arc::new(EngineInner {
+            model_dir: dirs.model_dir,
+            ort_lib_path: home.path().join("missing-runtime"),
+            threads: 1,
+            idle_unload: None,
+            loaded: Mutex::new(None),
+            cache: Mutex::new(Lru::new(1)),
+            stats: Arc::new(NerStats::default()),
+            watchdog: AtomicBool::new(false),
+        }) };
+        let err = engine.load().err().expect("held root key must refuse lazy loading");
+        assert!(matches!(err, RedactionError::Config(ref message) if message == expected));
+        assert_eq!(ORT_ENTRIES.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "neither ORT initialization nor its session builder may be reached");
+    }
 
     #[test]
     fn stats_start_empty_and_round_to_one_decimal() {

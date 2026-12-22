@@ -52,6 +52,25 @@ fn subset_accepts_any_tool_when_parent_unrestricted() {
     assert!(check_tool_subset(&parent, &strs(&["Read", "Bash(git:*)"])).is_ok());
 }
 
+/// Daybreak round 2 #5: bare parent → qualified request is a narrowing;
+/// qualified parent → bare (or another qualifier) is not; a bare deny vetoes
+/// the qualified spelling.
+#[test]
+fn subset_accepts_a_qualified_narrowing_of_a_bare_allowlisted_tool() {
+    let parent = caps(&["Read", "Bash"], &[]);
+    assert!(check_tool_subset(&parent, &strs(&["Read", "Bash(git:*)"])).is_ok());
+    assert!(check_tool_subset(&parent, &strs(&["bash(git:*)"])).is_ok());
+    assert!(check_tool_subset(&parent, &strs(&["Write(src:*)"])).is_err());
+    let qualified = caps(&["Read", "Bash(git:*)"], &[]);
+    assert!(check_tool_subset(&qualified, &strs(&["Bash(git:*)"])).is_ok());
+    assert!(check_tool_subset(&qualified, &strs(&["Bash"])).is_err());
+    assert!(check_tool_subset(&qualified, &strs(&["Bash(rm:*)"])).is_err());
+    let err = check_tool_subset(&caps(&[], &["Bash"]), &strs(&["Bash(git:*)"])).unwrap_err();
+    assert!(err.contains("denied_tools"), "got: {err}");
+    let err = check_tool_subset(&caps(&["Bash"], &["Bash"]), &strs(&["Bash(git:*)"])).unwrap_err();
+    assert!(err.contains("denied_tools"), "got: {err}");
+}
+
 #[test]
 fn subset_rejects_empty_request_deny_by_default() {
     let parent = caps(&[], &[]);
@@ -158,7 +177,7 @@ fn scaffold_creates_contained_dir_with_valid_agent_config() {
     write_parent(
         home,
         "boss",
-        "[capabilities]\nallowed_tools = [\"Read\", \"Grep\"]\n",
+        "[capabilities]\nallowed_tools = [\"Read\", \"Grep\"]\n[odoo]\nact_as_requester=true\npermission_override='inherit'\n",
     );
 
     let spec = EphemeralSpawnSpec {
@@ -173,9 +192,10 @@ fn scaffold_creates_contained_dir_with_valid_agent_config() {
     // Dir is under the ephemeral root.
     assert!(result.dir.starts_with(ephemeral_root(home)));
     // agent.toml parses as a full AgentConfig with the restricted subset.
-    let cfg: duduclaw_core::types::AgentConfig =
-        toml::from_str(&std::fs::read_to_string(result.dir.join("agent.toml")).unwrap())
-            .unwrap();
+    let text = std::fs::read_to_string(result.dir.join("agent.toml")).unwrap();
+    let table: toml::Table = text.parse().unwrap();
+    assert!(table.get("odoo").is_none());
+    let cfg: duduclaw_core::types::AgentConfig = toml::from_str(&text).unwrap();
     assert_eq!(cfg.agent.reports_to, "boss");
     assert_eq!(cfg.capabilities.allowed_tools, vec!["Read".to_string()]);
     // Parent's model config copied verbatim — no hardcoded ids injected.
@@ -223,7 +243,7 @@ fn scaffold_writes_mcp_json_with_agent_identity() {
         "a relative command would not resolve from the scaffold's cwd"
     );
     // Deliberately duduclaw-only: the parent's other servers (playwright,
-    // …) are NOT copied into a scaffold — see `ensure_scaffold_mcp_config`'s
+    // …) are NOT copied into a scaffold — see `write_scaffold_mcp_config`'s
     // call site for why.
     assert_eq!(
         cfg["mcpServers"].as_object().unwrap().len(),

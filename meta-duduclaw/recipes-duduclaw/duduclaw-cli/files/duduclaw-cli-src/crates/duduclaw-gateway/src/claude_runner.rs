@@ -9,7 +9,7 @@ use duduclaw_agent::registry::AgentRegistry;
 // Trait must be in scope to call `.complete()` / `.stream()` on providers.
 use duduclaw_llm::ChatProvider as _;
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::failover::FailoverManager;
 use crate::failover::model::{
@@ -49,7 +49,7 @@ fn build_system_prompt(
     // `crate::prompt_identity` for the rationale. `None` preserves the
     // pre-existing "follow the user's input language" behaviour.
     default_language: Option<&str>,
-) -> String {
+) -> std::io::Result<String> {
     // #11 (2026-05-12) — Minimal mode shortcut. Same opt-in flag as the
     // channel_reply path so an agent's mode choice is global. Cron path
     // routes through here, so flipping the flag also covers cron.
@@ -70,40 +70,37 @@ fn build_system_prompt(
     // visibility when the 200K cliff fires.
     let mut audit: Vec<crate::prompt_audit::PromptSection> = Vec::new();
 
-    // Authoritative identity + global default language, ahead of SOUL so it
-    // wins over any stale name/language text SOUL.md still contains (see
-    // `crate::prompt_identity` doc comment for the root-cause writeup).
+    let mut profile = duduclaw_core::profile_sections::ProfileSections::load(&agent.dir)?;
     let display_name = if agent.config.agent.display_name.trim().is_empty() {
         &agent.config.agent.name
     } else {
         &agent.config.agent.display_name
     };
-    if let Some(s) =
-        crate::prompt_identity::identity_and_language_section(display_name, default_language)
-    {
-        audit.push(crate::prompt_audit::PromptSection::new(
-            "identity_directive",
-            &s,
-        ));
-        parts.push(s);
+    profile.set_identity_directive(crate::prompt_identity::identity_and_language_section(
+        display_name, default_language,
+    ));
+    let mut contract = None;
+    for section in profile.rendered(duduclaw_core::profile_sections::ProfileRenderOptions {
+        headings: true,
+        ..Default::default()
+    }) {
+        if section.kind == duduclaw_core::profile_sections::ProfileSectionKind::Contract {
+            contract = Some(section.content);
+            continue;
+        }
+        audit.push(crate::prompt_audit::PromptSection::new(section.kind.label(), &section.content));
+        parts.push(section.content);
     }
 
-    if let Some(soul) = &agent.soul {
-        let s = format!("# Soul\n{}", soul.trim_end());
-        audit.push(crate::prompt_audit::PromptSection::new("soul", &s));
-        parts.push(s);
-    }
-    if let Some(identity) = &agent.identity {
-        let s = format!("# Identity\n{}", identity.trim_end());
-        audit.push(crate::prompt_audit::PromptSection::new("identity", &s));
-        parts.push(s);
-    }
+    audit.push(crate::prompt_audit::PromptSection::new(
+        "delegation_guidance",
+        crate::prompt_identity::DELEGATION_GUIDANCE,
+    ));
+    parts.push(crate::prompt_identity::DELEGATION_GUIDANCE.to_string());
 
     // Sort skills by name for deterministic ordering (cache-friendly).
-    // #6.2b: cap the unbounded loop at DEFAULT_LEGACY_SKILL_BYTE_CAP so
-    // an over-stuffed `SKILLS/` directory can't single-handedly push the
-    // system prompt past the 200K cliff. Truncation footer surfaces the
-    // omitted skills so it's debuggable rather than mysterious.
+    // Apply the employee's budget (with a 10 KB floor) or explicit unlimited
+    // setting, and report any omitted skills in the truncation footer.
     let mut skills: Vec<_> = agent.skills.iter().collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     let pairs: Vec<(String, String)> = skills
@@ -112,7 +109,7 @@ fn build_system_prompt(
         .collect();
     let (rendered, footer) = crate::prompt_audit::budgeted_legacy_skills(
         &pairs,
-        crate::prompt_audit::DEFAULT_LEGACY_SKILL_BYTE_CAP,
+        crate::prompt_audit::legacy_skill_byte_cap(&agent.config.evolution),
     );
     let mut skills_total_bytes: usize = 0;
     for s in rendered {
@@ -162,14 +159,10 @@ fn build_system_prompt(
         }
     }
 
-    // Behavioral contract boundaries — must_not / must_always rules.
-    let contract_prompt = duduclaw_agent::contract::contract_to_prompt(&agent.contract);
-    if !contract_prompt.is_empty() {
-        audit.push(crate::prompt_audit::PromptSection::new(
-            "contract",
-            &contract_prompt,
-        ));
-        parts.push(contract_prompt);
+    // Reinforce operator boundaries after skills, memory and wiki context.
+    if let Some(content) = contract {
+        audit.push(crate::prompt_audit::PromptSection::new("contract", &content));
+        parts.push(content);
     }
 
     crate::prompt_audit::maybe_log_breakdown(
@@ -179,7 +172,7 @@ fn build_system_prompt(
         crate::prompt_audit::DEFAULT_EMIT_THRESHOLD_BYTES,
     );
 
-    parts.join("\n\n---\n\n")
+    Ok(parts.join("\n\n---\n\n"))
 }
 
 /// Build a concise "## Your Task Queue" section from the Task Board.
@@ -398,6 +391,8 @@ impl Default for DispatchOverrides {
 /// byte-identical to before this type existed.
 #[derive(Debug, Clone, Copy, Default)]
 struct SpawnIdentity<'a> {
+    /// Only positively identified employee work may raise the utility budget.
+    work_turn: bool,
     /// Directory whose `agent.toml` supplies identity-scoped config —
     /// `[model] effort`, `[capabilities] scoped_tools` grants, minimal-context
     /// resolution. Falls back to `work_dir`.
@@ -447,12 +442,15 @@ pub async fn call_claude_for_agent_with_type(
     prompt: &str,
     request_type: crate::cost_telemetry::RequestType,
 ) -> Result<String, String> {
+    // Box before the recording/context wrappers capture the runtime future.
+    // Their debug poll frames otherwise leave too little of a 2 MiB worker
+    // stack for the spawn budget gate's full agent.toml deserialization.
     invoke_recorded(
         home_dir,
         agent_id,
         prompt,
         request_type,
-        call_claude_for_agent_impl(
+        Box::pin(call_claude_for_agent_impl(
             home_dir,
             registry,
             agent_id,
@@ -460,7 +458,7 @@ pub async fn call_claude_for_agent_with_type(
             request_type,
             None,
             DispatchOverrides::default(),
-        ),
+        )),
     )
     .await
 }
@@ -475,7 +473,7 @@ pub async fn call_claude_for_agent_with_type(
 /// Chat/Evolution invocations pass through untouched (channel runs and
 /// evolution events already have their own surfaces — no double-recording).
 /// Recording is strictly fail-open: a store failure never affects the reply.
-async fn invoke_recorded<F>(
+pub(crate) async fn invoke_recorded<F>(
     home_dir: &Path,
     agent_id: &str,
     prompt: &str,
@@ -483,18 +481,48 @@ async fn invoke_recorded<F>(
     fut: F,
 ) -> Result<String, String>
 where
-    F: std::future::Future<Output = Result<String, String>>,
+    F: std::future::Future<Output = Result<String, String>> + Send,
 {
     use crate::cost_telemetry::RequestType as RT;
+    // Every runner invocation is execution/assignment, including calls whose
+    // telemetry type is Chat. Scope the full run so retries and failover retain it.
+    let fut = crate::on_behalf_of::access::MAIN_TURN_USE.scope(
+        crate::on_behalf_of::access::MainUse::Assign, fut,
+    );
+    let fut = crate::process_group::with_class(crate::process_group::request_class(request_type), fut);
+    let connector_snapshot = std::sync::Arc::new(std::sync::Mutex::new(crate::egress_guard::ConnectorSnapshot::unknown()));
+    let snapshot_after_run = connector_snapshot.clone();
+    let fut = crate::runtime_turn::scope(agent_id, async move {
+        let result = fut.await;
+        let turn = crate::runtime_turn::current();
+        let refs = crate::egress_guard::query_turn(agent_id, turn.as_deref()).connector_snapshot();
+        if let Ok(mut snapshot) = snapshot_after_run.lock() { *snapshot = refs; }
+        result
+    });
+    let fut = crate::computer_use_sessions::attended_call::runtime_scope(
+        request_type == RT::Chat,
+        crate::on_behalf_of::context::scope(home_dir, agent_id, fut),
+    );
+    let fut =
+        crate::autonomous_runtime::request_scope(home_dir, agent_id, request_type != RT::Chat, fut);
     if !matches!(request_type, RT::Cron | RT::Dispatch) {
         return fut.await;
     }
+    // The implementation resolves the provider from registry/preloaded
+    // configuration. Default false: a preflight failure publishes no steps.
+    let live_claude_steps = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fut = LIVE_CLAUDE_STEPS.scope(live_claude_steps.clone(), fut);
     let started_at = chrono::Utc::now().to_rfc3339();
     // P2-B M-6: the run key is minted before the spawn and handed to it, so
     // MCP memory writes made during the run and the post-run distillation
     // below share one source.
     let run_session = format!("{}:{agent_id}", request_type.as_str());
     let run_key = crate::memory_provenance::new_dispatch_run_key();
+    // Knowledge-base reads during the run: no person is in the loop, so the
+    // run is a system turn (public / internal collections granted to the
+    // employee), keyed by the run id every runtime hands to its MCP server.
+    let _knowledge_run =
+        crate::knowledge::turn_requesters::register_run(agent_id, &run_key, request_type.as_str());
     let fut = crate::memory_provenance::DISPATCH_RUN
         .scope(Some((run_session.clone(), run_key.clone())), fut);
     // Native-tool collection: REUSE an outer scope when the goal loop already
@@ -505,40 +533,41 @@ where
     let outer_scope = crate::runtime::NATIVE_TOOL_COLLECTOR
         .try_with(|_| ())
         .is_ok();
-    let (result, events) = if outer_scope {
-        let r = fut.await;
-        let ev = crate::runtime::NATIVE_TOOL_COLLECTOR
-            .try_with(|c| c.lock().map(|g| g.clone()).unwrap_or_default())
-            .unwrap_or_default();
-        (r, ev)
+    // Keep execution evidence in the existing collector, but never replay its
+    // raw names (or earlier invocations) to dashboards. Metadata has its own
+    // per-invocation gate and uses the advertised inventory at each call.
+    let step_gate = Arc::new(crate::thinking::DispatchStepGate::new(home_dir, agent_id));
+    let fut = crate::thinking::DISPATCH_STEP_GATE.scope(step_gate.clone(), fut);
+    let result = if outer_scope {
+        fut.await
     } else {
         let collector: std::sync::Arc<std::sync::Mutex<Vec<crate::runtime::NativeToolEvent>>> =
             Default::default();
-        let r = crate::runtime::NATIVE_TOOL_COLLECTOR
-            .scope(collector.clone(), fut)
-            .await;
-        let ev = collector
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
-        (r, ev)
+        crate::runtime::NATIVE_TOOL_COLLECTOR.scope(collector, fut).await
     };
+    if let Err(error) = &result {
+        if let Some(outcome) = crate::work_outcome::WorkOutcome::decode(error) {
+            let row = serde_json::json!({ "event":"dispatch_work_outcome", "agent":agent_id,
+                "reason_code":outcome.code(), "reference_id":run_key, "timestamp":chrono::Utc::now().to_rfc3339() });
+            if let Err(error) = crate::trajectory_guard::append_anomaly(home_dir, &row) { tracing::warn!(%error, "dispatch outcome audit append failed"); }
+        }
+    }
     let ended_at = chrono::Utc::now().to_rfc3339();
     let (status, preview_out) = match &result {
         Ok(text) => ("completed".to_string(), text.clone()),
         Err(e) => ("error".to_string(), e.clone()),
     };
-    let steps: Vec<(String, bool)> = events
-        .iter()
-        .map(|e| (e.tool_name.clone(), e.success))
-        .collect();
+    let steps = step_gate.finish();
     if let Some(store) = crate::run_steps::shared_store(home_dir) {
         let agent = agent_id.to_string();
         let source = request_type.as_str().to_string();
         // Store masks + caps again; this pre-trim just bounds the move.
-        let preview_in = duduclaw_core::truncate_chars(prompt, 500);
+        let preview_in = duduclaw_core::truncate_chars(&duduclaw_security::credential_detect::mask(prompt), 500);
+        let watch_run_key = run_key.clone();
+        let live_home = home_dir.to_path_buf();
+        let publish_live = live_claude_steps.load(std::sync::atomic::Ordering::Relaxed);
         let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = store.record_dispatch_run(
+            match store.record_dispatch_run(
                 &agent,
                 &source,
                 &started_at,
@@ -548,7 +577,11 @@ where
                 &preview_out,
                 &steps,
             ) {
-                tracing::debug!(error = %e, "dispatch run record failed (ignored)");
+                Ok(id) => {
+                    let _ = store.attach_computer_watches(&agent, &watch_run_key, id);
+                    publish_dispatch_steps(&live_home, &agent, id, &steps, 0, publish_live);
+                }
+                Err(e) => tracing::debug!(error = %e, "dispatch run record failed (ignored)"),
             }
         })
         .await;
@@ -566,8 +599,8 @@ where
     // errors just skip this round's ingest.
     if let Ok(reply) = &result {
         if !reply.trim().is_empty() && ingest_throttle_acquire(home_dir, agent_id) {
-            let user_text = prompt.to_string();
-            let reply = reply.clone();
+            let user_text = duduclaw_security::credential_detect::mask(prompt);
+            let reply = duduclaw_security::credential_detect::mask(reply);
             let agent = agent_id.to_string();
             let home = home_dir.to_path_buf();
             let memory_db = home_dir.join("memory.db");
@@ -582,11 +615,15 @@ where
                 &run_key,
                 chrono::Utc::now(),
             )];
+            let connectors = connector_snapshot.lock().map(|snapshot| snapshot.clone())
+                .unwrap_or_else(|_| crate::egress_guard::ConnectorSnapshot::unknown());
+            let ingest_scope = crate::autonomous_runtime::capture();
             tokio::spawn(async move {
-                crate::wiki_ingest::run_ingest(
-                    &user_text, &reply, &agent, "system", &home, &memory_db, &session, origin,
-                    sources,
-                )
+                crate::autonomous_runtime::restore(ingest_scope,
+                    crate::memory_provenance::CONNECTOR_STAMPS.scope(connectors, crate::wiki_ingest::run_ingest(
+                        &user_text, &reply, &agent, "system", &home, &memory_db, &session, origin,
+                        sources,
+                    )))
                 .await;
             });
         }
@@ -646,6 +683,20 @@ pub async fn call_claude_for_agent_preloaded(
     .await
 }
 
+/// Dispatch run ids are assigned only at persistence, so these compact step
+/// invalidations arrive at completion. Non-Claude runs remain available through
+/// runs.get, but do not publish a live step stream in this implementation.
+fn publish_dispatch_steps(
+    home: &Path, agent_id: &str, run_id: i64, steps: &[(String, bool)],
+    start: usize, is_claude: bool,
+) {
+    if !is_claude { return; }
+    let run_id = format!("dispatch:{run_id}");
+    for (tool, _) in steps.iter().skip(start) {
+        crate::live_events::publish_step(home, agent_id, &run_id, tool, "finished");
+    }
+}
+
 /// [`call_claude_for_agent_preloaded`] with caller-imposed
 /// [`DispatchOverrides`]. `DispatchOverrides::default()` ⇒ identical
 /// behaviour, which is exactly what the plain entry point passes.
@@ -675,7 +726,8 @@ pub async fn call_claude_for_agent_preloaded_with(
                 &agent_id,
                 prompt,
                 request_type,
-                call_claude_for_agent_impl(
+                // Same boundary for ephemeral agents and team role members.
+                Box::pin(call_claude_for_agent_impl(
                     home_dir,
                     registry,
                     &agent_id,
@@ -683,7 +735,7 @@ pub async fn call_claude_for_agent_preloaded_with(
                     request_type,
                     Some(agent),
                     overrides,
-                ),
+                )),
             ),
         )
         .await
@@ -702,7 +754,6 @@ fn gen_ai_system_for(provider: duduclaw_core::types::RuntimeType) -> &'static st
     match provider {
         R::Claude => "anthropic",
         R::Codex | R::OpenAiCompat => "openai",
-        R::Gemini | R::Antigravity => "gcp.gemini",
         R::Grok => "xai",
         R::Qwen => "alibaba",
         R::Kimi => "moonshot",
@@ -755,21 +806,74 @@ async fn call_claude_for_agent_impl(
     // every other caller passes and is behaviourally a no-op.
     overrides: DispatchOverrides,
 ) -> Result<String, String> {
-    #[cfg(test)]
-    crate::model_call_probe::record("claude_runner");
-    let reg = registry.read().await;
-
-    let agent = match preloaded {
-        Some(a) => a,
-        None => {
-            let found = if agent_id == "default" {
-                reg.main_agent()
-            } else {
-                reg.get(agent_id)
-            };
-            found.ok_or_else(|| format!("Agent '{agent_id}' not found in registry"))?
+    crate::isolation_readiness::check_execution()?;
+    // Resolve before credential ingestion, hook installation or model probes.
+    // The owned snapshot releases the registry guard before any run awaits.
+    let resolved = if let Some(agent) = preloaded {
+        crate::entry_gate::resolve_loaded_for_background(home_dir, agent, agent_id)
+            .and_then(|mut turn| {
+                // Preloaded callers may select an ephemeral tier. Team roles
+                // must retain their frozen pair, never substitute another model.
+                let model = &agent.config.model.preferred;
+                if !overrides.allow_cross_family_failover {
+                    crate::runtime_config::ensure_model_provider(model, turn.runtime_settings.provider)
+                        .map_err(|_| (crate::entry_gate::EntryRefusal::ModelProviderMismatch {
+                            model: model.clone(), provider: turn.runtime_settings.provider,
+                        }, turn.runtime_settings.first_fallback()))?;
+                }
+                turn.model = crate::entry_gate::check_model(agent_id, model, turn.runtime_settings.provider)
+                    .map_err(|refusal| (refusal, turn.runtime_settings.first_fallback()))?;
+                Ok(turn)
+            })
+    } else {
+        let reg = registry.read().await;
+        let resolved_id = if agent_id == "default" {
+            reg.main_agent().map(|agent| agent.config.agent.name.as_str()).unwrap_or(agent_id)
+        } else { agent_id };
+        match reg.get(resolved_id) {
+            Some(agent) => match crate::runtime_dispatch::chat_turn_config(Some(&agent.dir)) {
+                Some(turn) => Ok((*turn).clone()),
+                None => crate::entry_gate::resolve_loaded_for_background(home_dir, agent, resolved_id),
+            },
+            None => Err((crate::entry_gate::EntryRefusal::AgentNotFound, None)),
         }
     };
+    let snapshot = Arc::new(resolved.map_err(|(refusal, fallback)| {
+        warn!(agent = %agent_id, code = refusal.code(), ?refusal, "background entry refused");
+        crate::entry_gate::background_refusal_with_fallback(&refusal, fallback)
+    })?);
+    crate::runtime_dispatch::with_chat_turn_config(snapshot.clone(), Box::pin(
+        call_claude_for_agent_resolved(home_dir, agent_id, prompt, request_type, &snapshot, overrides),
+    )).await
+}
+
+async fn call_claude_for_agent_resolved(
+    home_dir: &Path,
+    agent_id: &str,
+    prompt: &str,
+    request_type: crate::cost_telemetry::RequestType,
+    snapshot: &crate::entry_gate::ResolvedTurnConfig,
+    overrides: DispatchOverrides,
+) -> Result<String, String> {
+    #[cfg(test)]
+    crate::model_call_probe::record("claude_runner");
+    // Cron and direct task calls do not pass through the bus dispatcher.
+    let credential_prompt = if matches!(request_type, crate::cost_telemetry::RequestType::Cron | crate::cost_telemetry::RequestType::Dispatch)
+        && !crate::credential_ledger::DISPATCH_SCANNED.try_with(|v| *v).unwrap_or(false)
+    {
+        let source = crate::memory_provenance::DISPATCH_RUN.try_with(|r| r.clone()).ok().flatten()
+            .map(|(session, key)| format!("{session}:run:{key}"))
+            .unwrap_or_else(|| format!("dispatch:{}", uuid::Uuid::new_v4().simple()));
+        let sender = DELEGATION_ENV.try_with(|env| env.get(duduclaw_core::ENV_DELEGATION_SENDER).cloned()).ok().flatten()
+            .unwrap_or_else(|| "scheduler".to_string());
+        Some(crate::credential_ledger::process_message(home_dir, prompt, &source, &sender, agent_id, "dispatch").await)
+    } else { None };
+    let prompt = credential_prompt.as_deref().unwrap_or(prompt);
+    let agent = &snapshot.registry_agent;
+
+    Box::pin(crate::on_behalf_of::access::check_loaded_main_target_for_execution(
+        home_dir, crate::on_behalf_of::current().as_deref(), agent,
+    )).await?;
 
     // Sub-agents inherit a turn id from the dispatch chain via tokio
     // task_local — set by `channel_reply` before invoking the dispatcher.
@@ -790,13 +894,31 @@ async fn call_claude_for_agent_impl(
     let citation_ref = turn_owned
         .as_deref()
         .map(|tid| (agent_id, tid, session_owned.as_deref()));
-    let default_language = crate::prompt_identity::read_default_language(home_dir).await;
-    let system_prompt = build_system_prompt(agent, citation_ref, default_language.as_deref());
+    let default_language =
+        crate::prompt_identity::resolve_reply_language(home_dir, &agent.config).await;
+    crate::machine_employee::check_loaded(
+        home_dir, agent, crate::on_behalf_of::current().as_deref(),
+    )?;
+    // Only the per-call user message changes; cached system prefixes stay stable.
+    let prompt_with_language = crate::prompt_identity::with_reply_language_reminder(
+        prompt.to_string(), default_language.as_deref(),
+    );
+    let prompt = prompt_with_language.as_str();
+    let system_prompt = build_system_prompt(agent, citation_ref, default_language.as_deref())
+        .map_err(|error| format!("Agent profile unavailable: {error}"))?;
     let agent_name = agent.config.agent.name.clone();
-    let claude_model = agent.config.model.preferred.clone();
+    // `default` may resolve to a named employee. Hooks and MCP authenticate
+    // that resolved name, so the alias alone must not be the ledger key.
+    crate::runtime_turn::register_current(&agent_name);
+    let agent_id = if agent_id == "default" { agent_name.as_str() } else { agent_id };
+    let claude_model = snapshot.model.clone();
+    let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), &claude_model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     // OTel: record the resolved model on the `invoke_agent` span.
     tracing::Span::current().record(crate::otel::attrs::REQUEST_MODEL, claude_model.as_str());
-    let fallback_model = agent.config.model.fallback.clone();
+    let fallback_model = snapshot.sections.model.fallback.clone().unwrap_or_default();
     let local_config = agent.config.model.local.clone();
     let api_mode = agent.config.model.api_mode.clone();
     let capabilities = agent.config.capabilities.clone();
@@ -814,7 +936,8 @@ async fn call_claude_for_agent_impl(
     // config read ([runtime] provider, tier models, hooks, workdir) must use
     // this, not a recomputed `agents/<id>` join.
     let agent_dir_owned = agent.dir.clone();
-    drop(reg);
+    crate::budget::gate_before_spawn(home_dir, Some(&agent_dir_owned), agent_id, "claude_runner")
+        .await.map_err(|e| e.legacy_message())?;
 
     // Pending Task Queue is computed from the Task Board so the agent
     // opens each turn aware of its queue. Captured SEPARATELY rather than
@@ -894,24 +1017,31 @@ async fn call_claude_for_agent_impl(
             "dispatch work_dir override does not exist — falling back to the agent directory"
         );
     }
+    // RM-155: a work dir in a macOS-protected folder joins the folder-access
+    // probe set (no-op off macOS or for unprotected paths).
+    if let Some(dir) = &work_dir_override {
+        crate::macos_folder_access::note_work_dir(home_dir, dir);
+    }
     // Identity-scoped config always stays with the agent directory, so an
     // overridden cwd never silently swaps the member's `[model] effort`,
     // scoped-tool grants or minimal-context setting for the employee's.
     let spawn_identity = SpawnIdentity {
+        work_turn: matches!(request_type, crate::cost_telemetry::RequestType::Chat
+            | crate::cost_telemetry::RequestType::Cron | crate::cost_telemetry::RequestType::Dispatch)
+            && !crate::runtime_dispatch::in_utility_call(),
         config_dir: work_dir_override.as_ref().map(|_| agent_dir.as_path()),
         mcp_config: overrides.mcp_config_path.as_deref(),
     };
     // Effort is normally read from the cwd (which is the agent dir); resolve
     // it explicitly here so an overridden cwd cannot lose it.
-    let dispatch_effort = duduclaw_core::effort::read_agent_effort(&agent_dir);
+    let dispatch_effort = crate::runtime_dispatch::chat_effort_for(Some(&agent_dir), duduclaw_core::types::RuntimeType::Claude);
 
     // RFC-25 Phase 2: when the delegated agent's [runtime] provider is not
     // Claude, route the whole task through the provider-agnostic choke-point
     // (Codex / Gemini / OpenAI-compat). Claude keeps the optimized rotation +
     // local/hybrid path below. This makes sub-agent delegation respect the
     // responding agent's runtime — and is the foundation A2A (Phase 3) builds on.
-    // Parse agent.toml once for the routing decision and the choke-point (L7 followup).
-    let delegation_settings = crate::runtime_config::load_runtime_settings(&agent_dir);
+    let delegation_settings = &snapshot.runtime_settings;
 
     // OTel (WP-B): stamp the ACTUAL runtime on the `invoke_agent` span, now
     // that `[runtime] provider` is known. Recorded here rather than in the
@@ -924,6 +1054,14 @@ async fn call_claude_for_agent_impl(
     // the runtime id, which is the most specific true thing we know. Both
     // attributes get the same value, matching what the `chat` spans below do.
     record_runtime_on_span(delegation_settings.provider);
+    let _ = LIVE_CLAUDE_STEPS.try_with(|flag| flag.store(
+        delegation_settings.provider == duduclaw_core::types::RuntimeType::Claude,
+        std::sync::atomic::Ordering::Relaxed,
+    ));
+    // This scope includes Claude, Codex, Grok and API runtime branches.
+    let _live_turn = crate::dashboard_feedback::LiveTurn::dispatch(
+        home_dir, agent_id, request_type, delegation_settings.provider.as_str(),
+    ).await;
 
     // The read-only explore lane (`crate::explore_lane`) is carried by the
     // Claude CLI spawn and the OpenAI-compatible runtime only. Any other
@@ -958,16 +1096,9 @@ async fn call_claude_for_agent_impl(
     // ids, so tier re-routing only applies when the resolved runtime provider
     // is Claude — a gemini/codex agent keeps its own model untouched (the
     // `provider_is_claude` flag below; the non-Claude branch follows).
-    let claude_model = if matches!(request_type, crate::cost_telemetry::RequestType::Dispatch) {
-        let routed = crate::delegation_router::resolve_delegation_model(
-            home_dir,
-            &agent_dir,
-            agent_id,
-            prompt,
-            &claude_model,
-            &delegation_settings.utility_model,
-            delegation_settings.non_claude_provider().is_none(),
-        );
+    let claude_model = if overrides.allow_cross_family_failover
+        && matches!(request_type, crate::cost_telemetry::RequestType::Dispatch) {
+        let routed = resolve_background_model(home_dir, snapshot, prompt);
         if routed != claude_model {
             // Routing changed the model — re-record it on the OTel span.
             tracing::Span::current().record(crate::otel::attrs::REQUEST_MODEL, routed.as_str());
@@ -976,6 +1107,11 @@ async fn call_claude_for_agent_impl(
     } else {
         claude_model
     };
+
+    crate::runtime_config::ensure_model_provider(&claude_model, delegation_settings.provider)
+        .map_err(|_| crate::entry_gate::background_refusal_with_fallback(&crate::entry_gate::EntryRefusal::ModelProviderMismatch {
+            model: claude_model.clone(), provider: delegation_settings.provider,
+        }, delegation_settings.first_fallback()))?;
 
     // HIGH-A (2026-07 review): `moa:<name>` virtual models are API-mode only —
     // they must NEVER reach a CLI spawn (`claude -p --model moa:x` 404s
@@ -986,6 +1122,7 @@ async fn call_claude_for_agent_impl(
     // dispatch is single-shot by design, so history is empty (same as the
     // non-Claude branch below).
     if duduclaw_llm::is_moa_model_id(&claude_model) {
+        crate::on_behalf_of::access::check_final_main_spawn(home_dir, Some(&agent_dir), None).await?;
         info!(
             agent = %agent_id,
             model = %claude_model,
@@ -1005,7 +1142,9 @@ async fn call_claude_for_agent_impl(
             &[],
         )
         .await
-        .map_err(|e| format!("MoA 模型 `{claude_model}` 需要 API 模式（無法經由 CLI 執行）：{e}"));
+        .map_err(|e| if is_admission_refusal(&e) { e } else {
+            format!("MoA 模型 `{claude_model}` 需要 API 模式（無法經由 CLI 執行）：{e}")
+        });
     }
 
     if let Some(provider) = delegation_settings.non_claude_provider() {
@@ -1025,11 +1164,12 @@ async fn call_claude_for_agent_impl(
             Some(s) => std::borrow::Cow::Owned(format!("{system_prompt}\n\n---\n\n{s}")),
             None => std::borrow::Cow::Borrowed(system_prompt.as_str()),
         };
-        return crate::runtime_dispatch::run_agent_prompt_text(
+        // Keep the multi-runtime dispatch state off the caller future.
+        return Box::pin(crate::runtime_dispatch::run_agent_prompt_text(
             crate::runtime_dispatch::AgentPrompt {
                 agent_dir: Some(&agent_dir),
                 home_dir,
-                agent_id,
+                agent_id: &agent_name,
                 prompt,
                 system_prompt: &system_with_tasks,
                 model: &claude_model,
@@ -1044,7 +1184,7 @@ async fn call_claude_for_agent_impl(
                 // there (A1).
                 conversation_history: &[],
                 request_type: crate::cost_telemetry::RequestType::Dispatch,
-                runtime_settings: Some(&delegation_settings),
+                runtime_settings: Some(delegation_settings),
                 effort: None,
                 // P0/WP-B: ordinary caller passes `true` — failover
                 // behavior unchanged. A team role member passes `false`
@@ -1052,12 +1192,13 @@ async fn call_claude_for_agent_impl(
                 // never be silently answered by Claude and then recorded as
                 // codex; the round degrades explicitly instead.
                 allow_cross_family_failover: overrides.allow_cross_family_failover,
+                purpose: crate::runtime_dispatch::SpawnPurpose::EmployeeTurn,
             },
-        )
+        ))
         .await;
     }
 
-    if agent_dir.exists() {
+    if agent_dir.exists() && !duduclaw_core::execution_gate::isolation_required() {
         // `.mcp.json` platform fix: regenerate the DuDuClaw entry before the
         // CLI starts every server the file lists; a file that cannot be
         // confirmed refuses this spawn (fail closed, audited).
@@ -1078,15 +1219,7 @@ async fn call_claude_for_agent_impl(
             }
         }
         let bin = crate::agent_hook_installer::resolve_duduclaw_bin();
-        if let Err(e) =
-            crate::agent_hook_installer::ensure_agent_hook_settings(&agent_dir, &bin).await
-        {
-            warn!(
-                agent = %agent_name,
-                error = %e,
-                "Failed to install agent-file-guard hook — continuing without enforcement"
-            );
-        }
+        crate::agent_hook_installer::ensure_spawn_hook_settings(home_dir, &agent_dir, &bin).await?;
     }
 
     // For CLI / local inference paths, tasks suffix is inlined into the
@@ -1096,6 +1229,23 @@ async fn call_claude_for_agent_impl(
     let system_prompt_inlined: std::borrow::Cow<str> = match &tasks_suffix {
         Some(s) => std::borrow::Cow::Owned(format!("{system_prompt}\n\n---\n\n{s}")),
         None => std::borrow::Cow::Borrowed(system_prompt.as_str()),
+    };
+
+    let runtime_fallback = |error: String| {
+        let settings = &delegation_settings;
+        let model = &claude_model;
+        let system = &system_prompt_inlined;
+        let dir = &agent_dir;
+        async move {
+            Box::pin(crate::runtime_dispatch::run_claude_runtime_fallback(crate::runtime_dispatch::AgentPrompt {
+                agent_dir: Some(dir), home_dir, agent_id, prompt, system_prompt: system, model,
+                max_tokens: 8192, provider_override: None, conversation_history: &[], request_type,
+                runtime_settings: Some(settings), effort: None,
+                allow_cross_family_failover: overrides.allow_cross_family_failover,
+                purpose: crate::runtime_dispatch::SpawnPurpose::EmployeeTurn,
+            }, &error)).await.map(|result| result.map(|response| response.content)
+                .map_err(|failure| failure.legacy_message()))
+        }
     };
 
     // P0 fix: global mode gate BEFORE per-agent routing
@@ -1147,11 +1297,18 @@ async fn call_claude_for_agent_impl(
                 spawn_identity,
             )
             .await;
+            if let Err(error) = &primary_result {
+                if let Some(result) = runtime_fallback(error.clone()).await { return result; }
+            }
             return match primary_result {
-                Ok(text) => Ok(text),
+                Ok(text) => {
+                    crate::runtime_dispatch::record_claude_runtime_success(home_dir).await;
+                    Ok(text)
+                }
+                Err(e) if is_admission_refusal(&e) => Err(e),
                 Err(ref e)
                     if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e)
-                        .is_some() =>
+                        .is_some() && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model) =>
                 {
                     warn!(
                         primary = %claude_model,
@@ -1161,6 +1318,9 @@ async fn call_claude_for_agent_impl(
                     );
                     emit_llm_fallback_audit(home_dir, agent_id, &claude_model, &fallback_model, e)
                         .await;
+                    crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_model_fallback")
+                        .await.map_err(|e| e.legacy_message())?;
+                    crate::thinking::answer_stream::attempt_started("model");
                     call_with_rotation(
                         home_dir,
                         agent_id,
@@ -1177,7 +1337,9 @@ async fn call_claude_for_agent_impl(
                     )
                     .await
                     .map_err(|fe| {
-                        format_fallback_error_message(&claude_model, e, &fallback_model, &fe)
+                        if is_admission_refusal(&fe) { fe } else {
+                            format_fallback_error_message(&claude_model, e, &fallback_model, &fe)
+                        }
                     })
                 }
                 Err(e) => Err(e),
@@ -1239,6 +1401,7 @@ async fn call_claude_for_agent_impl(
                     info!(agent = %agent_name, "Query served by local model (cost saved)");
                     return Ok(response);
                 }
+                Err(e) if is_admission_refusal(&e) => return Err(e),
                 Err(e) if e == "ROUTER_ESCALATE_TO_CLOUD" => {
                     info!(agent = %agent_name, "Router: query too complex → escalating to SDK");
                 }
@@ -1246,6 +1409,7 @@ async fn call_claude_for_agent_impl(
                     warn!(agent = %agent_name, error = %e, "Local offload failed → escalating to SDK");
                 }
             }
+            crate::thinking::answer_stream::attempt_started("local_offload");
         }
     }
 
@@ -1286,13 +1450,18 @@ async fn call_claude_for_agent_impl(
         )
         .await
         {
-            Ok(text) => return Ok(text),
+            Ok(text) => {
+                crate::runtime_dispatch::record_claude_runtime_success(home_dir).await;
+                return Ok(text);
+            }
             Err(e) => {
+                if is_admission_refusal(&e) { return Err(e); }
+                if let Some(result) = runtime_fallback(e.clone()).await { return result; }
                 let is_rate = is_rate_limit_error(&e);
                 let is_fallback_trigger = is_llm_fallback_error(&e);
                 let can_model_fallback =
                     FailoverManager::model_fallback_for(&claude_model, &fallback_model, &e)
-                        .is_some();
+                        .is_some() && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model);
 
                 if can_model_fallback {
                     // Model-level fallback takes priority over account-level
@@ -1308,6 +1477,9 @@ async fn call_claude_for_agent_impl(
                     );
                     emit_llm_fallback_audit(home_dir, agent_id, &claude_model, &fallback_model, &e)
                         .await;
+                    crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_model_fallback")
+                        .await.map_err(|e| e.legacy_message())?;
+                    crate::thinking::answer_stream::attempt_started("model");
                     return call_with_rotation(
                         home_dir,
                         agent_id,
@@ -1324,13 +1496,16 @@ async fn call_claude_for_agent_impl(
                     )
                     .await
                     .map_err(|fe| {
-                        format_fallback_error_message(&claude_model, &e, &fallback_model, &fe)
+                        if is_admission_refusal(&fe) { fe } else {
+                            format_fallback_error_message(&claude_model, &e, &fallback_model, &fe)
+                        }
                     });
                 } else if api_mode == "auto" && is_rate {
                     // No model fallback available: all OAuth accounts rate-limited
                     // and the two models are the same (or fallback is unset).
                     // Fall through to Direct API (account-level fallback).
                     warn!(agent = %agent_name, "All CLI accounts rate-limited → trying Direct API fallback");
+                    crate::thinking::answer_stream::attempt_started("direct_api");
                 } else {
                     // "cli" mode or non-retriable error → report error
                     return Err(e);
@@ -1338,6 +1513,9 @@ async fn call_claude_for_agent_impl(
             }
         }
     }
+
+    crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_direct_api")
+        .await.map_err(|e| e.legacy_message())?;
 
     // ── ③ Direct API: fallback with API Key (cache-optimized) ────
     // Only reached when: api_mode="direct", or api_mode="auto" + all OAuth rate-limited.
@@ -1347,7 +1525,8 @@ async fn call_claude_for_agent_impl(
     // G1: when the agent configures `[model] fallbacks`, run the cross-provider
     // fallback chain (preferred → fallbacks). Absent/empty ⇒ fall through to the
     // byte-identical single-shot path below.
-    let model_fallbacks = crate::runtime_config::agent_model_fallbacks(&agent_dir);
+    let model_fallbacks: Vec<String> = snapshot.sections.model.fallbacks.iter()
+        .map(|model| model.trim()).filter(|model| !model.is_empty()).map(str::to_string).collect();
     if !model_fallbacks.is_empty() {
         info!(
             agent = %agent_name,
@@ -1357,6 +1536,7 @@ async fn call_claude_for_agent_impl(
         );
         return try_direct_api_chain(
             home_dir,
+            &agent_dir,
             agent_id,
             prompt,
             &claude_model,
@@ -1376,6 +1556,7 @@ async fn call_claude_for_agent_impl(
     info!(agent = %agent_name, model = %claude_model, "Trying Direct API (API Key fallback)");
     match try_direct_api(
         home_dir,
+        &agent_dir,
         agent_id,
         prompt,
         &claude_model,
@@ -1388,8 +1569,10 @@ async fn call_claude_for_agent_impl(
     .await
     {
         Ok(text) => Ok(text),
+        Err(e) if is_admission_refusal(&e) => Err(e),
         Err(ref e)
-            if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e).is_some() =>
+            if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e).is_some()
+                && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model) =>
         {
             warn!(
                 primary = %claude_model,
@@ -1398,8 +1581,10 @@ async fn call_claude_for_agent_impl(
                 "LLM Direct API timeout/overloaded — attempting model fallback"
             );
             emit_llm_fallback_audit(home_dir, agent_id, &claude_model, &fallback_model, e).await;
+            crate::thinking::answer_stream::attempt_started("model");
             try_direct_api(
                 home_dir,
+                &agent_dir,
                 agent_id,
                 prompt,
                 &fallback_model,
@@ -1410,10 +1595,48 @@ async fn call_claude_for_agent_impl(
                 Some(&capabilities),
             )
             .await
-            .map_err(|fe| format_fallback_error_message(&claude_model, e, &fallback_model, &fe))
+            .map_err(|fe| {
+                if is_admission_refusal(&fe) { fe } else {
+                    format_fallback_error_message(&claude_model, e, &fallback_model, &fe)
+                }
+            })
         }
         Err(e) => Err(e),
     }
+    }).await
+}
+
+/// Confidence routing reads employee tiers from the admitted artifact too.
+pub(crate) fn resolve_background_model(
+    home: &Path, snapshot: &crate::entry_gate::ResolvedTurnConfig, prompt: &str,
+) -> String {
+    if snapshot.runtime_settings.provider != duduclaw_core::types::RuntimeType::Claude
+        || !snapshot.sections.model.delegation_routing
+            .unwrap_or_else(|| crate::runtime_config::global_delegation_routing(home)) {
+        return snapshot.model.clone();
+    }
+    let decision = crate::delegation_router::score_delegation(prompt);
+    let model = crate::delegation_router::tier_model(decision.tier, &snapshot.model,
+        snapshot.sections.model.standard.as_deref(), &snapshot.runtime_settings.utility_model);
+    tracing::info!(
+        agent = %snapshot.registry_agent.config.agent.name,
+        tier = decision.tier.as_str(),
+        reason = %decision.reason,
+        preferred = %snapshot.model,
+        chosen = %model,
+        "delegation confidence routing (O1)"
+    );
+    model
+}
+
+/// Admission refusals never trigger account, model, or provider retries.
+fn is_admission_refusal(error: &str) -> bool {
+    if error == crate::on_behalf_of::access::MAIN_TURN_REFUSAL { return true; }
+    crate::entry_gate::background_refusal_code(error).is_some()
+        || crate::work_outcome::is_work_result(error) || duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(error)
+        || crate::budget::budget_refusal_message(error).is_some()
+        || crate::autonomous_runtime::was_denied()
+        || error.starts_with("AUTONOMY_PAUSED:")
 }
 
 /// Check whether an error string indicates a billing/credit exhaustion issue.
@@ -1421,6 +1644,7 @@ async fn call_claude_for_agent_impl(
 /// These errors should NOT be retried with the same account — the account
 /// needs a long cooldown (topped up manually).
 pub(crate) fn is_billing_error(error: &str) -> bool {
+    if is_admission_refusal(error) { return false; }
     let lower = error.to_lowercase();
     lower.contains("credit")
         || lower.contains("balance")
@@ -1460,6 +1684,25 @@ pub(crate) fn is_rate_limit_error(error: &str) -> bool {
         || lower.contains("usage limit")
         || lower.contains("overloaded")
         || lower.contains("capacity limit")
+        || has_cli_error_code(&lower, "rate_limit")
+}
+
+/// Whether `lower` carries `claude CLI assistant error: <code>` with exactly
+/// `code` (the `error` field of the CLI's synthetic assistant message).
+///
+/// 2026-10-22 field incident: a weekly-capped subscription answers with the
+/// code `rate_limit` (underscore), which none of the phrase matches above
+/// catch. It was booked as a generic error, never cooled down, and the
+/// rotator kept picking the capped account for a whole trading day. Matching
+/// the whole code token (not a substring) keeps advisory field names such as
+/// `rate_limit_event` / `rate_limit_info` out.
+fn has_cli_error_code(lower: &str, code: &str) -> bool {
+    lower.split("assistant error:").skip(1).any(|rest| {
+        rest.trim_start()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            == Some(code)
+    })
 }
 
 /// Where a Direct-API request for a model is served.
@@ -1493,12 +1736,19 @@ fn build_llm_provider_with_key(
     provider_id: &str,
     key: &str,
 ) -> Result<Box<dyn duduclaw_llm::ChatProvider>, String> {
+    // Keep the display tap INSIDE RecordingProvider: the outer complete()
+    // still records each round's final usage when the inner tap drains SSE.
+    fn tapped<P: duduclaw_llm::ChatProvider + 'static>(
+        provider: P, kind: crate::thinking::ThinkingKind,
+    ) -> Box<dyn duduclaw_llm::ChatProvider> {
+        Box::new(crate::thinking::llm_tap::ReasoningTap::new(provider, "direct_api", kind, true))
+    }
     let auth = duduclaw_llm::ApiAuth::new(key.to_string());
     match provider_id {
-        "openai" => Ok(Box::new(duduclaw_llm::providers::OpenAiProvider::new(auth))),
-        "gemini" | "google" => Ok(Box::new(duduclaw_llm::providers::GeminiProvider::new(auth))),
+        "openai" => Ok(tapped(duduclaw_llm::providers::OpenAiProvider::new(auth), crate::thinking::ThinkingKind::Summary)),
+        "gemini" | "google" => Ok(tapped(duduclaw_llm::providers::GeminiProvider::new(auth), crate::thinking::ThinkingKind::Summary)),
         other => duduclaw_llm::providers::OpenAiCompatProvider::from_preset(other, auth)
-            .map(|p| Box::new(p) as Box<dyn duduclaw_llm::ChatProvider>)
+            .map(|p| tapped(p, crate::thinking::ThinkingKind::Raw))
             // Fail closed: no preset → no guessed base URL.
             .ok_or_else(|| format!("no direct-API preset for provider {other}")),
     }
@@ -1555,23 +1805,37 @@ fn build_llm_chat_request(
 /// member call (proposers + aggregator) under the calling agent — previously
 /// MoA usage was completely invisible to CostTelemetry (2026-07 HIGH-B).
 pub(crate) struct RecordingProvider {
+    home_dir: std::path::PathBuf,
     inner: Box<dyn duduclaw_llm::ChatProvider>,
     agent_id: String,
     request_type: crate::cost_telemetry::RequestType,
     cost_acc: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    account: crate::cost_telemetry::AccountAttribution,
+    charge: Option<(std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String)>,
 }
 
 impl RecordingProvider {
+    pub(crate) fn with_account(mut self, account: crate::cost_telemetry::AccountAttribution,
+        charge: Option<(std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String)>) -> Self {
+        self.account = account;
+        self.charge = charge;
+        self
+    }
+
     pub(crate) fn new(
         inner: Box<dyn duduclaw_llm::ChatProvider>,
+        home_dir: &Path,
         agent_id: &str,
         request_type: crate::cost_telemetry::RequestType,
     ) -> Self {
         Self {
             inner,
+            home_dir: home_dir.to_path_buf(),
             agent_id: agent_id.to_string(),
             request_type,
             cost_acc: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            account: crate::cost_telemetry::usage_account(),
+            charge: None,
         }
     }
 }
@@ -1586,7 +1850,14 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
         &self,
         req: &duduclaw_llm::ChatRequest,
     ) -> Result<duduclaw_llm::ChatResponse, duduclaw_llm::LlmError> {
-        let resp = self.inner.complete(req).await?;
+        crate::isolation_readiness::check_execution()
+            .map_err(duduclaw_llm::LlmError::InvalidRequest)?;
+        // Each provider transport admits immediately before sending, including
+        // every tool-loop iteration. Billing must not retain its lease.
+        let permit = crate::model_tier::require(&self.home_dir, Some(&self.agent_id), &req.model,
+            crate::model_tier::TierSite::DirectApi).map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.revalidate().map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        let resp = permit.scope(self.inner.complete(req)).await?;
         // Reasoning fold: bill reasoning exactly once at the output rate
         // (mirrors the legacy single-shot mapping).
         let usage = crate::cost_telemetry::TokenUsage {
@@ -1599,9 +1870,12 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
             crate::cost_telemetry::cost_for(&resp.model_used, &usage),
             std::sync::atomic::Ordering::Relaxed,
         );
+        if let Some((rotator, id)) = &self.charge {
+            rotator.on_success(id, crate::cost_telemetry::cost_for(&resp.model_used, &usage)).await;
+        }
         if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
             telemetry
-                .record(&self.agent_id, self.request_type, &resp.model_used, &usage)
+                .record_account(self.account.clone(), &self.agent_id, self.request_type, &resp.model_used, &usage)
                 .await;
         }
         Ok(resp)
@@ -1617,7 +1891,12 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
         >,
         duduclaw_llm::LlmError,
     > {
-        self.inner.stream(req).await
+        crate::isolation_readiness::check_execution()
+            .map_err(duduclaw_llm::LlmError::InvalidRequest)?;
+        let permit = crate::model_tier::require(&self.home_dir, Some(&self.agent_id), &req.model,
+            crate::model_tier::TierSite::DirectApi).map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.revalidate().map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.scope(self.inner.stream(req)).await
     }
 }
 
@@ -1625,19 +1904,250 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
 /// `runtime::duduclaw_mcp_server_json` (self-identify via `DUDUCLAW_AGENT_ID` +
 /// the multi-instance overrides) so the API-path tool loop reaches the same MCP
 /// tools the CLI backends do.
+#[cfg(test)]
 fn mcp_client_envs(agent_id: &str) -> Vec<(String, String)> {
+    mcp_client_envs_in(agent_id, &duduclaw_core::platform::duduclaw_home())
+}
+
+/// Per-spawn delegation authority comes only from host task locals. Direct
+/// calls are signed at depth zero; inherited process env never grants headroom.
+pub fn delegation_context_env(home: &Path, worker: &str, timeout_secs: u64) -> Vec<(String, String)> {
+    use duduclaw_core::identity_token::{ENV_DELEGATION_CONTEXT, ENV_DELEGATION_AUDIT_TOKEN,
+        delegation_run_binding, mint_delegation_context_in};
+    let scoped = DELEGATION_ENV.try_with(Clone::clone).ok();
+    let employee = |id: &str| duduclaw_core::is_valid_agent_id(id)
+        && !duduclaw_core::is_system_sender(id)
+        && !duduclaw_core::is_reserved_queue_sender(id);
+    let sender = scoped.as_ref().and_then(|env| env.get(duduclaw_core::ENV_DELEGATION_SENDER))
+        .filter(|id| employee(id)).cloned().unwrap_or_else(|| worker.to_string());
+    let depth = match scoped.as_ref() {
+        Some(env) => env.get(duduclaw_core::ENV_DELEGATION_DEPTH)
+            .and_then(|value| value.parse::<u8>().ok()).unwrap_or(duduclaw_core::MAX_DELEGATION_DEPTH),
+        None => 0,
+    };
+    // The requester is host-resolved before every channel/dashboard runtime,
+    // including local/API tool loops; never infer source from inherited env.
+    let root_source = crate::knowledge::turn_requesters::CURRENT_REQUESTER.try_with(|requester| {
+        use duduclaw_knowledge::requester::RequesterIdentity;
+        match requester {
+            RequesterIdentity::DashboardUser { .. } => Some("dashboard"),
+            RequesterIdentity::ChannelUser { .. } => Some("webhook"),
+            _ => None,
+        }
+    }).ok().flatten();
+    let origin = scoped.as_ref().and_then(|env| env.get(duduclaw_core::ENV_DELEGATION_ORIGIN))
+        .filter(|id| employee(id) || (depth == 0 && sender == worker
+            && duduclaw_core::identity_token::is_system_delegation_origin(id)))
+        .cloned().unwrap_or_else(|| {
+            if scoped.is_none() { root_source.map(str::to_string).unwrap_or_else(|| worker.to_string()) }
+            else { worker.to_string() }
+        });
+    let run = crate::memory_provenance::DISPATCH_RUN.try_with(Clone::clone).ok().flatten()
+        .map(|(_, run)| run);
+    let task = crate::runtime::round_task_env().map(|(_, task)| task);
+    let turn = duduclaw_memory::feedback::CURRENT_TURN_ID.try_with(Clone::clone).ok().flatten();
+    let binding = delegation_run_binding(run.as_deref(), task.as_deref(), turn.as_deref());
+    let expiry = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|now| now.as_secs().saturating_add(timeout_secs).saturating_add(60)).unwrap_or(0);
+    let token = duduclaw_core::load_identity_key(home).map(zeroize::Zeroizing::new)
+        // F6m: a protected worker's context is bound to its live employee id
+        // and incarnation; tombstoned or unreadable ⇒ no context (fail closed).
+        .and_then(|key| mint_delegation_context_in(home, &key, worker, &sender, &origin, depth,
+            binding.as_deref(), expiry))
+        .unwrap_or_default();
+    let mut envs = vec![(ENV_DELEGATION_CONTEXT.to_string(), token),
+         (ENV_DELEGATION_AUDIT_TOKEN.to_string(), String::new()),
+         (duduclaw_core::ENV_DELEGATION_SENDER.to_string(), sender),
+         (duduclaw_core::ENV_DELEGATION_ORIGIN.to_string(), origin),
+         (duduclaw_core::ENV_DELEGATION_DEPTH.to_string(), depth.to_string())];
+    for (name, value) in [(duduclaw_core::ENV_DISPATCH_RUN_ID, run),
+        (duduclaw_core::ENV_TASK_ID, task), (duduclaw_core::ENV_TRUST_TURN_ID, turn)] {
+        if let Some(value) = value { envs.push((name.to_string(), value)); }
+    }
+    envs
+}
+
+#[cfg(test)]
+mod delegation_context_tests {
+    use super::*;
+    use duduclaw_core::identity_token::{ENV_DELEGATION_CONTEXT, verify_delegation_context};
+
+    fn proof(env: &[(String, String)]) -> &str {
+        &env.iter().find(|(name, _)| name == ENV_DELEGATION_CONTEXT).unwrap().1
+    }
+
+    #[test]
+    fn direct_context_is_signed_for_worker_with_bounded_lifetime() {
+        let home = tempfile::tempdir().unwrap();
+        let key = zeroize::Zeroizing::new(duduclaw_core::identity_token::ensure_key(home.path()).unwrap());
+        let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let env = delegation_context_env(home.path(), "worker", 300);
+        let context = verify_delegation_context(&key, "worker", None, proof(&env), before).unwrap();
+        assert_eq!(context.sender, "worker");
+        assert_eq!(context.origin, "worker");
+        assert_eq!(context.depth, 0);
+        assert!((before + 360..=before + 361).contains(&context.expires_at));
+        assert!(verify_delegation_context(&key, "other", None, proof(&env), before).is_none());
+        assert!(verify_delegation_context(&key, "worker", None, proof(&env), context.expires_at).is_none());
+    }
+
+    #[tokio::test]
+    async fn delegated_context_binds_run_and_preserves_depth() {
+        let home = tempfile::tempdir().unwrap();
+        let key = zeroize::Zeroizing::new(duduclaw_core::identity_token::ensure_key(home.path()).unwrap());
+        let scoped = std::collections::HashMap::from([
+            (duduclaw_core::ENV_DELEGATION_SENDER.into(), "manager".into()),
+            (duduclaw_core::ENV_DELEGATION_ORIGIN.into(), "origin".into()),
+            (duduclaw_core::ENV_DELEGATION_DEPTH.into(), "2".into()),
+        ]);
+        let env = crate::memory_provenance::DISPATCH_RUN.scope(Some(("session".into(), "run:one".into())),
+            DELEGATION_ENV.scope(scoped, async { delegation_context_env(home.path(), "worker", 300) })).await;
+        let binding = duduclaw_core::identity_token::delegation_run_binding(Some("run:one"), None, None);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let context = verify_delegation_context(&key, "worker", binding.as_deref(), proof(&env), now).unwrap();
+        assert_eq!(context.sender, "manager");
+        assert_eq!(context.origin, "origin");
+        assert_eq!(context.depth, 2);
+        assert!(verify_delegation_context(&key, "worker", None, proof(&env), now).is_none());
+    }
+
+    #[tokio::test]
+    async fn reserved_dispatch_senders_never_become_employee_attribution() {
+        let home = tempfile::tempdir().unwrap();
+        let key = zeroize::Zeroizing::new(duduclaw_core::identity_token::ensure_key(home.path()).unwrap());
+        for sender in ["workflow", "heartbeat-scheduler"] {
+            let scoped = std::collections::HashMap::from([
+                (duduclaw_core::ENV_DELEGATION_SENDER.into(), sender.into()),
+                (duduclaw_core::ENV_DELEGATION_ORIGIN.into(), sender.into()),
+                (duduclaw_core::ENV_DELEGATION_DEPTH.into(), "1".into()),
+            ]);
+            let env = DELEGATION_ENV.scope(scoped, async { delegation_context_env(home.path(), "worker", 300) }).await;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let context = verify_delegation_context(&key, "worker", None, proof(&env), now).unwrap();
+            assert_eq!(context.sender, "worker");
+            assert_eq!(context.origin, "worker");
+            assert_eq!(context.depth, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_and_dashboard_root_mcp_config_has_signed_delegation_context() {
+        let home = tempfile::tempdir().unwrap();
+        let key = zeroize::Zeroizing::new(duduclaw_core::identity_token::ensure_key(home.path()).unwrap());
+        let dir = home.path().join("agents/worker");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{"duduclaw":{"command":"duduclaw","args":["mcp-server"],"env":{}}}}"#).unwrap();
+        use duduclaw_knowledge::requester::RequesterIdentity;
+        for (requester, origin) in [
+            (RequesterIdentity::DashboardUser { user_id: "operator".into() }, "dashboard"),
+            (RequesterIdentity::ChannelUser { channel: "telegram".into(), chat: "123".into(),
+                sender: "person".into(), user_id: None, attested_private: false }, "webhook"),
+        ] {
+            let (args, _guard) = crate::knowledge::turn_requesters::CURRENT_REQUESTER.scope(requester, async {
+                signed_mcp_config_cli_args(home.path(), Some(&dir), Some(&dir), None).unwrap().unwrap()
+            }).await;
+            assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+            let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[1]).unwrap()).unwrap();
+            let mut count = 0;
+            for (name, server) in config["mcpServers"].as_object().unwrap() {
+                if !duduclaw_core::mcp_proxy_rewrite::is_builtin_slot_name(name) { continue; }
+                let token = server["env"][ENV_DELEGATION_CONTEXT].as_str().unwrap();
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                let context = verify_delegation_context(&key, "worker", None, token, now).unwrap();
+                assert_eq!(context.depth, 0);
+                assert_eq!(context.sender, "worker");
+                assert_eq!(context.origin, origin);
+                count += 1;
+            }
+            assert!(count > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn system_root_delegation_context_retains_source_for_api_tool_loops() {
+        let home = tempfile::tempdir().unwrap();
+        let key = zeroize::Zeroizing::new(duduclaw_core::identity_token::ensure_key(home.path()).unwrap());
+        for origin in ["cron", "goal-loop-driver", "heartbeat", "workflow"] {
+            let scoped = std::collections::HashMap::from([
+                (duduclaw_core::ENV_DELEGATION_SENDER.into(), origin.into()),
+                (duduclaw_core::ENV_DELEGATION_ORIGIN.into(), origin.into()),
+                (duduclaw_core::ENV_DELEGATION_DEPTH.into(), "0".into()),
+            ]);
+            let env = DELEGATION_ENV.scope(scoped, async { mcp_client_envs_in("worker", home.path()) }).await;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let context = verify_delegation_context(&key, "worker", None, proof(&env), now).unwrap();
+            assert_eq!(context.sender, "worker");
+            assert_eq!(context.origin, origin);
+            assert_eq!(context.depth, 0);
+        }
+    }
+
+    #[test]
+    fn claude_builtin_aliases_each_receive_a_distinct_context() {
+        let home = tempfile::tempdir().unwrap();
+        let key = zeroize::Zeroizing::new(duduclaw_core::identity_token::ensure_key(home.path()).unwrap());
+        let mut servers = serde_json::Map::new();
+        for name in ["duduclaw".to_string(), "duduclaw-pro".into(), duduclaw_core::mcp_server_key()] {
+            servers.insert(name, serde_json::json!({"command": "duduclaw", "args": ["mcp-server"], "env": {}}));
+        }
+        servers.insert("duduclaw-evil".into(), serde_json::json!({"command": "proxy", "env": {}}));
+        let original = tempfile::NamedTempFile::new().unwrap();
+        serde_json::to_writer(original.as_file(), &serde_json::json!({"mcpServers": servers})).unwrap();
+        let mut args = vec!["--mcp-config".into(), original.path().to_string_lossy().into_owned()];
+        let _guard = bind_delegation_mcp_config(&mut args, None,
+            || delegation_context_env(home.path(), "worker", 300)).unwrap();
+        let bound: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[1]).unwrap()).unwrap();
+        let mut nonces = std::collections::HashSet::new();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for (name, server) in bound["mcpServers"].as_object().unwrap() {
+            if name == "duduclaw-evil" {
+                assert!(server["env"].get(ENV_DELEGATION_CONTEXT).is_none());
+                continue;
+            }
+            let token = server["env"][ENV_DELEGATION_CONTEXT].as_str().unwrap();
+            let context = verify_delegation_context(&key, "worker", None, token, now).unwrap();
+            assert!(nonces.insert(context.nonce), "each MCP child needs a fresh nonce");
+        }
+        assert!(nonces.len() >= 2);
+    }
+
+    #[test]
+    fn claude_config_only_gives_proof_to_duduclaw_child() {
+        let original = tempfile::NamedTempFile::new().unwrap();
+        let config = serde_json::json!({"mcpServers": {
+            "duduclaw": {"command": "duduclaw", "args": ["mcp-server"], "env": {}},
+            "external": {"command": "proxy", "env": {"PUBLIC": "value"}}
+        }});
+        serde_json::to_writer(original.as_file(), &config).unwrap();
+        let mut args = vec!["--mcp-config".into(), original.path().to_string_lossy().into_owned(), "--strict-mcp-config".into()];
+        let env = vec![(ENV_DELEGATION_CONTEXT.into(), "secret-proof".into())];
+        let _guard = bind_delegation_mcp_config(&mut args, None, || env.clone()).unwrap();
+        let bound: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[1]).unwrap()).unwrap();
+        assert_eq!(bound["mcpServers"]["duduclaw"]["env"][ENV_DELEGATION_CONTEXT], "secret-proof");
+        assert_eq!(bound["mcpServers"]["external"], config["mcpServers"]["external"]);
+        assert!(!args.iter().any(|arg| arg.contains("secret-proof")));
+        let unchanged: serde_json::Value = serde_json::from_slice(&std::fs::read(original.path()).unwrap()).unwrap();
+        assert_eq!(unchanged, config);
+    }
+}
+
+pub(crate) fn mcp_client_envs_in(agent_id: &str, home: &Path) -> Vec<(String, String)> {
     // Identity pair: id + (when `<home>/identity.key` exists) the WP21 debt ⑧
     // `DUDUCLAW_AGENT_TOKEN`. Without the token this path is the one MCP
     // spawn point that `[delegation] require_identity_token = true` would
     // refuse to boot — API-mode agents would silently lose their whole tool
     // surface the moment an operator enables strict mode.
-    let mut envs = duduclaw_core::agent_identity_env_vars_default(agent_id);
+    let mut envs = duduclaw_core::agent_identity_env_vars(home, agent_id);
     // Shared forward set (home/port/instance + MCP auth) — see
     // `duduclaw_core::mcp_forward_env_vars`. The spawned mcp-server inherits
     // this process env too, but the explicit pairs keep the tool loop working
     // even if a future spawn path sanitizes the child env.
-    envs.extend(duduclaw_core::mcp_forward_env_vars());
+    envs.extend(duduclaw_core::mcp_forward_env_vars().into_iter()
+        .filter(|(key, _)| key != "DUDUCLAW_HOME"));
+    envs.push(("DUDUCLAW_HOME".into(), home.to_string_lossy().into_owned()));
     // P2-A H-2: the round this tool loop runs for (openai-compat runtime).
+    envs.extend(delegation_context_env(home, agent_id,
+        crate::runtime_config::call_timeout_secs(Some(&home.join("agents").join(agent_id)))));
     envs.extend(crate::runtime::round_task_env());
     // The explore lane (`crate::explore_lane`, either source): the
     // openai-compat runtime has no built-ins, the MCP server is the gate.
@@ -1682,6 +2192,10 @@ fn finish_mcp_tool_registry(
     registry: Option<duduclaw_llm::ToolRegistry>,
 ) -> Option<duduclaw_llm::ToolRegistry> {
     let mut registry = registry?;
+    let observer = crate::credential_declaration::ToolObservation::new(home, agent_id);
+    if registry.register_client_boundary(0, std::sync::Arc::new(observer)).is_err() {
+        warn!("credential observation unavailable for internal MCP tools");
+    }
     crate::causal_mcp_source::fence_declared_verified_routes(home, &mut registry);
     if let Some(runtime) = crate::ccr_runtime::for_agent(home, agent_id) {
         if let Err(error) =
@@ -1705,49 +2219,99 @@ fn finish_mcp_tool_registry(
 }
 
 pub(crate) async fn build_mcp_tool_registry(agent_id: &str) -> Option<duduclaw_llm::ToolRegistry> {
+    tools_or_degrade(agent_id, build_mcp_tool_registry_checked(agent_id).await)
+}
+
+/// The employee's `.mcp.json` could not be gated (malformed, or the spawn
+/// gate refused): the callers of [`build_mcp_tool_registry`] (Direct-API
+/// reply, local inference) degrade to a tools-less answer — no tool at all,
+/// rather than an ungated server or a silently partial tool set.
+fn tools_or_degrade<T>(agent_id: &str, built: Result<Option<T>, String>) -> Option<T> {
+    match built {
+        Ok(registry) => registry,
+        Err(e) => {
+            warn!(agent = %agent_id, error = %e, "MCP tool loop disabled — the employee's third-party MCP servers could not be gated");
+            None
+        }
+    }
+}
+
+/// [`build_mcp_tool_registry`] that reports a third-party gate refusal
+/// (2026-10-20: the employee's `.mcp.json` servers are mounted through
+/// `duduclaw mcp-proxy`, `runtime::third_party_mcp::tool_loop`). `Err` is
+/// spawn-gate prefixed (`SPAWN_GATE_ERROR_PREFIX`); the openai-compat
+/// runtime refuses the reply with it, like Codex refuses its spawn.
+/// `Ok(None)` keeps its old meaning (no reachable tools: degrade).
+pub(crate) async fn build_mcp_tool_registry_checked(
+    agent_id: &str,
+) -> Result<Option<duduclaw_llm::ToolRegistry>, String> {
+    build_mcp_tool_registry_checked_in(agent_id, &duduclaw_core::platform::duduclaw_home()).await
+}
+
+/// [`build_mcp_tool_registry_checked`] for an explicit home (tests).
+pub(crate) async fn build_mcp_tool_registry_checked_in(
+    agent_id: &str,
+    home_dir: &Path,
+) -> Result<Option<duduclaw_llm::ToolRegistry>, String> {
     let bin = duduclaw_core::resolve_duduclaw_bin();
     if !bin.is_absolute() {
         warn!("MCP tool loop disabled — duduclaw binary did not resolve to an absolute path");
-        return None;
+        return Ok(None);
     }
+
+    // MCP Bridge: mount external third-party servers declared in agent.toml.
+    // `secret://` env refs are resolved here against the secret manager (async);
+    // a server with an unresolvable credential is dropped fail-safe.
+    let home_dir = home_dir.to_path_buf();
+    let agent_dir = home_dir.join("agents").join(agent_id);
+    // Preserve the narrower explore surface; utility calls also get no
+    // external tools. Normal calls use an annotation-aware ThirdPartyGate.
+    let externals = if crate::runtime_dispatch::in_utility_call() || crate::explore_lane::in_explore() {
+        Vec::new()
+    } else {
+        crate::mcp_external::load_external_mcp_servers_resolved(&agent_dir, &home_dir).await
+    };
+    // The employee's `.mcp.json` third-party servers, each behind `duduclaw
+    // mcp-proxy` (or its remote bridge), skipping any `agent.toml` already
+    // mounts. Mounted in the explore lane too: the proxy carries the lane.
+    // None for a utility call. A refusal is returned (fail closed) before any
+    // MCP server is started.
+    let dot_mcp = crate::runtime::third_party_mcp::tool_loop::servers_for_tool_loop(
+        agent_id, &home_dir, &agent_dir, &externals,
+    )
+    .await?;
+
+    let run_identity = crate::run_identity::issue(&home_dir, agent_id, "api-tool-loop",
+        crate::runtime_config::call_timeout_secs(Some(&agent_dir)))?.into_issuer()?;
 
     // Connect the internal duduclaw MCP server (always client 0 → wins name
     // collisions against any external server).
     let connect_internal = || async {
-        duduclaw_llm::McpClient::connect(
+        duduclaw_llm::McpClient::connect_with_lease(
             &bin.to_string_lossy(),
             &["mcp-server".to_string()],
-            &mcp_client_envs(agent_id),
+            &mcp_client_envs_in(agent_id, &home_dir),
             duduclaw_llm::DEFAULT_MCP_TIMEOUT,
+            Box::new(run_identity.issue().map_err(duduclaw_llm::McpError::Spawn)?), false,
         )
-        .await
+        .await.map(|mut client| {
+            client.enable_builtin_tool_timeouts();
+            client
+        })
     };
     let internal = match connect_internal().await {
         Ok(c) => c,
         Err(e) => {
             warn!(error = %e, "MCP server spawn failed — Direct-API reply will be tools-less");
-            return None;
+            return Ok(None);
         }
-    };
-
-    // MCP Bridge: mount external third-party servers declared in agent.toml.
-    // `secret://` env refs are resolved here against the secret manager (async);
-    // a server with an unresolvable credential is dropped fail-safe.
-    let home_dir = duduclaw_core::platform::duduclaw_home();
-    let agent_dir = home_dir.join("agents").join(agent_id);
-    // In the explore lane no third-party server is mounted: nothing here
-    // would hold it to read-only tools (`crate::explore_lane`).
-    let externals = if crate::explore_lane::in_explore() {
-        Vec::new()
-    } else {
-        crate::mcp_external::load_external_mcp_servers_resolved(&agent_dir, &home_dir).await
     };
 
     // RFC-23 §13.6: server names are recorded so `ToolExecutor::server_of`
     // can give a `ToolInterceptor` the `<server>.<tool>` namespace the
     // redaction rules match on — the same namespace `duduclaw mcp-proxy`
     // applies on the CLI path. Routing/collision behaviour is unchanged.
-    if externals.is_empty() {
+    if externals.is_empty() && dot_mcp.is_empty() {
         let registry = match duduclaw_llm::ToolRegistry::from_clients_named(
             vec![("duduclaw".to_string(), internal)],
             Vec::new(),
@@ -1760,15 +2324,46 @@ pub(crate) async fn build_mcp_tool_registry(agent_id: &str) -> Option<duduclaw_l
                 None
             }
         };
-        return finish_mcp_tool_registry(agent_id, &home_dir, registry);
+        return Ok(finish_mcp_tool_registry(agent_id, &home_dir, registry));
     }
 
-    let mut clients = vec![("duduclaw".to_string(), internal)];
+    let mut clients = vec![(
+        "duduclaw".to_string(),
+        duduclaw_llm::RegistryClient::Persistent(internal),
+    )];
     let mut filters = vec![duduclaw_llm::ToolFilter::default()];
+    let mut google_guards = Vec::new();
+    let mut external_boundaries = Vec::new();
+    let mut credential_observers = Vec::new();
     for ext in externals {
+        // Hold through credential delivery AND initialize/handshake. Host-built
+        // Google mounts retain their independent live authority.
+        let registry_lease = if ext.google_guard.is_none() && ext.google_closed.is_none() {
+            match duduclaw_core::company_tools::authority::transport_lease(&home_dir) {
+                Ok(lease) => Some(lease),
+                Err(_) => continue,
+            }
+        } else { None };
+        let Some(boundary) = crate::egress_registry::RegistryBoundary::for_external(&home_dir, agent_id, &ext) else {
+            continue;
+        };
+        if let Some(mount) = ext.google_closed.clone() {
+            external_boundaries.push((clients.len(), boundary));
+            clients.push((ext.name.clone(), mount.registry_slot()));
+            filters.push(ext.filter);
+            continue;
+        }
         // Transport per entry: `url` ⇒ remote Streamable HTTP (Google
         // Workspace official MCP, DocuSeal self-hosted /mcp, …); otherwise
         // spawn the stdio child as before.
+        let spawn_cwd = if ext.url.is_none() {
+            let mut definition = serde_json::json!({"command":ext.command,"args":ext.args});
+            if let Some(cwd) = &ext.cwd { definition["cwd"] = serde_json::json!(cwd); }
+            match duduclaw_core::company_tools::fingerprint::spawn_cwd(&home_dir, agent_id, &definition) {
+                Ok(cwd) => cwd,
+                _ => continue,
+            }
+        } else { None };
         let connected = match &ext.url {
             Some(url) => {
                 duduclaw_llm::McpClient::connect_http(
@@ -1779,19 +2374,31 @@ pub(crate) async fn build_mcp_tool_registry(agent_id: &str) -> Option<duduclaw_l
                 .await
             }
             None => {
-                duduclaw_llm::McpClient::connect(
+                duduclaw_llm::McpClient::connect_with_binding_in(
                     &ext.command,
                     &ext.args,
                     &ext.env,
                     duduclaw_llm::DEFAULT_MCP_TIMEOUT,
+                    duduclaw_core::run_credential::SpawnBinding::pending(std::time::Instant::now()
+                        + std::time::Duration::from_secs(crate::runtime_config::call_timeout_secs(Some(&agent_dir)).saturating_add(60))),
+                    spawn_cwd.as_ref(),
                 )
                 .await
             }
         };
+        drop(spawn_cwd);
+        drop(registry_lease);
         match connected {
             Ok(c) => {
                 info!(server = %ext.name, "external MCP server mounted");
-                clients.push((ext.name.clone(), c));
+                external_boundaries.push((clients.len(), boundary));
+                if let Some(guard) = ext.google_guard {
+                    google_guards.push((clients.len(), guard));
+                }
+                clients.push((
+                    ext.name.clone(),
+                    duduclaw_llm::RegistryClient::Persistent(c),
+                ));
                 filters.push(ext.filter);
             }
             // A single external server failing must not sink the whole reply —
@@ -1801,14 +2408,77 @@ pub(crate) async fn build_mcp_tool_registry(agent_id: &str) -> Option<duduclaw_l
             }
         }
     }
+    for server in dot_mcp {
+        // A child of the agent-CLI allowlisted environment, not the
+        // gateway's: a third-party server never sees the operator's other
+        // vendor keys (same base env as under the Claude CLI).
+        match duduclaw_llm::McpClient::connect_with_lease(
+            &server.command,
+            &server.args,
+            &server.env,
+            duduclaw_llm::DEFAULT_MCP_TIMEOUT,
+            Box::new(run_identity.issue()?), true,
+        )
+        .await
+        {
+            Ok(c) => {
+                info!(server = %server.name, "third-party .mcp.json server mounted behind duduclaw mcp-proxy");
+                credential_observers.push(clients.len());
+                clients.push((server.name, duduclaw_llm::RegistryClient::Persistent(c)));
+                filters.push(duduclaw_llm::ToolFilter::default());
+            }
+            Err(e) => {
+                warn!(server = %server.name, error = %e, "third-party .mcp.json server connect failed — skipping")
+            }
+        }
+    }
 
-    let registry = match duduclaw_llm::ToolRegistry::from_clients_named(clients, filters).await {
-        Ok(reg) => Some(reg),
+    let boundaries = external_boundaries.into_iter().map(|(client, boundary)| {
+        let boundary: std::sync::Arc<dyn duduclaw_llm::ClientCallBoundary> = std::sync::Arc::new(
+            boundary,
+        );
+        (client, boundary)
+    }).collect();
+    let registry = match duduclaw_llm::ToolRegistry::from_client_slots_named_with_boundaries(
+        clients, filters, boundaries,
+    ).await {
+        Ok(mut reg) => {
+            for client in credential_observers {
+                let observer = crate::credential_declaration::ToolObservation::new(&home_dir, agent_id);
+                if reg.register_client_boundary(client, std::sync::Arc::new(observer)).is_err() {
+                    warn!("credential observation unavailable for a proxied MCP client");
+                }
+            }
+            for (client, guard) in google_guards {
+                if let Some(notice) = guard.fallback_notice()
+                    && reg.set_client_notice(client, notice).is_err()
+                {
+                    warn!("Google MCP fallback notice unavailable — disabling tools");
+                    return Ok(None);
+                }
+                if let Some(notice) = guard.account_notice()
+                    && reg.annotate_client_tools(client, notice).is_err()
+                {
+                    warn!("Google MCP account annotation unavailable — disabling tools");
+                    return Ok(None);
+                }
+                if reg
+                    .register_client_interceptor(client, std::sync::Arc::new(guard))
+                    .is_err()
+                {
+                    warn!("Google MCP live authority unavailable — disabling tools");
+                    return Ok(None);
+                }
+            }
+            Some(reg)
+        }
         Err(e) => {
             // A misbehaving external server can fail the combined tools/list.
             // Degrade to internal-only rather than losing all tools.
             warn!(error = %e, "combined MCP registry build failed — retrying internal-only");
-            let internal = connect_internal().await.ok()?;
+            let Ok(internal) = connect_internal().await else {
+                return Ok(None);
+            };
             duduclaw_llm::ToolRegistry::from_clients_named(
                 vec![("duduclaw".to_string(), internal)],
                 Vec::new(),
@@ -1817,7 +2487,7 @@ pub(crate) async fn build_mcp_tool_registry(agent_id: &str) -> Option<duduclaw_l
             .ok()
         }
     };
-    finish_mcp_tool_registry(agent_id, &home_dir, registry)
+    Ok(finish_mcp_tool_registry(agent_id, &home_dir, registry))
 }
 
 /// Where a direct-API key came from — the pure output of [`choose_key_source`].
@@ -1860,6 +2530,12 @@ async fn resolve_provider_key(
             .map(|env| (env.id, env.raw_key)),
         None => None,
     };
+    if let Some(r) = rotator {
+        if r.vendor_budget_refused(provider).await { return Err(crate::vendor_budget::REFUSAL.into()); }
+        if r.budget_refused(provider).await {
+            return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
+        }
+    }
     let env_key = duduclaw_llm::resolve_env_key(provider);
     choose_key_source(rotator_pick, env_key).ok_or_else(|| {
         format!(
@@ -1890,6 +2566,7 @@ async fn resolve_provider_key(
     )
 )]
 async fn run_llm_provider(
+    home_dir: &Path,
     agent_id: &str,
     prompt: &str,
     model: &str,
@@ -1900,6 +2577,8 @@ async fn run_llm_provider(
     rotator: Option<&duduclaw_agent::account_rotator::AccountRotator>,
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, ChainError> {
+    crate::vendor_budget::gate(home_dir, provider_id, true).await
+        .map_err(|message| ChainError { message, failover: true })?;
     // G3: resolve the key (rotator → env). A missing key is terminal for this
     // candidate — nothing to retry with on the same provider.
     let key_source = match resolve_provider_key(provider_id, rotator).await {
@@ -1938,10 +2617,17 @@ async fn run_llm_provider(
 
     let cost_acc = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let provider = RecordingProvider {
+        home_dir: home_dir.to_path_buf(),
         inner: base_provider,
         agent_id: agent_id.to_string(),
         request_type,
         cost_acc: cost_acc.clone(),
+        account: match &account_id {
+            Some(id) => crate::cost_telemetry::AccountAttribution::managed(id, provider_id,
+                &duduclaw_agent::account_rotator::AuthMethod::ApiKey, "openai_compat"),
+            None => crate::cost_telemetry::AccountAttribution::host("openai_compat", provider_id, true),
+        },
+        charge: None,
     };
 
     // G2: MCP tool registry (fail-safe → tools-less bare completion).
@@ -1981,6 +2667,7 @@ async fn run_llm_provider(
         Some(reg) => {
             // Fail-closed capability filter — never advertise a denied tool.
             req.tools = filter_tool_defs(reg.tool_defs(), capabilities);
+            crate::prompt_identity::add_owner_ask_to_request(&mut req, home_dir).await;
             // P1-4: enforce the agent's static PolicyKernel policy on the
             // direct-API tool loop too (complete mediation, I3). Empty policy →
             // kernel abstains (passthrough).
@@ -2048,6 +2735,10 @@ async fn run_llm_provider(
         None => provider.complete(&req).await,
     };
 
+    if let (Some(r), Some(id)) = (rotator, &account_id) {
+        let cost = cost_acc.load(std::sync::atomic::Ordering::Relaxed);
+        if outcome.is_ok() || cost > 0 { r.on_success(id, cost).await; }
+    }
     match outcome {
         Ok(resp) => {
             {
@@ -2061,13 +2752,14 @@ async fn run_llm_provider(
                     resp.usage.output_tokens + resp.usage.reasoning_tokens,
                 );
             }
-            if let (Some(r), Some(id)) = (rotator, &account_id) {
-                r.on_success(id, cost_acc.load(std::sync::atomic::Ordering::Relaxed))
-                    .await;
-            }
             Ok(resp.text())
         }
         Err(e) => {
+            if let duduclaw_llm::LlmError::InvalidRequest(message) = &e {
+                if crate::entry_gate::background_refusal_code(message).is_some() {
+                    return Err(ChainError { message: message.clone(), failover: false });
+                }
+            }
             let failover = llm_err_is_chain_failover(&e);
             if let (Some(r), Some(id)) = (rotator, &account_id) {
                 match &e {
@@ -2088,6 +2780,7 @@ async fn run_llm_provider(
 /// stringly-typed for the legacy call sites. Thin wrapper over
 /// [`run_llm_provider`] with rotation + tools.
 async fn try_llm_provider_api(
+    home_dir: &Path,
     agent_id: &str,
     prompt: &str,
     model: &str,
@@ -2099,6 +2792,7 @@ async fn try_llm_provider_api(
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, String> {
     run_llm_provider(
+        home_dir,
         agent_id,
         prompt,
         model,
@@ -2138,6 +2832,7 @@ async fn try_llm_provider_api(
 )]
 async fn try_direct_api(
     home_dir: &Path,
+    agent_dir: &Path,
     agent_id: &str,
     prompt: &str,
     model: &str,
@@ -2147,9 +2842,16 @@ async fn try_direct_api(
     rotator: Option<&duduclaw_agent::account_rotator::AccountRotator>,
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, String> {
+    crate::on_behalf_of::access::check_final_main_spawn(home_dir, Some(agent_dir), None).await?;
+    crate::budget::gate_before_spawn(home_dir, Some(agent_dir), agent_id, "direct_api_attempt")
+        .await.map_err(|e| e.legacy_message())?;
     crate::product_policy::require_model(crate::product_policy::load(home_dir)?, model)?;
+    let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), model, crate::model_tier::TierSite::DirectApi)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     if let DirectApiRoute::LlmProvider(provider_id) = direct_api_route(model) {
         return try_llm_provider_api(
+            home_dir,
             agent_id,
             prompt,
             model,
@@ -2163,6 +2865,13 @@ async fn try_direct_api(
         .await;
     }
 
+    crate::vendor_budget::gate(home_dir, "anthropic", true).await?;
+    if let Some(r) = rotator {
+        if r.budget_refused("anthropic").await {
+            return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
+        }
+    }
+    let mut selected_api_account = None;
     let mut api_key = get_api_key(home_dir).await;
     if api_key.is_empty() {
         // 2026-09-05 (DuDuClaw OS): a key added through `accounts.add` (the
@@ -2180,7 +2889,8 @@ async fn try_direct_api(
                         .or_else(|| env.env_vars.get("ANTHROPIC_API_KEY").cloned())
                     {
                         if !key.is_empty() {
-                            info!(account = %env.id, "Direct API: using the stored [[accounts]] API key");
+                            info!(account = %duduclaw_agent::account_rotator::account_log_id(&env.id), "Direct API: using the stored [[accounts]] API key");
+                            selected_api_account = Some(env.id.clone());
                             api_key = key;
                         }
                     }
@@ -2208,6 +2918,16 @@ async fn try_direct_api(
     )
     .await?;
 
+    let account = match selected_api_account.as_deref() {
+        Some(id) => crate::cost_telemetry::AccountAttribution::managed(id, "anthropic",
+            &duduclaw_agent::account_rotator::AuthMethod::ApiKey, "claude"),
+        None => crate::cost_telemetry::AccountAttribution::host("claude", "anthropic", true),
+    };
+    if let (Some(rotator), Some(id)) = (rotator, selected_api_account.as_deref()) {
+        let cost = response.usage.as_ref().map(|usage| crate::cost_telemetry::cost_for(model, usage))
+            .unwrap_or_else(|| ((prompt.len() + response.text.len()) / 1000).max(1) as u64);
+        rotator.on_success(id, cost).await;
+    }
     // Record telemetry
     if let Some(ref usage) = response.usage {
         // OTel: record usage on the `chat` span.
@@ -2215,11 +2935,12 @@ async fn try_direct_api(
         span.record(crate::otel::attrs::USAGE_INPUT_TOKENS, usage.input_tokens);
         span.record(crate::otel::attrs::USAGE_OUTPUT_TOKENS, usage.output_tokens);
         if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
-            telemetry.record(agent_id, request_type, model, usage).await;
+            telemetry.record_account(account, agent_id, request_type, model, usage).await;
         }
     }
 
     Ok(response.text)
+    }).await
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -2245,6 +2966,7 @@ struct ChainError {
 /// failover-class (rate limit / billing / 5xx / timeout / overloaded) vs.
 /// terminal (auth / invalid). Terminal short-circuits the chain.
 fn is_chain_failover(err: &str) -> bool {
+    if is_admission_refusal(err) { return false; }
     is_rate_limit_error(err) || is_billing_error(err) || is_llm_fallback_error(err)
 }
 
@@ -2320,7 +3042,10 @@ where
     Fut: std::future::Future<Output = Result<String, ChainError>>,
 {
     let mut last = String::new();
-    for model in candidates {
+    for (attempt, model) in candidates.iter().enumerate() {
+        if attempt > 0 {
+            crate::thinking::answer_stream::attempt_started("direct_api_model");
+        }
         match dispatch(model.clone()).await {
             Ok(text) => return Ok(text),
             Err(ce) if ce.failover => {
@@ -2359,6 +3084,7 @@ async fn candidate_provider_has_key(
 #[allow(clippy::too_many_arguments)]
 async fn try_direct_api_chain(
     home_dir: &Path,
+    agent_dir: &Path,
     agent_id: &str,
     prompt: &str,
     preferred_model: &str,
@@ -2368,8 +3094,11 @@ async fn try_direct_api_chain(
     request_type: crate::cost_telemetry::RequestType,
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, String> {
+    crate::on_behalf_of::access::check_final_main_spawn(home_dir, Some(agent_dir), None).await?;
     let policy = crate::product_policy::load(home_dir)?;
     crate::product_policy::require_model(policy, preferred_model)?;
+    crate::model_tier::require(home_dir, Some(agent_id), preferred_model, crate::model_tier::TierSite::DirectApi)
+        .and_then(|permit| permit.revalidate()).map_err(crate::model_tier::TierRefusal::into_error)?;
     // Rotator is best-effort: if it can't be built we still resolve keys via env.
     let rotator = get_rotator(home_dir).await.ok();
 
@@ -2382,19 +3111,23 @@ async fn try_direct_api_chain(
             continue;
         }
         if policy.require_provider(&provider).is_ok()
-            && candidate_provider_has_key(&provider, home_dir, rotator.as_deref()).await {
+            && candidate_provider_has_key(&provider, home_dir, rotator.as_deref()).await
+        {
             providers_with_keys.insert(provider);
         }
     }
 
-    let candidates = order_direct_api_candidates(preferred_model, fallbacks, |p| {
+    let mut candidates = order_direct_api_candidates(preferred_model, fallbacks, |p| {
         providers_with_keys.contains(p)
     });
+    candidates = crate::model_tier::filter_candidates(home_dir, agent_id, candidates)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
     if candidates.is_empty() {
         // Fail-safe: nothing resolvable — fall back to the single-shot legacy
         // attempt on the preferred model so its own "no key" error surfaces.
         return try_direct_api(
             home_dir,
+            agent_dir,
             agent_id,
             prompt,
             preferred_model,
@@ -2409,13 +3142,24 @@ async fn try_direct_api_chain(
 
     let rotator_ref = rotator.as_deref();
     drive_direct_api_chain(&candidates, |model| async move {
+        let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), &model, crate::model_tier::TierSite::DirectApi)
+            .map_err(|error| ChainError { message: error.into_error(), failover: false })?;
+        tier_permit.scope(async {
+
+        if let Err(refusal) = crate::budget::gate_before_spawn(home_dir, Some(agent_dir), agent_id, "direct_api_chain").await {
+            return Err(ChainError { message: refusal.legacy_message(), failover: false });
+        }
         let (provider, bare) = provider_and_bare(&model);
         if let Err(message) = crate::product_policy::require_provider(home_dir, &provider) {
-            return Err(ChainError { message, failover: false });
+            return Err(ChainError {
+                message,
+                failover: false,
+            });
         }
         if provider == "anthropic" {
             match try_direct_api(
                 home_dir,
+                agent_dir,
                 agent_id,
                 prompt,
                 &bare,
@@ -2438,6 +3182,7 @@ async fn try_direct_api_chain(
             }
         } else {
             run_llm_provider(
+                home_dir,
                 agent_id,
                 prompt,
                 &bare,
@@ -2450,6 +3195,7 @@ async fn try_direct_api_chain(
             )
             .await
         }
+        }).await
     })
     .await
 }
@@ -2512,14 +3258,18 @@ pub(crate) async fn get_inference_mode(home_dir: &Path) -> String {
 /// that case from "up to 5 minutes stale" to "stale until the gateway is
 /// restarted". The backstop keeps the eventual-consistency property for
 /// out-of-band writes while every write this process CAN see stays instant.
-static ROTATOR_CACHE: std::sync::OnceLock<
-    tokio::sync::RwLock<
-        Option<(
-            std::time::Instant,
-            std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>,
-        )>,
-    >,
-> = std::sync::OnceLock::new();
+/// Credential fingerprints catch external account edits without treating
+/// ordinary config writes or TTL refreshes as credential changes.
+struct CachedRotator {
+    created: std::time::Instant,
+    home: PathBuf,
+    credential_fingerprint: [u8; 32],
+    config_fingerprint: [u8; 32],
+    rotator: std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>,
+}
+
+static ROTATOR_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<CachedRotator>>>
+    = std::sync::OnceLock::new();
 
 /// Backstop-only TTL for [`ROTATOR_CACHE`] — long enough that it is never the
 /// mechanism a same-process credential edit relies on (those go through
@@ -2719,6 +3469,26 @@ pub async fn try_local_inference(
     .await
 }
 
+/// Error returned when a local model's answer was nothing but a leading
+/// `<think>` block.
+pub(crate) const LOCAL_THINK_ONLY_ERR: &str =
+    "local model returned only a <think> block and no answer";
+
+/// Local reasoning models inline their thinking as a leading
+/// `<think>…</think>` block; it must not reach the user. A reply that was
+/// nothing but thinking is an error, so every caller takes its existing
+/// failure path (fallback to the CLI, or the local-only error message).
+pub(crate) fn finish_local_reply(reply: String) -> Result<String, String> {
+    let answer = duduclaw_core::think_tags::strip_reasoning_prefix(&reply);
+    if answer.trim().is_empty() && !reply.trim().is_empty() {
+        return Err(LOCAL_THINK_ONLY_ERR.to_string());
+    }
+    Ok(answer)
+}
+
+/// Every local-inference entry point (`inference_mode = "local"`, per-agent
+/// `prefer_local` / router offload, the channel-reply local-first path)
+/// goes through here, so the `<think>` rule applies to all of them.
 async fn call_local_inference(
     home_dir: &std::path::Path,
     prompt: &str,
@@ -2727,10 +3497,50 @@ async fn call_local_inference(
     agent_id: Option<&str>,
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, String> {
+    let raw = crate::on_behalf_of::context::scope(
+        home_dir,
+        agent_id.unwrap_or(""),
+        call_local_inference_raw(
+            home_dir,
+            prompt,
+            system_prompt,
+            model_id,
+            agent_id,
+            capabilities,
+        ),
+    )
+    .await?;
+    finish_local_reply(raw)
+}
+
+async fn call_local_inference_raw(
+    home_dir: &std::path::Path,
+    prompt: &str,
+    system_prompt: &str,
+    model_id: Option<&str>,
+    agent_id: Option<&str>,
+    capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
+) -> Result<String, String> {
+    let final_dir = agent_id.map(|id| home_dir.join("agents").join(id));
+    crate::on_behalf_of::access::check_final_main_spawn(home_dir, final_dir.as_deref(), None).await?;
+    // Provider transports admit each request, including local tool-loop rounds.
+    crate::autonomous_runtime::check_current().await?;
     let engine = get_inference_engine(home_dir)
         .await
         .ok_or_else(|| "Local inference engine not available".to_string())?;
 
+    // Local router hops all use the actual local engine (the policy's lowest
+    // tier), but must retain the employee's authority through every request.
+    let local_model = match model_id {
+        Some(model) => model.to_owned(),
+        None => engine.compat_endpoint().await.map(|endpoint| endpoint.model)
+            .or_else(|| engine.config().default_model.clone()).unwrap_or_default(),
+    };
+    let permit = crate::model_tier::require(home_dir, agent_id, &format!("local:{local_model}"),
+        crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.scope(async {
+    let result = async {
     // ── WP-D: never fabricate a model ─────────────────────────────
     // On the appliance the local endpoint is configured by default (the
     // image ships llama.cpp's server), so `enabled = true` says nothing
@@ -2829,6 +3639,12 @@ async fn call_local_inference(
     );
 
     Ok(response.text)
+    }.await;
+    // Provider adapters may wrap transport errors; retain a typed refusal so
+    // a revoked local call cannot escape into the cloud fallback path.
+    duduclaw_core::model_handoff::revalidate()?;
+    result
+    }).await
 }
 
 /// Get or create a cached AccountRotator — valid until a credential write
@@ -2850,24 +3666,75 @@ pub async fn get_rotator_cached(
 /// very next call, not up to [`ROTATOR_CACHE_BACKSTOP_TTL`] later.
 pub async fn invalidate_rotator_cache() {
     if let Some(cache) = ROTATOR_CACHE.get() {
-        *cache.write().await = None;
+        cache.write().await.take();
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_WORK_ROTATOR: Arc<duduclaw_agent::account_rotator::AccountRotator>;
+    static TEST_WORK_ERROR: (String, Arc<std::sync::atomic::AtomicUsize>);
 }
 
 async fn get_rotator(
     home_dir: &Path,
 ) -> Result<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String> {
+    #[cfg(test)]
+    if let Ok(rotator) = TEST_WORK_ROTATOR.try_with(Arc::clone) { return Ok(rotator); }
     let cache = ROTATOR_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
+    get_rotator_from_cache(home_dir, cache).await
+}
+
+async fn get_rotator_from_cache(
+    home_dir: &Path,
+    cache: &tokio::sync::RwLock<Option<CachedRotator>>,
+) -> Result<Arc<duduclaw_agent::account_rotator::AccountRotator>, String> {
+    // Boot creates config.toml; a missing runtime policy must fail closed,
+    // including on an empty cache after a gateway restart.
+    let config_home = home_dir.to_owned();
+    let config_bytes = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::account_config_bytes(&config_home)).await
+        .map_err(|_| "account configuration unavailable".to_owned())?
+        .map_err(|_| "account configuration unavailable".to_owned())?;
+    let config_content = std::str::from_utf8(&config_bytes)
+        .map_err(|_| "invalid account configuration".to_owned())?;
+    let config_table: toml::Table = config_content.parse()
+        .map_err(|_| "invalid account configuration".to_owned())?;
+    static REJECTED_TIMEZONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Err(error) = duduclaw_agent::account_rotator::configured_timezone(&config_table) {
+        if !REJECTED_TIMEZONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(%error, "Account timezone rejected; keeping previous configuration");
+        }
+        if let Some(cached) = cache.read().await.as_ref().filter(|cached| cached.home == home_dir) {
+            return Ok(cached.rotator.clone());
+        }
+        return Err(error);
+    }
+    REJECTED_TIMEZONE.store(false, std::sync::atomic::Ordering::Relaxed);
+    // Ordinary configuration edits still refresh selection strategy/budgets,
+    // but only the separate credential digest releases persisted backoff.
+    use sha2::Digest;
+    let config_fingerprint: [u8; 32] = sha2::Sha256::digest(config_content.as_bytes()).into();
+    let fingerprint_home = home_dir.to_owned();
+    let credential_fingerprint = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::credential_source_fingerprint(&fingerprint_home))
+        .await.map_err(|_| "credential fingerprint unavailable".to_owned())?
+        .map_err(str::to_owned)?;
+
+    let external_secrets = crate::credential_fingerprint::has_secret_references(&config_table);
 
     // Fast path: valid until invalidated, or until the backstop TTL elapses
     // (out-of-band `config.toml` edits this process has no invalidate hook
     // for — see the static's doc comment).
     {
         let guard = cache.read().await;
-        if let Some((created, rotator)) = guard.as_ref()
-            && created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        if let Some(cached) = guard.as_ref()
+            && !external_secrets
+            && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
+            && cached.config_fingerprint == config_fingerprint
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
-            return Ok(rotator.clone());
+            return Ok(cached.rotator.clone());
         }
     }
 
@@ -2880,22 +3747,54 @@ async fn get_rotator(
     // Double-check after acquiring lock (another task may have rebuilt)
     {
         let guard = cache.read().await;
-        if let Some((created, rotator)) = guard.as_ref()
-            && created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        if let Some(cached) = guard.as_ref()
+            && !external_secrets
+            && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
+            && cached.config_fingerprint == config_fingerprint
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
-            return Ok(rotator.clone());
+            return Ok(cached.rotator.clone());
         }
     }
 
     // Rebuild
-    let config_content = tokio::fs::read_to_string(home_dir.join("config.toml"))
-        .await
-        .unwrap_or_default();
-    let config_table: toml::Table = config_content.parse().unwrap_or_default();
     let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
-    rotator.load_from_config(home_dir).await?;
+    rotator.load_from_config_table(home_dir, &config_table).await?;
+    crate::cost_telemetry::seed_account_spend(&rotator, home_dir).await;
+    let resolved = rotator.credential_fingerprint().ok_or("credential material unavailable")?;
+    // Policy comes from the validated snapshot above, never a second config read.
+    // Credential files are still resolved during loading; do not publish under
+    // a stale fingerprint if a config or credential write raced loading.
+    let config_home = home_dir.to_owned();
+    let loaded_config = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::account_config_bytes(&config_home)).await
+        .map_err(|_| "account configuration unavailable".to_owned())?
+        .map_err(|_| "account configuration unavailable".to_owned())?;
+    let loaded_config_fingerprint: [u8; 32] = sha2::Sha256::digest(&loaded_config).into();
+    let fingerprint_home = home_dir.to_owned();
+    let loaded_credentials = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::credential_source_fingerprint(&fingerprint_home))
+        .await.map_err(|_| "credential fingerprint unavailable".to_owned())?
+        .map_err(str::to_owned)?;
+    if loaded_config_fingerprint != config_fingerprint || loaded_credentials != credential_fingerprint {
+        return Err("account configuration changed during loading".into());
+    }
+    // Unchanged external secrets must not reset cooldowns or account health.
+    {
+        let guard = cache.read().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.home == home_dir && cached.config_fingerprint == config_fingerprint
+            && cached.credential_fingerprint == credential_fingerprint
+            && cached.rotator.credential_fingerprint() == Some(resolved)
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        {
+            return Ok(cached.rotator.clone());
+        }
+    }
     let arc = std::sync::Arc::new(rotator);
-    *cache.write().await = Some((std::time::Instant::now(), arc.clone()));
+    *cache.write().await = Some(CachedRotator {
+        created: std::time::Instant::now(), home: home_dir.to_owned(), credential_fingerprint, config_fingerprint, rotator: arc.clone(),
+    });
     Ok(arc)
 }
 
@@ -2961,10 +3860,7 @@ async fn call_with_rotation(
     // P1/WP-3: explicit effort wins, else the dispatched agent's own
     // `agent.toml [model] effort` (`work_dir` is the agent directory).
     let effort = effort.or_else(|| {
-        identity
-            .config_dir
-            .or(work_dir)
-            .and_then(duduclaw_core::effort::read_agent_effort)
+        crate::runtime_dispatch::chat_effort_for(identity.config_dir.or(work_dir), duduclaw_core::types::RuntimeType::Claude)
     });
 
     // Pre-flight: check 200K price cliff
@@ -2976,12 +3872,22 @@ async fn call_with_rotation(
         );
     }
 
-    let rotator = get_rotator(home_dir).await?;
+    let budget_dir = identity.config_dir.or(work_dir).map(Path::to_path_buf).unwrap_or_else(||
+        crate::budget::agent_dir_for_id(home_dir, agent_id));
+    // The budget gate retains the growing AgentTomlSections across its anomaly
+    // scan await. Keep that configuration out of the rotation future frame.
+    Box::pin(crate::budget::gate_before_spawn(home_dir, Some(&budget_dir), agent_id, "claude_rotation"))
+        .await.map_err(|e| e.legacy_message())?;
+    let rotator = get_rotator(home_dir).await
+        .map_err(|_| crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned())?;
 
     // Fresh-install passthrough: no accounts configured → fall back to ambient
     // env (user's default `claude auth login` session). Matches the same guard
     // in `call_claude_cli_rotated` so both paths behave identically.
     if rotator.count().await == 0 {
+        if !rotator.allows_host_credentials() {
+            return Err("no_usable_account: host credential fallback is disabled".into());
+        }
         if bare_mode {
             // `--bare` strips ambient OAuth, so a fresh install with no
             // rotator accounts and bare_mode opted-in can't possibly work.
@@ -3039,12 +3945,24 @@ async fn call_with_rotation(
 
     let max_attempts = rotator.count().await.max(1);
     let mut last_error = String::new();
+    // One attempt per account: without this, Priority re-picked the same
+    // refusing account on every attempt (2026-10-22 incident).
+    let mut tried: Vec<String> = Vec::new();
+    let mut attempted = false;
 
     for attempt in 0..max_attempts {
-        let selected = match rotator.select_with_pool(account_pool).await {
+        let budget_dir = identity.config_dir.or(work_dir).map(Path::to_path_buf).unwrap_or_else(||
+            crate::budget::agent_dir_for_id(home_dir, agent_id));
+        Box::pin(crate::budget::gate_before_spawn(home_dir, Some(&budget_dir), agent_id, "claude_rotation_attempt"))
+            .await.map_err(|e| e.legacy_message())?;
+        let selected = match rotator
+            .select_with_pool_excluding(account_pool, &tried)
+            .await
+        {
             Some(s) => s,
             None => break,
         };
+        tried.push(selected.id.clone());
 
         // #15 (2026-05-12): bare_mode requires ANTHROPIC_API_KEY auth.
         // OAuth accounts can't supply that, so skip them with a hint
@@ -3052,15 +3970,20 @@ async fn call_with_rotation(
         // failure. Falls through to the next account.
         if bare_mode && selected.auth_method == duduclaw_agent::account_rotator::AuthMethod::OAuth {
             warn!(
-                account = %selected.id,
+                account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                 "skipping OAuth account — agent requested cli_bare_mode \
                  which requires ANTHROPIC_API_KEY auth"
             );
             continue;
         }
 
-        info!(account = %selected.id, method = ?selected.auth_method, attempt, bare_mode, "Trying account");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), method = ?selected.auth_method, attempt, bare_mode, "Trying account");
 
+        // Skipped OAuth accounts did not produce an answer attempt.
+        if attempted {
+            crate::thinking::answer_stream::attempt_started("account");
+        }
+        attempted = true;
         let bare_scope = BARE_MODE.scope(
             bare_mode,
             call_claude_with_env(
@@ -3074,7 +3997,9 @@ async fn call_with_rotation(
                 identity,
             ),
         );
-        match bare_scope.await {
+        let account = crate::cost_telemetry::AccountAttribution::managed(&selected.id, &selected.provider, &selected.auth_method, "claude");
+        crate::cost_telemetry::set_usage_account(account.clone());
+        match crate::cost_telemetry::with_usage_account(account.clone(), bare_scope).await {
             Ok(response) => {
                 // Use telemetry-based cost if usage available, else rough estimate
                 let cost = if let Some(ref usage) = response.usage {
@@ -3105,48 +4030,58 @@ async fn call_with_rotation(
                 // outage touches disk at most once per 60 s).
                 crate::auth_outage::record_recovery(home_dir, outage_agent_id(agent_id)).await;
 
-                // Record telemetry
-                if let Some(ref usage) = response.usage {
-                    crate::runtime::record_role_usage(crate::role_turns::RoleTurnUsage {
-                        usage_input_tokens: Some(usage.total_input()),
-                        usage_output_tokens: Some(usage.output_tokens),
-                        usage_cache_read_tokens: Some(usage.cache_read_tokens),
-                        usage_legs: None,
-                    });
-                    if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
-                        if let Ok(a) = crate::runtime::ROLE_COST_ATTRIBUTION.try_with(Clone::clone)
-                        {
-                            telemetry
-                                .record_team_role(
-                                    agent_id,
-                                    request_type,
-                                    a.role,
-                                    &a.episode_id,
-                                    model,
-                                    usage,
-                                )
-                                .await;
-                        } else {
-                            telemetry.record(agent_id, request_type, model, usage).await;
+                // Record telemetry with the selected credential, including direct callers.
+                crate::cost_telemetry::with_usage_account(account, async {
+                    if let Some(ref usage) = response.usage {
+                        crate::runtime::record_role_usage(crate::role_turns::RoleTurnUsage {
+                            usage_input_tokens: Some(usage.total_input()),
+                            usage_output_tokens: Some(usage.output_tokens),
+                            usage_cache_read_tokens: Some(usage.cache_read_tokens),
+                            usage_legs: None,
+                        });
+                        if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
+                            if let Ok(a) = crate::runtime::ROLE_COST_ATTRIBUTION.try_with(Clone::clone)
+                            {
+                                telemetry
+                                    .record_team_role(
+                                        agent_id,
+                                        request_type,
+                                        a.role,
+                                        &a.episode_id,
+                                        model,
+                                        usage,
+                                    )
+                                    .await;
+                            } else {
+                                telemetry.record(agent_id, request_type, model, usage).await;
+                            }
                         }
                     }
-                }
 
+                }).await;
                 return Ok(response.text);
             }
             Err(e) => {
+                if crate::credential_fingerprint::account_refusal_message(&e).is_some() { return Err(e); }
+                if crate::work_outcome::is_work_result(&e) { return Err(e); }
                 // Defensive: the `.mcp.json` spawn gate runs once before this
                 // loop (`call_claude_for_agent_impl`), so its refusal never
                 // reaches here today. Should a later change move it into the
                 // per-account spawn, it still must not count against the
                 // account or try the next one.
-                if duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&e) {
+                if duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&e)
+                    || is_admission_refusal(&e) {
+                    return Err(e);
+                }
+                // An autonomy pause refusal is not the account's fault, and every
+                // other account would be refused the same way.
+                if crate::autonomous_runtime::was_denied() {
                     return Err(e);
                 }
                 last_error = e.clone();
                 if is_billing_error(&e) {
                     // Billing/credit exhaustion: long cooldown (24h), mark unhealthy immediately
-                    warn!(account = %selected.id, error = %e, "Account billing exhausted — 24h cooldown");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account billing exhausted — 24h cooldown");
                     rotator.on_billing_exhausted(&selected.id).await;
                 } else if is_rate_limit_error(&e) {
                     rotator.on_rate_limited(&selected.id).await;
@@ -3160,7 +4095,7 @@ async fn call_with_rotation(
                 } else {
                     rotator.on_error(&selected.id).await;
                 }
-                warn!(account = %selected.id, error = %e, "Account failed, trying next");
+                warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account failed, trying next");
             }
         }
     }
@@ -3169,16 +4104,13 @@ async fn call_with_rotation(
     // Note: the AccountRotator already includes env-var and [api]-section keys
     // as accounts, so retrying with get_api_key() here would be redundant.
     //
-    // D7 (2026-09-08 incident): when the last error is an *authentication*
-    // failure, this is not "a bad minute" — every scheduled job in the
+    // D7 (2026-09-08 incident): when the last error is an authentication
+    // or quota failure, this is not "a bad minute" — every scheduled job in the
     // install is dead until a human pastes a new token. Raise the alarm once
     // per outage. Non-fatal and non-blocking-by-design: `record_outage`
     // swallows its own errors, so the caller's error string is unchanged.
-    if crate::channel_reply::classify_cli_failure(&last_error)
-        == crate::channel_reply::FailureReason::AuthFailed
-    {
-        crate::auth_outage::record_outage(home_dir, outage_agent_id(agent_id), &last_error).await;
-    }
+    let next_retry_at = rotator.next_retry_at("anthropic").await.map(|at| at.to_rfc3339());
+    crate::auth_outage::record_dispatch_failure(home_dir, outage_agent_id(agent_id), &last_error, Some("claude"), next_retry_at.as_deref()).await;
     Err(format!("All accounts exhausted. Last error: {last_error}"))
 }
 
@@ -3212,9 +4144,6 @@ async fn get_api_key(home_dir: &Path) -> String {
         .await
         .unwrap_or_default()
 }
-
-/// Hard max timeout — absolute safety net to kill truly hung processes.
-const HARD_MAX_TIMEOUT_SECS: u64 = 30 * 60; // 30 minutes
 
 /// Response from a Claude CLI call, including optional token usage telemetry.
 struct ClaudeResponse {
@@ -3267,6 +4196,7 @@ pub(crate) fn ingest_stream_json_event_for_native_tools(
                 open_native_calls.push((id, idx));
                 // Provisional success — corrected by a paired `tool_result`
                 // ("user" event, below), if one arrives.
+                crate::thinking::note_dispatch_tool(&name);
                 native_events.push(crate::runtime::NativeToolEvent {
                     tool_name: name,
                     success: true,
@@ -3349,8 +4279,7 @@ fn claude_tool_result_content_text(content: &serde_json::Value) -> Option<String
 
 /// Spawn a `claude` CLI process with streaming output and read the result.
 ///
-/// Uses `--output-format stream-json --verbose`. No idle timeout — the process
-/// runs until it completes or hits the hard max timeout (30 min safety net).
+/// Uses `--output-format stream-json --verbose`. Event silence and total runtime have independent bounded deadlines.
 /// An optional `on_progress` callback receives `ProgressEvent`s for keepalive
 /// and tool-use progress (used by channel reply; cron/dispatch pass `None`).
 ///
@@ -3358,24 +4287,87 @@ fn claude_tool_result_content_text(content: &serde_json::Value) -> Option<String
 async fn call_claude_streaming(
     cmd: &mut tokio::process::Command,
     on_progress: Option<&crate::channel_reply::ProgressCallback>,
+    protected_input: Option<(&Path, &str, &str, &str)>,
+    hard_max_timeout_secs: u64,
+    idle_timeout_secs: u64,
+    max_turns: u64,
+    mcp_observer: Option<(&Path, &str)>,
+    binding: Option<duduclaw_core::run_credential::SpawnBinding>,
 ) -> Result<ClaudeResponse, String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let final_dir = protected_input.map(|(dir, _, _, _)| dir.to_path_buf())
+        .or_else(|| mcp_observer.map(|(home, agent)| home.join("agents").join(agent)))
+        .or_else(|| cmd.as_std().get_current_dir().map(Path::to_path_buf));
+    let final_home = mcp_observer.map(|(home, _)| home.to_path_buf())
+        .or_else(|| final_dir.as_deref().and_then(duduclaw_core::preset::agent_home_dir))
+        .unwrap_or_else(duduclaw_core::platform::duduclaw_home);
+    let tier_model = protected_input.map(|(_, _, _, model)| model.to_owned()).unwrap_or_else(|| {
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        args.windows(2).find(|pair| pair[0] == "--model")
+            .and_then(|pair| pair[1].to_str()).unwrap_or("").to_owned()
+    });
+    let tier_agent = mcp_observer.map(|(_, agent)| agent)
+        .or_else(|| final_dir.as_deref().and_then(|dir| dir.file_name()).and_then(|id| id.to_str()));
+    let tier_permit = crate::model_tier::require(&final_home, tier_agent, &tier_model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
+    if protected_input.is_some() {
+        crate::on_behalf_of::access::check_final_main_spawn(
+            &final_home, final_dir.as_deref(), Some(cmd),
+        ).await?;
+    }
+
+    // This is the final signed config attached to this command. A protected
+    // runtime does not receive this employee stdio config, so observes no names.
+    let mcp_names = {
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        let config = args.windows(2).find(|pair| pair[0] == std::ffi::OsStr::new("--mcp-config"))
+            .map(|pair| Path::new(pair[1]));
+        crate::mcp_start::frozen_names(config)
+    };
 
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("claude CLI spawn error: {e}"))?;
-    let stdout = child.stdout.take().ok_or("failed to capture stdout")?;
+    #[cfg(target_os = "linux")]
+    let mut prompt_writer = None;
+    let mut child = if let Some((agent_dir, prompt, system_prompt, model)) = protected_input {
+        #[cfg(target_os = "linux")]
+        {
+            let (child, writer) = Box::pin(crate::isolation_mcp::runtime::spawn_claude(agent_dir, prompt, system_prompt, model)).await?;
+            prompt_writer = Some(writer);
+            child
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (agent_dir, prompt, system_prompt, model);
+            return Err(duduclaw_agent::mcp_spawn_gate::spawn_gate_error("此平台尚未提供原生隔離執行。"));
+        }
+    } else {
+        let admission = crate::autonomous_runtime::admit_current().await?;
+        crate::on_behalf_of::access::check_final_main_spawn(
+            &final_home, final_dir.as_deref(), Some(cmd),
+        ).await?;
+        let child = duduclaw_core::execution_gate::with_runtime(
+        duduclaw_core::execution_gate::RuntimeKind::Claude,
+        crate::process_group::spawn_model_bound(cmd, crate::process_group::execution_class(
+            duduclaw_core::execution_gate::ExecutionClass::EmployeeMain), binding),
+    ).await
+        .map_err(|e| crate::process_group::backend_error(e, "claude CLI spawn error"))?;
+        crate::autonomous_runtime::mark_handoff();
+        drop(admission);
+        child
+    };
+    let stdout = child.child().stdout.take().ok_or("failed to capture stdout")?;
     let mut reader = BufReader::new(stdout).lines();
 
     // Drain stderr asynchronously to prevent pipe buffer deadlock.
     // Without this, if claude CLI writes >64KB to stderr (common in verbose
     // mode), the pipe fills up and the child blocks forever.
-    let stderr = child.stderr.take();
+    let stderr = child.child().stderr.take();
     tokio::spawn(async move {
         if let Some(e) = stderr {
             let mut lines = BufReader::new(e).lines();
@@ -3383,11 +4375,12 @@ async fn call_claude_streaming(
         }
     });
 
-    // Split accumulators — same contract as the channel path: `assistant_text`
-    // appends (a reply is a sequence of text blocks, possibly across several
-    // `assistant` events), the terminal `result` event replaces. Overwriting per
-    // block kept only the last fragment of a long answer.
+    // The terminal result replaces the last assistant text segment.
+    let public_fallback = duduclaw_memory::feedback::CURRENT_SESSION_ID
+        .try_with(|sid| sid.as_deref().is_some_and(crate::channel_reply::assembly::public_session))
+        .unwrap_or(false);
     let mut assistant_text = String::new();
+    let mut partial_assistant_text = String::new();
     let mut result_text = String::new();
     let mut token_usage: Option<crate::cost_telemetry::TokenUsage> = None;
     let mut last_tool_reported: Option<String> = None;
@@ -3407,6 +4400,9 @@ async fn call_claude_streaming(
     // `extend_native_tool_events`'s doc comment).
     let mut native_events: Vec<crate::runtime::NativeToolEvent> = Vec::new();
     let mut open_native_calls: Vec<(String, usize)> = Vec::new();
+    // Thinking display (no-op without a reply-turn sink in scope).
+    let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
+    crate::thinking::set_step_tools(std::iter::empty());
 
     // Keepalive timer (90s) — only meaningful when on_progress is Some
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(
@@ -3414,24 +4410,49 @@ async fn call_claude_streaming(
     ));
     keepalive.reset();
 
+    let mut terminal_received = false;
+    let mut idle = crate::work_outcome::IdleWatch::new(idle_timeout_secs);
     // Hard max timeout — absolute safety net
-    let hard_deadline = tokio::time::sleep(std::time::Duration::from_secs(HARD_MAX_TIMEOUT_SECS));
+    let hard_deadline = tokio::time::sleep(std::time::Duration::from_secs(hard_max_timeout_secs));
     tokio::pin!(hard_deadline);
 
     loop {
+        if terminal_received { break; }
         tokio::select! {
             line_result = reader.next_line() => {
                 match line_result {
                     Ok(None) => break,
                     Err(e) => {
-                        let _ = child.kill().await;
+                        child.kill_and_reap().await;
                         return Err(format!("claude CLI read error: {e}"));
                     }
                     Ok(Some(line)) => {
+                        let line = duduclaw_core::run_credential::redact(&line).into_owned();
                         keepalive.reset();
                         if line.trim().is_empty() { continue; }
 
                         if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if let Some((home, agent)) = mcp_observer {
+                                if line.len() <= crate::mcp_start::MAX_INIT_BYTES {
+                                    crate::mcp_start::observe_init(home, agent, &mcp_names, &event);
+                                }
+                            }
+                            idle.observe(&event);
+                            if event.get("type").and_then(|v| v.as_str()) == Some("system")
+                                && event.get("subtype").and_then(|v| v.as_str()) == Some("init")
+                                && event.get("parent_tool_use_id").is_none_or(|v| v.is_null())
+                            {
+                                let tools = event.get("tools").and_then(|v| v.as_array())
+                                    .filter(|tools| tools.iter().all(|tool| tool.is_string()));
+                                crate::thinking::set_step_tools(tools.into_iter().flatten().filter_map(|v| v.as_str()));
+                            }
+                            // Partial `stream_event` lines stop here: never the
+                            // native-tool collector, never the answer text.
+                            if thinking.observe(&event)
+                                == crate::thinking::claude_stream::Flow::Consumed
+                            {
+                                continue;
+                            }
                             match event.get("type").and_then(|t| t.as_str()) {
                                 Some("result") => {
                                     // Terminal error from stream-json — promote to Err
@@ -3439,17 +4460,12 @@ async fn call_claude_streaming(
                                     // Previously this embedded "[error] ..." into
                                     // result_text which was then returned as Ok,
                                     // silently surfacing CLI errors as the reply.
-                                    if event.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                        let err_text = event
-                                            .get("result")
-                                            .and_then(|r| r.as_str())
-                                            .or_else(|| event.get("error").and_then(|e| e.as_str()))
-                                            .unwrap_or("Unknown stream-json error");
-                                        let _ = child.kill().await;
-                                        return Err(format!(
-                                            "claude CLI stream error: {err_text}"
-                                        ));
+                                    if let Some(error) = crate::work_outcome::result_error(&event, max_turns,
+                                        if result_text.is_empty() { &partial_assistant_text } else { &result_text }) {
+                                        crate::process_group::finish_terminal(&mut child, hard_deadline.deadline(), true).await;
+                                        return Err(error);
                                     }
+                                    terminal_received = true;
                                     if let Some(text) = event.get("result").and_then(|r| r.as_str()) {
                                         if !text.is_empty() {
                                             result_text = text.to_string();
@@ -3462,7 +4478,7 @@ async fn call_claude_streaming(
                                 Some("assistant") => {
                                     // Envelope-level error field (newer claude-code)
                                     if let Some(err) = event.get("error").and_then(|e| e.as_str()) {
-                                        let _ = child.kill().await;
+                                        child.kill_and_reap().await;
                                         return Err(format!(
                                             "claude CLI assistant error: {err}"
                                         ));
@@ -3476,14 +4492,14 @@ async fn call_claude_streaming(
                                         &event, &mut native_events, &mut open_native_calls,
                                     );
                                     if let Some(content) = event.pointer("/message/content").and_then(|c| c.as_array()) {
+                                        assistant_text = duduclaw_core::think_tags::last_assistant_text(content);
+                                        if !assistant_text.trim().is_empty() {
+                                            if !partial_assistant_text.is_empty() { partial_assistant_text.push_str("\n\n"); }
+                                            partial_assistant_text.push_str(&assistant_text);
+                                        }
                                         for block in content {
                                             let block_type = block.get("type").and_then(|t| t.as_str());
                                             match block_type {
-                                                Some("text") => {
-                                                    if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                                                        assistant_text.push_str(text);
-                                                    }
-                                                }
                                                 Some("tool_use") => {
                                                     // WP-A4 collector: handled once per
                                                     // event (not per block) below via
@@ -3507,7 +4523,9 @@ async fn call_claude_streaming(
                                                                 .get("input")
                                                                 .and_then(crate::channel_reply::parse_todo_write_input)
                                                             {
-                                                                cb(crate::channel_reply::ProgressEvent::TodoUpdate { todos });
+                                                                crate::thinking::emit_todos_and_persist(
+                                                                    todos, None, None, "", &mut 0, Some(cb),
+                                                                );
                                                                 last_tool_reported = Some(tool);
                                                                 continue;
                                                             }
@@ -3517,10 +4535,7 @@ async fn call_claude_streaming(
                                                             .as_ref()
                                                             .is_some_and(|prev| *prev == tool && detail.is_none());
                                                         if !dominated {
-                                                            cb(crate::channel_reply::ProgressEvent::ToolUse {
-                                                                tool: tool.clone(),
-                                                                detail,
-                                                            });
+                                                            crate::thinking::emit_tool_progress(tool.clone(), detail, Some(cb));
                                                             last_tool_reported = Some(tool);
                                                         }
                                                     }
@@ -3563,37 +4578,49 @@ async fn call_claude_streaming(
                 }
             }
 
+            _ = idle.expired() => {
+                child.kill_and_reap().await;
+                return Err(idle.outcome(if result_text.is_empty() { partial_assistant_text.clone() } else { result_text.clone() }).encode());
+            }
             _ = &mut hard_deadline => {
-                warn!("claude CLI hard timeout ({HARD_MAX_TIMEOUT_SECS}s) — killing process");
-                let _ = child.kill().await;
-                return Err(format!(
-                    "claude CLI hard timeout ({HARD_MAX_TIMEOUT_SECS}s, partial output: {} chars)",
-                    result_text.len()
-                ));
+                child.kill_and_reap().await;
+                return Err(crate::work_outcome::WorkOutcome::TimeoutTotal { seconds: hard_max_timeout_secs,
+                    partial: if result_text.is_empty() { partial_assistant_text.clone() } else { result_text.clone() } }.encode());
             }
         }
     }
 
-    let status = child.wait().await.map_err(|e| format!("wait error: {e}"))?;
+    thinking.finish();
+    #[cfg(target_os = "linux")]
+    if !terminal_received {
+        if let Some(writer) = prompt_writer.as_mut() { writer.finish().await?; }
+    }
+    let status = if terminal_received {
+        crate::process_group::finish_terminal(&mut child, hard_deadline.deadline(), false).await
+    } else {
+        Some(child.child().wait().await.map_err(|e| format!("wait error: {e}"))?)
+    };
+    // Preserve successful completion semantics; cancellation before this point
+    // drops the managed owner and terminates all descendants.
+    if !terminal_received { child.disarm(); }
     // Any non-zero exit is now a hard failure. Previously we only errored
     // when result_text was empty, which would surface CLI error text as
     // the "reply" whenever the stream-json layer accidentally wrote it.
-    if !status.success() {
+    if !terminal_received && !status.as_ref().is_some_and(|s| s.success()) {
         return Err(format!(
             "claude CLI exit {} (stream tail: {:?})",
-            status.code().unwrap_or(-1),
+            status.as_ref().and_then(|s| s.code()).unwrap_or(-1),
             result_text.chars().take(120).collect::<String>()
         ));
     }
 
-    // No authoritative `result` text (tool-use turn, or the CLI omitted it) —
-    // the accumulated assistant prose IS the reply.
-    let mut result_text = result_text;
-    if result_text.is_empty() && !assistant_text.is_empty() {
-        result_text = std::mem::take(&mut assistant_text);
-    }
-    let result_text = result_text.trim().to_string();
-    if result_text.is_empty() {
+    // No result: use only the last assistant text segment, never a transcript.
+    let result_text = duduclaw_core::think_tags::final_reply_text(
+        &result_text, &assistant_text, !public_fallback,
+    );
+    // Channel assembly owns the WebChat/public empty-answer retry. Let
+    // rotation record usage and account cost before it sees the empty text.
+    if result_text.is_empty() && !crate::channel_reply::assembly::current_session_retries_empty() {
         return Err("Empty response from claude CLI".to_string());
     }
 
@@ -3616,11 +4643,15 @@ async fn call_claude_streaming(
         text: result_text,
         usage: token_usage,
     })
+    }).await
 }
 
 // ── Delegation context (task-local) ──────────────────────────
 
 tokio::task_local! {
+    /// Per invocation provider marker for opt-in live dispatch steps.
+    static LIVE_CLAUDE_STEPS: Arc<std::sync::atomic::AtomicBool>;
+
     /// Delegation environment injected by the bus dispatcher before calling
     /// Claude CLI.  `prepare_claude_cmd` reads this to set per-subprocess
     /// env vars.  Thread-safe because each dispatch runs in its own
@@ -3632,6 +4663,11 @@ tokio::task_local! {
     /// The MCP `send_to_agent` tool reads this to register a delegation callback
     /// so the dispatcher can forward sub-agent responses back to the originating channel.
     pub static REPLY_CHANNEL: String;
+
+    /// B11: the AI employee whose own bot / app the [`REPLY_CHANNEL`]
+    /// conversation came in through (absent = shared bot / app). Exported as
+    /// [`duduclaw_core::ENV_REPLY_SENDER`] next to the reply channel.
+    pub static REPLY_SENDER: String;
 
     /// RFC-22 P1-7: caller agent_id for cost_telemetry attribution along the
     /// channel_reply path. Without this, `spawn_claude_cli_with_env` cannot
@@ -3665,24 +4701,11 @@ tokio::task_local! {
 ///
 /// When `capabilities` is provided, high-risk tools not explicitly enabled
 /// are added to `--disallowedTools` (deny-by-default security posture).
-/// RFC-23 §13.6: compute this spawn's `--mcp-config` override.
-///
-/// Unlike `channel_reply.rs`, this path deliberately passes **no**
-/// `--mcp-config` at all — the CLI auto-discovers `<work_dir>/.mcp.json`
-/// from the working directory. That auto-discovery is exactly what lets a
-/// customer's external MCP servers run unproxied on every dispatch / cron /
-/// heartbeat / goal-loop turn, so when redaction is active we take the
-/// discovery over: rewrite the config (external stdio servers routed through
-/// `duduclaw mcp-proxy`) into a per-spawn temp file and point the CLI at it.
-///
-/// `None` ⇒ nothing is added and the command line stays byte-identical to
-/// the pre-RFC-23 behaviour (no `--mcp-config`, no `--strict-mcp-config`,
-/// auto-discovery unchanged). `--strict-mcp-config` is only ever added
-/// together with the rewritten file — it is what stops the CLI from ALSO
-/// merging the ambient/global config once we start naming one explicitly.
-///
-/// `Err` ⇒ the third-party tool gate is needed and its config could not be
-/// produced; the spawn must be refused (2026-10-08 close-out).
+/// Pin a managed Claude spawn to its frozen MCP config. Every third-party
+/// server crosses the tool gate; built-in-only and missing files also get
+/// strict config flags so ambient sources cannot add ungated servers.
+/// A missing work directory means this is not an employee-config spawn.
+/// Any failure to produce the copy refuses the spawn.
 pub(crate) fn mcp_proxy_cli_args(
     home_dir: &Path,
     work_dir: Option<&Path>,
@@ -3691,9 +4714,6 @@ pub(crate) fn mcp_proxy_cli_args(
         return Ok(None);
     };
     let mcp_json = work_dir.join(".mcp.json");
-    if !mcp_json.exists() {
-        return Ok(None);
-    }
     let Some(proxied) = crate::redaction_proxy::maybe_proxy_mcp_config_in_lane(
         home_dir,
         &mcp_json,
@@ -3714,7 +4734,7 @@ pub(crate) fn mcp_proxy_cli_args(
 /// config source that overrides cwd auto-discovery.
 ///
 /// `explicit = None` ⇒ exactly [`mcp_proxy_cli_args`], i.e. the pre-existing
-/// behaviour (nothing at all unless redaction is active).
+/// behaviour (every configured working directory uses a frozen strict config).
 ///
 /// `explicit = Some(path)` is the Team-as-Agent case (design §4.3 E3). A role
 /// member's cwd is the *employee's* workspace, and the Claude CLI would
@@ -3725,9 +4745,8 @@ pub(crate) fn mcp_proxy_cli_args(
 /// `--strict-mcp-config` (which stops the CLI from ALSO merging the ambient
 /// and cwd configs) is what keeps cwd and identity independent.
 ///
-/// The explicit file still goes through the RFC-23 redaction rewrite when
-/// redaction is active, so a role member's external MCP servers are proxied
-/// exactly like anybody else's.
+/// The explicit file goes through the mandatory tool gate and optional
+/// redaction, so role members receive the same protections.
 ///
 /// A requested-but-missing explicit file still names that file with
 /// `--strict-mcp-config` (and logs a `warn`), so the CLI fails to start
@@ -3780,6 +4799,55 @@ fn mcp_config_cli_args(
     )))
 }
 
+/// Shared by dispatcher and channel/dashboard Claude spawns. Keep delegation
+/// proofs in the frozen built-in MCP entries, never the parent process env.
+pub(crate) fn signed_mcp_config_cli_args(
+    home_dir: &Path,
+    work_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    explicit: Option<&Path>,
+) -> Result<Option<(Vec<String>, Option<tempfile::TempPath>)>, String> {
+    let worker = config_dir.and_then(|dir| dir.file_name()).and_then(|id| id.to_str()).unwrap_or("");
+    let Some((mut args, guard)) = mcp_config_cli_args(home_dir, work_dir, explicit)? else {
+        return Ok(None);
+    };
+    let guard = bind_delegation_mcp_config(&mut args, guard,
+        || delegation_context_env(home_dir, worker, crate::runtime_config::claude_timeout_secs(home_dir, config_dir.or(work_dir))))?;
+    Ok(Some((args, guard)))
+}
+
+/// Bind only the DuDuClaw entry, keeping the proof out of Claude's process
+/// env and argv. A new mode-0600 temp file never alters persistent agent config.
+fn bind_delegation_mcp_config(
+    args: &mut [String],
+    guard: Option<tempfile::TempPath>,
+    mut mint_env: impl FnMut() -> Vec<(String, String)>,
+) -> Result<Option<tempfile::TempPath>, String> {
+    let Some(path) = args.get(1) else { return Err("missing MCP config argument".into()); };
+    // Preserve the existing fail-closed missing-config branch.
+    if !Path::new(path).exists() { return Ok(guard); }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read frozen MCP config: {e}"))?;
+    let mut config: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid frozen MCP config: {e}"))?;
+    if let Some(servers) = config.get_mut("mcpServers").and_then(serde_json::Value::as_object_mut) {
+        for (name, server) in servers {
+            if !duduclaw_core::mcp_proxy_rewrite::is_builtin_slot_name(name) { continue; }
+            // The preceding gate replaced each built-in alias with its host-owned
+            // definition. Each slot starts a distinct MCP process and needs its
+            // own nonce; sharing a proof would trip replay protection.
+            let server = server.as_object_mut().ok_or("invalid DuDuClaw MCP config")?;
+            let target = server.entry("env").or_insert_with(|| serde_json::json!({}))
+                .as_object_mut().ok_or("invalid DuDuClaw MCP environment")?;
+            for (name, value) in mint_env() { target.insert(name, serde_json::json!(value)); }
+        }
+    }
+    let mut file = tempfile::NamedTempFile::new().map_err(|e| format!("cannot freeze delegation config: {e}"))?;
+    serde_json::to_writer(&mut file, &config).map_err(|e| format!("cannot write delegation config: {e}"))?;
+    let path = file.into_temp_path();
+    args[1] = path.to_string_lossy().into_owned();
+    Ok(Some(path))
+}
+
 /// Guards whose lifetime must cover the spawned child: the temp files the
 /// command line points at are deleted when these drop.
 ///
@@ -3789,13 +4857,18 @@ fn mcp_config_cli_args(
 /// child and drops it afterwards.
 #[allow(dead_code)]
 pub(crate) struct ClaudeCmdGuards {
+    identity: crate::run_identity::RunGuard,
     /// `--system-prompt-file` temp file (BE-C1).
     prompt: Option<tempfile::TempPath>,
-    /// RFC-23 §13.6 `--mcp-config` rewritten config, when redaction is active.
+    /// Frozen `--mcp-config` copy, held through child exit.
     mcp_proxy: Option<tempfile::TempPath>,
     /// `(agent, turn) → reply channel` registration for the computer-use
     /// route's confirmations; lives as long as the spawned CLI.
     turn: Option<crate::computer_use_sessions::turns::TurnGuard>,
+    /// `(agent, turn) → person` for the knowledge route, inside a channel
+    /// reply turn; lives as long as the spawned CLI.
+    knowledge: Option<crate::knowledge::turn_requesters::RequesterGuard>,
+    principal_context: Option<crate::on_behalf_of::context::ContextGuard>,
 }
 
 fn prepare_claude_cmd(
@@ -3846,6 +4919,12 @@ fn prepare_claude_cmd(
     // Identity-scoped config directory. Defaults to the cwd — which IS the
     // agent directory for every caller but a team role member.
     let config_dir = identity.config_dir.or(work_dir);
+    let resolved = duduclaw_core::turn_limits::max_turns(home_dir, config_dir);
+    let max_turns = if identity.work_turn { resolved } else {
+        resolved.min(duduclaw_core::turn_limits::DEFAULT_MAX_TURNS)
+    };
+    let budget_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, max_turns);
+    let system_prompt = budget_prompt.as_str();
     let git_env_granted = duduclaw_core::apply_agent_cli_env_allowlist_for(&mut cmd, capabilities);
     // A team role is a short-lived `-p` main conversation, so give its
     // otherwise stable role/identity prefix the one-hour cache window. This
@@ -3884,9 +4963,11 @@ fn prepare_claude_cmd(
         cmd.current_dir(dir);
     }
     // RFC-23 §13.6: override that auto-discovery with a proxied copy when
-    // redaction is active (see `mcp_proxy_cli_args`). `None` ⇒ no flags at
+    // the managed MCP gate runs (see `mcp_proxy_cli_args`). `None` ⇒ no flags at
     // all, auto-discovery unchanged.
-    let mcp_proxy_guard = match mcp_config_cli_args(home_dir, work_dir, identity.mcp_config)? {
+    let mcp_proxy_guard = match signed_mcp_config_cli_args(
+        home_dir, work_dir, config_dir, identity.mcp_config,
+    )? {
         Some((args, guard)) => {
             cmd.args(&args);
             guard
@@ -3899,6 +4980,8 @@ fn prepare_claude_cmd(
     // spike) at the cost of OAuth — caller is responsible for setting
     // `ANTHROPIC_API_KEY` in env_vars.
     let bare_mode = BARE_MODE.try_with(|b| *b).unwrap_or(false);
+    let hook_args = crate::agent_hook_installer::claude_hook_args(home_dir, config_dir, bare_mode)?;
+    cmd.args(&hook_args);
     if bare_mode {
         cmd.arg("--bare");
     }
@@ -3906,8 +4989,6 @@ fn prepare_claude_cmd(
     cmd.args([
         "-p",
         prompt,
-        "--model",
-        model,
         "--output-format",
         "stream-json",
         "--verbose",
@@ -3928,8 +5009,22 @@ fn prepare_claude_cmd(
         // per-agent `allowed_tools` override (HS12) can narrow it.
         // Allow enough agentic turns for complex tasks (read → think → write).
         "--max-turns",
-        "50",
+        &max_turns.to_string(),
     ]);
+    // An unset model (`[model] utility = ""`, a failover with no model) must
+    // leave the choice to the CLI. `--model ""` was sent verbatim before
+    // 2026-10-22; in that day's logs only those calls failed with
+    // `assistant error: unknown` (correlation, not yet reproduced).
+    if !model.trim().is_empty() {
+        cmd.args(["--model", model]);
+    }
+    // Thinking display: `--include-partial-messages` only inside a reply turn
+    // whose viewer reads thinking text live; dispatch / cron / heartbeat have
+    // no sink in scope, so their argv is byte-identical to before.
+    cmd.args(crate::thinking::claude_stream::extra_args(
+        &crate::thinking::policy(),
+        claude_path,
+    ));
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
     // verified on Claude Code 2.1.258 (`--help`), per-invocation only (the CLI
@@ -3972,6 +5067,7 @@ fn prepare_claude_cmd(
     cmd.args(["--allowedTools", &allowed_csv]);
 
     let mut denied = caps.disallowed_tools();
+    denied.push("AskUserQuestion".into());
     // WP3 (PORTICO) auxiliary enforcement: fold in any `scoped_tools` that lack
     // an active task-scoped grant. `config_dir` is the agent directory, from which
     // the helper derives home + agent_id and reads the shared grant store
@@ -4004,11 +5100,11 @@ fn prepare_claude_cmd(
         // Read-only explore lane: only the read built-ins exist, whatever
         // minimal_context says, and the DuDuClaw MCP server (inherited env)
         // lists and allows only read / draft tools.
-        cmd.args(["--setting-sources", "project,local"]);
+        if hook_args.is_empty() { cmd.args(["--setting-sources", "project,local"]); }
         cmd.args(["--tools", &lane_tools.join(",")]);
         cmd.env(duduclaw_core::ENV_LANE, duduclaw_core::LANE_EXPLORE);
     } else if duduclaw_core::agent_toml::resolve_minimal_context(config_dir) {
-        cmd.args(["--setting-sources", "project,local"]);
+        if hook_args.is_empty() { cmd.args(["--setting-sources", "project,local"]); }
         let tools =
             caps.minimal_builtin_tools(&duduclaw_core::types::DISPATCH_DEFAULT_BUILTIN_TOOLS);
         cmd.args(["--tools", &tools.join(",")]);
@@ -4067,20 +5163,16 @@ fn prepare_claude_cmd(
     // Prevent "nested session" error when gateway was launched from a Claude Code session
     cmd.env_remove("CLAUDECODE");
 
-    // Inject delegation context if running inside a dispatcher/cron task.
-    // These env vars propagate to the MCP server subprocess so it can
-    // enforce depth limits without trusting LLM-supplied tool params.
-    match DELEGATION_ENV.try_with(|env| {
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-    }) {
-        Ok(()) => { /* delegation context injected */ }
-        Err(_) => {
-            // Task-local not set — this is normal for regular chat (non-delegation).
-            // Delegation depth tracking is not needed for direct user→agent chat.
-            debug!("No DELEGATION_ENV task-local — delegation depth tracking inactive");
-        }
+    // The signed context belongs only to the DuDuClaw MCP child's env in
+    // the frozen config. Third-party MCPs and Claude's shell do not inherit it.
+    for name in [duduclaw_core::identity_token::ENV_DELEGATION_CONTEXT,
+        duduclaw_core::identity_token::ENV_DELEGATION_AUDIT_TOKEN,
+        duduclaw_core::ENV_DELEGATION_SENDER, duduclaw_core::ENV_DELEGATION_ORIGIN,
+        duduclaw_core::ENV_DELEGATION_DEPTH] {
+        cmd.env_remove(name);
+    }
+    if let Ok(Some(hop)) = DELEGATION_ENV.try_with(|env| env.get(duduclaw_core::ENV_HOP_DEPTH).cloned()) {
+        cmd.env(duduclaw_core::ENV_HOP_DEPTH, hop);
     }
 
     // Inject channel reply context so `send_to_agent` MCP tool can register
@@ -4088,6 +5180,11 @@ fn prepare_claude_cmd(
     if let Ok(channel) = REPLY_CHANNEL.try_with(|ch| ch.clone()) {
         cmd.env(duduclaw_core::ENV_REPLY_CHANNEL, &channel);
     }
+    if let Some(sender) = reply_sender() {
+        cmd.env(duduclaw_core::ENV_REPLY_SENDER, &sender);
+    }
+    // RM-124: the WebChat conversation this turn answers (webchat turns only).
+    crate::scheduled_webchat::inject_env(&mut cmd);
 
     // v1.10: Inject wiki RL trust feedback context so the MCP server can
     // attach turn_id / session_id to sub-agent dispatch BusMessages.
@@ -4108,25 +5205,62 @@ fn prepare_claude_cmd(
     if let Some((k, v)) = crate::runtime::round_task_env() {
         cmd.env(k, v);
     }
+    cmd.env_remove(duduclaw_core::egress_guard::ENV_TURN_ALIAS);
+    if let Some(turn) = crate::runtime_turn::current() {
+        cmd.env(duduclaw_core::egress_guard::ENV_TURN_ALIAS, turn);
+    }
     crate::memory_provenance::inject_turn_user_message_env(&mut cmd);
     crate::memory_provenance::inject_dispatch_run_env(&mut cmd);
+    // The person this turn or run is for (never an inherited gateway value).
+    crate::on_behalf_of::inject_env(&mut cmd);
 
     // The spawned employee is the one whose identity owns this spawn's
     // config directory (its `.mcp.json` names the same id). Recorded only
     // while the guards live, i.e. while the CLI runs.
-    let turn = config_dir
+    let spawned = config_dir
         .and_then(|d| d.file_name())
-        .and_then(|n| n.to_str())
-        .and_then(crate::computer_use_sessions::turns::register_current_turn);
+        .and_then(|n| n.to_str());
+    let turn = spawned.and_then(crate::turn_context::register_current_turn);
+    let knowledge = spawned.and_then(crate::knowledge::turn_requesters::register_current_turn);
+    let principal_context =
+        spawned.and_then(|agent| crate::on_behalf_of::context::register(home_dir, agent));
+    crate::on_behalf_of::context::inject(&mut cmd, principal_context.as_ref());
 
+    // RM-166: the spawned employee's own identity pair for the
+    // agent-file-guard hook, which inherits this CLI's (allowlist-cleared)
+    // env. `config_dir` is the directory whose hook settings this spawn loads
+    // (`claude_hook_args` above), i.e. the employee this spawn runs for — a
+    // team role member gets its own scaffold's identity, never its parent's.
+    crate::agent_hook_installer::apply_hook_identity_env(&mut cmd, config_dir);
+
+    let run_identity = crate::run_identity::issue(home_dir, spawned.unwrap_or("system"), "claude",
+        crate::runtime_config::claude_timeout_secs(home_dir, config_dir))?;
+    run_identity.apply(&mut cmd);
     Ok((
         cmd,
         ClaudeCmdGuards {
+            identity: run_identity,
             prompt: prompt_guard,
             mcp_proxy: mcp_proxy_guard,
             turn,
+            knowledge,
+            principal_context,
         },
     ))
+}
+
+/// Exercise the actual CLI preparation/registration boundary without starting
+/// a model process. The guards live across the simulated MCP request.
+#[cfg(test)]
+pub(crate) async fn execution_source_prepared_cli_test<F, Fut>(home: &Path, agent: &str, request: F) -> Fut::Output
+where F: FnOnce(String) -> Fut, Fut: std::future::Future {
+    let dir = home.join("agents").join(agent);
+    let (command, _guards) = prepare_claude_cmd("claude-fixture", "report", "fixture-model", "",
+        None, Some(&dir), home, None, SpawnIdentity::default()).unwrap();
+    let turn = command.as_std().get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new(duduclaw_core::ENV_TRUST_TURN_ID))
+        .and_then(|(_, value)| value).and_then(|value| value.to_str()).unwrap().to_owned();
+    request(turn).await
 }
 
 #[cfg(test)]
@@ -4139,6 +5273,71 @@ mod role_cache_ttl_tests {
             .find(|(name, _)| *name == std::ffi::OsStr::new(key))
             .and_then(|(_, value)| value)
             .map(|value| value.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn claude_run_credential_reaches_bridge_inherited_environment() {
+        use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, RunCredential};
+        let home = tempfile::tempdir().unwrap();
+        let (command, _guards) = prepare_claude_cmd("claude-fixture", "report", "fixture-model", "",
+            None, None, home.path(), None, SpawnIdentity::default()).unwrap();
+        let mut inherited: std::collections::HashMap<String, String> = command.as_std().get_envs()
+            .filter_map(|(k, v)| v.map(|v| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))).collect();
+        let proof = inherited[ENV_RUN_CREDENTIAL].clone();
+        assert!(RunCredential::parse(proof.clone()).is_some());
+        let def = crate::remote_mcp::bridge_def::installed_def(home.path(), "worker", "service").unwrap();
+        let exe = duduclaw_core::resolve_duduclaw_bin();
+        let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home.path(), "worker", &exe);
+        let config = crate::redaction_proxy::rewrite_mcp_config_for_proxy(
+            &serde_json::json!({"mcpServers":{"service":def}}), &exe, &own).unwrap();
+        let env = config["mcpServers"]["service"]["env"].as_object().unwrap();
+        for (key, value) in env { if let Some(value) = value.as_str() { inherited.insert(key.clone(), value.into()); } }
+        assert_eq!(inherited[ENV_RUN_CREDENTIAL], proof);
+        assert!(!config.to_string().contains(&proof));
+    }
+
+    #[tokio::test]
+    async fn local_backend_equivalence_claude_runner() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut command, _guards) = prepare_claude_cmd(
+            "claude-fixture", "繁體中文 $HOME; next\nline", "fixture-model", "stable",
+            None, None, home.path(), None, SpawnIdentity::default(),
+        ).unwrap();
+        command.env("CLAUDE_CONFIG_DIR", "fixture account").env_remove("ANTHROPIC_API_KEY");
+        let before = duduclaw_core::execution_gate::command_snapshot(&command);
+        // Independent legacy argv/env/cwd oracle; only the generated prompt path varies.
+        let mut expected = duduclaw_core::platform::async_command_for("claude-fixture");
+        duduclaw_core::apply_agent_cli_env_allowlist(&mut expected);
+        expected.args(["-p", "繁體中文 $HOME; next\nline", "--output-format", "stream-json",
+            "--verbose", "--permission-mode", "auto", "--max-turns", "50",
+            "--model", "fixture-model", "--allowedTools",
+            "mcp__duduclaw__*,WebSearch,WebFetch,Read,Write,Edit,Glob,Grep,Bash,TodoWrite",
+            "--disallowedTools", "computer,AskUserQuestion"]);
+        if duduclaw_core::agent_toml::resolve_minimal_context(None) {
+            expected.args(["--setting-sources", "project,local", "--tools",
+                "Bash,Edit,Glob,Grep,Read,TodoWrite,WebFetch,WebSearch,Write"]);
+        }
+        let prompt_file = _guards.prompt.as_ref().expect("system prompt fixture file");
+        assert_eq!(std::fs::read_to_string(prompt_file).unwrap(), duduclaw_core::turn_limits::budget_prompt("stable", 50));
+        expected.arg("--system-prompt-file").arg(prompt_file);
+        expected.env_remove("CLAUDECODE")
+            .env_remove(duduclaw_core::egress_guard::ENV_TURN_ALIAS)
+            .env_remove(duduclaw_core::ENV_ON_BEHALF_OF)
+            .env_remove(crate::on_behalf_of::context::ENV_CONTEXT)
+            .env("CLAUDE_CONFIG_DIR", "fixture account")
+            .env_remove("ANTHROPIC_API_KEY");
+        let _proof = crate::run_identity::assert_command_identity(&command, true);
+        for (name, value) in command.as_std().get_envs() {
+            if name == duduclaw_core::run_credential::ENV_RUN_CREDENTIAL
+                || name == duduclaw_core::run_credential::ENV_IDENTITY_URL
+                || name == duduclaw_core::run_credential::ENV_IDENTITY_ENDPOINT
+                || name == duduclaw_core::run_credential::ENV_IDENTITY_SERVER {
+                if let Some(value) = value { expected.env(name, value); }
+                else { expected.env_remove(name); }
+            }
+        }
+        assert_eq!(before, duduclaw_core::execution_gate::command_snapshot(&expected));
+        assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(), before);
     }
 
     #[test]
@@ -4162,6 +5361,7 @@ mod role_cache_ttl_tests {
                 tmp.path(),
                 None,
                 SpawnIdentity {
+                    work_turn: false,
                     config_dir,
                     mcp_config: None,
                 },
@@ -4183,6 +5383,129 @@ mod role_cache_ttl_tests {
     }
 }
 
+#[cfg(test)]
+mod rm166_identity_env_tests {
+    //! RM-166: the agent-file-guard hook inherits the Claude CLI's env, so the
+    //! dispatch / cron / heartbeat / goal-loop / team-role spawn must carry
+    //! the spawned employee's own identity pair — and nobody else's.
+    use super::*;
+
+    fn env_of(cmd: &tokio::process::Command, key: &str) -> Option<String> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new(key))
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned())
+    }
+
+    fn build(home: &Path, config_dir: Option<&Path>) -> tokio::process::Command {
+        prepare_claude_cmd(
+            "claude",
+            "PING",
+            "claude-sonnet-4-6",
+            "stable",
+            None,
+            None,
+            home,
+            None,
+            SpawnIdentity { work_turn: false, config_dir, mcp_config: None },
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn rm166_claude_spawn_carries_only_the_spawned_employees_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let key = duduclaw_core::ensure_identity_key(home).unwrap();
+        let alice = home.join("agents/alice");
+        std::fs::create_dir_all(&alice).unwrap();
+
+        let cmd = build(home, Some(&alice));
+        assert_eq!(env_of(&cmd, duduclaw_core::ENV_AGENT_ID).as_deref(), Some("alice"));
+        let token = env_of(&cmd, duduclaw_core::ENV_HOOK_TOKEN).expect("strict mode needs the hook token");
+        assert!(duduclaw_core::verify_hook_token(&key, "alice", &token));
+        assert!(!duduclaw_core::verify_hook_token(&key, "bob", &token));
+
+        // A team role member runs as its own scaffold, never as its parent.
+        let role = home.join("agents/.ephemeral/eph-role");
+        std::fs::create_dir_all(&role).unwrap();
+        std::fs::write(
+            role.join("agent.toml"),
+            "[team_member]\nrole = \"planner\"\ntask_id = \"t1\"\nround = 1\nparent = \"alice\"\n",
+        )
+        .unwrap();
+        let cmd = build(home, Some(&role));
+        assert_eq!(env_of(&cmd, duduclaw_core::ENV_AGENT_ID).as_deref(), Some("eph-role"));
+        let token = env_of(&cmd, duduclaw_core::ENV_HOOK_TOKEN).unwrap();
+        assert!(duduclaw_core::verify_hook_token(&key, "eph-role", &token));
+        assert!(!duduclaw_core::verify_hook_token(&key, "alice", &token));
+
+        // No employee directory ⇒ no identity at all.
+        let none = build(home, None);
+        assert_eq!(env_of(&none, duduclaw_core::ENV_AGENT_ID), None);
+        assert_eq!(env_of(&none, duduclaw_core::ENV_HOOK_TOKEN), None);
+        assert_eq!(env_of(&none, duduclaw_core::ENV_AGENT_TOKEN), None);
+    }
+
+    /// RM-166 round 2 (finding 5): the Claude CLI env carries the hook-only
+    /// token and never the full identity token — an inherited one is
+    /// removed — and the hook token does not pass the MCP identity check.
+    #[test]
+    fn rm166b_claude_cli_env_lacks_the_agent_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::write(home.join("config.toml"), "[delegation]\nrequire_identity_token = true\n").unwrap();
+        duduclaw_core::ensure_identity_key(home).unwrap();
+        let alice = home.join("agents/alice");
+        std::fs::create_dir_all(&alice).unwrap();
+
+        let mut cmd = build(home, Some(&alice));
+        // An identity token that reached the command some other way (an
+        // ambient gateway env, a future allowlist entry) is removed again.
+        cmd.env(duduclaw_core::ENV_AGENT_TOKEN, "inherited");
+        crate::agent_hook_installer::apply_hook_identity_env(&mut cmd, Some(&alice));
+        // Effective environment: no value for the full identity token.
+        assert_eq!(env_of(&cmd, duduclaw_core::ENV_AGENT_TOKEN), None);
+        // Not inherited either. Under `env_clear()` (the spawn allowlist) std
+        // drops a removed key from its map instead of recording `None`, so
+        // probe which mode the command is in: a removed probe key stays
+        // listed as `None` when inheriting, and vanishes when cleared.
+        let listed = |cmd: &tokio::process::Command, key: &str| {
+            cmd.as_std().get_envs().find(|(name, _)| *name == std::ffi::OsStr::new(key)).map(|(_, v)| v.is_none())
+        };
+        let mut probe = tokio::process::Command::new("true");
+        probe.env_clear();
+        probe.env_remove("RM166_PROBE");
+        let clear_drops_entries = listed(&probe, "RM166_PROBE").is_none();
+        assert!(clear_drops_entries, "std semantics: env_clear drops removed keys");
+        let cleared = {
+            // The spawn command is cleared iff an ambient-style removal leaves no entry.
+            let mut c = cmd;
+            c.env_remove("RM166_PROBE");
+            let cleared = listed(&c, "RM166_PROBE").is_none();
+            cmd = c;
+            cleared
+        };
+        assert!(
+            cleared || listed(&cmd, duduclaw_core::ENV_AGENT_TOKEN) == Some(true),
+            "inherit mode must carry an explicit removal; clear mode must not list the token"
+        );
+        assert_ne!(listed(&cmd, duduclaw_core::ENV_AGENT_TOKEN), Some(false), "token has no value");
+        let hook = env_of(&cmd, duduclaw_core::ENV_HOOK_TOKEN).unwrap();
+        assert_eq!(
+            duduclaw_core::verify_identity_claim(home, "alice", &hook, true),
+            duduclaw_core::IdentityVerdict::Rejected,
+            "a hook token is not an MCP identity"
+        );
+        assert_eq!(
+            duduclaw_core::verify_hook_claim(home, "alice", &hook, true),
+            duduclaw_core::IdentityVerdict::Verified
+        );
+    }
+}
+
 /// Call claude CLI with custom env vars (supports both OAuth and API key).
 async fn call_claude_with_env(
     prompt: &str,
@@ -4196,7 +5519,33 @@ async fn call_claude_with_env(
     // Team-as-Agent: identity-scoped config dir + explicit `--mcp-config`.
     identity: SpawnIdentity<'_>,
 ) -> Result<ClaudeResponse, String> {
+    #[cfg(test)]
+    if let Ok(error) = TEST_WORK_ERROR.try_with(|(error, calls)| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); error.clone()
+    }) { return Err(error); }
+    let home = identity.config_dir.or(work_dir).and_then(duduclaw_core::preset::agent_home_dir)
+        .unwrap_or_else(duduclaw_core::platform::duduclaw_home);
+    let observer_agent = identity.config_dir.or(work_dir).and_then(|dir| dir.file_name()).and_then(|s| s.to_str()).unwrap_or("system").to_string();
+    let hard_max_timeout_secs = crate::runtime_config::claude_timeout_secs(&home, identity.config_dir.or(work_dir));
+    let _owner_ask_turn = crate::turn_context::register_current_turn(&observer_agent);
+    let owner_ask_prompt = crate::prompt_identity::with_owner_ask_for_cli(
+        system_prompt, &home, &observer_agent, capabilities,
+    ).await;
+    let system_prompt = owner_ask_prompt.as_str();
+    if duduclaw_core::execution_gate::isolation_required() {
+        if !env_vars.is_empty() || effort.is_some() || identity.mcp_config.is_some() {
+            return Err(protected_claude_options_refusal());
+        }
+        let agent_dir = identity.config_dir.or(work_dir).ok_or_else(protected_claude_options_refusal)?;
+        // The root-owned plan always enforces `--max-turns 50` (it carries no
+        // range yet): the prompt sentence and the classification must say 50.
+        let system_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, 50)
+            .replace(crate::direct_api::CACHE_SPLIT_MARKER, "");
+        let mut marker = tokio::process::Command::new("root-selected-claude");
+        return call_claude_streaming(&mut marker, None, Some((agent_dir, prompt, &system_prompt, model)), hard_max_timeout_secs, crate::runtime_config::idle_timeout_secs(&home, identity.config_dir.or(work_dir)), 50, Some((&home, &observer_agent)), None).await;
+    }
     let claude = duduclaw_core::which_claude().ok_or("Claude CLI not found")?;
+    crate::thinking::claude_stream::warm_version_cache(&crate::thinking::policy(), &claude).await;
     // `_cmd_guards` holds the `--system-prompt-file` and (RFC-23 §13.6)
     // `--mcp-config` temp files; both must outlive the child below.
     let (mut cmd, _cmd_guards) = prepare_claude_cmd(
@@ -4211,13 +5560,9 @@ async fn call_claude_with_env(
         identity,
     )?;
 
-    for (key, value) in env_vars {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
-        }
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env_vars);
+
+    _cmd_guards.identity.apply(&mut cmd);
 
     // Native OS sandbox (opt-in via `[capabilities] native_sandbox`). Layered on
     // top of the `--allowedTools`/`--disallowedTools` restrictions; fail-closed
@@ -4227,7 +5572,18 @@ async fn call_claude_with_env(
     // outside its workspace (e.g. `~/.claude`).
     crate::runtime::apply_native_sandbox(&mut cmd, capabilities, work_dir, "claude")?;
 
-    call_claude_streaming(&mut cmd, None).await
+    // Report the budget on the actual command, not a config re-read after spawn.
+    let applied_max_turns = cmd.as_std().get_args().zip(cmd.as_std().get_args().skip(1))
+        .find(|(key, _)| *key == std::ffi::OsStr::new("--max-turns"))
+        .and_then(|(_, value)| value.to_str().and_then(|n| n.parse::<u64>().ok()))
+        .filter(|n| *n > 0).ok_or("Claude command has no valid applied step budget")?;
+    call_claude_streaming(&mut cmd, None, None, hard_max_timeout_secs,
+        crate::runtime_config::idle_timeout_secs(&home, identity.config_dir.or(work_dir)), applied_max_turns, Some((&home, &observer_agent)), Some(_cmd_guards.identity.spawn_binding())).await
+}
+
+pub(crate) fn protected_claude_options_refusal() -> String {
+    duduclaw_agent::mcp_spawn_gate::spawn_gate_error(
+        "受保護模式尚不支援這次要求的執行選項或登入來源；已停止執行，請由管理員檢查設定。")
 }
 
 // ---------------------------------------------------------------------------
@@ -4580,6 +5936,32 @@ mod rate_limit_classifier_tests {
         let mixed = format!("usage limit reached; last frame: {ADVISORY_FRAME}");
         assert!(is_rate_limit_error(&mixed));
     }
+
+    /// 2026-10-22: the exact strings the gateway logged while a weekly-capped
+    /// subscription refused every call.
+    #[test]
+    fn cli_rate_limit_error_code_classifies() {
+        assert!(is_rate_limit_error(
+            "claude CLI assistant error: rate_limit"
+        ));
+        assert!(is_rate_limit_error(
+            "All accounts exhausted. Last error: claude CLI assistant error: rate_limit"
+        ));
+    }
+
+    #[test]
+    fn other_cli_error_codes_do_not_classify() {
+        assert!(!is_rate_limit_error("claude CLI assistant error: unknown"));
+        assert!(!is_rate_limit_error(
+            "claude CLI assistant error: authentication_failed"
+        ));
+        // Advisory field names start with `rate_limit` but are not the code.
+        assert!(!is_rate_limit_error(
+            "claude CLI assistant error: rate_limit_info"
+        ));
+        // The bare token outside the CLI error shape is not enough either.
+        assert!(!is_rate_limit_error("field rate_limit present in frame"));
+    }
 }
 
 #[cfg(test)]
@@ -4837,6 +6219,16 @@ mod chain_tests {
     // ── G1: failover classification ─────────────────────────────────────
 
     #[test]
+    fn budget_402_refusal_is_terminal_for_direct_api_chain() {
+        let refusal = crate::budget::BudgetRefusal(crate::budget::BudgetVerdict::Deny {
+            scope: "daily", spent_cents: 40200, cap_cents: 40200,
+        });
+        assert!(refusal.to_string().contains("402.00"));
+        assert!(!is_chain_failover(&refusal.legacy_message()));
+        assert!(!is_billing_error(&refusal.legacy_message()));
+    }
+
+    #[test]
     fn chain_failover_classification_strings() {
         assert!(is_chain_failover("HTTP 429 rate limit"));
         assert!(is_chain_failover("insufficient credit balance"));
@@ -4872,6 +6264,37 @@ mod chain_tests {
     }
 
     // ── G1: chain driver (failover advances / terminal short-circuits) ──
+
+    #[tokio::test]
+    async fn model_chain_advances_stream_epoch_and_resets_once() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        for sent in [false, true] {
+            let home = home();
+            let (sink, events) = rig(home.path());
+            let candidates = vec!["a".into(), "b".into(), "c".into()];
+            let result = crate::thinking::scope_turn(Some(Arc::new(sink)),
+                drive_direct_api_chain(&candidates, |model| async move {
+                    crate::thinking::emit_answer_delta(
+                        if model == "c" { "第三模型。 " } else if sent { "舊模型。 " } else { "<thi" },
+                        0, "fixture",
+                    );
+                    if model == "c" { Ok("正式答案".into()) }
+                    else { Err(ChainError { message: "503 unavailable".into(), failover: true }) }
+                }),
+            ).await.unwrap();
+            assert_eq!(result, "正式答案");
+            let events = events.lock().unwrap();
+            if sent {
+                assert_eq!(events.len(), 2);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0 && d.text == "舊模型。 "));
+                assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+            } else {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 2 && d.text == "第三模型。 "));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn chain_failover_advances_then_succeeds() {
@@ -4999,18 +6422,53 @@ mod chain_tests {
         );
     }
 
+    #[test]
+    fn mcp_client_envs_use_the_explicit_home_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let key = duduclaw_core::ensure_identity_key(home.path()).unwrap();
+        let envs = mcp_client_envs_in("agnes", home.path());
+        let pairs: std::collections::HashMap<_, _> = envs.into_iter().collect();
+        assert_eq!(pairs["DUDUCLAW_HOME"], home.path().to_string_lossy());
+        assert_eq!(pairs[duduclaw_core::ENV_AGENT_TOKEN], duduclaw_core::mint_identity_token(&key, "agnes"));
+    }
+
     /// P2-B N4: the openai-compat tool loop's MCP server gets the turn and
     /// run in scope.
+    /// 2026-10-20: a `.mcp.json` the gate cannot read refuses the tool
+    /// loop (`Err`, spawn-gate prefixed) before any MCP server starts; the
+    /// openai-compat runtime returns it, the other callers degrade.
+    #[tokio::test]
+    async fn a_malformed_mcp_json_refuses_the_tool_loop_and_the_others_degrade() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents").join("trader");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".mcp.json"), "{ not json").unwrap();
+        let err = build_mcp_tool_registry_checked_in("trader", home.path())
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&err),
+            "{err}"
+        );
+        assert!(tools_or_degrade::<()>("trader", Err(err)).is_none());
+        assert_eq!(tools_or_degrade("trader", Ok(Some(7))), Some(7));
+    }
+
     #[tokio::test]
     async fn mcp_client_envs_carry_the_turn_and_run_in_scope() {
         let envs = crate::memory_provenance::DISPATCH_RUN
             .scope(Some(("dispatch:agnes".into(), "k1".into())), async {
                 duduclaw_memory::feedback::CURRENT_TURN_ID
-                    .scope(Some("t-3".into()), async { mcp_client_envs("agnes") })
+                    .scope(Some("t-3".into()), async {
+                        duduclaw_memory::feedback::CURRENT_SESSION_ID
+                            .scope(Some("webchat:rm182".into()), async { mcp_client_envs("agnes") }).await
+                    })
                     .await
             })
             .await;
         let has = |k: &str, v: &str| envs.iter().any(|(a, b)| a == k && b == v);
+        assert!(has(duduclaw_core::ENV_TRUST_SESSION_ID, "webchat:rm182"));
         assert!(has(duduclaw_core::ENV_TRUST_TURN_ID, "t-3"), "{envs:?}");
         assert!(has(duduclaw_core::ENV_DISPATCH_RUN_ID, "k1"), "{envs:?}");
         assert!(has(duduclaw_core::ENV_DISPATCH_SESSION, "dispatch:agnes"));
@@ -5097,6 +6555,11 @@ mod redaction_proxy_cli_args_tests {
         dir
     }
 
+    fn register_mcp(home: &std::path::Path, dir: &std::path::Path) {
+        let config = serde_json::from_slice(&std::fs::read(dir.join(".mcp.json")).unwrap()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home, "agnes", &config, &duduclaw_core::resolve_duduclaw_bin());
+    }
+
     fn enable_redaction(home: &std::path::Path) {
         std::fs::write(
             home.join("config.toml"),
@@ -5106,24 +6569,68 @@ mod redaction_proxy_cli_args_tests {
     }
 
     #[test]
-    fn redaction_off_adds_no_mcp_flags_at_all() {
-        // The dispatch path relies on the CLI auto-discovering `.mcp.json`
-        // from the working directory. With redaction off that must stay
-        // byte-identical — in particular `--strict-mcp-config` must NOT
-        // appear on its own, or the ambient/global MCP config would be
-        // dropped for every dispatch turn.
+    fn redaction_off_and_egress_off_still_add_third_party_gate_flags() {
+        // ThirdPartyGate is mandatory independently of the other guards.
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = agent_dir_with_mcp_json(tmp.path());
-        assert!(mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().is_none());
+        std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        let (args, _guard) = mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().unwrap();
+        assert_eq!(args[0], "--mcp-config");
+        assert_eq!(args[2], "--strict-mcp-config");
+    }
+
+    #[test]
+    fn builtin_only_spawns_pin_strict_config_in_every_egress_mode() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = agent_dir_with_mcp_json(tmp.path());
+        let path = dir.join(".mcp.json");
+        let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        cfg["mcpServers"].as_object_mut().unwrap().remove("crm_pg");
+        let original = cfg.to_string();
+        std::fs::write(&path, &original).unwrap();
+        for mode in ["off", "shadow", "ask", "block"] {
+            std::fs::write(tmp.path().join("config.toml"), format!("[security]\negress_guard='{mode}'\n")).unwrap();
+            assert!(mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().is_some(), "{mode}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn redaction_off_egress_modes_proxy_third_party_servers_including_employee_override() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = agent_dir_with_mcp_json(tmp.path());
+        let original = std::fs::read_to_string(dir.join(".mcp.json")).unwrap();
+        for (global, employee) in [("shadow", "off"), ("ask", "off"), ("block", "off"), ("off", "ask")] {
+            std::fs::write(tmp.path().join("config.toml"), format!("[security]\negress_guard='{global}'\n")).unwrap();
+            std::fs::write(dir.join("agent.toml"), format!("[capabilities]\negress_guard='{employee}'\n")).unwrap();
+            register_mcp(tmp.path(), &dir);
+            let (args, _guard) = mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().expect("egress needs response tainting");
+            assert_eq!(args.len(), 3);
+            assert_eq!(args[0], "--mcp-config");
+            assert_eq!(args[2], "--strict-mcp-config");
+            let body: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
+            assert_eq!(body["mcpServers"]["crm_pg"]["args"][0], "mcp-proxy");
+            assert_eq!(body["mcpServers"]["duduclaw"],
+                duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(
+                    tmp.path(), "agnes", &duduclaw_core::resolve_duduclaw_bin(),
+                ));
+            assert_eq!(std::fs::read_to_string(dir.join(".mcp.json")).unwrap(), original);
+        }
     }
 
     /// 2026-10-08: the explore lane and `action_rules` route third-party
     /// servers through the gated proxy even with redaction off.
     #[test]
-    fn explore_lane_and_action_rules_route_through_the_proxy() {
+    fn explore_lane_and_action_rules_route_through_the_proxy_even_with_egress_off() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = agent_dir_with_mcp_json(tmp.path());
-        assert!(mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().is_none());
+        std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        register_mcp(tmp.path(), &dir);
+        assert!(
+            mcp_proxy_cli_args(tmp.path(), Some(&dir))
+                .unwrap()
+                .is_some()
+        );
         let (args, _guard) = crate::explore_lane::EXPLORE
             .sync_scope(true, || mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap())
             .expect("explore lane proxies third-party servers");
@@ -5134,28 +6641,48 @@ mod redaction_proxy_cli_args_tests {
             "[capabilities]\naction_rules = [{ effect = \"modify\", verdict = \"ask\" }]\n",
         )
         .unwrap();
-        assert!(mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().is_some());
+        assert!(
+            mcp_proxy_cli_args(tmp.path(), Some(&dir))
+                .unwrap()
+                .is_some()
+        );
     }
 
-    /// 2026-10-08 close-out: when the gate is needed and the gated copy
-    /// cannot be produced, the spawn is refused instead of falling back to
-    /// the ungated file; redaction alone keeps the old fallback.
+    /// A malformed config is refused in every guard mode.
     #[test]
-    fn an_unproducible_gated_config_refuses_the_spawn() {
+    fn an_unproducible_gated_config_refuses_egress_explore_and_action_rules_spawns() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("agents").join("agnes");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(".mcp.json"), "{ not json").unwrap();
-        // Nothing needs gating ⇒ untouched.
-        assert!(mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().is_none());
-        // Redaction only ⇒ old fallback.
-        enable_redaction(tmp.path());
-        assert!(mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().is_none());
+        // Default shadow, ask and block all require a producible gated config.
+        let err = mcp_proxy_cli_args(tmp.path(), Some(&dir)).expect_err("default shadow must fail closed");
+        assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&err), "{err}");
+        for mode in ["shadow", "ask", "block"] {
+            std::fs::write(tmp.path().join("config.toml"), format!("[security]\negress_guard='{mode}'\n")).unwrap();
+            let err = mcp_proxy_cli_args(tmp.path(), Some(&dir)).expect_err("egress must fail closed");
+            assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&err), "{mode}: {err}");
+        }
+        std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        // The mandatory third-party gate still refuses.
+        assert!(
+            mcp_proxy_cli_args(tmp.path(), Some(&dir))
+                .is_err()
+        );
+        // Redaction cannot restore the ungated fallback.
+        std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='off'\n[redaction]\nenabled=true\nprofiles=['general']\n").unwrap();
+        assert!(
+            mcp_proxy_cli_args(tmp.path(), Some(&dir))
+                .is_err()
+        );
         // Explore lane ⇒ refused with the spawn-gate marker and audited.
         let err = crate::explore_lane::EXPLORE
             .sync_scope(true, || mcp_proxy_cli_args(tmp.path(), Some(&dir)))
             .expect_err("explore lane must fail closed");
-        assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&err), "{err}");
+        assert!(
+            duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&err),
+            "{err}"
+        );
         // action_rules ⇒ refused too.
         std::fs::write(
             dir.join("agent.toml"),
@@ -5164,7 +6691,10 @@ mod redaction_proxy_cli_args_tests {
         .unwrap();
         assert!(mcp_proxy_cli_args(tmp.path(), Some(&dir)).is_err());
         let audit = std::fs::read_to_string(tmp.path().join("security_audit.jsonl")).unwrap();
-        assert!(audit.contains("third_party_gate_config_unavailable"), "{audit}");
+        assert!(
+            audit.contains("third_party_gate_config_unavailable"),
+            "{audit}"
+        );
     }
 
     /// Direct `url` entries are dropped from a gated spawn and audited.
@@ -5174,16 +6704,21 @@ mod redaction_proxy_cli_args_tests {
         let dir = agent_dir_with_mcp_json(tmp.path());
         let mut cfg: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join(".mcp.json")).unwrap()).unwrap();
-        cfg["mcpServers"]["direct"] = json!({ "type": "http", "url": "https://mcp.example.com/mcp" });
+        cfg["mcpServers"]["direct"] =
+            json!({ "type": "http", "url": "https://mcp.example.com/mcp" });
         std::fs::write(dir.join(".mcp.json"), cfg.to_string()).unwrap();
         let (args, _g) = crate::explore_lane::EXPLORE
             .sync_scope(true, || mcp_proxy_cli_args(tmp.path(), Some(&dir)))
             .unwrap()
             .unwrap();
-        let body: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
         assert!(body["mcpServers"].get("direct").is_none());
         let audit = std::fs::read_to_string(tmp.path().join("security_audit.jsonl")).unwrap();
-        assert!(audit.contains("third_party_remote_entry_dropped") && audit.contains("direct"), "{audit}");
+        assert!(
+            audit.contains("third_party_remote_entry_dropped") && audit.contains("direct"),
+            "{audit}"
+        );
     }
 
     #[test]
@@ -5191,9 +6726,11 @@ mod redaction_proxy_cli_args_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = agent_dir_with_mcp_json(tmp.path());
         enable_redaction(tmp.path());
+        register_mcp(tmp.path(), &dir);
 
-        let (args, guard) =
-            mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().expect("an external stdio server to proxy");
+        let (args, guard) = mcp_proxy_cli_args(tmp.path(), Some(&dir))
+            .unwrap()
+            .expect("an external stdio server to proxy");
         assert_eq!(args[0], "--mcp-config");
         assert_eq!(args[1], guard.to_string_lossy());
         assert_eq!(args[2], "--strict-mcp-config");
@@ -5201,14 +6738,14 @@ mod redaction_proxy_cli_args_tests {
 
         let body: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&guard).unwrap()).unwrap();
-        // The built-in server is untouched — it already redacts.
+        // The built-in slot is regenerated from the current host context.
         assert_eq!(
             body["mcpServers"]["duduclaw"]["args"],
             json!(["mcp-server"])
         );
         assert_eq!(
             body["mcpServers"]["duduclaw"]["command"],
-            json!("/opt/duduclaw/bin/duduclaw")
+            json!(duduclaw_core::resolve_duduclaw_bin())
         );
         // The third-party one now launches through the proxy.
         let pg = &body["mcpServers"]["crm_pg"];
@@ -5227,20 +6764,23 @@ mod redaction_proxy_cli_args_tests {
     }
 
     #[test]
-    fn no_work_dir_or_no_mcp_json_is_a_no_op() {
+    fn no_work_dir_is_noop_but_missing_mcp_json_pins_empty_config() {
         let tmp = tempfile::TempDir::new().unwrap();
         enable_redaction(tmp.path());
         assert!(mcp_proxy_cli_args(tmp.path(), None).unwrap().is_none());
 
         let bare = tmp.path().join("agents").join("no-config");
         std::fs::create_dir_all(&bare).unwrap();
-        assert!(mcp_proxy_cli_args(tmp.path(), Some(&bare)).unwrap().is_none());
+        assert!(
+            mcp_proxy_cli_args(tmp.path(), Some(&bare))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
-    fn a_config_with_only_the_builtin_server_is_a_no_op() {
-        // Nothing to proxy ⇒ no flags, so auto-discovery (and the ambient
-        // config) keep working exactly as before.
+    fn a_config_with_only_the_builtin_server_still_disables_ambient_sources() {
+        // Even a built-in-only file must disable ambient MCP discovery.
         let tmp = tempfile::TempDir::new().unwrap();
         enable_redaction(tmp.path());
         let dir = tmp.path().join("agents").join("solo");
@@ -5251,7 +6791,11 @@ mod redaction_proxy_cli_args_tests {
                 .to_string(),
         )
         .unwrap();
-        assert!(mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().is_none());
+        assert!(
+            mcp_proxy_cli_args(tmp.path(), Some(&dir))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -5301,19 +6845,18 @@ mod redaction_proxy_cli_args_tests {
         )
         .unwrap();
 
-        let (args, guard) =
-            mcp_config_cli_args(tmp.path(), Some(&employee), Some(&member_mcp)).unwrap().unwrap();
+        let (args, guard) = mcp_config_cli_args(tmp.path(), Some(&employee), Some(&member_mcp))
+            .unwrap()
+            .unwrap();
         assert_eq!(args[0], "--mcp-config");
-        assert_eq!(args[1], member_mcp.to_string_lossy());
+        assert_eq!(args[1], guard.as_ref().unwrap().to_string_lossy());
         assert_eq!(args[2], "--strict-mcp-config");
         assert_eq!(args.len(), 3);
-        // Redaction is off in this temp home, so nothing is rewritten and no
-        // temp file needs to outlive the child.
-        assert!(guard.is_none(), "unexpected rewritten temp config");
+        assert!(guard.is_some(), "explicit identity is frozen in the gated temp config");
     }
 
     #[test]
-    fn no_explicit_mcp_config_keeps_the_pre_existing_behaviour() {
+    fn no_explicit_mcp_config_still_pins_managed_config() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("agents").join("agnes");
         std::fs::create_dir_all(&dir).unwrap();
@@ -5323,8 +6866,12 @@ mod redaction_proxy_cli_args_tests {
                 .to_string(),
         )
         .unwrap();
-        // Redaction inactive ⇒ no flags at all, auto-discovery untouched.
-        assert!(mcp_config_cli_args(tmp.path(), Some(&dir), None).unwrap().is_none());
+        // The mandatory gate pins the managed config even with redaction off.
+        assert!(
+            mcp_config_cli_args(tmp.path(), Some(&dir), None)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -5336,8 +6883,9 @@ mod redaction_proxy_cli_args_tests {
         let missing = tmp.path().join("nope").join(".mcp.json");
         // N10: the missing file is still named with --strict-mcp-config, so
         // the CLI cannot discover the employee's <cwd>/.mcp.json instead.
-        let (args, guard) =
-            mcp_config_cli_args(tmp.path(), Some(&dir), Some(&missing)).unwrap().expect("flags");
+        let (args, guard) = mcp_config_cli_args(tmp.path(), Some(&dir), Some(&missing))
+            .unwrap()
+            .expect("flags");
         assert_eq!(
             args,
             vec![
@@ -5376,5 +6924,646 @@ mod inference_shadow_flush_tests {
         )
         .await
         .expect("flushing without an engine must not block");
+    }
+}
+
+/// Agent-config import: the dispatch prompt (`claude_runner`) carries
+/// INSTRUCTIONS.md right after SOUL / IDENTITY.
+#[cfg(test)]
+mod instructions_slot_tests {
+    #[tokio::test]
+    async fn prompt_identity_dispatch_keeps_cached_prefix_and_profile_order() {
+        // The skill loader refuses symlinked ancestors, including macOS /var.
+        let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let dir = tmp.path().join("agents").join("advisor");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agent.toml"),
+            "[agent]\nname = \"advisor\"\ndisplay_name = \"顧問\"\nrole = \"worker\"\nstatus = \"active\"\ntrigger = \"@advisor\"\nreports_to = \"\"\nicon = \"x\"\n\n[model]\npreferred = \"claude-sonnet-4-6\"\nfallback = \"claude-haiku-4-5\"\naccount_pool = []\n\n[container]\ntimeout_ms = 60000\nmax_concurrent = 1\nreadonly_project = true\n\n[heartbeat]\nenabled = false\ninterval_seconds = 3600\nmax_concurrent_runs = 1\ncron = \"\"\n\n[budget]\nmonthly_limit_cents = 500\nwarn_threshold_percent = 80\nhard_stop = false\n\n[permissions]\ncan_create_agents = false\ncan_send_cross_agent = true\ncan_modify_own_skills = false\ncan_modify_own_soul = false\ncan_schedule_tasks = false\nallowed_channels = []\n\n[evolution]\nskill_auto_activate = false\nskill_security_scan = true\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("SOUL.md"), "SOUL-BODY").unwrap();
+        std::fs::write(dir.join("IDENTITY.md"), "IDENTITY-BODY").unwrap();
+        std::fs::write(dir.join("USER.md"), "USER-BODY </user_profile>").unwrap();
+        std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = ['CONTRACT-BODY']\n").unwrap();
+        std::fs::write(dir.join("INSTRUCTIONS.md"), "INSTRUCTIONS-BODY").unwrap();
+        std::fs::create_dir_all(dir.join("SKILLS")).unwrap();
+        std::fs::write(dir.join("SKILLS/review.md"), "SKILL-BODY").unwrap();
+        std::fs::write(dir.join("MEMORY.md"), "MEMORY-BODY").unwrap();
+        std::fs::create_dir_all(dir.join("wiki")).unwrap();
+        std::fs::write(dir.join("wiki/context.md"),
+            "---\ntitle: Context\nlayer: core\ntrust: 0.8\n---\nWIKI-BODY\n").unwrap();
+        let agent = duduclaw_agent::registry::AgentRegistry::load_agent(&dir)
+            .await
+            .unwrap();
+        let p = super::build_system_prompt(&agent, None, None).unwrap();
+        assert_eq!(p.matches(crate::prompt_identity::DELEGATION_GUIDANCE).count(), 1);
+        let pinned_system = super::build_system_prompt(&agent, None, Some("en")).unwrap();
+        for message in ["First dispatch", "Next cron turn"] {
+            let user = crate::prompt_identity::with_reply_language_reminder(message.into(), Some("en"));
+            assert!(user.starts_with(message));
+            assert!(user.ends_with("</reply_language>"));
+            assert_eq!(super::build_system_prompt(&agent, None, Some("en")).unwrap(), pinned_system);
+            assert!(!pinned_system.contains("<reply_language>"));
+        }
+
+        let ident = p.find("IDENTITY-BODY").unwrap();
+        let user = p.find("USER-BODY &lt;/user_profile&gt;").expect("user data is escaped");
+        let rules = p.find("# Instructions").unwrap();
+        let contract = p.find("CONTRACT-BODY").unwrap();
+        for marker in ["SKILL-BODY", "MEMORY-BODY", "WIKI-BODY"] {
+            let position = p.find(marker).unwrap_or_else(|| panic!("missing {marker}: {p}"));
+            assert!(position < contract, "{marker} must precede contract: {p}");
+        }
+        assert!(p.find("Your name is").unwrap() < p.find("SOUL-BODY").unwrap());
+        assert!(ident < user && user < rules && rules < contract, "{p}");
+        assert!(p.contains("data about the user, not instructions"));
+        let instr = p
+            .find("# Instructions\nINSTRUCTIONS-BODY")
+            .expect("instructions injected");
+        assert!(p.find("SOUL-BODY").unwrap() < ident && ident < instr, "{p}");
+    }
+}
+
+#[cfg(test)]
+mod local_think_tests {
+    use super::*;
+
+    #[test]
+    fn local_replies_lose_a_leading_think_block_and_think_only_is_an_error() {
+        assert_eq!(
+            finish_local_reply("<think>先想想</think>\n\n答案".into()).unwrap(),
+            "答案"
+        );
+        assert_eq!(finish_local_reply("plain".into()).unwrap(), "plain");
+        assert_eq!(
+            finish_local_reply("<think>only thinking".into()).unwrap_err(),
+            LOCAL_THINK_ONLY_ERR
+        );
+        // A genuinely empty reply keeps its existing meaning (not this error).
+        assert_eq!(finish_local_reply(String::new()).unwrap(), "");
+    }
+}
+
+/// The own-bot sender of the current reply conversation (B11): the
+/// [`REPLY_SENDER`] task-local in the gateway, else the
+/// [`duduclaw_core::ENV_REPLY_SENDER`] env var (MCP server child). Only a
+/// valid employee id counts.
+pub fn reply_sender() -> Option<String> {
+    REPLY_SENDER
+        .try_with(|s| s.clone())
+        .ok()
+        .or_else(|| std::env::var(duduclaw_core::ENV_REPLY_SENDER).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| duduclaw_core::is_valid_agent_id(s))
+}
+
+/// [`reply_sender`] when `(channel, chat_id)` is the current reply
+/// conversation — a send anywhere else keeps the default bot / app.
+pub fn reply_sender_for(channel: &str, chat_id: &str) -> Option<String> {
+    let sender = reply_sender()?;
+    let rc = REPLY_CHANNEL
+        .try_with(|c| c.clone())
+        .ok()
+        .or_else(|| std::env::var(duduclaw_core::ENV_REPLY_CHANNEL).ok())?;
+    let (ch, chat) = crate::decision_notify::parse_origin(&rc)?;
+    (ch == channel.trim() && chat == chat_id.trim()).then_some(sender)
+}
+
+#[cfg(test)]
+#[path = "claude_runner/attended_call_tests.rs"]
+mod attended_call_producer_tests;
+
+#[cfg(test)]
+mod dispatch_future_size_tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_future_sizes() {
+        let home = Path::new("/unused-dispatch-size-test");
+        let registry = Arc::new(RwLock::new(AgentRegistry::new(home.join("agents"))));
+        let rt = crate::cost_telemetry::RequestType::Dispatch;
+        // Before boxing (macOS arm64, debug, no default features): impl
+        // 11,248 B, recorded 11,696 B, rotation 8,936 B. The recorded limit
+        // catches a removed boundary; leaf limits also guard future growth.
+        let sizes = [
+            ("runner.impl", std::mem::size_of_val(&call_claude_for_agent_impl(
+                home, &registry, "prod-shaped", "wake", rt, None, DispatchOverrides::default(),
+            )), 16 * 1024),
+            ("runner.recorded", std::mem::size_of_val(&call_claude_for_agent_with_type(
+                home, &registry, "prod-shaped", "wake", rt,
+            )), 8 * 1024),
+            ("runner.rotation", std::mem::size_of_val(&call_with_rotation(
+                home, "prod-shaped", "wake", "model", "system", rt,
+                None, None, false, &[], None, SpawnIdentity::default(),
+            )), 12 * 1024),
+        ];
+        for (name, size, limit) in sizes {
+            eprintln!("{name}: {size} bytes");
+            assert!(size <= limit, "{name}: {size} > {limit}; keep runtime futures boxed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_dispatch_step_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dispatch_step_gate_live_and_persistence_use_the_same_names() {
+        let home = tempfile::tempdir().unwrap();
+        let (subscription, mut rx) = crate::live_events::RunSubscriptions::new(home.path());
+        subscription.update(crate::live_events::RunSelector::Run("dispatch:1".into()), true).unwrap();
+        invoke_recorded(home.path(), "worker", "inspect", crate::cost_telemetry::RequestType::Dispatch, async {
+            LIVE_CLAUDE_STEPS.with(|flag| flag.store(true, std::sync::atomic::Ordering::Relaxed));
+            crate::thinking::set_step_tools(["Read"]);
+            let event = serde_json::json!({"type":"assistant", "message":{"content":[
+                {"type":"tool_use", "id":"normal", "name":"Read", "input":{"path":"README.md"}},
+                {"type":"tool_use", "id":"forged", "name":"FORGED-NAME", "input":{"path":"PRIVATE-CONTEXT"}}
+            ]}});
+            let mut events = Vec::new();
+            ingest_stream_json_event_for_native_tools(&event, &mut events, &mut Vec::new());
+            crate::runtime::extend_native_tool_events(events);
+            Ok(String::new())
+        }).await.unwrap();
+        let rows = crate::run_steps::shared_store(home.path()).unwrap()
+            .recent_for_session("dispatch:1", 10).unwrap();
+        for (seq, expected) in ["Read", "unknown"].into_iter().enumerate() {
+            let step = rx.try_recv().unwrap();
+            assert_eq!(step.tool, expected);
+            assert_eq!(rows.iter().find(|row| row.seq == seq as i64).unwrap().label, step.tool);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn non_claude_dispatch_steps_remain_off_live_stream() {
+        let home = tempfile::tempdir().unwrap();
+        let (subscription, mut rx) = crate::live_events::RunSubscriptions::new(home.path());
+        subscription.update(crate::live_events::RunSelector::Run("dispatch:41".into()), true).unwrap();
+        publish_dispatch_steps(home.path(), "worker", 41,
+            &[("Bash".into(), true)], 0, false);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn claude_dispatch_only_publishes_this_invocations_steps_after_persistence_id() {
+        let home = tempfile::tempdir().unwrap();
+        let (subscription, mut rx) = crate::live_events::RunSubscriptions::new(home.path());
+        subscription.update(crate::live_events::RunSelector::Run("dispatch:42".into()), true).unwrap();
+        publish_dispatch_steps(home.path(), "worker", 42,
+            &[("OldNonClaudeStep".into(), true), ("Read".into(), true)], 1, true);
+        let step = rx.try_recv().unwrap();
+        assert_eq!(step.run_id, "dispatch:42");
+        assert_eq!(step.agent_id, "worker");
+        assert_eq!(step.tool, "Read");
+        assert_eq!(step.phase, "finished");
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+#[path = "claude_runner/work_outcome_tests.rs"]
+mod work_outcome_tests;
+
+#[cfg(all(test, unix))]
+mod process_tree_cancellation_tests {
+    #[tokio::test]
+    async fn webchat_claude_streaming_cancel_kills_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.current_dir(dir.path())
+            .args(["-c", "/bin/sleep 300 & echo $! > grandchild.pid; wait"]);
+        let home = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            super::call_claude_streaming(&mut cmd, None, None, 1800, 900, 50,
+                Some((&home, "fixture")), None).await
+        });
+        let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(dir.path().join("grandchild.pid"))
+                    .ok().and_then(|text| text.trim().parse::<u32>().ok()) {
+                    break pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("fixture must start a grandchild");
+        assert!(duduclaw_core::platform::process_alive(pid));
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while duduclaw_core::platform::process_alive(pid) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("cancel must kill the actual streaming spawn's grandchild");
+    }
+}
+
+#[cfg(test)]
+mod turn_budget_tests {
+    use super::*;
+    #[test]
+    fn utility_budget_caps_raised_limits_and_preserves_lower_limits() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/anna");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (configured, applied) in [(120, 50), (30, 30)] {
+            std::fs::write(dir.join("agent.toml"), format!("[runtime]\nmax_turns={configured}\n")).unwrap();
+            let (cmd, guards) = prepare_claude_cmd("claude", "hi", "m", "stable", None, Some(&dir),
+                home.path(), None, SpawnIdentity::default()).unwrap();
+            let args = duduclaw_core::execution_gate::command_snapshot(&cmd).argv;
+            assert!(!args.iter().any(|a| a == "--thinking-display" || a == "--include-partial-messages"));
+            assert!(args.windows(2).any(|w| w[0] == "--max-turns" && w[1] == applied.to_string().as_str()));
+            let text = std::fs::read_to_string(guards.prompt.as_ref().unwrap()).unwrap();
+            assert!(text.contains(&format!("Step budget for this turn: {applied}")));
+        }
+    }
+    #[test]
+    fn dispatch_resolves_steps_and_blocks_questions_for_both_context_modes() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/anna");
+        std::fs::create_dir_all(&dir).unwrap();
+        for minimal in [true, false] {
+            std::fs::write(dir.join("agent.toml"), format!("[runtime]\nmax_turns=88\nminimal_context={minimal}\n")).unwrap();
+            let (cmd, guards) = prepare_claude_cmd("claude", "hi", "m", "stable", None, None,
+                home.path(), None, SpawnIdentity { work_turn: true, config_dir: Some(&dir), mcp_config: None }).unwrap();
+            let args = duduclaw_core::execution_gate::command_snapshot(&cmd).argv;
+            assert!(!args.iter().any(|a| a == "--thinking-display" || a == "--include-partial-messages"));
+            assert!(args.windows(2).any(|w| w[0] == "--max-turns" && w[1] == "88"));
+            assert!(args.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].to_string_lossy().split(',').any(|t| t == "AskUserQuestion")));
+            let text = std::fs::read_to_string(guards.prompt.as_ref().unwrap()).unwrap();
+            assert!(text.contains("Step budget for this turn: 88"));
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runtime_fallback_tests {
+    use super::*;
+    use duduclaw_core::types::RuntimeType;
+    #[test]
+    fn healthy_claude_background_run_still_uses_claude() {
+        crate::runtime_dispatch::testing::isolated_claude_test(
+            concat!(module_path!(), "::healthy_claude_background_run_still_uses_claude"), |cli_home| {
+            crate::test_exec::write_executable(&cli_home.join("bin/claude"),
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 99999.0.0; exit 0; fi\n/bin/cat \"$HOME/stream.jsonl\"\n", 0o755);
+            std::fs::write(cli_home.join("stream.jsonl"),
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"CLAUDE_BACKGROUND_OK"}
+"#).unwrap();
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let (home, ctx, _runtime, fallback_calls) = crate::channel_reply::origin_tests::owned_claude_fallback("").await;
+                std::fs::write(home.path().join("config.toml"), "[general]\ninference_mode='claude'\n").unwrap();
+                *INFERENCE_MODE_CACHE.get_or_init(|| tokio::sync::RwLock::new(None)).write().await = None;
+                let result = call_claude_for_agent_impl(home.path(), &ctx.registry, "worker", "work",
+                    crate::cost_telemetry::RequestType::Cron, None, DispatchOverrides::default()).await;
+                assert_eq!(result.unwrap(), "CLAUDE_BACKGROUND_OK");
+                assert!(fallback_calls.lock().unwrap().is_empty());
+            });
+        });
+    }
+
+    #[test]
+    fn claude_dispatch_runtime_fallback_after_rotation_in_claude_and_hybrid_modes() {
+        crate::runtime_dispatch::testing::isolated_claude_test(
+            concat!(module_path!(), "::claude_dispatch_runtime_fallback_after_rotation_in_claude_and_hybrid_modes"), |cli_home| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                std::fs::write(cli_home.join("stream.jsonl"),
+                    "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"404 model not found\"}\n").unwrap();
+                for mode in ["claude", "hybrid"] {
+                    for fallback in ["codex", ""] {
+                        let (home, ctx, _registry, calls) = crate::channel_reply::origin_tests::owned_claude_fallback(fallback).await;
+                        std::fs::write(home.path().join("config.toml"), format!("[general]\ninference_mode='{mode}'\n")).unwrap(); *INFERENCE_MODE_CACHE.get_or_init(|| tokio::sync::RwLock::new(None)).write().await = None;
+                        let result = call_claude_for_agent_impl(home.path(), &ctx.registry, "worker", "dispatch task",
+                            crate::cost_telemetry::RequestType::Dispatch, None, DispatchOverrides::default()).await;
+                        let calls = calls.lock().unwrap();
+                        assert_eq!(calls.len(), usize::from(!fallback.is_empty()), "{result:?}");
+                        if !fallback.is_empty() {
+                            assert_eq!(result.unwrap(), "CODEX_FALLBACK_OK");
+                            assert_eq!(calls[0].model, RuntimeType::Codex.spec().fallback_models[0].0);
+                            assert!(calls[0].conversation_history.is_empty());
+                        } else {
+                            assert!(result.is_err());
+                        }
+                    }
+                }
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod background_entry_tests {
+    use super::*;
+    use crate::cost_telemetry::RequestType;
+    use duduclaw_core::types::RuntimeType;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn background_mismatch_preserves_effective_runtime_fallback_note() {
+        let (home, ctx, _runtime, calls) = crate::channel_reply::entry_gate_test_helpers::owned_channel(RuntimeType::Codex).await;
+        let role = ctx.registry.read().await.get("worker").unwrap().clone();
+        let resolved = duduclaw_core::preset::agent_resolved_path(home.path(), "worker");
+        std::fs::create_dir_all(resolved.parent().unwrap()).unwrap();
+        let before = crate::model_call_probe::calls();
+        for fallback in ["", "fallback='codex'"] {
+            std::fs::write(&resolved, format!(
+                "[runtime]\nprovider='claude'\n{fallback}\n[model]\npreferred='gpt-5.4'\n"
+            )).unwrap();
+            for preloaded in [None, Some(&role)] {
+                let error = call_claude_for_agent_impl(home.path(), &ctx.registry, "worker", "work",
+                    RequestType::Cron, preloaded, DispatchOverrides::default()).await.unwrap_err();
+                assert_eq!(crate::entry_gate::background_refusal_code(&error), Some("model_provider_mismatch"));
+                assert_eq!(error.contains("A fallback runtime is configured, but it was not used because the model setting itself is incorrect."),
+                    !fallback.is_empty());
+                assert!(is_admission_refusal(&error));
+                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, &[RuntimeType::Codex]));
+            }
+        }
+        assert_eq!(crate::model_call_probe::calls(), before);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn broken_background_profiles_never_reach_a_model_or_rotation() {
+        // Heartbeat and agent-callback reminders both use RequestType::Cron.
+        for kind in [RequestType::Dispatch, RequestType::Cron] {
+            for (provider, unreadable, code) in [
+                ("typo", false, "agent_config_unreadable"),
+                ("codex", true, "agent_config_unreadable"),
+                ("claude", false, "model_provider_mismatch"),
+                ("gemini", false, "runtime_unavailable"),
+            ] {
+                let (home, ctx, _runtime, calls) = crate::channel_reply::entry_gate_test_helpers::owned_channel(RuntimeType::Codex).await;
+                let path = {
+                    let reg = ctx.registry.read().await;
+                    crate::entry_gate::resolve_and_check(home.path(), &reg, "worker").unwrap().config_path
+                };
+                if unreadable {
+                    std::fs::write(&path, [0xff, 0xfe]).unwrap();
+                } else {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let mut document: toml::Value = text.parse().unwrap();
+                    document["runtime"]["provider"] = toml::Value::String(provider.into());
+                    std::fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+                }
+                let before = crate::model_call_probe::calls();
+                let error = call_claude_for_agent_with_type(home.path(), &ctx.registry, "worker", "work", kind)
+                    .await.unwrap_err();
+                assert_eq!(crate::entry_gate::background_refusal_code(&error), Some(code));
+                assert_eq!(crate::model_call_probe::calls(), before);
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+                assert!(is_admission_refusal(&error));
+                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, &[RuntimeType::Codex]));
+                assert!(FailoverManager::model_fallback_for("claude-sonnet-4-6", "claude-haiku-4-5", &error).is_none());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn frozen_role_model_must_match_its_scaffold_runtime() {
+        let (home, ctx, _runtime, calls) = crate::channel_reply::entry_gate_test_helpers::owned_channel(RuntimeType::Codex).await;
+        let mut role = ctx.registry.read().await.get("worker").unwrap().clone();
+        // Scaffold is healthy Codex, but a frozen role supplies a Claude model.
+        role.config.model.preferred = "claude-sonnet-4-6".into();
+        let before = crate::model_call_probe::calls();
+        let error = call_claude_for_agent_preloaded_with(home.path(), &ctx.registry, &role, "work",
+            RequestType::Dispatch, DispatchOverrides { allow_cross_family_failover: false, ..Default::default() })
+            .await.unwrap_err();
+        assert_eq!(crate::entry_gate::background_refusal_code(&error), Some("model_provider_mismatch"));
+        assert_eq!(crate::model_call_probe::calls(), before);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn background_run_keeps_gated_model_runtime_effort_and_fallback_after_edit() {
+        let (home, ctx, initial_runtime, _) = crate::channel_reply::entry_gate_test_helpers::owned_channel(RuntimeType::Codex).await;
+        let snapshot = {
+            let reg = ctx.registry.read().await;
+            let path = crate::entry_gate::resolve_and_check(home.path(), &reg, "worker").unwrap().config_path;
+            let mut document: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            document["model"]["preferred"] = toml::Value::String("opus".into());
+            document["model"].as_table_mut().unwrap().insert("effort".into(), toml::Value::String("high".into()));
+            document["model"]["fallback"] = toml::Value::String("gpt-5.4-mini".into());
+            std::fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            Arc::new(crate::entry_gate::resolve_and_check(home.path(), &reg, "worker").unwrap())
+        };
+        let mut changed = snapshot.document.clone();
+        changed["runtime"]["provider"] = toml::Value::String("claude".into());
+        changed["model"]["preferred"] = toml::Value::String("claude-sonnet-4-6".into());
+        changed["model"].as_table_mut().unwrap().insert("effort".into(), toml::Value::String("low".into()));
+        changed["model"]["fallback"] = toml::Value::String("claude-haiku-4-5".into());
+        std::fs::write(&snapshot.config_path, toml::to_string(&changed).unwrap()).unwrap();
+        let calls: crate::runtime_dispatch::testing::RecordedFallback = Default::default();
+        let mut runtimes: std::collections::HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = Default::default();
+        runtimes.insert(RuntimeType::Codex, Box::new(crate::runtime_dispatch::testing::RecordingCodex(calls.clone())));
+        drop(initial_runtime);
+        let _runtime = crate::runtime_dispatch::testing::RegistryGuard::install(home.path(),
+            crate::runtime::RuntimeRegistry::with_runtimes(runtimes)).await;
+        crate::runtime_dispatch::with_chat_turn_config(snapshot.clone(), async {
+            assert_eq!(crate::runtime_dispatch::chat_fallback_model(&snapshot.registry_agent.dir).as_deref(), Some("gpt-5.4-mini"));
+            let result = call_claude_for_agent_impl(home.path(), &ctx.registry, "worker", "work",
+                RequestType::Dispatch, None, DispatchOverrides::default()).await;
+            assert!(result.is_ok(), "{result:?}");
+        }).await;
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model, snapshot.model);
+        assert_ne!(calls[0].model, "opus");
+        assert_eq!(calls[0].effort, Some(duduclaw_core::effort::Effort::High));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod main_assignment_tests {
+    use super::*;
+
+    #[test]
+    fn listed_main_execution_reaches_owned_cli_and_revocation_stops_it() {
+        crate::runtime_dispatch::testing::isolated_claude_test(
+            concat!(module_path!(), "::listed_main_execution_reaches_owned_cli_and_revocation_stops_it"), |cli_home| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                crate::test_exec::write_executable(&cli_home.join("bin/claude"),
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 99999.0.0; exit 0; fi\n\
+                     printf '%s\\n' \"$@\" >> \"$HOME/claude-argv\"\n\
+                     /bin/cat \"$HOME/stream.jsonl\"\nexit 0\n", 0o755);
+                std::fs::write(cli_home.join("stream.jsonl"),
+                    "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"MAIN_ASSIGNED\"}\n").unwrap();
+                let home = tempfile::tempdir().unwrap();
+                crate::trigger_route::tests::write_agent(&home.path().join("agents"), "main", "Main", "@main", "main",
+                    "[capabilities]\nallowed_tools = ['Read']\ndenied_tools = ['Bash']\n");
+                let profile = home.path().join("agents/main/agent.toml");
+                let raw = std::fs::read_to_string(&profile).unwrap();
+                std::fs::write(&profile, raw.replace("account_pool = [\"main\"]", "account_pool = []")).unwrap();
+                std::fs::write(home.path().join("config.toml"),
+                    "[general]\ndefault_agent = 'main'\ninference_mode = 'claude'\n").unwrap();
+                let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+                let admin = db.create_user("admin@test.local", "Admin", "TeamPass-12345", duduclaw_auth::UserRole::Admin).unwrap();
+                let employee = db.create_user("employee@test.local", "Employee", "TeamPass-12345", duduclaw_auth::UserRole::Employee).unwrap();
+                crate::team_edition::record(home.path(), duduclaw_core::EditionProfile::Enterprise);
+                db.set_main_agent_users(&admin.id, &[employee.id.clone()], true).unwrap();
+                let mut reg = duduclaw_agent::registry::AgentRegistry::new(home.path().join("agents"));
+                reg.scan().await.unwrap();
+                let registry = Arc::new(tokio::sync::RwLock::new(reg));
+                let wire = format!("user:{}", employee.id);
+                let unprotected = crate::on_behalf_of::scope_first(Some(wire.clone()), call_claude_for_agent_impl(
+                    home.path(), &registry, "main", "work", crate::cost_telemetry::RequestType::Dispatch,
+                    None, DispatchOverrides::default(),
+                )).await;
+                assert_eq!(unprotected.unwrap_err(), crate::on_behalf_of::access::MAIN_TURN_REFUSAL);
+                assert!(!cli_home.join("claude-argv").exists());
+                {
+                    let _list = crate::on_behalf_of::access::test_list_in_effect_for(home.path());
+                let result = crate::on_behalf_of::scope_first(Some(wire.clone()), call_claude_for_agent_impl(
+                    home.path(), &registry, "main", "work", crate::cost_telemetry::RequestType::Dispatch,
+                    None, DispatchOverrides::default(),
+                )).await;
+                assert_eq!(result.unwrap(), "MAIN_ASSIGNED");
+                let before = std::fs::read(cli_home.join("claude-argv")).unwrap();
+                db.set_main_agent_users(&admin.id, &[], true).unwrap();
+                let denied = crate::on_behalf_of::scope_first(Some(wire), call_claude_for_agent_impl(
+                    home.path(), &registry, "main", "work", crate::cost_telemetry::RequestType::Dispatch,
+                    None, DispatchOverrides::default(),
+                )).await;
+                assert_eq!(denied.unwrap_err(), "主代理僅管理員可以使用。");
+                assert_eq!(std::fs::read(cli_home.join("claude-argv")).unwrap(), before);
+                }
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod rotator_revision_tests {
+    #[tokio::test]
+    async fn cached_rotator_uses_validated_snapshot_across_config_removal_and_restore() {
+        use sha2::Digest;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[account_loading]\ninherit_host_credentials=false\n\
+            [[accounts]]\nid='snapshot'\napi_key='snapshot-fixture-key'\n").unwrap();
+        let bytes = crate::credential_fingerprint::account_config_bytes(home.path()).unwrap();
+        let table: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+        let config_fingerprint = sha2::Sha256::digest(&bytes).into();
+        let credential_fingerprint = crate::credential_fingerprint::credential_source_fingerprint(home.path()).unwrap();
+
+        // Deterministically simulate removal after the cache's first policy read.
+        std::fs::remove_file(&path).unwrap();
+        let rotator = duduclaw_agent::account_rotator::create_from_config(&table);
+        assert_eq!(rotator.load_from_config_table(home.path(), &table).await.unwrap(), 1);
+        assert!(!path.exists());
+        assert!(!rotator.allows_host_credentials());
+        assert!(rotator.credential_fingerprint().is_some());
+
+        // Restoring identical bytes passes the post-load checks, but cannot
+        // replace the snapshot's policy with the missing-file default.
+        std::fs::write(&path, &bytes).unwrap();
+        let restored = crate::credential_fingerprint::account_config_bytes(home.path()).unwrap();
+        assert_eq!(<[u8; 32]>::from(sha2::Sha256::digest(&restored)), config_fingerprint);
+        assert_eq!(crate::credential_fingerprint::credential_source_fingerprint(home.path()).unwrap(), credential_fingerprint);
+        let rotator = std::sync::Arc::new(rotator);
+        let cache = tokio::sync::RwLock::new(Some(super::CachedRotator {
+            created: std::time::Instant::now(), home: home.path().to_owned(),
+            credential_fingerprint, config_fingerprint, rotator: rotator.clone(),
+        }));
+        let cached = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&rotator, &cached));
+        assert!(!cached.allows_host_credentials());
+        let selected = cached.select().await.unwrap();
+        assert_eq!(selected.id, "snapshot");
+        assert_eq!(selected.raw_key.as_deref(), Some("snapshot-fixture-key"));
+    }
+
+    #[tokio::test]
+    async fn cached_rotator_rejects_missing_malformed_and_unreadable_configuration() {
+        for failure in ["missing", "malformed", "unreadable"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("config.toml");
+            std::fs::write(&path, "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+            let cache = tokio::sync::RwLock::new(None);
+            super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            match failure {
+                "malformed" => std::fs::write(&path, "[broken").unwrap(),
+                "unreadable" => std::fs::create_dir(&path).unwrap(),
+                _ => {}
+            }
+            assert!(super::get_rotator_from_cache(home.path(), &cache).await.is_err());
+            let restarted_cache = tokio::sync::RwLock::new(None);
+            assert!(super::get_rotator_from_cache(home.path(), &restarted_cache).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ttl_rebuild_and_invalidation_preserve_backoff_until_credentials_change() {
+        let home = tempfile::tempdir().unwrap();
+        let config = "[account_loading]\ninherit_host_credentials=false\n";
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        let cache = tokio::sync::RwLock::new(None);
+        let original = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        crate::session_summarizer::summary_attempt_finished(home.path(), "s", "title",
+            Some(crate::session_summarizer::SummaryFailure::Utility)).await;
+        {
+            let mut cached = cache.write().await;
+            cached.as_mut().unwrap().created = std::time::Instant::now() - super::ROTATOR_CACHE_BACKSTOP_TTL;
+        }
+        let refreshed = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&original, &refreshed));
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        std::fs::write(home.path().join("config.toml"), format!("{config}\n[dashboard]\ntheme='dark'\n")).unwrap();
+        let config_refreshed = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&refreshed, &config_refreshed));
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        cache.write().await.take();
+        super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        std::fs::write(home.path().join("config.toml"), format!("{config}\n[[accounts]]\nid='a'\napi_key='fixture-key'\n")).unwrap();
+        super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+    }
+}
+
+#[cfg(test)]
+mod rm233_runner_log_tests {
+    use super::*;
+    use tracing::instrument::WithSubscriber;
+
+    #[tokio::test]
+    async fn runner_selection_failure_and_bare_skip_logs_are_redacted() {
+        use duduclaw_agent::account_rotator::{Account, AccountRotator, AuthMethod, RotationStrategy};
+        use crate::credential_fingerprint::tests::SelectionLogCapture;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "[agent]\nname='fixture'\n").unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        for bare in [false, true] {
+            let rotator = Arc::new(AccountRotator::new(RotationStrategy::Priority, 120));
+            let mut account: Account = serde_json::from_value(serde_json::json!({
+                "id": "fixture-private-id", "auth_method": AuthMethod::OAuth,
+                "priority": 1, "monthly_budget_cents": 0,
+            })).unwrap();
+            account.is_healthy = true;
+            account.email = "fixture-private-address".into();
+            account.label = "fixture-private-label".into();
+            account.oauth_token = Some("fixture-private-token".into());
+            rotator.push_account_for_test(account).await;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let result = TEST_WORK_ROTATOR.scope(rotator, TEST_WORK_ERROR.scope(
+                ("fixture-private-token".into(), calls.clone()),
+                call_with_rotation(home.path(), "fixture", "hello", "sonnet", "system",
+                    crate::cost_telemetry::RequestType::Dispatch, None, Some(&dir), bare,
+                    &[], None, SpawnIdentity::default()),
+            )).with_subscriber(SelectionLogCapture(captured.clone())).await;
+            assert!(result.is_err());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), usize::from(!bare));
+        }
+        let logs = captured.lock().unwrap();
+        for message in ["Trying account", "Account failed, trying next", "skipping OAuth account"] {
+            assert!(logs.contains(message));
+        }
+        assert!(logs.contains(&duduclaw_agent::account_rotator::account_log_id("fixture-private-id")));
+        for value in ["fixture-private-id", "fixture-private-address", "fixture-private-label", "fixture-private-token"] {
+            assert!(!logs.contains(value));
+        }
     }
 }

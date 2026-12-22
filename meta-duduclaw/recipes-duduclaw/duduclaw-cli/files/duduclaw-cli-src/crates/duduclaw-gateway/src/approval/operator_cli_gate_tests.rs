@@ -2,6 +2,48 @@
 
 use super::*;
 
+#[tokio::test]
+async fn t3_consumers_refuse_chat_admin() {
+    use crate::approval::chat_admin::ledger::consumer_test_support::{self, Evidence};
+    for spec in OPERATOR_CLI_KINDS {
+        for evidence in [Evidence::Missing, Evidence::Matching] {
+            let (_home, broker) = broker();
+            let binding = bind("target", "digest", "state");
+            let id = requested(run(&broker, spec, &binding).await);
+            {
+                let conn = broker.store.conn.lock().await;
+                consumer_test_support::install(&conn, id.as_str(), evidence);
+            }
+            assert!(matches!(verdict(&broker, spec, "act", "target", "digest", None, Utc::now()).await.unwrap(),
+                Verdict::Refused { status, .. } if status == "not_dashboard_decision"), "{}: {evidence:?}", spec.kind);
+            let (result, voided) = gate(&broker, spec, &binding, filing(), None, Utc::now()).await.unwrap();
+            assert!(!matches!(result, Gate::Proceed(_)), "{}: {evidence:?}", spec.kind);
+            assert!(voided.iter().any(|(old, reason)| old == &id && *reason == VoidReason::NotDashboardDecision));
+        }
+    }
+}
+
+#[tokio::test]
+async fn t3_consumers_refuse_owner() {
+    use crate::approval::owner_confirm::consumer_test_support;
+    for spec in OPERATOR_CLI_KINDS {
+        for evidence in [false, true] {
+            let (_home, broker) = broker();
+            let binding = bind("target", "digest", "state");
+            let id = requested(run(&broker, spec, &binding).await);
+            {
+                let conn = broker.store.conn.lock().await;
+                consumer_test_support::install(&conn, id.as_str(), evidence);
+            }
+            assert!(matches!(verdict(&broker, spec, "act", "target", "digest", None, Utc::now()).await.unwrap(),
+                Verdict::Refused { status, .. } if status == "not_dashboard_decision"), "{}: {evidence:?}", spec.kind);
+            let (result, voided) = gate(&broker, spec, &binding, filing(), None, Utc::now()).await.unwrap();
+            assert!(!matches!(result, Gate::Proceed(_)), "{}: {evidence:?}", spec.kind);
+            assert!(voided.iter().any(|(old, reason)| old == &id && *reason == VoidReason::NotDashboardDecision));
+        }
+    }
+}
+
 fn no_notice(_: &ApprovalRecord, _: bool, _: &str) -> String {
     String::new()
 }
@@ -270,4 +312,18 @@ fn the_registry_feeds_reminders_and_dashboard_only_kinds() {
     assert!(no_reminder(crate::responsibility::operator_gate::ACTION_KIND));
     assert!(!no_reminder(crate::channel_ingress::cli_approval::ACTION_KIND));
     assert!(spec_for("tool_call").is_none());
+}
+
+#[tokio::test]
+async fn i1c_skill_publication_approval_is_registered_bound_and_single_use() {
+    let (_home, broker) = broker();
+    let spec = &crate::skill_lifecycle::isolated::SPEC;
+    assert_eq!(spec_for(spec.kind).unwrap().kind, spec.kind);
+    assert!(crate::approval_notify::is_dashboard_only_kind(spec.kind));
+    let binding = bind("alice:notes", "actual-output-sha256", "exact-source-and-policy");
+    let id = requested(run(&broker, spec, &binding).await);
+    broker.decide(&id, true, "dashboard:admin").await.unwrap();
+    assert!(matches!(run(&broker, spec, &binding).await, Gate::Proceed(_)));
+    assert!(!matches!(run(&broker, spec, &binding).await, Gate::Proceed(_)));
+    assert!(!matches!(run(&broker, spec, &bind("alice:notes", "changed-output", "exact-source-and-policy")).await, Gate::Proceed(_)));
 }

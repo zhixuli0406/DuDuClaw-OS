@@ -66,11 +66,14 @@ const HOOK_ID: &str = "agent-file-guard";
 
 /// Tools the agent-file-guard hook sees. `NotebookEdit` joined in G1 round 2:
 /// it writes any `.ipynb` path (including through a link), and the hook judges
-/// its `notebook_path` like a Write.
-const AGENT_FILE_GUARD_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash";
+/// its `notebook_path` like a Write. Grep and Glob use the private-read lane.
+/// Anchor the alternatives so MCP tools and names such as FileRead cannot match.
+/// Keep this exact set in sync with the CLI hook; unknown tools are denied.
+const AGENT_FILE_GUARD_MATCHER: &str = "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$";
 
 /// Sentinel for the RFC-23 §14.4 data-file guard entry.
 const DATA_FILE_HOOK_ID: &str = "data-file-guard";
+const EGRESS_HOOK_ID: &str = "egress-guard";
 
 /// The pre-H10 shell script's filename, kept only so an upgrade can delete
 /// the leftover file. Nothing writes it any more.
@@ -79,17 +82,15 @@ const LEGACY_DATA_FILE_HOOK_SCRIPT: &str = "data-file-guard.sh";
 /// Ensure `<agent_dir>/.claude/settings.json` contains the agent-file-guard
 /// PreToolUse hook pointing at `duduclaw_bin`.
 ///
-/// Best-effort: on any filesystem or JSON error, this logs a warning and
-/// returns `Ok(())` rather than blocking agent startup. Guard enforcement
-/// is a defense-in-depth layer — the primary contract is still "use
-/// `create_agent` MCP tool".
+/// Returns installation errors to the caller. Runtime spawns use
+/// [`ensure_spawn_hook_settings`] to apply the effective egress mode.
 ///
 /// # Idempotency
 ///
 /// - No existing settings.json → writes a fresh minimal file.
 /// - Existing settings.json without `hooks` → adds a `hooks` object.
 /// - Existing `hooks.PreToolUse` array with our tagged entry → updates
-///   the command in place if `duduclaw_bin` has changed.
+///   the full descriptor in place if its command or matcher has changed.
 /// - Existing `hooks.PreToolUse` array without our tagged entry → appends.
 /// - Existing user-added hooks (without our tag) → left untouched.
 pub async fn ensure_agent_hook_settings(
@@ -108,7 +109,7 @@ pub async fn ensure_agent_hook_settings(
                         path = %settings_path.display(),
                         "settings.json is not a JSON object — refusing to overwrite"
                     );
-                    return Ok(());
+                    return Err(std::io::Error::other("settings.json is not an object"));
                 }
                 Err(e) => {
                     warn!(
@@ -116,12 +117,19 @@ pub async fn ensure_agent_hook_settings(
                         error = %e,
                         "settings.json has invalid JSON — skipping hook install"
                     );
-                    return Ok(());
+                    return Err(std::io::Error::other(e));
                 }
             }
         }
-        _ => json!({}),
+        Ok(_) => json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
     };
+    if root.get("disableAllHooks").is_some_and(|value| value != &json!(false)) {
+        return Err(std::io::Error::other("settings.json disables hooks"));
+    }
+    let hooks_enabled = root.get("disableAllHooks") != Some(&json!(false));
+    root["disableAllHooks"] = json!(false);
 
     // WP22 T2 fix — the hook subprocess does not inherit `DUDUCLAW_AGENT_ID`
     // (that env is only injected into the MCP server child process), so the
@@ -148,9 +156,10 @@ pub async fn ensure_agent_hook_settings(
     // no `DUDUCLAW_HOME`, so the hook would fall back to `$HOME/.duduclaw`.
     // The home is derived from the agent directory and baked in as `--home`.
     let home = home_of_agent_dir(agent_dir);
-    let mut updated =
-        merge_agent_file_guard_hook(&mut root, duduclaw_bin, agent_id, home.as_deref());
+    let mut updated = hooks_enabled;
+    updated |= merge_agent_file_guard_hook(&mut root, duduclaw_bin, agent_id, home.as_deref());
     updated |= merge_data_file_guard_hook(&mut root, duduclaw_bin);
+    updated |= merge_egress_guard_hook(&mut root, duduclaw_bin, agent_id, home.as_deref());
     if !updated {
         debug!(path = %settings_path.display(), "Hooks already up to date");
         return Ok(());
@@ -161,16 +170,230 @@ pub async fn ensure_agent_hook_settings(
         tokio::fs::create_dir_all(parent).await?;
     }
     let tmp = settings_path.with_extension("json.tmp");
-    let pretty = serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string());
+    let pretty = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
     tokio::fs::write(&tmp, pretty).await?;
     tokio::fs::rename(&tmp, &settings_path).await?;
 
     debug!(
         path = %settings_path.display(),
         bin = %duduclaw_bin.display(),
-        "Installed agent-file-guard + data-file-guard PreToolUse hooks"
+        "Installed agent-file-guard + data-file-guard + egress-guard PreToolUse hooks"
     );
     Ok(())
+}
+
+/// Installation is mandatory in ask/block; a failure must not rotate to a
+/// different account or runtime. Shadow retains its observe-only behavior.
+pub(crate) async fn ensure_spawn_hook_settings(
+    home: &Path,
+    agent_dir: &Path,
+    duduclaw_bin: &Path,
+) -> Result<(), String> {
+    if let Err(error) = validate_hook_identity(agent_dir) {
+        return hook_install_result(home, agent_dir, error);
+    }
+    if let Err(error) = ensure_agent_hook_settings(agent_dir, duduclaw_bin).await {
+        return hook_install_result(home, agent_dir, error);
+    }
+    Ok(())
+}
+
+/// RM-166: the identity pair (`DUDUCLAW_AGENT_ID` + `DUDUCLAW_HOOK_TOKEN`)
+/// the `agent-file-guard` hook verifies for the employee whose directory is
+/// `agent_dir`.
+///
+/// Round 2 (review finding 5): the proof is the hook-only token
+/// (`duduclaw_core::hook_identity_env_vars`), not `DUDUCLAW_AGENT_TOKEN`.
+/// Everything the employee runs inherits the CLI's env — Bash included — and
+/// the full identity token would let it start its own `duduclaw mcp-server`
+/// as itself outside the gateway's `.mcp.json`. The hook token is accepted by
+/// the hook's caller resolution only. The MCP server keeps getting the full
+/// token from its own `.mcp.json` env block.
+///
+/// Claude Code runs its hooks with the CLI's own environment, and every
+/// employee spawn clears that environment down to the allowlist
+/// (`duduclaw_core::spawn_env`), which carries no identity. The hook already
+/// trusts `--agent <id>` from the installed command for *who* is claiming,
+/// but in strict mode (`[delegation] require_identity_token`, default) the
+/// claim must also carry a valid token — without it every write into the
+/// employee's own folder was refused as an untrusted caller.
+///
+/// The id is the directory's own name (the same value
+/// [`build_hook_command`] bakes in as `--agent`) and the token is minted
+/// against the home the hook verifies against (`--home`, the same
+/// [`home_of_agent_dir`] derivation), through the shared
+/// `duduclaw_core::hook_identity_env_vars`. Anything that is not a valid
+/// employee directory under an absolute home yields no pair at all: this can
+/// only ever hand a spawn the identity of the employee it runs for.
+pub fn hook_identity_env(agent_dir: &Path) -> Vec<(String, String)> {
+    if validate_hook_identity(agent_dir).is_err() {
+        return Vec::new();
+    }
+    let (Some(agent_id), Some(home)) = (
+        agent_dir.file_name().and_then(|n| n.to_str()),
+        home_of_agent_dir(agent_dir),
+    ) else {
+        return Vec::new();
+    };
+    duduclaw_core::hook_identity_env_vars(&home, agent_id)
+}
+
+/// Apply [`hook_identity_env`] to an employee's Claude CLI command, after the
+/// spawn-env allowlist. Any identity already on the command is removed first
+/// — `DUDUCLAW_AGENT_TOKEN` always (round 2: never in the CLI's env, even if
+/// inherited), so a spawn without a valid employee directory carries none
+/// (never a leftover or ambient one).
+pub fn apply_hook_identity_env(cmd: &mut tokio::process::Command, agent_dir: Option<&Path>) {
+    cmd.env_remove(duduclaw_core::ENV_AGENT_ID);
+    cmd.env_remove(duduclaw_core::ENV_AGENT_TOKEN);
+    cmd.env_remove(duduclaw_core::ENV_HOOK_TOKEN);
+    for (key, value) in agent_dir.map(hook_identity_env).unwrap_or_default() {
+        cmd.env(key, value);
+    }
+}
+
+/// RM-166 round 2: only the `DUDUCLAW_HOOK_TOKEN` pair of
+/// [`hook_identity_env`], for runtimes that install the guard hook but keep
+/// their own id/identity-token export (Grok).
+pub fn hook_token_env(agent_dir: &Path) -> Vec<(String, String)> {
+    hook_identity_env(agent_dir)
+        .into_iter()
+        .filter(|(key, _)| key == duduclaw_core::ENV_HOOK_TOKEN)
+        .collect()
+}
+
+fn validate_hook_identity(agent_dir: &Path) -> std::io::Result<()> {
+    let valid_agent = agent_dir.file_name().and_then(|s| s.to_str())
+        .is_some_and(duduclaw_core::is_valid_agent_id);
+    let valid_home = home_of_agent_dir(agent_dir)
+        .is_some_and(|home| home.is_absolute() && home.to_str().is_some());
+    if !valid_agent || !valid_home {
+        return Err(std::io::Error::other("hook requires a valid employee directory and absolute home"));
+    }
+    Ok(())
+}
+
+/// Bare mode skips hooks. Borrowed workspaces must load the identity owner's
+/// settings explicitly; cwd auto-discovery would guard the wrong employee.
+pub(crate) fn claude_hook_args(home: &Path, agent_dir: Option<&Path>, bare: bool) -> Result<Vec<String>, String> {
+    use duduclaw_core::egress_guard::{effective_mode, Mode};
+    let mode = effective_mode(home, agent_dir);
+    if bare {
+        if mode >= Mode::Ask {
+            return Err(duduclaw_agent::mcp_spawn_gate::spawn_gate_error(
+                "外送防護需要啟用工具 hook；請關閉員工的 cli_bare_mode 後重試。",
+            ));
+        }
+        warn!("Claude bare mode skips egress hooks; shadow/off is not enforced");
+        return Ok(Vec::new());
+    }
+    let Some(dir) = agent_dir else {
+        if mode >= Mode::Ask {
+            return Err(duduclaw_agent::mcp_spawn_gate::spawn_gate_error(
+                "外送防護找不到員工設定目錄，已停止啟動；請管理員檢查員工設定後重試。",
+            ));
+        }
+        return Ok(Vec::new());
+    };
+    let path = dir.join(".claude/settings.json");
+    if mode < Mode::Ask { return Ok(Vec::new()); }
+    // Explicit settings are the only source in enforcing modes. Otherwise
+    // cwd hooks can merge with these and consume the same ticket twice.
+    Ok(vec!["--setting-sources".into(), String::new(), "--settings".into(), path.to_string_lossy().into_owned()])
+}
+
+pub(crate) fn hook_install_result(home: &Path, agent_dir: &Path, error: std::io::Error) -> Result<(), String> {
+    use duduclaw_core::egress_guard::{effective_mode, Mode};
+    if effective_mode(home, Some(agent_dir)) >= Mode::Ask {
+        return Err(duduclaw_agent::mcp_spawn_gate::spawn_gate_error(&format!(
+            "外送防護無法安裝，已停止啟動員工；請修復員工的 hook 設定與檔案權限後重試：{error}"
+        )));
+    }
+    warn!(agent_dir = %agent_dir.display(), %error, "egress hook install failed; shadow/off spawn continues");
+    Ok(())
+}
+
+/// Grok project hook file holding DuDuClaw's guards, for an agent directory
+/// whose name is not a valid agent id (its command carries no `--agent`).
+pub(crate) const GROK_GUARD_HOOKS_FILE: &str = "duduclaw-guards.json";
+
+/// Distinguishes the temp files of concurrent writers in one process.
+static GROK_HOOKS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `duduclaw-guards-<agent id>.json`: one file per employee, so employees
+/// sharing one working root never replace each other's identity. Grok loads
+/// every file there, and a deny from any guard wins, so a member also running
+/// another member's guard is only ever stricter.
+pub(crate) fn grok_guard_hooks_file_name(agent_dir: &Path) -> String {
+    match agent_dir.file_name().and_then(|n| n.to_str()) {
+        Some(id) if duduclaw_core::is_valid_agent_id(id) => format!("duduclaw-guards-{id}.json"),
+        _ => GROK_GUARD_HOOKS_FILE.to_string(),
+    }
+}
+
+/// The agent-file-guard and data-file-guard entries as a standalone hook
+/// document (`{"hooks": {"PreToolUse": [...]}}`) for the employee at
+/// `agent_dir`: the same descriptors [`ensure_agent_hook_settings`] merges
+/// into `.claude/settings.json`, identity and `--home` included.
+pub(crate) fn guard_hooks_document(agent_dir: &Path, duduclaw_bin: &Path) -> Value {
+    let agent_id = agent_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let home = home_of_agent_dir(agent_dir);
+    let mut root = json!({"disableAllHooks": false});
+    merge_agent_file_guard_hook(&mut root, duduclaw_bin, agent_id, home.as_deref());
+    merge_data_file_guard_hook(&mut root, duduclaw_bin);
+    merge_egress_guard_hook(&mut root, duduclaw_bin, agent_id, home.as_deref());
+    root
+}
+
+/// Write [`guard_hooks_document`] to `<work_root>/.grok/hooks/`
+/// ([`grok_guard_hooks_file_name`]), Grok's own project hook directory
+/// (2026-10-20). Grok spawns turn its Claude-compat hook scanning off, which
+/// also stops it reading `<agent_dir>/.claude/settings.json`, so the guards
+/// are handed over in Grok's native format instead. Grok maps the Claude
+/// tool names in the matchers to its own and sends hooks the Claude
+/// `tool_name` / `tool_input` keys, so the subcommands read the same input.
+///
+/// `work_root` is the spawn's working directory (where Grok looks for project
+/// hooks); `agent_dir` decides the identity baked into the command. An
+/// up-to-date file is left alone; otherwise it is replaced through a temp
+/// file unique to this writer, so concurrent spawns never read half a file.
+pub(crate) async fn write_grok_guard_hooks(
+    work_root: &Path,
+    agent_dir: &Path,
+    duduclaw_bin: &Path,
+) -> std::io::Result<()> {
+    validate_hook_identity(agent_dir)?;
+    let dir = work_root.join(".grok").join("hooks");
+    let file_name = grok_guard_hooks_file_name(agent_dir);
+    let path = dir.join(&file_name);
+    let body = serde_json::to_string_pretty(&guard_hooks_document(agent_dir, duduclaw_bin))
+        .map_err(std::io::Error::other)?;
+    if tokio::fs::read_to_string(&path).await.ok().as_deref() == Some(body.as_str()) {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(&dir).await?;
+    let seq = GROK_HOOKS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    tokio::fs::write(&tmp, &body).await?;
+    // Windows refuses to replace a file another process holds open (Grok
+    // reading it at startup); that clears within moments, so retry briefly.
+    let mut attempt = 0;
+    loop {
+        match tokio::fs::rename(&tmp, &path).await {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 4 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(25 * attempt)).await;
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        }
+    }
 }
 
 /// Delete a leftover pre-H10 `data-file-guard.sh` (and the now-empty
@@ -206,7 +429,7 @@ async fn remove_legacy_data_file_guard_script(agent_dir: &Path) {
 /// own [`DATA_FILE_HOOK_ID`], so the two entries coexist and each upgrades
 /// independently. Since H10 both point at the same `duduclaw` binary — the
 /// difference is only which subcommand runs.
-fn merge_data_file_guard_hook(root: &mut Value, duduclaw_bin: &Path) -> bool {
+pub(crate) fn merge_data_file_guard_hook(root: &mut Value, duduclaw_bin: &Path) -> bool {
     let Some(arr) = pre_tool_use_array(root) else {
         return false;
     };
@@ -231,6 +454,28 @@ fn merge_data_file_guard_hook(root: &mut Value, duduclaw_bin: &Path) -> bool {
         }
     }
     arr.push(desired_entry);
+    true
+}
+
+pub(crate) fn merge_egress_guard_hook(root: &mut Value, bin: &Path, agent: &str, home: Option<&Path>) -> bool {
+    let command = build_named_hook_command(bin, EGRESS_HOOK_ID, agent, home);
+    let matcher: String = ["WebFetch", "WebSearch", "Fetch", "web_fetch", "web_search"]
+        .into_iter().chain(duduclaw_core::types::SHELL_TOOLS.iter().copied())
+        .collect::<Vec<_>>().join("|");
+    let desired = json!({
+        HOOK_TAG: EGRESS_HOOK_ID,
+        "matcher": matcher,
+        "hooks": [{"type": "command", "command": command}]
+    });
+    let Some(entries) = pre_tool_use_array(root) else { return false; };
+    for entry in entries.iter_mut() {
+        if entry.get(HOOK_TAG).and_then(Value::as_str) == Some(EGRESS_HOOK_ID) {
+            if entry == &desired { return false; }
+            *entry = desired;
+            return true;
+        }
+    }
+    entries.push(desired);
     true
 }
 
@@ -268,7 +513,9 @@ fn pre_tool_use_array(root: &mut Value) -> Option<&mut Vec<Value>> {
 /// it against `desired_entry` for byte-for-byte equality. An old-format
 /// command never equals the new `--agent`-suffixed one, so the existing
 /// "found but different → overwrite in place" branch upgrades it for free.
-fn merge_agent_file_guard_hook(
+/// The comparison includes the matcher, so legacy wildcard/broader matchers
+/// are replaced on the next install/boot pass even when the command is unchanged.
+pub(crate) fn merge_agent_file_guard_hook(
     root: &mut Value,
     duduclaw_bin: &Path,
     agent_id: &str,
@@ -332,12 +579,16 @@ fn merge_agent_file_guard_hook(
 /// overwrite in place" branch rewrites an entry without it on the next
 /// `ensure_agent_hook_settings` call (every spawn and every boot).
 fn build_hook_command(duduclaw_bin: &Path, agent_id: &str, home: Option<&Path>) -> String {
+    build_named_hook_command(duduclaw_bin, HOOK_ID, agent_id, home)
+}
+
+fn build_named_hook_command(duduclaw_bin: &Path, hook: &str, agent_id: &str, home: Option<&Path>) -> String {
     // Claude Code hook commands are executed via the user's shell, so
     // quote both the binary path and the agent id defensively — the path
     // may contain spaces, and the id, while already validated, gets the
     // same treatment on general principle (defense in depth, not because
     // `is_valid_agent_id` currently allows anything shell-special).
-    let mut cmd = format!("\"{}\" hook agent-file-guard", duduclaw_bin.display());
+    let mut cmd = format!("\"{}\" hook {hook}", duduclaw_bin.display());
     if duduclaw_core::is_valid_agent_id(agent_id) {
         cmd.push_str(&format!(" --agent \"{agent_id}\""));
     }
@@ -356,7 +607,7 @@ fn build_hook_command(duduclaw_bin: &Path, agent_id: &str, home: Option<&Path>) 
 
 /// `<home>` for `<home>/agents/<id>` or `<home>/agents/.ephemeral/<id>`;
 /// `None` for any other shape.
-fn home_of_agent_dir(agent_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn home_of_agent_dir(agent_dir: &Path) -> Option<PathBuf> {
     let parent = agent_dir.parent()?;
     let agents = if parent
         .file_name()
@@ -395,6 +646,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn egress_install_failures_refuse_only_ask_and_block() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let dir = home.join("agents/egress-test");
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        for mode in ["off", "shadow", "ask", "block"] {
+            std::fs::write(home.join("config.toml"), format!("[security]\negress_guard='{mode}'\n")).unwrap();
+            for invalid in ["[", "[]", "{\"disableAllHooks\":true}"] {
+                std::fs::write(dir.join(".claude/settings.json"), invalid).unwrap();
+                let result = ensure_spawn_hook_settings(home, &dir, &fake_bin()).await;
+                assert_eq!(result.is_err(), matches!(mode, "ask" | "block"));
+                if let Err(error) = result {
+                    assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&error));
+                }
+                assert_eq!(std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap(), invalid);
+            }
+        }
+    }
+
+    #[test]
+    fn egress_grok_document_names_native_web_and_shell_tools_and_bakes_identity() {
+        #[cfg(unix)]
+        let home = PathBuf::from("/srv/dudu");
+        #[cfg(windows)]
+        let home = PathBuf::from("C:/dudu-hook-home");
+        assert!(home.is_absolute());
+        let doc = guard_hooks_document(&home.join("agents/tester"), &fake_bin());
+        let entries = doc["hooks"]["PreToolUse"].as_array().unwrap();
+        let entry = entries.iter().find(|entry| entry[HOOK_TAG] == EGRESS_HOOK_ID).unwrap();
+        let matcher: Vec<_> = entry["matcher"].as_str().unwrap().split('|').collect();
+        for name in ["WebFetch", "WebSearch", "Bash", "Fetch", "Shell", "web_fetch", "web_search", "run_terminal_command"] {
+            assert!(matcher.iter().any(|part| part == &name));
+        }
+        assert_eq!(entry["hooks"][0]["command"], format!(
+            "\"/usr/local/bin/duduclaw\" hook egress-guard --agent \"tester\" --home \"{}\"", home.display(),
+        ));
+        assert!(entry["hooks"][0].get("timeout").is_none());
+    }
+
+    #[test]
+    fn claude_explicit_identity_settings_and_bare_mode_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("agents/.ephemeral/worker");
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/settings.json"), "{}").unwrap();
+        for mode in ["off", "shadow", "ask", "block"] {
+            std::fs::write(temp.path().join("config.toml"), format!("[security]\negress_guard='{mode}'")).unwrap();
+            let args = claude_hook_args(temp.path(), Some(&dir), false).unwrap();
+            if matches!(mode, "ask" | "block") {
+                assert_eq!(args, vec!["--setting-sources".to_string(), String::new(), "--settings".to_string(), dir.join(".claude/settings.json").to_string_lossy().into_owned()]);
+            } else {
+                assert!(args.is_empty());
+            }
+            let bare = claude_hook_args(temp.path(), Some(&dir), true);
+            assert_eq!(bare.is_err(), matches!(mode, "ask" | "block"));
+            assert_eq!(claude_hook_args(temp.path(), None, false).is_err(), matches!(mode, "ask" | "block"));
+            if let Err(error) = bare {
+                assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&error));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn creates_settings_when_absent() {
         let tmp = tempfile::tempdir().unwrap();
         let agent_dir = tmp.path().join("myagent");
@@ -413,9 +727,9 @@ mod tests {
             .expect("PreToolUse must be array");
         // Two tagged entries since RFC-23 §14.4: agent-file-guard first,
         // data-file-guard appended after it.
-        assert_eq!(arr.len(), 2);
+        assert_eq!(arr.len(), 3);
         assert_eq!(arr[0][HOOK_TAG], HOOK_ID);
-        assert_eq!(arr[0]["matcher"], "Write|Edit|MultiEdit|NotebookEdit|Bash");
+        assert_eq!(arr[0]["matcher"], "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$");
         assert_eq!(arr[1][HOOK_TAG], DATA_FILE_HOOK_ID);
         assert_eq!(arr[1]["matcher"], "Read|Bash");
         let cmd = arr[0]["hooks"][0]["command"].as_str().unwrap();
@@ -423,6 +737,45 @@ mod tests {
         // WP22 T2 — the agent directory's own basename is baked into the
         // command so the hook can self-identify without relying on env.
         assert!(cmd.contains("--agent \"myagent\""), "command: {cmd}");
+    }
+
+    #[test]
+    fn agent_file_guard_matcher_matches_only_managed_tools() {
+        let matcher = regex::Regex::new(AGENT_FILE_GUARD_MATCHER).unwrap();
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
+            assert!(matcher.is_match(tool), "{tool}");
+        }
+        for tool in ["", "FileRead", "ReadFile", "SearchFiles", "WebSearch", "Task", "TodoWrite",
+            "WebFetch", "mcp__example__Read", "mcp__example__Write", "mcp__example__Bash",
+            "read", "Read\n", " Read", "BashExtra"] {
+            assert!(!matcher.is_match(tool), "{tool:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrades_old_agent_file_guard_matchers() {
+        for matcher in ["^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob)$", "*", "", ".*", "Write|Edit|MultiEdit|NotebookEdit|Read|Bash",
+            "Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob",
+            "Read|Write|Bash|mcp__*|Task|TodoWrite|WebFetch"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let agent_dir = tmp.path().join("agents/myagent");
+            ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();
+            let path = agent_dir.join(".claude/settings.json");
+            let mut stale: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            stale["hooks"]["PreToolUse"][0]["matcher"] = json!(matcher);
+            let user_hook = json!({"matcher":"*","hooks":[{"type":"command","command":"echo user"}]});
+            stale["hooks"]["PreToolUse"].as_array_mut().unwrap().push(user_hook.clone());
+            std::fs::write(&path, serde_json::to_string_pretty(&stale).unwrap()).unwrap();
+            ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();
+            let upgraded: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(upgraded["hooks"]["PreToolUse"][0]["matcher"],
+                "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$");
+            assert_eq!(upgraded["hooks"]["PreToolUse"].as_array().unwrap().len(), 4);
+            assert_eq!(upgraded["hooks"]["PreToolUse"][3], user_hook);
+            ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();
+            let repeated: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(repeated, upgraded);
+        }
     }
 
     #[tokio::test]
@@ -463,7 +816,7 @@ mod tests {
 
         // Both hooks present.
         let arr = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(arr.len(), 3, "user hook + our two");
+        assert_eq!(arr.len(), 4, "user hook + our three");
         assert_eq!(arr[0]["matcher"], "Bash", "user hook must come first");
         assert_eq!(arr[1][HOOK_TAG], HOOK_ID, "our hook must be appended");
         assert_eq!(arr[2][HOOK_TAG], DATA_FILE_HOOK_ID);
@@ -507,7 +860,7 @@ mod tests {
         .unwrap();
 
         let arr = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(arr.len(), 2, "must not duplicate our tagged entries");
+        assert_eq!(arr.len(), 3, "must not duplicate our tagged entries");
         let cmd = arr[0]["hooks"][0]["command"].as_str().unwrap();
         assert!(cmd.contains("/new/path/duduclaw"));
         assert!(!cmd.contains("/old/path/duduclaw"));
@@ -527,7 +880,7 @@ mod tests {
         // Must not panic, must not overwrite with `{}`.
         ensure_agent_hook_settings(&agent_dir, &fake_bin())
             .await
-            .unwrap();
+            .unwrap_err();
 
         let content = std::fs::read_to_string(agent_dir.join(".claude/settings.json")).unwrap();
         assert_eq!(content.trim(), "[1, 2, 3]", "corrupt file left untouched");
@@ -543,7 +896,7 @@ mod tests {
         // Must not panic.
         ensure_agent_hook_settings(&agent_dir, &fake_bin())
             .await
-            .unwrap();
+            .unwrap_err();
 
         let content = std::fs::read_to_string(agent_dir.join(".claude/settings.json")).unwrap();
         assert_eq!(content, "{ not valid json", "invalid file left untouched");
@@ -613,8 +966,8 @@ mod tests {
         let arr = settings["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(
             arr.len(),
-            2,
-            "must upgrade in place (+ the §14.4 entry), not append a duplicate"
+            3,
+            "must upgrade in place with the data and egress guards"
         );
         let cmd = arr[0]["hooks"][0]["command"].as_str().unwrap();
         assert!(cmd.contains("--agent \"myagent\""), "command: {cmd}");
@@ -672,7 +1025,7 @@ mod tests {
         )
         .unwrap();
         let arr = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(arr.len(), 2, "upgraded in place");
+        assert_eq!(arr.len(), 3, "upgraded in place");
         assert_eq!(arr[0]["matcher"], AGENT_FILE_GUARD_MATCHER);
         let cmd = arr[0]["hooks"][0]["command"].as_str().unwrap();
         // A Windows temp dir (`C:\Users\…\Temp\…`) holds backslashes, which
@@ -810,4 +1163,116 @@ mod tests {
     // The guard's own behaviour (modes, extensions, CJK names, fail-open on a
     // malformed envelope) lives with the decision function it now shares with
     // the CLI subcommand: `duduclaw_core::data_file_guard`.
+
+    // ── Grok project hooks ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn grok_guard_hooks_carry_the_same_entries_as_the_claude_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agents").join("trader");
+        tokio::fs::create_dir_all(&agent_dir).await.unwrap();
+        ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();
+        let claude: Value = serde_json::from_str(
+            &tokio::fs::read_to_string(agent_dir.join(".claude/settings.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        write_grok_guard_hooks(&agent_dir, &agent_dir, &fake_bin())
+            .await
+            .unwrap();
+        let path = agent_dir.join(".grok/hooks/duduclaw-guards-trader.json");
+        let grok: Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert_eq!(grok["hooks"], claude["hooks"]);
+        let cmd = grok["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.contains("--agent \"trader\""), "{cmd}");
+        // Quoting of the home differs per platform (`\\` in a Windows path).
+        assert!(cmd.contains(" --home "), "{cmd}");
+    }
+
+    #[tokio::test]
+    async fn grok_guard_hooks_in_another_work_root_keep_the_employee_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agents").join("trader");
+        let root = tmp.path().join("shared-workspace");
+        tokio::fs::create_dir_all(&agent_dir).await.unwrap();
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        write_grok_guard_hooks(&root, &agent_dir, &fake_bin())
+            .await
+            .unwrap();
+        let body = tokio::fs::read_to_string(root.join(".grok/hooks/duduclaw-guards-trader.json"))
+            .await
+            .unwrap();
+        assert!(body.contains("--agent \\\"trader\\\""), "{body}");
+        assert!(!agent_dir.join(".grok").exists());
+    }
+
+    #[tokio::test]
+    async fn grok_guard_hooks_rewrite_a_stale_file_and_leave_no_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agents").join("trader");
+        let hooks_dir = agent_dir.join(".grok/hooks");
+        tokio::fs::create_dir_all(&hooks_dir).await.unwrap();
+        let path = hooks_dir.join("duduclaw-guards-trader.json");
+        tokio::fs::write(&path, "{}").await.unwrap();
+        for _ in 0..2 {
+            write_grok_guard_hooks(&agent_dir, &agent_dir, &fake_bin())
+                .await
+                .unwrap();
+        }
+        let expected =
+            serde_json::to_string_pretty(&guard_hooks_document(&agent_dir, &fake_bin())).unwrap();
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), expected);
+        let mut names = Vec::new();
+        let mut rd = tokio::fs::read_dir(&hooks_dir).await.unwrap();
+        while let Some(e) = rd.next_entry().await.unwrap() {
+            names.push(e.file_name().to_string_lossy().to_string());
+        }
+        assert_eq!(names, vec!["duduclaw-guards-trader.json".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn grok_guard_hooks_of_employees_sharing_a_root_live_side_by_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("shared-workspace");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        for id in ["planner", "executor"] {
+            let agent_dir = tmp.path().join("agents").join(id);
+            tokio::fs::create_dir_all(&agent_dir).await.unwrap();
+            write_grok_guard_hooks(&root, &agent_dir, &fake_bin())
+                .await
+                .unwrap();
+        }
+        for id in ["planner", "executor"] {
+            let body =
+                tokio::fs::read_to_string(root.join(format!(".grok/hooks/duduclaw-guards-{id}.json")))
+                    .await
+                    .unwrap();
+            assert!(body.contains(&format!("--agent \\\"{id}\\\"")), "{body}");
+        }
+        assert_eq!(
+            grok_guard_hooks_file_name(Path::new("/x/agents/bad name")),
+            GROK_GUARD_HOOKS_FILE
+        );
+    }
+
+    #[tokio::test]
+    async fn grok_guard_hooks_report_a_write_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agents").join("trader");
+        tokio::fs::create_dir_all(&agent_dir).await.unwrap();
+        // `.grok` is a file, so the hook directory cannot be created.
+        tokio::fs::write(agent_dir.join(".grok"), "not a directory")
+            .await
+            .unwrap();
+        assert!(
+            write_grok_guard_hooks(&agent_dir, &agent_dir, &fake_bin())
+                .await
+                .is_err()
+        );
+    }
 }

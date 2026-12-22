@@ -3,7 +3,7 @@
 //! Only what the telemetry measured counts (`token_usage.episode_id = task
 //! id`); an occurrence with no measured row is charged its full reservation
 //! (`reserved_unknown`). A usage row with no token counts (a runtime that
-//! reported no usage, e.g. Antigravity without a `usage` block, or the Claude
+//! reported no usage, e.g. a response without a `usage` block, or the Claude
 //! runtime reached through the multi-runtime path, which reports zeros) is
 //! not a measurement: an occurrence with such a row is charged at least its
 //! reservation. A source that cannot be read is an error, and every
@@ -131,6 +131,17 @@ pub async fn tree_spent(
             (total.rows > 0 || total.unmeasured > 0).then_some((occ, total))
         })
         .collect())
+}
+
+/// Measured spend for a goal, using the same bounded tree and telemetry query
+/// as responsibility occurrences. An unreadable source remains an error.
+pub async fn goal_tree_cost(
+    store: &crate::task_store::TaskStore,
+    cost: &dyn CostSource,
+    task_id: &str,
+) -> Result<EpisodeCost, String> {
+    let measured = tree_spent(store, cost, &[task_id.to_string()]).await?;
+    Ok(measured.get(task_id).copied().unwrap_or_default())
 }
 
 /// Charge for a settled occurrence: measured if everything was measured,

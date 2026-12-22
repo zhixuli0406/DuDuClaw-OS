@@ -88,6 +88,17 @@ pub const AGENT_CAPABILITY_SECTION: &str = "capabilities";
 /// - `os_watch` — which host paths the OS-native watcher observes.
 /// - `team` — `[team.roles.*]` picks the runtime/model of each role,
 ///   including the verifier that judges this employee's own output.
+/// - `google` — which Google account the employee acts as (a delegated
+///   colleague's mailbox is a person's data, so only an admin sets it).
+/// - `isolation` — native Linux protected-mode switches; `public_web` decides
+///   whether the capability issuer grants the public-web tools (owner
+///   decision 2026-11-08, separate from `[container] network_access`).
+/// - `team_member` — the Team-as-Agent role record (`role` / `task_id` /
+///   `round` / `parent`). `team_handoff` and the `none` delegation exemption
+///   believe it only inside a verified `.ephemeral/eph-*` scaffold, but an
+///   employee must not be able to add or re-pin one in its own `agent.toml`
+///   either (RM-137 H1). Only the gateway's team scaffold
+///   (`ephemeral::scaffold_with`, a Rust write outside the hook) writes it.
 ///
 /// Since G1 round 3 the freeze itself is an allow-list
 /// ([`AGENT_EDITABLE_SECTIONS`]): every section not listed editable is frozen,
@@ -110,7 +121,32 @@ pub const AGENT_SECURITY_SECTIONS: &[&str] = &[
     "night_engine",
     "os_watch",
     "team",
+    // Which knowledge collections the employee uses (narrowing only).
+    "knowledge",
+    // Which Google identity the employee acts as (admin-set).
+    "google",
+    // Protected-mode switches (`public_web`), admin-set only.
+    "isolation",
+    // Team-as-Agent role record; written only by the gateway's scaffold.
+    "team_member",
 ];
+
+// RM-137 H1: `[team_member]` must never become employee-editable.
+const _: () = {
+    let mut i = 0;
+    while i < AGENT_EDITABLE_SECTIONS.len() {
+        let s = AGENT_EDITABLE_SECTIONS[i].as_bytes();
+        let t = b"team_member";
+        let mut same = s.len() == t.len();
+        let mut j = 0;
+        while same && j < s.len() {
+            same = s[j] == t[j];
+            j += 1;
+        }
+        assert!(!same, "team_member must stay frozen");
+        i += 1;
+    }
+};
 
 /// The only `agent.toml` sections the agent may still edit with Write/Edit
 /// (G1 round 3: an allow-list — every other top-level section, including any
@@ -148,14 +184,26 @@ pub const AGENT_EDITABLE_SECTIONS: &[&str] = &[
 ///
 /// - `[agent] role` — `shared_wiki_delete` lets the `main` role delete any
 ///   shared page.
+/// - `[agent] status` — the lifecycle (RM-149): `"deleted"` frees a licence
+///   seat and unloads the employee, `"archived"` / `"active"` are the
+///   Admin-only archive / restore. An employee (or a team role member, which
+///   the hook identifies as that employee) that could rewrite it could free
+///   its seat, let another create pass, then come back — over the cap and
+///   around the Admin lifecycle. Changes go through the gateway's lifecycle
+///   handlers (`agents.remove` / `archive` / `unarchive`, pause / resume),
+///   which do not run through this hook. Adding, removing or reshaping the
+///   key counts as a change.
 /// - `[prompt] cli_bare_mode` — adds `--bare`, which makes the Claude CLI skip
 ///   hooks (this one included).
+/// - `[prompt] reply_language` — administrator-set reply language.
+/// - `[memory] language` — administrator-set memory language.
 /// - `[model] account_pool` — which rotator accounts (whose credentials and
 ///   quota) the agent may spend.
 pub const AGENT_SECURITY_KEYS: &[(&str, &[&str])] = &[
-    ("agent", &["role"]),
-    ("prompt", &["cli_bare_mode"]),
+    ("agent", &["role", "status"]),
+    ("prompt", &["cli_bare_mode", "reply_language"]),
     ("model", &["account_pool"]),
+    ("memory", &["language"]),
 ];
 
 /// Top-level directories under `<home>` that an agent caller may still write
@@ -169,13 +217,33 @@ pub const HOME_WRITABLE_DIRS: &[&str] = &["attachments"];
 /// DuDuClaw-specific evidence file names that the Bash lane recognises by
 /// basename alone (any directory, rotated suffixes included), because an
 /// agent can reach them through a `cd` the token scan cannot follow.
-pub(super) const HOME_EVIDENCE_BASENAMES: &[&str] = &["tool_calls.jsonl", "security_audit.jsonl"];
+///
+/// RM-137 H2: the two durable queue rails are named here too. Queue rows
+/// carry no admission signature, so a row written straight into
+/// `bus_queue.jsonl` / `message_queue.db` could claim a system sender
+/// (`cron`, `dashboard`, …) and get past `[delegation] policy = "none"`. The
+/// Write/Edit lane already refuses every `<home>` file outside the caller's
+/// own directory; this names them on the Bash lane wherever they are spelled.
+/// `bus_queue.jsonl.lock` / rotated copies match by the `.` suffix rule; the
+/// SQLite side files are listed because `-wal` / `-shm` / `-journal` do not.
+pub(super) const HOME_EVIDENCE_BASENAMES: &[&str] = &[
+    "tool_calls.jsonl",
+    "security_audit.jsonl",
+    // v1.82: per-minute detail of refused MCP credentials (rotated copy
+    // `.1` and the `.lock` sidecar match by the `.` suffix rule).
+    "mcp_auth_failures.jsonl",
+    "bus_queue.jsonl",
+    "message_queue.db",
+    "message_queue.db-wal",
+    "message_queue.db-shm",
+    "message_queue.db-journal",
+];
 
 /// Sections of `<home>/config.toml` that feed the delegation predicate.
 ///
 /// `[delegation]` carries the policy + whitelist; `[acp] trusted` widens the
 /// system-sender allowlist to the external A2A client.
-pub const CONFIG_PROTECTED_SECTIONS: &[&str] = &["delegation", "acp"];
+pub const CONFIG_PROTECTED_SECTIONS: &[&str] = &["delegation", "acp", "admin_ai"];
 
 /// Directory holding ephemeral agent scaffolds under `<home>/agents/`.
 ///
@@ -232,10 +300,8 @@ pub enum ProtectedSurface {
     /// that may delete this entry may then rewrite everything above.
     HookSettings,
     /// `<home>/identity.key` — the HMAC key. Overwriting it with a
-    /// wrong-length blob makes [`crate::identity_token::load_key`] return
-    /// `None`, which silently downgrades `require_identity_token = true` to
-    /// [`crate::IdentityVerdict::Disabled`]; overwriting it with a *known* key
-    /// lets the writer mint tokens for any id.
+    /// wrong-length blob now makes identity verification reject every claim;
+    /// overwriting it with a known key lets the writer mint tokens for any id.
     IdentityKey,
     /// `<home>/org.toml` — WP22 T1's authoritative org record (see
     /// [`crate::org_store`]). `agent.toml`'s org fields are only a display
@@ -244,6 +310,8 @@ pub enum ProtectedSurface {
     /// through the gated MCP / dashboard paths or `duduclaw org sync`, none of
     /// which run through this hook.
     OrgStore,
+    /// Operator-owned autonomous execution gate and its initialization marker.
+    AutonomyPause,
 }
 
 impl ProtectedSurface {
@@ -254,6 +322,7 @@ impl ProtectedSurface {
             Self::HookSettings => "settings.json",
             Self::IdentityKey => crate::identity_token::IDENTITY_KEY_FILE,
             Self::OrgStore => crate::org_store::ORG_STORE_FILE,
+            Self::AutonomyPause => crate::autonomy_gate::STATE_FILE,
         }
     }
 }
@@ -264,14 +333,15 @@ pub(super) const IDENTITY_ENV_KEYS: [&str; 2] = [crate::ENV_AGENT_ID, crate::ide
 /// Top-level directories of an employee directory whose files a CLI loads
 /// as configuration at the next spawn — and can turn into executed commands
 /// (Claude Code: `.claude/` settings, hooks, slash commands, subagents and
-/// skills; the Codex, Gemini, Grok and Antigravity runtimes' own MCP and
-/// settings files). Frozen for agent and untrusted callers; DuDuClaw writes
-/// them itself, outside the hook.
-pub(super) const AGENT_RUNTIME_CONFIG_DIRS: [&str; 5] =
-    [".claude", ".codex", ".gemini", ".grok", ".agents"];
+/// skills; the Codex and Grok runtimes' own MCP and
+/// settings files; `.cursor/`, whose `mcp.json` Grok loads by itself as a
+/// Cursor-compatibility MCP source, 2026-10-20). Frozen for agent and
+/// untrusted callers; DuDuClaw writes them itself, outside the hook.
+pub(crate) const AGENT_RUNTIME_CONFIG_DIRS: [&str; 6] =
+    [".claude", ".codex", ".gemini", ".grok", ".agents", ".cursor"];
 
 /// Top-level files of an employee directory frozen the same way.
-pub(super) const AGENT_RUNTIME_CONFIG_FILES: [&str; 1] = [".claude.json"];
+pub(crate) const AGENT_RUNTIME_CONFIG_FILES: [&str; 1] = [".claude.json"];
 
 /// Hook-configuration basenames under an agent's `.claude/` directory.
 pub(super) const HOOK_SETTINGS_FILES: [&str; 2] = ["settings.json", "settings.local.json"];
@@ -415,6 +485,31 @@ pub(super) const FROZEN_FIELDS: &[FrozenField] = &[
         verdict: FrozenVerdict::ProtectedSection,
         callers: FrozenCallers::Everyone,
     },
+    FrozenField {
+        kind: ProtectedTomlKind::HomeConfigToml,
+        shape: FrozenShape::WholeSection { section: CONFIG_PROTECTED_SECTIONS[2] },
+        verdict: FrozenVerdict::ProtectedSection,
+        callers: FrozenCallers::Everyone,
+    },
+    // Q24: employees cannot change the Admin-owned relaxation settings.
+    FrozenField {
+        kind: ProtectedTomlKind::HomeConfigToml,
+        shape: FrozenShape::ValueKeys { section: "thinking", keys: &["persist"] },
+        verdict: FrozenVerdict::ProtectedSection,
+        callers: FrozenCallers::AgentsOnly,
+    },
+    FrozenField {
+        kind: ProtectedTomlKind::HomeConfigToml,
+        shape: FrozenShape::ValueKeys { section: "people", keys: &["own_channel_history", "member_threads"] },
+        verdict: FrozenVerdict::ProtectedSection,
+        callers: FrozenCallers::AgentsOnly,
+    },
+    FrozenField {
+        kind: ProtectedTomlKind::HomeConfigToml,
+        shape: FrozenShape::ValueKeys { section: "dashboard", keys: &["task_webchat_writeback"] },
+        verdict: FrozenVerdict::ProtectedSection,
+        callers: FrozenCallers::AgentsOnly,
+    },
     // G1 round 3: every top-level section that is not on the editable
     // allow-list, so a section added in a later release is frozen the day it
     // lands. `AGENT_SECURITY_SECTIONS` documents why the known ones matter.
@@ -453,6 +548,15 @@ pub(super) const FROZEN_FIELDS: &[FrozenField] = &[
         verdict: FrozenVerdict::AgentSecuritySection,
         callers: FrozenCallers::AgentsOnly,
     },
+    FrozenField {
+        kind: ProtectedTomlKind::AgentToml,
+        shape: FrozenShape::ValueKeys {
+            section: AGENT_SECURITY_KEYS[3].0,
+            keys: AGENT_SECURITY_KEYS[3].1,
+        },
+        verdict: FrozenVerdict::AgentSecuritySection,
+        callers: FrozenCallers::AgentsOnly,
+    },
 ];
 
 /// The `agent.toml` table the org fields live under.
@@ -461,9 +565,9 @@ pub(super) const AGENT_SECTION: &str = "agent";
 /// Keep the `[delegation]` / `[acp]` rows above indexable: they read
 /// [`CONFIG_PROTECTED_SECTIONS`] by index so the table cannot silently drift
 /// out of sync with the constant other code imports.
-const _: () = assert!(CONFIG_PROTECTED_SECTIONS.len() == 2);
+const _: () = assert!(CONFIG_PROTECTED_SECTIONS.len() == 3);
 
-const _: () = assert!(AGENT_SECURITY_KEYS.len() == 3);
+const _: () = assert!(AGENT_SECURITY_KEYS.len() == 4);
 
 /// Every frozen entry that applies to `kind` for **every** caller, in table
 /// order — the pre-G1 contract of [`super::check_protected_toml_write`].

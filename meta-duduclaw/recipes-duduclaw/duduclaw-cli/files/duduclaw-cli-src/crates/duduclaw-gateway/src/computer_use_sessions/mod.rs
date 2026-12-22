@@ -39,14 +39,18 @@
 //!   cannot cancel.
 
 pub mod actions;
+pub(crate) mod attended;
+pub(crate) mod attended_call;
 pub mod auth;
 mod backend;
-pub mod gates;
+pub(crate) mod gates;
 pub mod http;
 pub mod keepalive;
+pub(crate) mod login;
 pub(crate) mod live_ops;
 pub mod live_view;
 pub mod navigation;
+pub(crate) mod oversight;
 pub mod rfb;
 pub mod sweep;
 pub mod turns;
@@ -302,6 +306,23 @@ pub enum EndReason {
     ResumeFailed,
 }
 
+fn preserve_login_on_end(
+    reason: EndReason,
+    threat: ThreatLevel,
+    held: bool,
+    keep_held: bool,
+) -> bool {
+    threat == ThreatLevel::Green
+        && (!held || keep_held)
+        && matches!(
+            reason,
+            EndReason::Requested
+                | EndReason::Deadline
+                | EndReason::Idle
+                | EndReason::OperatorStopped
+        )
+}
+
 impl EndReason {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -427,6 +448,10 @@ pub struct StartRequest {
 /// State an approval wait updates without taking the session lock.
 #[derive(Default)]
 pub(crate) struct SessionShared {
+    /// Captured from the host's live requester registry, never tool arguments.
+    pub(crate) origin: OnceLock<oversight::SessionOrigin>,
+    pub(crate) login_owner_check: OnceLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    pub(crate) snapshot: std::sync::Mutex<Option<oversight::CachedSnapshot>>,
     /// Approvals currently awaited for this session's employee. While one
     /// is pending the session does not count as idle.
     approvals_waiting: AtomicU32,
@@ -437,6 +462,13 @@ pub(crate) struct SessionShared {
     pub(crate) workspace: workspace::WorkspaceSlot,
     /// Keep-alive, dashboard viewers, takeover and the injection hold (P8).
     pub(crate) live: live_view::LiveState,
+    pub(crate) login_running: std::sync::atomic::AtomicBool,
+    pub(crate) login_masked: std::sync::atomic::AtomicBool,
+    pub(crate) login_epoch: AtomicU32,
+    pub(crate) login_view_gate: tokio::sync::RwLock<()>,
+    profile_result: std::sync::Mutex<Option<String>>,
+    discard_profile: std::sync::atomic::AtomicBool,
+    keep_held_login: std::sync::atomic::AtomicBool,
 }
 
 impl SessionShared {
@@ -506,6 +538,8 @@ impl ManagedSession {
             "seconds_left": self.seconds_left(now),
             "width": self.config.display_width,
             "height": self.config.display_height,
+            "login_state": self.shared.profile_result.lock().unwrap_or_else(|p| p.into_inner())
+                .clone().unwrap_or_else(|| self.backend.login_state().to_string()),
         })
     }
 }
@@ -547,6 +581,8 @@ pub struct ComputerUseSessions {
             Arc<tokio::sync::Notify>,
         )>,
     >,
+    #[cfg(test)]
+    action_boundary_expire_deadline: std::sync::atomic::AtomicBool,
 }
 
 /// Removes an employee from `starting` when the start ends, however it ends.
@@ -564,6 +600,13 @@ impl Drop for StartingGuard<'_> {
     }
 }
 
+/// Every request-side effect rechecks the carried isolation authority. Host
+/// lifecycle cleanup deliberately does not depend on an expired request.
+fn verify_service_authority() -> Result<(), OpError> {
+    duduclaw_mcp_boundary::io_authority::verify_before_io()
+        .map_err(|_| OpError::new(ErrorCode::Forbidden, "本次操作權限已失效，已拒絕執行。"))
+}
+
 /// The production registry, for the chat emergency stop.
 fn active_registry() -> &'static std::sync::Mutex<Weak<ComputerUseSessions>> {
     static ACTIVE: OnceLock<std::sync::Mutex<Weak<ComputerUseSessions>>> = OnceLock::new();
@@ -576,6 +619,7 @@ fn active_registry() -> &'static std::sync::Mutex<Weak<ComputerUseSessions>> {
 /// unregister itself: each leaves the global registry when its container is
 /// gone, so the 5-session cap keeps counting it until then.
 pub async fn emergency_stop_tool_sessions() -> Vec<String> {
+    crate::computer_use_orchestrator::discard_all_login_state().await;
     let active = active_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -656,6 +700,8 @@ impl ComputerUseSessions {
             tickets: live_view::TicketBook::default(),
             #[cfg(test)]
             action_boundary_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            action_boundary_expire_deadline: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -711,6 +757,7 @@ impl ComputerUseSessions {
     /// Insert a ready session (tests use this to skip the container start).
     pub(crate) fn insert(&self, session: ManagedSession) -> SessionRef {
         let agent = session.agent_id.clone();
+        let _ = session.shared.login_owner_check.set(session.backend.login_owner_check());
         let _ = session.shared.live.meta.set(live_view::SessionMeta {
             max_actions: session.config.max_actions,
             deadline: session.deadline,
@@ -792,7 +839,7 @@ impl ComputerUseSessions {
             actions = session.actions_used,
             "computer-use tool session ended"
         );
-        let audit = audit_entry(
+        let mut audit = audit_entry(
             &session.agent_id,
             "session_end",
             json!({
@@ -804,6 +851,20 @@ impl ComputerUseSessions {
             None,
         );
         let home = self.home.clone();
+        let shared = Arc::clone(&session.shared);
+        let discard = shared.discard_profile.load(Ordering::Acquire)
+            || !preserve_login_on_end(
+                reason,
+                crate::computer_use_orchestrator::read_threat_level_sync(&home),
+                shared.live.hold().is_some(),
+                shared.keep_held_login.load(Ordering::Acquire),
+            );
+        if discard {
+            backend
+                .control()
+                .discard_login
+                .store(true, Ordering::Release);
+        }
         let lease = workspace::take_lease(&session.shared);
         // A takeover still held when the session ends leaves its handoff too.
         let takeover = session
@@ -816,7 +877,15 @@ impl ComputerUseSessions {
             .map(|l| (l, session.agent_id.clone(), session.session_id.clone()));
         session.shared.live.set_frozen(None);
         Some(tokio::spawn(async move {
+            if discard {
+                backend.discard_login();
+            }
             backend.stop().await;
+            audit.details["login_state"] = json!(backend.login_state());
+            *shared
+                .profile_result
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(backend.login_state().to_string());
             if let Some((lease, agent, id)) = takeover {
                 live_ops::release_on_end(home.clone(), agent, id, lease).await;
             }
@@ -846,6 +915,7 @@ impl ComputerUseSessions {
     /// this employee's, and is still alive (stop flag, threat RED, deadline,
     /// idle, capability). Ends it when it is not.
     async fn check_alive(&self, session: &mut ManagedSession) -> Result<(), OpError> {
+        verify_service_authority()?;
         if session.ended {
             self.remove_entry(&session.agent_id, &session.session_id);
             return Err(not_found());
@@ -873,7 +943,10 @@ impl ComputerUseSessions {
                 keepalive::OnOp::End(reason) => Some(reason),
                 _ => None,
             })
-            .or_else(|| capability_problem(&caps).map(|_| EndReason::CapabilityRevoked));
+            .or_else(|| capability_problem(&caps).map(|_| EndReason::CapabilityRevoked))
+            .or_else(|| {
+                (!session.backend.login_owner_valid()).then_some(EndReason::CapabilityRevoked)
+            });
         if let Some(reason) = reason {
             self.end_and_wait(session, reason).await;
             return Err(OpError::new(ErrorCode::SessionEnded, reason.message()));
@@ -940,6 +1013,7 @@ impl ComputerUseSessions {
         {
             return Err(not_found());
         }
+        verify_service_authority()?;
         self.check_alive(&mut guard).await?;
         Ok(guard)
     }
@@ -961,8 +1035,19 @@ impl ComputerUseSessions {
         detail: &str,
         args: &Value,
     ) -> Result<(), OpError> {
+        self.admit_with_egress(agent_id, tool, detail, args, None).await
+    }
+
+    async fn admit_with_egress(
+        &self,
+        agent_id: &str,
+        tool: &'static str,
+        detail: &str,
+        args: &Value,
+        egress: Option<&Value>,
+    ) -> Result<(), OpError> {
         gates::tool_gates(&self.home, agent_id, tool).await?;
-        if !gates::approval_required(&self.home, agent_id, tool) {
+        if egress.is_none() && !gates::approval_required(&self.home, agent_id, tool) {
             match gates::action_review(&self.home, agent_id, tool, args).await {
                 Ok(false) => return Ok(()),
                 Ok(true) => {}
@@ -987,6 +1072,7 @@ impl ComputerUseSessions {
             tool,
             detail,
             args,
+            egress,
             self.approval_ttl_secs,
             self.approval_poll,
         )
@@ -1027,6 +1113,7 @@ impl ComputerUseSessions {
     }
 
     pub async fn start(&self, agent_id: &str, req: StartRequest) -> Result<Value, OpError> {
+        let origin = oversight::SessionOrigin::capture_live_turn(agent_id, req.turn_id.as_deref());
         if crate::ephemeral::is_ephemeral_id(agent_id) {
             return Err(OpError::new(
                 ErrorCode::Forbidden,
@@ -1125,6 +1212,8 @@ impl ComputerUseSessions {
             contract_must_not: contract_must_not_rules(&gates::agent_dir(&self.home, agent_id)),
             keep_alive_minutes: cap.keep_alive_minutes(),
             takeover_idle_minutes: cap.takeover_idle_minutes(),
+            persist_login: cap.persist_login
+                && crate::computer_profiles::ProfilesConfig::active(&self.home).is_some(),
             ..Default::default()
         };
         // The id exists before any lease is taken (it is the lease holder).
@@ -1147,7 +1236,11 @@ impl ComputerUseSessions {
             }
             return Err(capacity());
         }
-        if let Err(e) = backend.start().await {
+        let started = match verify_service_authority() {
+            Ok(()) => backend.start().await,
+            Err(_) => Err(ComputerUseError::Unavailable("isolation authority revoked".into())),
+        };
+        if let Err(e) = started {
             Self::stop_detached(backend).await;
             if let Some(lease) = release_on_failure(&attached) {
                 workspace::release_lease(self.home.clone(), lease, EndReason::Requested).await;
@@ -1189,6 +1282,7 @@ impl ComputerUseSessions {
             nav_hosts: nav_hosts.clone(),
             nav_configured: !nav.hosts.is_empty(),
         };
+        let _ = session.shared.origin.set(origin);
         let task = req
             .task
             .as_deref()
@@ -1197,6 +1291,7 @@ impl ComputerUseSessions {
         body["ok"] = json!(true);
         body["keep_alive_minutes"] = json!(session.config.keep_alive_minutes);
         body["confirmation_channel"] = json!(confirmation_channel);
+        body["available_credentials"] = json!(self.login_labels(agent_id));
         body["network"] = json!(if nav_hosts.is_empty() {
             "none"
         } else {
@@ -1217,6 +1312,7 @@ impl ComputerUseSessions {
             "max_session_minutes": session.config.max_session_minutes,
             "keep_alive_minutes": session.config.keep_alive_minutes,
             "confirmation_channel": confirmation_channel,
+            "login_state": session.backend.login_state(),
             "reachable_hosts": nav_hosts,
             "unreachable_hosts": skipped_hosts,
             "ignored_allowlist_entries": nav.dropped.len(),
@@ -1228,6 +1324,10 @@ impl ComputerUseSessions {
         info!(agent = %agent_id, session = %session_id, "computer-use tool session started");
         self.audit_line(agent_id, "session_start", details, None)
             .await;
+        crate::computer_watch_links::delivery::notify_started(
+            &self.home, agent_id, req.turn_id.as_deref(), &session_id,
+            body["seconds_left"].as_u64().unwrap_or(0),
+        ).await;
         Ok(body)
     }
 
@@ -1240,7 +1340,15 @@ impl ComputerUseSessions {
     ) -> Result<Value, OpError> {
         self.admit(agent_id, gates::TOOL_SCREENSHOT, "", &json!({})).await?;
         let mut session = self.locked(agent_id, session_id).await?;
+        self.capture_masked(&mut session).await
+    }
+
+    /// Shared masking pipeline; callers establish authority and session liveness.
+    async fn capture_masked(&self, session: &mut ManagedSession) -> Result<Value, OpError> {
+        let agent_id = session.agent_id.clone();
+        verify_service_authority()?;
         let shot = session.backend.screenshot().await;
+        self.check_alive(session).await?;
         let now = Instant::now();
         session.last_activity = now;
         let shot = shot.map_err(|e| {
@@ -1253,19 +1361,22 @@ impl ComputerUseSessions {
         // P8: the page's visible text goes through the input guard. A hit
         // (now or earlier, until a human resumes) or a page that could not
         // be read hides the whole picture: fail closed.
-        let scan = self.scan_page(&session).await;
-        let extra_mask = match scan {
+        let login_masked = session.shared.login_masked.load(Ordering::Acquire);
+        let scan = if login_masked { PageScan::Unscanned } else { self.scan_page(&session).await };
+        let extra_mask = if login_masked { Some("login_uncleared") } else { match scan {
             PageScan::Held => Some("injection_suspected"),
             PageScan::Unscanned if !fully_masked => Some("text_unscanned"),
             PageScan::Unscanned | PageScan::Clean => None,
-        };
+        }};
         if let Some(reason) = extra_mask {
-            b64 = crate::computer_use::mask_screenshot_regions(
-                &b64,
-                &[[0, 0, session.config.display_width, session.config.display_height]],
+            b64 = crate::computer_use::mask_screenshot_regions_async(
+                b64,
+                vec![[0, 0, session.config.display_width, session.config.display_height]],
                 crate::computer_use::MaskingConfig::default().fill_color,
             )
+            .await
             .map_err(|_| OpError::new(ErrorCode::ScreenshotFailed, "截圖失敗，請稍後再試。"))?;
+            self.check_alive(session).await?;
             fully_masked = true;
             mask_reason = Some(reason);
         }
@@ -1284,7 +1395,7 @@ impl ComputerUseSessions {
             Err(_) => None,
         };
         self.audit_line(
-            agent_id,
+            &agent_id,
             "screenshot",
             json!({
                 "session_id": session.session_id,
@@ -1303,6 +1414,12 @@ impl ComputerUseSessions {
         body["fully_masked"] = json!(fully_masked);
         body["mask_reason"] = json!(mask_reason);
         body["injection_hold"] = json!(scan == PageScan::Held);
+        *session.shared.snapshot.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(oversight::CachedSnapshot {
+                captured: Instant::now(),
+                captured_at: chrono::Utc::now().timestamp_millis(),
+                body: body.clone(),
+            });
         Ok(body)
     }
 
@@ -1354,6 +1471,19 @@ impl ComputerUseSessions {
         turn_id: Option<&str>,
         req: &ActionRequest,
     ) -> Result<Value, OpError> {
+        self.action_with_egress(agent_id, session_id, turn_id, turn_id, req).await
+    }
+
+    /// Egress identity is separate from the turn used for attended approval.
+    pub(super) async fn action_with_egress_inner(
+        &self,
+        agent_id: &str,
+        session_id: Option<&str>,
+        turn_id: Option<&str>,
+        egress_turn_id: Option<&str>,
+        req: &ActionRequest,
+        login_credential: Option<&crate::website_credentials::Metadata>,
+    ) -> Result<Value, OpError> {
         let tool = action_tool(req);
         // `navigate`: the URL is checked against this session's pinned hosts
         // BEFORE any approval is requested, so an approver is never asked
@@ -1379,7 +1509,18 @@ impl ComputerUseSessions {
             }
             _ => (approval_detail(req), approval_action_snapshot(req)),
         };
-        self.admit(agent_id, tool, &detail, &grant_args).await?;
+        let egress_call_id = uuid::Uuid::new_v4().to_string();
+        let egress = gates::egress_check_with_call(&self.home, agent_id, tool, egress_turn_id, &egress_call_id)?;
+        let grant_args = if egress.is_some() {
+            let mut full = serde_json::to_value(req).expect("serializable action");
+            full["session_id"] = json!(session_id);
+            full
+        } else { grant_args };
+        self.admit_with_egress(agent_id, tool, &detail, &grant_args, egress.as_ref()).await?;
+        // A policy change during approval can only narrow this operation.
+        if gates::egress_check_with_call(&self.home, agent_id, tool, egress_turn_id, &egress_call_id)?.is_some() && egress.is_none() {
+            return Err(OpError::new(ErrorCode::ApprovalDenied, "外送防護狀態已改變，請重新提出操作以取得完整內容核准。"));
+        }
         let mut session = self.locked(agent_id, session_id).await?;
         session.last_activity = Instant::now();
         self.ensure_not_paused(&session).await?;
@@ -1387,15 +1528,21 @@ impl ComputerUseSessions {
             crate::approval::policy_revision(&self.home, agent_id).map_err(|_| {
                 OpError::new(ErrorCode::Forbidden, "無法核對目前操作政策，已拒絕執行。")
             })?;
+        if session.shared.login_masked.load(Ordering::Acquire) {
+            return Err(OpError::new(ErrorCode::Blocked, "登入欄位尚未確認清除，請結束並啟動新的工作階段。"));
+        }
         if let ActionRequest::Navigate { url } = req {
             return self.navigate(&mut session, url, &policy_revision).await;
         }
-        // 1. Parameters.
-        let action = actions::to_action(
+        // Login uses the same typing risk/contract/session gates, with a
+        // secret-free surrogate. Only its own backend path may execute it.
+        let action = if matches!(req, ActionRequest::Login { .. }) {
+            ComputerAction::Type { text: String::new() }
+        } else { actions::to_action(
             req,
             session.config.display_width,
             session.config.display_height,
-        )?;
+        )? };
         // 2. Action budget.
         action_budget(&session)?;
         // 3. Risk + contract. An unreadable title fails closed.
@@ -1412,13 +1559,15 @@ impl ComputerUseSessions {
         let ctx = ActionContext {
             action: action.clone(),
             model_reasoning: None,
-            targets_sensitive_input: action_targets_input(&action)
-                && window_is_sensitive(Some(&title)),
+            targets_sensitive_input: matches!(req, ActionRequest::Login { .. })
+                || (action_targets_input(&action) && window_is_sensitive(Some(&title))),
             active_window_title: Some(title.clone()),
         };
         let risk = risk_detector::assess_risk(&ctx, &session.config);
         let contract_hit =
-            contract_must_not_violated(&session.config.contract_must_not, &action, &None);
+            contract_must_not_violated(&session.config.contract_must_not, &action, &None)
+            || (matches!(req, ActionRequest::Login { .. }) && contract_must_not_matches(
+                &session.config.contract_must_not, "computer_login website login submit", &None));
         // The confirmation target comes from the gateway's own record of this
         // employee's live turns, never from the request.
         let confirmer = match turn_id {
@@ -1437,7 +1586,9 @@ impl ComputerUseSessions {
             session.config.auto_confirm_trusted,
             confirmer.is_some(),
         );
-        let summary = actions::describe(&action);
+        let summary = if matches!(req, ActionRequest::Login { .. }) {
+            "使用已授權憑證登入網站".to_string()
+        } else { actions::describe(&action) };
         let mut durable_execution = None;
         let observed_screen_hash: String;
         match gate {
@@ -1462,7 +1613,9 @@ impl ComputerUseSessions {
                 return Err(err);
             }
             Gate::Confirm => {
-                let prompt = actions::confirmation_prompt(agent_id, &action, &title);
+                let prompt = if let Some(credential) = login_credential {
+                    format!("AI 員工 {agent_id} 要使用儀表板保存的憑證登入網站 {}，是否同意？", credential.origin)
+                } else { actions::confirmation_prompt(agent_id, &action, &title) };
                 let shot = session.backend.screenshot().await.map_err(|_| {
                     OpError::new(
                         ErrorCode::ScreenshotFailed,
@@ -1550,7 +1703,7 @@ impl ComputerUseSessions {
                     )
                 })?;
             #[cfg(test)]
-            self.pause_action_boundary("after_claim").await;
+            self.pause_action_boundary_with_session("after_claim", &mut session).await;
             // Re-read native gates after the claim; policy/task/TTL are also
             // checked at the durable execution boundary.
             self.check_alive(&mut session).await?;
@@ -1572,7 +1725,7 @@ impl ComputerUseSessions {
         )
         .await;
         #[cfg(test)]
-        self.pause_action_boundary("after_audit").await;
+        self.pause_action_boundary_with_session("after_audit", &mut session).await;
         // Audit may await disk work: run the live gates once more after it.
         self.check_alive(&mut session).await?;
         self.ensure_not_paused(&session).await?;
@@ -1584,7 +1737,7 @@ impl ComputerUseSessions {
                 .map_err(|_| OpError::new(ErrorCode::ConfirmationDenied, "執行前核准已失效。"))?;
         }
         #[cfg(test)]
-        self.pause_action_boundary("after_begin").await;
+        self.pause_action_boundary_with_session("after_begin", &mut session).await;
         // No claim/audit/authorization await may follow the last observation.
         // The session mutex stays held throughout; the desktop itself is not frozen.
         let final_check = async {
@@ -1642,7 +1795,16 @@ impl ComputerUseSessions {
             .live
             .actions_used
             .store(session.actions_used, Ordering::Release);
-        let result = session.backend.execute(&action).await;
+        let mut login_status = None;
+        let result = if let Some(expected) = login_credential {
+            match self.execute_login(&mut session, expected, &policy_revision, &title, &observed_screen_hash).await {
+                Ok(status) => { login_status = Some(status); Ok(()) }
+                Err(_) => Err(ComputerUseError::ApiError("login credential changed or unavailable".into())),
+            }
+        } else {
+            verify_service_authority()?;
+            session.backend.execute(&action).await
+        };
         session.last_activity = Instant::now();
         if let Some((broker, claim, _)) = &execution_claim {
             let (state, receipt, error) = match &result {
@@ -1690,6 +1852,13 @@ impl ComputerUseSessions {
                 ErrorCode::ExecutionFailed,
                 format!("操作執行失敗：{summary}。"),
             ));
+        }
+        if let Some(status) = login_status {
+            if status == login::LoginStatus::FailedUncleared {
+                return Err(OpError::new(ErrorCode::SessionEnded,
+                    "無法確認登入欄位已清除，已停止並移除工作階段；請啟動新的工作階段。"));
+            }
+            return Ok(status.response());
         }
         let now = Instant::now();
         let mut body = session.counters(now);
@@ -1740,6 +1909,7 @@ impl ComputerUseSessions {
     /// Local flags/policy are checked without another authorization or audit await.
     /// This narrows the host-controlled wait window; it cannot atomically freeze the OS.
     fn final_control_gate(&self, session: &ManagedSession, policy: &str) -> Result<(), OpError> {
+        verify_service_authority()?;
         let control = session.backend.control();
         // Absent ⇒ GREEN; unreadable or unrecognised ⇒ RED (F4, review L6).
         let level = crate::computer_use_orchestrator::read_threat_level_sync(&self.home);
@@ -1748,6 +1918,7 @@ impl ComputerUseSessions {
             || level == ThreatLevel::Red
             || Instant::now() >= session.deadline
             || capability_problem(&agent_capabilities(&self.home, &session.agent_id)).is_some()
+            || !session.backend.login_owner_valid()
             || workspace::lease_problem(&self.home, &session.agent_id, &session.shared).is_some()
         {
             return Err(OpError::new(
@@ -1771,7 +1942,17 @@ impl ComputerUseSessions {
     }
 
     #[cfg(test)]
-    async fn pause_action_boundary(&self, phase: &'static str) {
+    async fn pause_action_boundary_with_session(&self, phase: &'static str, session: &mut ManagedSession) {
+        if self.pause_action_boundary(phase).await
+            && phase == "after_begin"
+            && self.action_boundary_expire_deadline.swap(false, Ordering::AcqRel)
+        {
+            session.deadline = Instant::now();
+        }
+    }
+
+    #[cfg(test)]
+    async fn pause_action_boundary(&self, phase: &'static str) -> bool {
         let pause = {
             let mut slot = self.action_boundary_pause.lock().unwrap();
             if slot
@@ -1786,6 +1967,9 @@ impl ComputerUseSessions {
         if let Some((_, entered, release)) = pause {
             entered.notify_one();
             release.notified().await;
+            true
+        } else {
+            false
         }
     }
 
@@ -1843,6 +2027,7 @@ impl ComputerUseSessions {
             .live
             .actions_used
             .store(session.actions_used, Ordering::Release);
+        verify_service_authority()?;
         let result = session.backend.navigate(&checked.url).await;
         session.last_activity = Instant::now();
         let outcome = match result {
@@ -1864,6 +2049,7 @@ impl ComputerUseSessions {
                 ),
             ));
         }
+        *session.shared.snapshot.lock().unwrap_or_else(|p| p.into_inner()) = None;
         // The final host comes from the page; only an exact hostname is shown.
         let host = outcome
             .host
@@ -1904,6 +2090,7 @@ impl ComputerUseSessions {
         let action_hash = crate::approval::payload_hash(&payload["action"]);
         payload["action_hash"] = json!(action_hash);
         let binding = ExecutionBinding {
+            conversation_audience: Default::default(),
             schema_version: 1,
             run_id: ingress_run_id.clone().unwrap_or_else(|| session.session_id.clone()),
             run_origin_kind: if ingress_run_id.is_some() { "ingress" } else { "computer_session" }.into(),
@@ -2015,23 +2202,32 @@ impl ComputerUseSessions {
         {
             return Err(not_found());
         }
-        let body = json!({
+        let mut body = json!({
             "ok": true,
             "session_id": session.session_id,
             "actions_used": session.actions_used,
             "duration_secs": session.started.elapsed().as_secs(),
         });
         self.end_and_wait(&mut session, EndReason::Requested).await;
+        body["login_state"] = json!(
+            session
+                .shared
+                .profile_result
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        );
         Ok(body)
     }
 
     pub async fn status(&self, agent_id: &str) -> Value {
+        let labels = self.login_labels(agent_id);
         let Some(entry) = self.lookup(agent_id) else {
-            return json!({"ok": true, "active": false});
+            return json!({"ok": true, "active": false, "available_credentials": labels});
         };
         let mut session = entry.lock().await;
         if session.agent_id != agent_id || self.check_alive(&mut session).await.is_err() {
-            return json!({"ok": true, "active": false});
+            return json!({"ok": true, "active": false, "available_credentials": labels});
         }
         let now = Instant::now();
         let activity = session
@@ -2040,6 +2236,7 @@ impl ComputerUseSessions {
         let mut body = session.counters(now);
         body["ok"] = json!(true);
         body["active"] = json!(true);
+        body["available_credentials"] = json!(labels);
         body["human_has_control"] = json!(session.shared.live.active_takeover(now).is_some());
         body["injection_hold"] = json!(session.shared.live.hold().is_some());
         body["idle_seconds_left"] = json!(
@@ -2076,7 +2273,9 @@ impl ComputerUseSessions {
             let activity = session
                 .shared
                 .effective_activity(session.last_activity, now);
-            let decision = if session.shared.workspace.lost.load(Ordering::Acquire) {
+            let decision = if !session.backend.login_owner_valid() {
+                keepalive::OnReap::End(EndReason::CapabilityRevoked)
+            } else if session.shared.workspace.lost.load(Ordering::Acquire) {
                 keepalive::OnReap::End(EndReason::LeaseLost)
             } else {
                 keepalive::on_reap(&keepalive::Clock {
@@ -2281,6 +2480,7 @@ fn action_tool(req: &ActionRequest) -> &'static str {
     match req {
         ActionRequest::Click { .. } => gates::TOOL_CLICK,
         ActionRequest::Type { .. } => gates::TOOL_TYPE,
+        ActionRequest::Login { .. } => gates::TOOL_LOGIN,
         ActionRequest::Key { .. } => gates::TOOL_KEY,
         ActionRequest::Scroll { .. } => gates::TOOL_SCROLL,
         ActionRequest::Navigate { .. } => gates::TOOL_NAVIGATE,
@@ -2294,6 +2494,7 @@ fn approval_detail(req: &ActionRequest) -> String {
     match req {
         ActionRequest::Type { text } => format!("（輸入 {} 個字元）", text.chars().count()),
         ActionRequest::Navigate { .. } => "（開啟網頁）".to_string(),
+        ActionRequest::Login { .. } => "（使用儀表板保存的憑證登入網站）".to_string(),
         _ => String::new(),
     }
 }

@@ -17,6 +17,9 @@ mod rotation_tests {
             id: id.to_string(),
             auth_method: AuthMethod::OAuth,
             provider: "anthropic".to_string(),
+            base_url: None,
+            allow_private_network: false,
+            cli_use: false,
             priority,
             monthly_budget_cents: 0,
             tags: vec![],
@@ -31,6 +34,7 @@ mod rotation_tests {
             is_healthy: true,
             consecutive_errors: 0,
             spent_this_month: 0,
+            vendor_budget_blocked: false,
             cooldown_until: None,
             last_used: None,
             total_requests: 0,
@@ -41,6 +45,138 @@ mod rotation_tests {
             auth_dead_strikes: 0,
             next_probe_at: None,
             probe_failures: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn account_rotation_advances_stream_epoch_and_resets_once() {
+        use crate::thinking::answer_stream::tests::{home, rig};
+        for sent in [false, true] {
+            let home = home();
+            let (sink, events) = rig(home.path());
+            let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+            for (id, priority) in [("first", 1), ("second", 2), ("third", 3)] {
+                rotator.push_account_for_test(fake_oauth_account(id, priority)).await;
+            }
+            let calls = AtomicUsize::new(0);
+            let result = crate::thinking::scope_turn(Some(Arc::new(sink)),
+                rotate_cli_spawn(&rotator, &[], |_, _| {
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        crate::thinking::emit_answer_delta(
+                            if index == 2 { "第三帳號。 " } else if sent { "舊帳號。 " } else { "<thi" },
+                            0, "fixture",
+                        );
+                        if index < 2 { Err("rate limit exceeded".into()) }
+                        else { Ok("正式答案".into()) }
+                    }
+                }, 1),
+            ).await.unwrap();
+            assert_eq!(result, "正式答案");
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            let events = events.lock().unwrap();
+            if sent {
+                assert_eq!(events.len(), 2);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0 && d.text == "舊帳號。 "));
+                assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+            } else {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 2 && d.text == "第三帳號。 "));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_resource_failure_never_rotates_or_penalizes_accounts() {
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        rotator.push_account_for_test(fake_oauth_account("first", 1)).await;
+        rotator.push_account_for_test(fake_oauth_account("second", 2)).await;
+        let calls = AtomicUsize::new(0);
+        let (result, resource) = crate::process_group::capture_spawn_failure(
+            rotate_cli_spawn(&rotator, &[], |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    crate::process_group::test_spawn_resource_error(libc::ENOMEM).await?;
+                    Ok(String::new())
+                }
+            }, 1),
+        ).await;
+        assert!(result.is_err());
+        assert_eq!(resource.unwrap().code(), libc::ENOMEM);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let selected = rotator.select_with_pool_excluding(&[], &[]).await.unwrap();
+        assert_eq!(selected.id, "first");
+    }
+
+    /// Exercise the actual Claude command builder and native spawn, not a
+    /// replacement closure that calls the model-spawn wrapper directly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_resource_real_claude_rotation_reaches_reply_failure() {
+        for errno in [libc::EAGAIN, libc::ENOMEM] {
+            let home = tempfile::tempdir().unwrap();
+            let agent_dir = home.path().join("agents/alice");
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(agent_dir.join("agent.toml"),
+                "[agent]\nname = \"alice\"\n").unwrap();
+            let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+            rotator.push_account_for_test(fake_oauth_account("first", 1)).await;
+            rotator.push_account_for_test(fake_oauth_account("second", 2)).await;
+            let before = serde_json::to_value(rotator.status().await).unwrap();
+            let calls = AtomicUsize::new(0);
+            let (result, resource) = crate::channel_reply::cli_env::TEST_NATIVE_SPAWN_ERROR.scope(errno,
+                crate::process_group::capture_spawn_failure(
+                    rotate_cli_spawn(&rotator, &[], |env, _| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let home = home.path();
+                        let agent_dir = &agent_dir;
+                        async move {
+                            spawn_claude_cli_with_env("hi", "claude-sonnet-4-5", "system",
+                                home, Some(agent_dir), None, None, &env, None, None,
+                                crate::runtime_dispatch::SpawnPurpose::EmployeeTurn).await
+                        }
+                    }, 1),
+                ),
+            ).await;
+            let error = result.expect_err("native spawn must fail");
+            assert_eq!(resource.as_ref().map(|value| value.code()), Some(errno), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "no second account attempted");
+            assert_eq!(serde_json::to_value(rotator.status().await).unwrap(), before,
+                "spawn exhaustion must leave account health and counters unchanged");
+            let failure = crate::channel_reply::reply_origin::ReplyFailure::cli(error, resource);
+            assert!(failure.stop_fallbacks(), "no API or runtime fallback allowed");
+            assert!(!failure.retryable_empty(), "no empty-response retry allowed");
+            assert_eq!(failure.spawn_resource_message_for_session("員工", "line:owner").as_deref(),
+                Some("員工 啟動 AI 子程序失敗。\n主機可用的程序數量或記憶體不足，請通知管理員。"));
+            assert_eq!(failure.audit()["spawn_os_error"], serde_json::json!({
+                "code": errno, "message": std::io::Error::from_raw_os_error(errno).to_string(),
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn work_limits_never_rotate_or_penalize_accounts() {
+        use crate::work_outcome::WorkOutcome;
+        for outcome in [WorkOutcome::MaxTurns { limit: 7, partial: "已做一半".into() },
+            WorkOutcome::TimeoutTotal { seconds: 60, partial: String::new() },
+            WorkOutcome::TimeoutNoProgress { seconds: 60, tool: Some("Bash".into()), partial: String::new() }] {
+            let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+            rotator.push_account_for_test(fake_oauth_account("first", 1)).await;
+            rotator.push_account_for_test(fake_oauth_account("second", 2)).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            // Four turns would previously poison both accounts after three errors.
+            for _ in 0..4 {
+                let expected = outcome.encode();
+                let error = rotate_cli_spawn(&rotator, &[], |_, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let error = expected.clone();
+                    async move { Err(error) }
+                }, 1).await.unwrap_err();
+                assert_eq!(error, expected);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            assert!(rotator.status().await.iter().all(|s| s.is_available && s.is_healthy && s.total_requests == 0));
         }
     }
 
@@ -112,6 +248,63 @@ mod rotation_tests {
             second.total_requests, 1,
             "second account should have one success recorded"
         );
+    }
+
+    /// 2026-10-22 incident: two accounts at the SAME priority, the first one
+    /// weekly-capped. The CLI refuses with `assistant error: rate_limit`; the
+    /// second account must answer within the same call.
+    async fn run_equal_priority_pair(first_error: &'static str) -> (Result<String, String>, Vec<String>) {
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        rotator.push_account_for_test(fake_oauth_account("capped", 1)).await;
+        rotator.push_account_for_test(fake_oauth_account("spare", 1)).await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_cloned = seen.clone();
+        let pool = vec!["capped".to_string(), "spare".to_string()];
+
+        let result = rotate_cli_spawn(
+            &rotator,
+            &pool,
+            move |env_vars, _retry_hint| {
+                let token = env_vars.get("CLAUDE_CODE_OAUTH_TOKEN").cloned().unwrap_or_default();
+                seen_cloned.lock().unwrap().push(token.clone());
+                async move {
+                    if token == "tok_capped" {
+                        Err(first_error.to_string())
+                    } else {
+                        Ok("hello from spare".to_string())
+                    }
+                }
+            },
+            100,
+        )
+        .await;
+        let seen = seen.lock().unwrap().clone();
+        (result, seen)
+    }
+
+    #[tokio::test]
+    async fn cli_rate_limit_code_moves_to_the_equal_priority_spare() {
+        let (result, seen) = run_equal_priority_pair("claude CLI assistant error: rate_limit").await;
+        assert_eq!(result.as_deref(), Ok("hello from spare"));
+        assert_eq!(seen, vec!["tok_capped", "tok_spare"]);
+    }
+
+    /// Generic errors are booked with strikes, not a cooldown, so the account
+    /// stays selectable; the retry loop must still not hand it back twice.
+    #[tokio::test]
+    async fn generic_error_does_not_retry_the_same_account() {
+        let (result, seen) = run_equal_priority_pair("claude CLI assistant error: unknown").await;
+        assert_eq!(result.as_deref(), Ok("hello from spare"));
+        assert_eq!(seen, vec!["tok_capped", "tok_spare"]);
+    }
+
+    #[tokio::test]
+    async fn provider_timeouts_rotate_to_the_spare() {
+        for error in ["connection timed out", "CLI pipe hard timeout", "MCP process wait timed out"] {
+            let (result, seen) = run_equal_priority_pair(error).await;
+            assert_eq!(result.as_deref(), Ok("hello from spare"));
+            assert_eq!(seen, vec!["tok_capped", "tok_spare"]);
+        }
     }
 
     /// Scenario: summarized-failure retry (arXiv:2605.08563).
@@ -229,8 +422,8 @@ mod rotation_tests {
             "expected last error to be propagated, got: {err}"
         );
 
-        // Extracted error must still be classifiable as Timeout (not Unknown).
-        assert_eq!(classify_cli_failure(&err), FailureReason::Timeout);
+        // Extracted work deadline retains the total-timeout classification.
+        assert_eq!(classify_cli_failure(&err), FailureReason::TimeoutTotal);
     }
 
     /// Scenario: billing-exhausted error places the account on a 24h cooldown.
@@ -767,3 +960,47 @@ mod rotation_tests {
 
 // ── Claude Code SDK (claude CLI) ────────────────────────────
 
+
+#[tokio::test]
+async fn gateway_rotation_logs_use_opaque_account_ids() {
+    use tracing::instrument::WithSubscriber;
+    use duduclaw_agent::account_rotator::{AccountRotator, RotationStrategy};
+    use crate::credential_fingerprint::tests::SelectionLogCapture;
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    let mut account: duduclaw_agent::account_rotator::Account = serde_json::from_value(serde_json::json!({
+        "id": "fixture-private-id", "auth_method": duduclaw_agent::account_rotator::AuthMethod::OAuth, "priority": 1, "monthly_budget_cents": 0
+    })).unwrap();
+    account.is_healthy = true;
+    account.email = "fixture-private-address".into();
+    account.label = "fixture-private-label".into();
+    account.oauth_token = Some("fixture-private-token".into());
+    rotator.push_account_for_test(account).await;
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let _ = rotate_cli_spawn(&rotator, &[], |_, _| async {
+        Err("rate limit: fixture-private-token".into())
+    }, 1).with_subscriber(SelectionLogCapture(captured.clone())).await;
+    let logs = captured.lock().unwrap();
+    assert!(logs.contains("Channel CLI attempt"));
+    assert!(logs.contains("Account rate-limited"));
+    assert!(logs.contains(&duduclaw_agent::account_rotator::account_log_id("fixture-private-id")));
+    for value in ["fixture-private-id", "fixture-private-address", "fixture-private-label", "fixture-private-token"] {
+        assert!(!logs.contains(value));
+    }
+}
+
+#[tokio::test]
+async fn account_configuration_refusal_never_rotates() {
+    use duduclaw_agent::account_rotator::{AccountRotator, RotationStrategy};
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='one'\napi_key='fixture-one'\n[[accounts]]\nid='two'\napi_key='fixture-two'\n").unwrap();
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    rotator.load_from_config(home.path()).await.unwrap();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let error = rotate_cli_spawn(&rotator, &[], |_, _| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Err(crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.into()) }
+    }, 1).await.unwrap_err();
+    assert!(error.starts_with("account_config_unavailable:"));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(rotator.status().await.iter().all(|account| account.is_healthy));
+}

@@ -3,13 +3,9 @@
 //!
 //! The scaffold in `night_engine.rs` drives everything (budgets, prompts,
 //! caching, circuit breaker) behind the [`NightLlm`] trait; this module is the
-//! production implementation. Call path mirrors the channel-reply chain:
-//!
-//! 1. **Rotated Claude CLI** — [`crate::channel_reply::call_claude_cli_rotated`]
-//!    (AccountRotator selects OAuth/API-key accounts, cooldowns, failure
-//!    classification).
-//! 2. **Direct Anthropic API** — [`crate::direct_api::call_direct_api`] with the
-//!    stored API key, used only when the CLI path fails.
+//! production implementation. Night work uses the same strict, tool-free
+//! utility rotation and authorized host fallback as other background jobs.
+//! No independent global Direct-API fallback is permitted.
 //!
 //! The model is the agent's *utility* model (`agent.toml [model] utility`,
 //! default `claude-haiku-4-5`) — night compute always runs on the cheapest
@@ -38,8 +34,7 @@
 
 use std::path::{Path, PathBuf};
 
-use duduclaw_core::truncate_chars;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::night_engine::{NightInference, NightLlm};
 
@@ -143,10 +138,32 @@ pub fn night_capabilities() -> duduclaw_core::types::CapabilitiesConfig {
     }
 }
 
+/// [`night_capabilities`] widened by exactly one read-only tool: Claude
+/// Code's built-in `WebSearch`. Used only by the expert-team generator's
+/// knowledge-base stage when the operator opts in.
+///
+/// `WebSearch` runs on the model vendor's side and returns result snippets;
+/// it cannot reach the local network, so it adds no SSRF surface. `WebFetch`
+/// (which fetches arbitrary URLs from this machine) stays denied, as do all
+/// write/exec tools. Search results only ever feed a JSON reply that is
+/// validated and then content-scanned at install, like any model output.
+pub fn research_capabilities() -> duduclaw_core::types::CapabilitiesConfig {
+    let base = night_capabilities();
+    duduclaw_core::types::CapabilitiesConfig {
+        allowed_tools: vec!["WebSearch".to_string()],
+        denied_tools: base
+            .denied_tools
+            .into_iter()
+            .filter(|t| t != "WebSearch")
+            .collect(),
+        ..base
+    }
+}
+
 // ── Production adapter ────────────────────────────────────────
 
 /// [`NightLlm`] implementation over the gateway's existing rotated Claude CLI
-/// path with Direct-API fallback. Holds no connection state — each `infer`
+/// utility path. Holds no connection state — each `infer`
 /// goes through the shared cached rotator / HTTP client singletons.
 pub struct RotatedNightLlm {
     home_dir: PathBuf,
@@ -174,76 +191,26 @@ impl NightLlm for RotatedNightLlm {
         // Night compute is pure reasoning: spawn with an explicit zero-tools
         // allowlist. `None` here would mean DEFAULT caps — i.e. the full tool
         // + MCP surface under --dangerously-skip-permissions.
-        let caps = night_capabilities();
-        // ── 1) Rotated Claude CLI (subscription quota first) ──
-        let cli_err = match crate::channel_reply::call_claude_cli_rotated(
-            user,
-            &self.model,
-            system,
-            &self.home_dir,
-            None,        // work_dir — night passes never touch a workspace
-            None,        // on_progress — background task, no live progress surface
-            Some(&caps), // capabilities — locked down: night needs NO tools
-            None,        // session_id — single-shot, no multi-turn session
-            &[],         // conversation_history — prompts are self-contained
-            &[],         // account_pool — system-level utility call, no agent pool
-            None,        // P1/WP-3 effort: resolved from the agent dir in the callee
-        )
-        .await
-        {
-            Ok(text) if !text.trim().is_empty() => {
-                let cost = estimate_night_cost_millicents(&format!("{system}\n{user}"), &text);
-                debug!(
-                    agent = %self.agent_id,
-                    model = %self.model,
-                    cost_millicents = cost,
-                    "night LLM call succeeded via rotated CLI"
-                );
-                return Ok(NightInference {
-                    text,
-                    cost_millicents: cost,
-                });
-            }
-            Ok(_) => "empty CLI response".to_string(),
-            Err(e) => truncate_chars(&e, 200),
-        };
-
-        // ── 2) Direct API fallback (paid, only if an API key is stored) ──
-        let api_key = crate::claude_runner::get_api_key_from_home(&self.home_dir).await;
-        if api_key.is_empty() {
-            return Err(format!(
-                "night LLM: CLI path failed ({cli_err}); no API key for direct fallback"
-            ));
-        }
-        warn!(
-            agent = %self.agent_id,
-            error = %cli_err,
-            "night LLM: rotated CLI failed, falling back to Direct API"
-        );
-        match crate::direct_api::call_direct_api(&api_key, &self.model, system, user, &[]).await {
-            Ok(resp) if !resp.text.trim().is_empty() => {
-                let cost = match &resp.usage {
-                    Some(u) => night_cost_from_tokens(
-                        u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens,
-                        u.output_tokens,
-                    ),
-                    None => {
-                        estimate_night_cost_millicents(&format!("{system}\n{user}"), &resp.text)
-                    }
-                };
-                Ok(NightInference {
-                    text: resp.text,
-                    cost_millicents: cost,
-                })
-            }
-            Ok(_) => Err(format!(
-                "night LLM: CLI failed ({cli_err}); direct API returned empty response"
-            )),
-            Err(e) => Err(format!(
-                "night LLM: CLI failed ({cli_err}); direct API failed ({})",
-                truncate_chars(&e, 200)
-            )),
-        }
+        let agent_dir = crate::budget::agent_dir_for_id(&self.home_dir, &self.agent_id);
+        crate::budget::gate_before_spawn(&self.home_dir, Some(&agent_dir), &self.agent_id, "night")
+            .await.map_err(|e| e.to_string())?;
+        // An empty employee id is genuinely agent-less. A named employee's
+        // missing configuration is refused rather than broadening its pool.
+        let account_pool = crate::runtime::load_utility_account_pool(
+            (!self.agent_id.is_empty()).then_some(agent_dir.as_path()))?;
+        let prompt = format!("{system}\n\n{user}");
+        let permit = crate::model_tier::require(&self.home_dir,
+            (!self.agent_id.is_empty()).then_some(self.agent_id.as_str()), &self.model, crate::model_tier::TierSite::Utility)
+            .map_err(crate::model_tier::TierRefusal::into_error)?;
+        permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        let text = permit.scope(crate::channel_reply::call_claude_cli_lightweight(
+            &prompt, &self.model, &self.home_dir, &account_pool,
+        )).await?;
+        if text.trim().is_empty() { return Err("night LLM: empty CLI response".into()); }
+        let cost = estimate_night_cost_millicents(&prompt, &text);
+        debug!(agent = %self.agent_id, model = %self.model, cost_millicents = cost,
+            "night LLM call succeeded via utility rotation");
+        Ok(NightInference { text, cost_millicents: cost })
     }
 }
 
@@ -254,6 +221,18 @@ mod tests {
 
     fn write_config(dir: &Path, body: &str) {
         std::fs::write(dir.join("config.toml"), body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn night_rejects_unreadable_config_and_host_opt_out_without_fallback() {
+        for config in [None, Some("[invalid"), Some("[account_loading]\ninherit_host_credentials=false\n[api]\nanthropic_api_key='fixture-global-key'\n")] {
+            let home = tempfile::tempdir().unwrap();
+            if let Some(config) = config { write_config(home.path(), config); }
+            let llm = RotatedNightLlm::new(home.path().to_owned(), String::new(), "haiku".into());
+            let error = crate::autonomous_runtime::scope(home.path(), "", &[], llm.infer("system", "user"))
+                .await.err().expect("must deny before spawning");
+            assert!(error.starts_with("account_config_unavailable:") || error.starts_with("no_usable_account:"));
+        }
     }
 
     // ── knob (fail-safe: only an explicit true enables) ──
@@ -359,6 +338,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn research_caps_add_only_web_search() {
+        let caps = research_capabilities();
+        assert_eq!(caps.allowed_tools(), vec!["WebSearch".to_string()]);
+        let denied = caps.disallowed_tools();
+        assert!(!denied.iter().any(|d| d == "WebSearch"));
+        for t in ["Bash", "Write", "Edit", "WebFetch", "Task", "computer"] {
+            assert!(denied.iter().any(|d| d == t), "{t} must stay denied: {denied:?}");
+        }
+        assert!(!caps.write_tools_allowed());
+        // The `--tools` surface the CLI gets is exactly WebSearch.
+        assert_eq!(
+            caps.minimal_builtin_tools(&duduclaw_core::types::CURATED_BUILTIN_TOOLS),
+            vec!["WebSearch".to_string()]
+        );
+    }
+
     // ── cost estimation ──
     #[test]
     fn cost_from_tokens_haiku_rates() {
@@ -406,5 +402,22 @@ mod tests {
         );
         assert!(!inf.text.trim().is_empty(), "live call must return text");
         assert!(inf.cost_millicents >= 1, "live call must charge something");
+    }
+}
+
+#[cfg(test)]
+mod budget_entry_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn budget_refuses_night_before_cli_or_direct_api_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "not valid [[[").unwrap();
+        let llm = RotatedNightLlm::new(home.path().to_path_buf(), "a".into(), "claude-sonnet-4-6".into());
+        let error = llm.infer("", "never execute").await.err().expect("budget refused");
+        assert!(error.contains("無法確認預算"), "{error}");
+        assert!(!error.contains("API key"));
     }
 }

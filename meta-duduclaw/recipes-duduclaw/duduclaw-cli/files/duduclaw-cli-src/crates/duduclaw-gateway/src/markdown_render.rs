@@ -5,18 +5,25 @@
 //!
 //! | Platform    | Bold        | Code block         | Table             | Headers   |
 //! |-------------|-------------|--------------------|-------------------|-----------|
-//! | Telegram    | HTML `<b>`  | `<pre><code>`      | none → `<pre>`    | none → `<b>` |
+//! | Telegram    | HTML `<b>`  | `<pre><code>`      | key-value / `<pre>` / rich | none → `<b>` |
 //! | Discord     | `**x**`     | native fence       | none → fence      | native `#` |
 //! | Slack       | markdown block (native) or mrkdwn `*x*` | native | native (markdown block) | bold |
 //! | WhatsApp    | `*x*`       | ``` fence          | none → fence      | none → `*x*` |
 //! | LINE        | none (plain)| none               | none → key-value  | none → 【x】 |
 //! | Feishu      | Card 2.0 markdown (near-CommonMark) | native | native | native |
-//! | Google Chat | `*x*`       | ``` fence          | none → fence      | none → `*x*` |
+//! | Google Chat | `*x*`       | ``` fence          | none → key-value  | none → `*x*` |
 //! | MS Teams    | markdown text (no tables) / Adaptive Card | fence | none → fence | none → `**x**` |
 //!
 //! This module parses markdown into a small block IR once, then renders it
 //! per-platform. All text handling is CJK-safe (no raw byte slicing;
 //! display-width aware table alignment).
+
+#[path = "markdown_render/googlechat_markup.rs"]
+mod googlechat_markup;
+
+#[cfg(test)]
+#[path = "markdown_render/googlechat_markup_tests.rs"]
+mod googlechat_markup_tests;
 
 // ── Block IR ───────────────────────────────────────────────────
 
@@ -44,6 +51,10 @@ pub enum MdBlock {
 /// Parse markdown text into block IR. Never fails — unrecognised input
 /// degrades to `Paragraph`.
 pub fn parse_markdown_blocks(text: &str) -> Vec<MdBlock> {
+    parse_blocks(text, false)
+}
+
+fn parse_blocks(text: &str, googlechat: bool) -> Vec<MdBlock> {
     let lines: Vec<&str> = text.lines().collect();
     let mut blocks: Vec<MdBlock> = Vec::new();
     let mut para: Vec<&str> = Vec::new();
@@ -86,14 +97,26 @@ pub fn parse_markdown_blocks(text: &str) -> Vec<MdBlock> {
         }
 
         // ── Table (header row + separator row) ──
-        if trimmed.starts_with('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]) {
+        if (trimmed.starts_with('|') || googlechat) && i + 1 < lines.len()
+            && (if googlechat { googlechat_table_separator(lines[i + 1]) } else { is_table_separator(lines[i + 1]) })
+            && (!googlechat || googlechat_table_row(trimmed, split_table_row(lines[i + 1]).len()))
+        {
             flush_para(&mut para, &mut blocks);
             let headers = split_table_row(trimmed);
             i += 2; // skip header + separator
             let mut rows: Vec<Vec<String>> = Vec::new();
-            while i < lines.len() && lines[i].trim_start().starts_with('|') {
-                rows.push(split_table_row(lines[i].trim_start()));
-                i += 1;
+            while i < lines.len() {
+                if googlechat && lines[i].trim().is_empty() && i + 1 < lines.len()
+                    && googlechat_table_row(lines[i + 1], headers.len())
+                {
+                    i += 1; // Only one blank line may separate confirmed rows.
+                }
+                let is_row = if googlechat { googlechat_table_row(lines[i], headers.len()) }
+                    else { lines[i].trim_start().starts_with('|') };
+                if is_row {
+                    rows.push(split_table_row(lines[i].trim_start()));
+                    i += 1;
+                } else { break; }
             }
             blocks.push(MdBlock::Table { headers, rows });
             continue;
@@ -103,7 +126,9 @@ pub fn parse_markdown_blocks(text: &str) -> Vec<MdBlock> {
         if trimmed.starts_with('#') {
             let level = trimmed.chars().take_while(|&c| c == '#').count();
             if (1..=6).contains(&level) {
-                if let Some(text) = trimmed[level..].strip_prefix(' ') {
+                if let Some(text) = trimmed.get(level..).and_then(|rest| {
+                    if googlechat { Some(rest) } else { rest.strip_prefix(' ') }
+                }) {
                     flush_para(&mut para, &mut blocks);
                     blocks.push(MdBlock::Heading {
                         level: level as u8,
@@ -159,6 +184,18 @@ pub fn parse_markdown_blocks(text: &str) -> Vec<MdBlock> {
     }
     flush_para(&mut para, &mut blocks);
     blocks
+}
+
+fn googlechat_table_row(line: &str, columns: usize) -> bool {
+    columns >= 2 && line.chars().any(|c| c == '|') && split_table_row(line).len() == columns
+}
+
+fn googlechat_table_separator(line: &str) -> bool {
+    let cells = split_table_row(line);
+    cells.len() >= 2 && cells.iter().all(|cell| {
+        let dashes = cell.trim().trim_start_matches(':').trim_end_matches(':');
+        dashes.len() >= 3 && dashes.chars().all(|c| c == '-')
+    })
 }
 
 /// Is this line a GFM table separator (`| --- | :---: |`)?
@@ -261,6 +298,54 @@ fn truncate_display(s: &str, max_cells: usize) -> String {
 /// Max display cells per table column (monospace rendering).
 const TABLE_COL_CAP: usize = 28;
 
+/// Company-wide Telegram table presentation. Rich delivery falls back to List HTML.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TableStyle {
+    #[default]
+    List,
+    Rich,
+    Pre,
+}
+
+/// The `rich_message` payload for sendRichMessage; transport belongs to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TelegramRichPlan<'a> {
+    pub markdown: &'a str,
+}
+
+/// Plan a whole rich message only when it contains a table and fits the limits.
+/// Source length is a conservative bound on rendered UTF-8 character count.
+/// Block counts include the table container, header and each data row; for other
+/// blocks each nonempty source line is counted to cover lists within paragraphs.
+/// This is a preflight estimate, not Telegram's Markdown parser. API rejection
+/// must still fall back to List at the transport layer.
+/// Limits: https://core.telegram.org/bots/api#rich-message-limits (2026-12-09).
+pub fn telegram_rich_plan(text: &str) -> Option<TelegramRichPlan<'_>> {
+    if text.chars().count() > 32_768 {
+        return None;
+    }
+    let mut has_table = false;
+    let mut block_count = 0usize;
+    for block in parse_markdown_blocks(text) {
+        block_count += match block {
+            MdBlock::Table { headers, rows } => {
+                has_table = true;
+                if headers.len() > 20 || rows.iter().any(|row| row.len() > 20) {
+                    return None;
+                }
+                rows.len() + 2
+            }
+            MdBlock::Paragraph(p) => p.lines().filter(|line| !line.trim().is_empty()).count(),
+            MdBlock::Quote(q) => 1 + q.lines().count(),
+            _ => 1,
+        };
+        if block_count > 500 {
+            return None;
+        }
+    }
+    has_table.then_some(TelegramRichPlan { markdown: text })
+}
+
 /// Render a table as aligned monospace text (for code-block contexts:
 /// Telegram `<pre>`, Discord/WhatsApp ``` fences).
 pub fn render_table_monospace(headers: &[String], rows: &[Vec<String>]) -> String {
@@ -351,6 +436,40 @@ pub fn render_table_kv(headers: &[String], rows: &[Vec<String>]) -> String {
     out
 }
 
+/// Render complete cell values as HTML-escaped vertical records.
+pub fn render_table_kv_html(headers: &[String], rows: &[Vec<String>]) -> String {
+    if rows.is_empty() {
+        return escape_html(&headers.join(" / "));
+    }
+    let mut records = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let title = row.first().map(String::as_str).unwrap_or("");
+        let key = headers.first().map(String::as_str).unwrap_or("");
+        let title = if title.is_empty() {
+            format!("#{}", index + 1)
+        } else if key.is_empty() {
+            title.to_string()
+        } else {
+            format!("{key}: {title}")
+        };
+        let mut record = format!("<b>{}</b>", escape_html(&title));
+        for (column, value) in row.iter().enumerate().skip(1) {
+            if value.trim().is_empty() {
+                continue;
+            }
+            record.push('\n');
+            let key = headers.get(column).map(String::as_str).unwrap_or("");
+            if !key.is_empty() {
+                record.push_str(&escape_html(key));
+                record.push('：');
+            }
+            record.push_str(&escape_html(value));
+        }
+        records.push(record);
+    }
+    records.join("\n\n")
+}
+
 // ── Inline conversion ──────────────────────────────────────────
 
 /// Inline markdown target dialects.
@@ -377,14 +496,47 @@ pub fn escape_html(s: &str) -> String {
 /// Convert inline markdown (`**bold**`, `~~strike~~`, `` `code` ``,
 /// `[text](url)`) in a single line/paragraph to the target dialect.
 /// Code spans are preserved verbatim (with target-appropriate wrapping).
+fn distributor_footer(text: &str, target: InlineTarget, name: &str) -> Option<String> {
+    if name == crate::distributor_brand::ORIGINAL_PRODUCT_NAME
+        || text != format!("— Powered by {}", crate::distributor_brand::escape_channel_name(name))
+    {
+        return None;
+    }
+    let literal = format!("— Powered by {name}");
+    Some(match target {
+        InlineTarget::TelegramHtml => escape_html(&literal),
+        InlineTarget::Plain => literal,
+        // These native dialects have no plain-text parse mode. A code span
+        // preserves punctuation; refuse a name that could terminate the span.
+        InlineTarget::WhatsApp | InlineTarget::GoogleChat => {
+            if name.contains('`') {
+                "— Powered by DuDuClaw".into()
+            } else {
+                format!("```{literal}```")
+            }
+        }
+    })
+}
+
 pub fn convert_inline(text: &str, target: InlineTarget) -> String {
+    // Match the exact host footer for the effective brand. Ordinary model
+    // Markdown, including footer-like text in unbranded builds, stays intact.
+    if text.starts_with("— Powered by ") {
+        if let Some(brand) = crate::distributor_brand::effective() {
+            if let Some(literal) = distributor_footer(text, target, &brand.product_name) {
+                return literal;
+            }
+        }
+    }
     let mut out = String::with_capacity(text.len() + 16);
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
 
-    // Push plain text with target escaping.
+    // Push plain text with target escaping (Google Chat: mention / link
+    // delimiters in untrusted text are made inert).
     let push_text = |out: &mut String, s: &str| match target {
         InlineTarget::TelegramHtml => out.push_str(&escape_html(s)),
+        InlineTarget::GoogleChat => out.push_str(&googlechat_markup::neutralize(s)),
         _ => out.push_str(s),
     };
 
@@ -425,7 +577,7 @@ pub fn convert_inline(text: &str, target: InlineTarget) -> String {
                         ));
                     }
                     InlineTarget::GoogleChat => {
-                        out.push_str(&format!("<{url}|{text_part}>"));
+                        out.push_str(&googlechat_markup::link(&text_part, &url));
                     }
                     InlineTarget::WhatsApp | InlineTarget::Plain => {
                         if text_part == url {
@@ -546,6 +698,12 @@ fn prettify_bullets(line: &str) -> String {
 /// Uses only entities in the Bot API HTML subset: `<b> <i> <s> <code>
 /// <pre> <a> <blockquote>`; everything else is escaped text.
 pub fn to_telegram_html(text: &str) -> String {
+    to_telegram_html_with(text, TableStyle::Pre)
+}
+
+/// Render Telegram HTML with an explicit table style. Rich uses List here so
+/// callers have a safe fallback when rich planning or delivery is rejected.
+pub fn to_telegram_html_with(text: &str, table_style: TableStyle) -> String {
     let blocks = parse_markdown_blocks(text);
     let mut parts: Vec<String> = Vec::new();
     for block in blocks {
@@ -564,7 +722,8 @@ pub fn to_telegram_html(text: &str) -> String {
                 ));
             }
             MdBlock::CodeFence { lang, code } => {
-                if lang.is_empty() {
+                if lang.is_empty() || lang.len() > 32
+                    || !lang.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-')) {
                     parts.push(format!("<pre>{}</pre>", escape_html(&code)));
                 } else {
                     parts.push(format!(
@@ -575,10 +734,13 @@ pub fn to_telegram_html(text: &str) -> String {
                 }
             }
             MdBlock::Table { headers, rows } => {
-                parts.push(format!(
-                    "<pre>{}</pre>",
-                    escape_html(&render_table_monospace(&headers, &rows))
-                ));
+                parts.push(match table_style {
+                    TableStyle::Pre => format!(
+                        "<pre>{}</pre>",
+                        escape_html(&render_table_monospace(&headers, &rows))
+                    ),
+                    TableStyle::List | TableStyle::Rich => render_table_kv_html(&headers, &rows),
+                });
             }
             MdBlock::Quote(q) => {
                 // Expandable blockquote for long quotes keeps messages compact.
@@ -637,18 +799,42 @@ pub fn to_whatsapp_text(text: &str) -> String {
     parts.join("\n\n")
 }
 
+/// One untrusted field in a decision card. Fullwidth punctuation is literal
+/// on every supported provider and survives subsequent rendering without
+/// becoming Markdown, HTML, mentions, or auto-linked URLs. Never escape with
+/// backslashes/entities: later renderers may decode those into active syntax.
+pub(crate) fn untrusted_preview(channel: &str, text: &str, max: usize) -> String {
+    if !matches!(channel, "slack" | "discord" | "telegram" | "googlechat" | "line") {
+        return String::new();
+    }
+    let bounded = duduclaw_core::truncate_chars(text, max);
+    bounded.split_whitespace().collect::<Vec<_>>().join(" ").chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        .map(|c| match c {
+            '[' => '［', ']' => '］', '(' => '（', ')' => '）',
+            '<' => '＜', '>' => '＞', '@' => '＠', '!' => '！',
+            '`' => '｀', '*' => '＊', '_' => '＿', '~' => '～',
+            '#' => '＃', '|' => '｜', '\\' => '＼', '&' => '＆',
+            ':' => '：', '/' => '／', '.' => '．', '-' => '－',
+            _ => c,
+        }).collect()
+}
+
 /// Render markdown to Google Chat text markup.
 pub fn to_googlechat_text(text: &str) -> String {
-    let blocks = parse_markdown_blocks(text);
+    googlechat_text(text, 0)
+}
+
+fn googlechat_text(text: &str, quote_depth: u8) -> String {
+    let blocks = parse_blocks(text, true);
     let mut parts: Vec<String> = Vec::new();
     for block in blocks {
         match block {
             MdBlock::Paragraph(p) => {
-                let lines: Vec<String> = p
-                    .lines()
-                    .map(|l| convert_inline(l, InlineTarget::GoogleChat))
-                    .collect();
-                parts.push(lines.join("\n"));
+                let p = p.lines().map(prettify_bullets).collect::<Vec<_>>().join("\n");
+                // not verified on a real Google Chat client
+                // Preserve boundaries; do not insert spaces around markup.
+                parts.push(convert_inline(&p, InlineTarget::GoogleChat));
             }
             MdBlock::Heading { text, .. } => {
                 parts.push(format!(
@@ -658,17 +844,35 @@ pub fn to_googlechat_text(text: &str) -> String {
             }
             MdBlock::CodeFence { code, .. } => parts.push(format!("```\n{code}\n```")),
             MdBlock::Table { headers, rows } => {
-                parts.push(format!(
-                    "```\n{}\n```",
-                    render_table_monospace(&headers, &rows)
-                ));
+                // Adapt LINE's key-value layout, with Chat markup and no width cap.
+                let records: Vec<String> = rows.iter().enumerate().map(|(index, row)| {
+                    let title = row.first().filter(|v| !v.is_empty()).cloned()
+                        .unwrap_or_else(|| format!("#{}", index + 1));
+                    // The title already has bold delimiters; avoid nesting them.
+                    // Plain conversion does not escape, so neutralize here.
+                    let title =
+                        googlechat_markup::neutralize(&convert_inline(&title, InlineTarget::Plain));
+                    let mut lines = vec![format!("*{title}*")];
+                    for (column, value) in row.iter().enumerate().skip(1) {
+                        let key = headers.get(column).map(String::as_str).unwrap_or("");
+                        lines.push(format!("{}: {}", convert_inline(key, InlineTarget::GoogleChat),
+                            convert_inline(value, InlineTarget::GoogleChat)));
+                    }
+                    lines.join("\n")
+                }).collect();
+                parts.push(if rows.is_empty() {
+                    convert_inline(&headers.join(" / "), InlineTarget::GoogleChat)
+                } else { records.join("\n\n") });
             }
             MdBlock::Quote(q) => {
-                let quoted: Vec<String> = q
-                    .lines()
-                    .map(|l| format!("> {}", convert_inline(l, InlineTarget::GoogleChat)))
-                    .collect();
-                parts.push(quoted.join("\n"));
+                // Parse the quote contents again so quoted tables keep their schema.
+                let rendered = if quote_depth < 16 {
+                    googlechat_text(&q, quote_depth + 1)
+                } else {
+                    convert_inline(&q, InlineTarget::GoogleChat)
+                };
+                parts.push(rendered.lines()
+                    .map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"));
             }
             MdBlock::Divider => parts.push("────────".to_string()),
         }
@@ -775,6 +979,117 @@ pub fn to_teams_markdown(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_list_no_truncation() {
+        let value = "完整的繁體中文表格內容😀".repeat(10);
+        let input = format!("| 名稱 | 說明 |\n| --- | --- |\n| 第一筆 | {value} |\n| 第二筆 | 保留 |\n");
+        let html = to_telegram_html_with(&input, TableStyle::List);
+        assert_eq!(html, format!("<b>名稱: 第一筆</b>\n說明：{value}\n\n<b>名稱: 第二筆</b>\n說明：保留"));
+        assert_eq!(to_telegram_html_with(&input, TableStyle::Rich), html);
+    }
+
+    #[test]
+    fn list_escapes_html() {
+        let html = to_telegram_html_with(
+            "| <名稱> | A&B |\n| --- | --- |\n| <script>& | </b><i>攻擊</i> |",
+            TableStyle::List,
+        );
+        assert_eq!(html, "<b>&lt;名稱&gt;: &lt;script&gt;&amp;</b>\nA&amp;B：&lt;/b&gt;&lt;i&gt;攻擊&lt;/i&gt;");
+        assert_eq!(render_table_kv_html(&["<&>".into()], &[]), "&lt;&amp;&gt;");
+        assert_eq!(render_table_kv_html(&[], &[vec![String::new(), "<&>".into()]]), "<b>#1</b>\n&lt;&amp;&gt;");
+    }
+
+    fn rich_table(columns: usize) -> String {
+        format!("|{}|\n|{}|\n|{}|", vec!["欄"; columns].join("|"),
+            vec!["---"; columns].join("|"), vec!["值"; columns].join("|"))
+    }
+
+    #[test]
+    fn rich_plan_rejects_21_columns() {
+        assert!(telegram_rich_plan(&rich_table(20)).is_some());
+        assert!(telegram_rich_plan(&rich_table(21)).is_none());
+        let ragged = format!("{}\n|{}|", rich_table(2), vec!["值"; 21].join("|"));
+        assert!(telegram_rich_plan(&ragged).is_none());
+    }
+
+    #[test]
+    fn rich_plan_rejects_oversize() {
+        let table = rich_table(2);
+        let prefix = format!("{table}\n\n");
+        let at_limit = format!("{prefix}{}", "字".repeat(32_768 - prefix.chars().count()));
+        assert!(telegram_rich_plan(&at_limit).is_some());
+        assert!(telegram_rich_plan(&format!("{at_limit}😀")).is_none());
+        // Table container + header + 498 rows = 500 blocks.
+        let at_block_limit = format!("| A | B |\n| --- | --- |\n{}", "| 1 | 2 |\n".repeat(498));
+        assert!(telegram_rich_plan(&at_block_limit).is_some());
+        assert!(telegram_rich_plan(&format!("{at_block_limit}| 3 | 4 |\n")).is_none());
+        assert!(telegram_rich_plan(&format!("{at_block_limit}\nparagraph")).is_none());
+        let lists = format!("{table}\n\n{}", "- item\n".repeat(500));
+        assert!(telegram_rich_plan(&lists).is_none());
+    }
+
+    #[test]
+    fn rich_plan_preserves_source_and_requires_table() {
+        let source = format!("# 標題\n\n{}\n\n**結尾** & <text>", rich_table(2));
+        let plan = telegram_rich_plan(&source).unwrap();
+        assert_eq!(plan.markdown, source);
+        assert_eq!(serde_json::to_value(plan).unwrap(), serde_json::json!({"markdown": source}));
+        for input in ["", "plain text", "```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```"] {
+            assert!(telegram_rich_plan(input).is_none());
+        }
+    }
+
+    #[test]
+    fn pre_unchanged() {
+        let source = "| A | B |\n| --- | --- |\n| first | 123456789012345678901234567890 |";
+        let expected = format!("<pre>A     | B\n{}-+-{}\nfirst | 123456789012345678901234567…</pre>",
+            "-".repeat(5), "-".repeat(28));
+        assert_eq!(to_telegram_html_with(source, TableStyle::Pre), expected);
+        assert_eq!(to_telegram_html(source), expected);
+        assert_eq!(to_telegram_html_with(SAMPLE, TableStyle::Pre), to_telegram_html(SAMPLE));
+    }
+
+    #[test]
+    fn telegram_fence_language_rejects_attribute_injection() {
+        for lang in ["rust\"onclick=\"bad", "a/b", "a b", "abcdefghijklmnopqrstuvwxyz0123456"] {
+            let html = to_telegram_html(&format!("```{lang}\ncode\n```"));
+            assert!(!html.contains("class="), "{html}");
+            assert!(html.contains("<pre>code</pre>"));
+        }
+        for lang in ["rust", "c++", "c-sharp", "a.b_1"] {
+            assert!(to_telegram_html(&format!("```{lang}\ncode\n```")).contains(&format!("class=\"language-{lang}\"")));
+        }
+    }
+
+    #[test]
+    fn distributor_footer_is_literal_in_each_platform_renderer() {
+        let name = "A*_[x](target) & @everyone";
+        let escaped = format!("— Powered by {}", crate::distributor_brand::escape_channel_name(name));
+        let plain = format!("— Powered by {name}");
+        assert_eq!(distributor_footer(&escaped, InlineTarget::TelegramHtml, name), Some("— Powered by A*_[x](target) &amp; @everyone".into()));
+        assert_eq!(distributor_footer(&escaped, InlineTarget::Plain, name), Some(plain.clone()));
+        assert_eq!(distributor_footer(&escaped, InlineTarget::WhatsApp, name), Some(format!("```{plain}```")));
+        assert_eq!(distributor_footer(&escaped, InlineTarget::GoogleChat, name), Some(format!("```{plain}```")));
+        let discord = preprocess_discord_markdown(&escaped);
+        assert_eq!(discord, escaped);
+        assert!(discord.contains("@\u{200b}everyone"));
+        assert!(!discord.contains("@everyone"));
+        assert!(!discord.contains("[x](target)"));
+        let dangerous = "A```brand";
+        let footer = format!("— Powered by {}", crate::distributor_brand::escape_channel_name(dangerous));
+        assert_eq!(distributor_footer(&footer, InlineTarget::WhatsApp, dangerous), Some("— Powered by DuDuClaw".into()));
+    }
+
+    #[test]
+    fn default_footer_and_unrelated_markdown_keep_their_existing_bytes() {
+        let default = "— Powered by DuDuClaw";
+        assert_eq!(to_telegram_html(default), default);
+        assert_eq!(to_line_plain(default), default);
+        assert_eq!(preprocess_discord_markdown(default), default);
+        assert!(distributor_footer(default, InlineTarget::Plain, "DuDuClaw").is_none());
+        assert!(distributor_footer("— Powered by Other\\*", InlineTarget::Plain, "Acme").is_none());
+    }
 
     const SAMPLE: &str = "# 標題\n\n這是 **粗體** 與 `code` 和 [連結](https://example.com)。\n\n| 名稱 | 狀態 |\n|------|------|\n| foo | ok |\n| 中文名 | 進行中 |\n\n```rust\nfn main() {}\n```\n\n> 引用文字\n\n- 項目一\n- 項目二";
 
@@ -963,5 +1278,43 @@ mod tests {
         let q = "> a\n> b\n> c\n> d\n> e";
         let html = to_telegram_html(q);
         assert!(html.contains("<blockquote expandable>"));
+    }
+}
+
+#[cfg(test)]
+mod googlechat_display_tests {
+    use super::*;
+
+    #[test]
+    fn table_variants_preserve_cells() {
+        for input in [
+            "名稱 | 說明\n---|---\n甲 | **重要**\n\n乙 | 第二列",
+            "|名稱|說明|\n|---|---|\n|甲|**重要**|\n\n|乙|第二列|",
+            "> 名稱 | 說明\n> ---|---\n> 甲 | **重要**\n>\n> 乙 | 第二列",
+        ] {
+            let output = to_googlechat_text(input);
+            assert!(output.contains("*甲*"));
+            assert!(output.contains("說明: *重要*"));
+            assert!(output.contains("*乙*"));
+            assert!(!output.contains('|'));
+        }
+        let long = "完整內容🙂".repeat(40);
+        assert!(to_googlechat_text(&format!("a|b\n---|---\nx|{long}")).contains(&long));
+    }
+
+    #[test]
+    fn prose_pipes_are_not_tables() {
+        for input in ["甲 | 乙\n一般文字", "甲|乙\n--|---\n丙|丁", "甲|乙\n---|文字", "甲|乙\n---|---|---"] {
+            assert_eq!(to_googlechat_text(input), input);
+        }
+        assert!(to_googlechat_text("a|b\n---|---\nx|y\n\n\nz|w").ends_with("z|w"));
+        assert_eq!(to_line_plain("a|b\n---|---\nx|y"), "a|b\n---|---\nx|y");
+    }
+
+    #[test]
+    fn bullets_multiline_bold_and_compact_cjk_heading() {
+        assert_eq!(to_googlechat_text("###標題\n\n- 項目\n* 項目\n中文**跨\n行**結尾"),
+            "*標題*\n\n• 項目\n• 項目\n中文*跨\n行*結尾");
+        assert_eq!(to_googlechat_text("```\n###原樣 **字**\n```"), "```\n###原樣 **字**\n```");
     }
 }

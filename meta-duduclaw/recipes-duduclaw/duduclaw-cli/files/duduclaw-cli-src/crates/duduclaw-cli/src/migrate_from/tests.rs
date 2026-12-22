@@ -78,13 +78,6 @@ fn frontmatter_absent_returns_whole_body() {
 }
 
 #[test]
-fn extract_bullets_only_list_lines() {
-    let md = "# Notes\n- likes rust\n* prefers zh-TW\n  + nested plus\nnot a bullet\n-nospace\n";
-    let b = extract_bullets(md);
-    assert_eq!(b, vec!["likes rust", "prefers zh-TW", "nested plus"]);
-}
-
-#[test]
 fn cron_defensive_parse_variants() {
     let j = serde_json::json!({"schedule": "0 9 * * *", "prompt": "morning report", "id": "daily"});
     let job = parse_cron_job(&j).unwrap();
@@ -203,6 +196,7 @@ fn malicious_skill_blocked_fail_closed() {
         rename: false,
         agent: None,
         redact: true,
+        confirm_profile: None,
     };
     let mut report = Report::new("hermes", "/x", false);
     install_skills(&ctx, &mut report, "agent", &[good.clone(), bad.clone()]);
@@ -276,7 +270,13 @@ async fn end_to_end_openclaw_apply_writes_real_artifacts() {
         rename: false,
         agent: None,
         redact: true,
+        confirm_profile: None,
     };
+    let mut preview_ctx = ctx.clone();
+    preview_ctx.apply = false;
+    let preview = super::openclaw::migrate_with_home(&preview_ctx, Some(src.clone()), &user_home).await.unwrap();
+    let mut ctx = ctx;
+    ctx.confirm_profile = preview.profile_confirmation;
     let report = super::openclaw::migrate_with_home(&ctx, Some(src), &user_home)
         .await
         .unwrap();
@@ -341,6 +341,7 @@ async fn json_output_matches_locked_contract() {
         rename: false,
         agent: None,
         redact: true,
+        confirm_profile: None,
     };
     let report = super::openclaw::migrate_with_home(
         &ctx,
@@ -437,6 +438,7 @@ async fn paperclip_package_teams_projects_sidecar_covered() {
         rename: false,
         agent: None,
         redact: true,
+        confirm_profile: None,
     };
     let report = super::paperclip::migrate(&ctx, Some(src)).await.unwrap();
 
@@ -485,6 +487,7 @@ async fn paperclip_rejects_non_package_dir_fail_closed() {
         rename: false,
         agent: None,
         redact: true,
+        confirm_profile: None,
     };
     let err = super::paperclip::migrate(&ctx, Some(junk))
         .await
@@ -505,6 +508,7 @@ fn channel_conflict_not_overwritten() {
         rename: false,
         agent: None,
         redact: true,
+        confirm_profile: None,
     };
     let mut report = Report::new("openclaw", "/x", false);
     let mut channels = toml::value::Table::new();
@@ -531,4 +535,65 @@ fn channel_conflict_not_overwritten() {
             .iter()
             .any(|i| matches!(i.status, Status::Conflict(_)))
     );
+}
+
+/// Agent-config import fix: OpenClaw persona files land in slots the prompt
+/// reads (IDENTITY.md, INSTRUCTIONS.md, the「服務對象」wiki page, memory
+/// facts) instead of being copied into `agents/<id>/memory/` where nothing
+/// reads them.
+#[tokio::test]
+async fn openclaw_persona_files_land_in_read_slots_not_memory_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("duduhome");
+    std::fs::create_dir_all(&home).unwrap();
+    let src = tmp.path().join("openclaw");
+    let ws = src.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(src.join("openclaw.json"), "{ agents: {} }").unwrap();
+    std::fs::write(ws.join("SOUL.md"), "# Soul\n親切。").unwrap();
+    std::fs::write(ws.join("IDENTITY.md"), "- Name: Molty\n- Emoji: 🦞\n").unwrap();
+    std::fs::write(ws.join("AGENTS.md"), "回覆前先看 USER.md。").unwrap();
+    std::fs::write(ws.join("USER.md"), "- Sam 是老闆\n").unwrap();
+    std::fs::write(ws.join("TOOLS.md"), "- 印表機在二樓\n").unwrap();
+    std::fs::write(ws.join("MEMORY.md"), "- 客戶在台北\n").unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        platform: Platform::OpenClaw,
+        apply: true,
+        rename: false,
+        agent: None,
+        redact: true,
+        confirm_profile: None,
+    };
+    let user_home = tmp.path().join("user-home");
+    let mut preview_ctx = ctx.clone();
+    preview_ctx.apply = false;
+    let preview = super::openclaw::migrate_with_home(&preview_ctx, Some(src.clone()), &user_home).await.unwrap();
+    let mut ctx = ctx;
+    ctx.confirm_profile = preview.profile_confirmation;
+    let report = super::openclaw::migrate_with_home(&ctx, Some(src), &user_home)
+        .await
+        .unwrap();
+    let agent = home.join("agents/main");
+    assert!(std::fs::read_to_string(agent.join("INSTRUCTIONS.md")).unwrap().contains("先看 USER.md"));
+    assert!(agent.join("IDENTITY.md").is_file());
+    let toml = std::fs::read_to_string(agent.join("agent.toml")).unwrap();
+    assert!(toml.contains("Molty") && toml.contains("🦞"), "{toml}");
+    let user = std::fs::read_to_string(agent.join("USER.md")).unwrap();
+    assert!(user.contains("Sam 是老闆"));
+    assert!(agent.join("wiki/imported/openclaw/tools-notes.md").is_file());
+    for f in ["USER.md", "AGENTS.md", "TOOLS.md", "IDENTITY.md", "MEMORY.md"] {
+        assert!(!agent.join("memory").join(f).exists(), "{f} must not be dumped into memory/");
+    }
+    assert_eq!(report.overall(), "COMPLETE");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn migration_refuses_each_ai_session_marker_before_validating_platform() {
+    for &marker in crate::ai_session_guard::AI_SESSION_ENV_VARS {
+        let _session = crate::ai_session_guard::test_session(&[(marker, "")]);
+        let err = run("invalid-platform", None, false, false, false, None, false, None)
+            .await.unwrap_err();
+        assert_eq!(crate::expert::import_error::failure_of(&err).unwrap().code, "import.ai_session", "{marker}");
+    }
 }

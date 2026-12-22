@@ -28,6 +28,9 @@ pub(crate) fn config_settings_to_json(all: &[(String, String)]) -> Value {
     };
     json!({
         "mention_only": get(crate::channel_settings::keys::MENTION_ONLY).as_deref() == Some("true"),
+        "dm_reply_placement": if get(crate::channel_settings::keys::DM_REPLY_PLACEMENT).as_deref() == Some("thread") { "thread" } else { "main" },
+        "shared_bot_binding": get(crate::channel_settings::keys::SHARED_BOT_BINDING).as_deref() == Some("true"),
+        "unbound_reply": get(crate::channel_settings::keys::UNBOUND_REPLY).unwrap_or_else(|| crate::googlechat_shared::DEFAULT_UNBOUND_REPLY.to_string()),
         "auto_thread": get(crate::channel_settings::keys::AUTO_THREAD).as_deref() == Some("true"),
         "allowed_channels": json_array(crate::channel_settings::keys::ALLOWED_CHANNELS),
         "allowed_guilds": json_array(crate::channel_settings::keys::ALLOWED_GUILDS),
@@ -65,7 +68,7 @@ pub(crate) fn access_settings_to_json(all: &[(String, String)]) -> Value {
 pub(crate) fn json_value_to_setting_string(key: &str, value: &Value) -> std::result::Result<String, String> {
     use crate::channel_settings::keys;
     match key {
-        k if k == keys::MENTION_ONLY || k == keys::AUTO_THREAD || k == keys::REQUIRE_PAIRING => {
+        k if k == keys::SHARED_BOT_BINDING || k == keys::MENTION_ONLY || k == keys::AUTO_THREAD || k == keys::REQUIRE_PAIRING => {
             value
                 .as_bool()
                 .map(|b| b.to_string())
@@ -179,15 +182,8 @@ pub(crate) fn hours_since_month_start() -> u64 {
 /// Mirrors `WikiStore::validate_page_path` for use at the WS RPC boundary
 /// (review H2/M6 — page_path enters audit log + downstream file ops).
 pub(crate) fn is_safe_wiki_page_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 512
-        && !path.contains("..")
-        && !path.starts_with('/')
-        && !path.starts_with('\\')
-        && !path.contains('\0')
-        && !path.contains("%2e")
-        && !path.contains("%2E")
-        && !path.contains("%2f")
-        && !path.contains("%2F")
+    path.len() <= 512
         && path.ends_with(".md")
+        && duduclaw_memory::wiki_path::canonical_page_argument(path)
+            .is_ok_and(|id| id == path)
 }

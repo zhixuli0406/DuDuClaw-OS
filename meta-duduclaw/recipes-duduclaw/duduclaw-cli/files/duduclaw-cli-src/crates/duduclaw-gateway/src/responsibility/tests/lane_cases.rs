@@ -35,6 +35,8 @@ async fn child(env: &Env, id: &str, parent: &str) {
 
 fn heartbeat_message(id: &str, task_id: &str) -> QueueMessage {
     QueueMessage {
+        autopilot_department: None,
+        autopilot_rule_id: None,
         id: id.into(),
         sender: crate::responsibility::HEARTBEAT_SENDER.into(),
         target: OWNER.into(),
@@ -54,6 +56,7 @@ fn heartbeat_message(id: &str, task_id: &str) -> QueueMessage {
         session_id: None,
         upstream_unknown: false,
         lane: None,
+        on_behalf_of: None,
     }
 }
 
@@ -109,7 +112,7 @@ async fn a_heartbeat_wake_up_under_an_explore_lane_run_gets_the_lane_refusal() {
     child(&env, "sub-hb", &occ).await;
     std::fs::write(
         env.home().join("agents").join(OWNER).join("agent.toml"),
-        "[agent]\nname = \"alice\"\n\n[container]\nsandbox_enabled = true\n",
+        "[agent]\nname = \"alice\"\nstatus = \"active\"\n\n[container]\nsandbox_enabled = true\n",
     )
     .unwrap();
     env.queue

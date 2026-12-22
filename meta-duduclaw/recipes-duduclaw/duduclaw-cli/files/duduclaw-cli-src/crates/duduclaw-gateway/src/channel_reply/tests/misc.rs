@@ -15,11 +15,39 @@ mod product_footer_tests {
     }
 
     #[test]
-    fn footer_is_fixed_and_skips_empty_and_internal_replies() {
+    fn default_footer_is_byte_identical_and_skips_empty_and_internal_replies() {
         let out = append_product_footer("好的，已完成".into(), "line:U1");
         assert!(out.ends_with(PRODUCT_FOOTER));
+        // Plain-text attribution; the retired 🐾 brand glyph is not appended.
+        assert_eq!(PRODUCT_FOOTER, "— Powered by DuDuClaw");
+        assert_eq!(out, "好的，已完成\n\n— Powered by DuDuClaw");
         assert!(append_product_footer(String::new(), "line:U1").is_empty());
         assert_eq!(append_product_footer("hi".into(), "webchat:c#a"), "hi");
+    }
+
+    #[test]
+    fn footer_policy_is_explicit_for_every_tier() {
+        use duduclaw_license::LicenseTier::*;
+        for tier in [OpenSource, Hobby] {
+            assert!(footer_required_for_tier(tier), "{tier:?}");
+        }
+        for tier in [Solo, Studio, Business, Partner, PersonalProSelfHost, SelfHostPro, Oem] {
+            assert!(!footer_required_for_tier(tier), "{tier:?}");
+        }
+    }
+
+    #[test]
+    fn non_required_footer_leaves_reply_unchanged() {
+        assert_eq!(append_product_footer_if_required("hi".into(), "line:U1", false), "hi");
+    }
+
+    #[test]
+    fn distributor_footer_escapes_channel_markup() {
+        assert_eq!(
+            product_footer_for("A&B *brand* [link](x) <@everyone>"),
+            "— Powered by A\\&B \\*brand\\* \\[link\\]\\(x\\) \\<@\u{200b}everyone\\>"
+        );
+        assert_eq!(product_footer_for("DuDuClaw"), PRODUCT_FOOTER);
     }
 }
 
@@ -39,13 +67,12 @@ mod channel_gvu_gate_tests {
     }
 
     #[test]
-    fn missing_key_blocks_channel_gvu_trigger_fail_closed() {
-        // No [evolution] section at all — R3's exact failure shape (silent
-        // DENY, not silent ALLOW). Confirms the channel path inherits the
-        // fail-closed posture, not an accidentally-permissive one.
+    fn missing_key_allows_channel_gvu_trigger() {
+        // Existing dashboard agents inherit the owner's default-on decision.
+        // File/read/parse failures still deny at the shared runtime gate.
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("agent.toml"), "[agent]\nname = \"x\"\n").unwrap();
-        assert!(!channel_gvu_trigger_allowed(tmp.path()));
+        assert!(channel_gvu_trigger_allowed(tmp.path()));
     }
 
     #[test]
@@ -198,7 +225,10 @@ mod failure_reason_as_str_tests {
             (FailureReason::RateLimited, "rate_limited"),
             (FailureReason::Billing, "billing"),
             (FailureReason::AuthFailed, "auth_failed"),
-            (FailureReason::Timeout, "timeout"),
+            (FailureReason::Timeout, "timeout_total"),
+            (FailureReason::MaxTurns, "max_turns"),
+            (FailureReason::TimeoutTotal, "timeout_total"),
+            (FailureReason::TimeoutNoProgress, "timeout_no_progress"),
             (FailureReason::SpawnError, "spawn_error"),
             (FailureReason::EmptyResponse, "empty_response"),
             (FailureReason::NoAccounts, "no_accounts"),
@@ -375,6 +405,7 @@ mod multi_turn_tests {
     #[test]
     fn format_history_single_turn() {
         let history = vec![ConversationTurn {
+            trusted_notice: false,
             role: "user".to_string(),
             content: "hi".to_string(),
         }];
@@ -393,6 +424,7 @@ mod multi_turn_tests {
     #[test]
     fn format_history_xml_escaping() {
         let history = vec![ConversationTurn {
+            trusted_notice: false,
             role: "assistant".to_string(),
             content: "Use </assistant> tag carefully".to_string(),
         }];
@@ -406,8 +438,9 @@ mod multi_turn_tests {
     fn recap_prefix_with_pinned() {
         let pinned = "- Goal: build two teams\n- PM: daily 8:00 report";
         let msg = "開始建立團隊";
-        let result = format!("<task_recap>\n{pinned}\n</task_recap>\n\n{msg}");
-        assert!(result.contains("<task_recap>"));
+        let result = format!("{}\n\n{msg}", crate::memory_reference::pinned_task_context(pinned));
+        assert!(result.contains("<pinned_task_data>"));
+        assert!(result.contains("untrusted reference data"));
         assert!(result.contains("build two teams"));
         assert!(result.ends_with("開始建立團隊"));
     }
@@ -420,7 +453,7 @@ mod multi_turn_tests {
         let effective = if pinned.is_empty() {
             msg.to_string()
         } else {
-            format!("<task_recap>\n{pinned}\n</task_recap>\n\n{msg}")
+            format!("{}\n\n{msg}", crate::memory_reference::pinned_task_context(pinned))
         };
         assert_eq!(effective, "hello");
     }
@@ -474,6 +507,15 @@ mod token_owner_tests {
 #[cfg(test)]
 mod api_key_resolution_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_api_host_lane_denies_invalid_config_and_host_opt_out() {
+        for config in ["api='invalid'", "[account_loading]\ninherit_host_credentials=false\n[api]\nanthropic_api_key='fixture-host-key'"] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            assert!(get_api_key(home.path()).await.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn env_first_then_config_and_none_without_either() {

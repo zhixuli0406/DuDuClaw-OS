@@ -126,7 +126,7 @@ impl IngressStore {
         .map_err(|e| e.to_string())?;
         let gone = ids(
             &tx,
-            "SELECT id FROM ingress WHERE status IN ('completed','closed') AND received_at<?1 LIMIT 2000",
+            "SELECT id FROM ingress WHERE status IN ('completed','closed','merged') AND received_at<?1 LIMIT 2000",
             cutoff,
         )?;
         for id in &gone {
@@ -156,6 +156,8 @@ impl IngressStore {
             )
             .map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM ingress_resolutions WHERE ingress_id=?1", [id])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM ingress_routes WHERE id=?1", [id])
                 .map_err(|e| e.to_string())?;
         }
         tx.execute("DELETE FROM ingress_alerts WHERE at<?1", [cutoff])

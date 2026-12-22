@@ -1,0 +1,3 @@
+var e=`/assign`;function t(e){let t=[e?.description,e?.acceptanceCriteria].filter(e=>typeof e==`string`&&e.trim().length>0).join(`
+
+`);return t?{draft:t}:void 0}var n=[`ask`,`assign`,`plan`];function r(e){return e?{assignPrefill:e}:void 0}function i(e){let t=e?.assignPrefill;if(!t||typeof t!=`object`)return null;let r=t,i=e=>typeof e==`string`?e:void 0,a=typeof r.mode==`string`&&n.includes(r.mode)?r.mode:void 0;return{agentId:i(r.agentId),description:i(r.description),acceptanceCriteria:i(r.acceptanceCriteria),mode:a}}function a(e,t){return e||t===`complex`?`complex`:`general`}export{i as a,a as i,r as n,t as r,e as t};

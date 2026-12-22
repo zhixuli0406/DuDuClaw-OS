@@ -85,7 +85,7 @@ const FEATURES: &[&str] = &[
 /// from the matching template.
 pub async fn cmd_wizard(home: &Path) -> Result<()> {
     duduclaw_core::product_profile::load(home).map_err(DuDuClawError::Config)?;
-    println!("\n  {} DuDuClaw Agent Setup Wizard\n", style("🐾").bold(),);
+    println!("\n  {}\n", style("DuDuClaw Agent Setup Wizard").bold());
 
     // 1. Select industry
     //
@@ -229,11 +229,8 @@ pub async fn cmd_wizard(home: &Path) -> Result<()> {
         ))
     })?;
 
-    // Seed the bundled skills so a wizard-created staffer isn't born with an
-    // empty Skills page. Runs before the template copy — `install_builtin_skills`
-    // never overwrites an existing `<name>/SKILL.md`, so a premium template that
-    // ships its own version of a bundled skill still wins.
-    let _ = duduclaw_agent::builtin_skills::install_builtin_skills(&agent_dir.join("SKILLS"));
+    // Shared defaults are installed once, independently of employee templates.
+    duduclaw_gateway::builtin_skills_seed_migration::run(&home);
 
     // Copy template files if the industry has a template. Free templates
     // resolve under `templates/`; premium ones carry their own absolute path
@@ -260,7 +257,7 @@ pub async fn cmd_wizard(home: &Path) -> Result<()> {
             .map_err(DuDuClawError::Agent)?;
         // Patch the copied template with wizard inputs
         patch_agent_toml(
-            &agent_toml_path,
+            home,
             &agent_name,
             &company_name,
             channel_name,
@@ -271,9 +268,8 @@ pub async fn cmd_wizard(home: &Path) -> Result<()> {
         // Generate a minimal agent.toml from scratch
         let toml_content =
             generate_agent_toml(&agent_name, &company_name, channel_name, &selected_features);
-        tokio::fs::write(&agent_toml_path, toml_content)
-            .await
-            .map_err(|e| DuDuClawError::Agent(format!("Failed to write agent.toml: {e}")))?;
+        crate::write_new_agent_toml(&agent_toml_path, &toml_content)
+            .await.map_err(DuDuClawError::Agent)?;
     }
 
     // WP22 T1 — record the authoritative org placement in `<home>/org.toml`.
@@ -283,7 +279,9 @@ pub async fn cmd_wizard(home: &Path) -> Result<()> {
     // acquire a supervisor. Read back from the file just written so a template
     // that ships its own `reports_to` / `department` is captured verbatim.
     if let Some(entry) = duduclaw_core::org_store::read_mirror(&agent_toml_path) {
-        if let Err(e) = duduclaw_core::org_store::upsert(&home, &agent_name, entry) {
+        if let Err(e) = duduclaw_core::org_store::with_org_lock(&home, |org| {
+            duduclaw_core::org_store::upsert(org, &agent_name, entry)
+        }) {
             tracing::warn!(agent = %agent_name, error = %e, "org.toml upsert failed in wizard");
         }
     }
@@ -563,6 +561,12 @@ async fn copy_template_files(src: &Path, dst: &Path) -> Result<()> {
                 ))
             })?;
             Box::pin(copy_template_files(&src_path, &dst_path)).await?;
+        } else if name_str == "agent.toml" {
+            // Validate and publish the same bytes; copying the source again
+            // after validation would allow it to change between the two reads.
+            let text = tokio::fs::read_to_string(&src_path).await
+                .map_err(|e| DuDuClawError::Agent(format!("Cannot read template: {e}")))?;
+            crate::write_new_agent_toml(&dst_path, &text).await.map_err(DuDuClawError::Agent)?;
         } else {
             tokio::fs::copy(&src_path, &dst_path).await.map_err(|e| {
                 DuDuClawError::Agent(format!(
@@ -579,56 +583,46 @@ async fn copy_template_files(src: &Path, dst: &Path) -> Result<()> {
 
 /// Patch an existing agent.toml with wizard-provided values.
 async fn patch_agent_toml(
-    path: &Path,
+    home: &Path,
     agent_name: &str,
     company_name: &str,
     channel: &str,
     features: &[&str],
 ) -> Result<()> {
-    let content = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to read agent.toml: {e}")))?;
+    duduclaw_gateway::agent_files::external::edit_agent_toml(
+        home, agent_name, "wizard", "local-cli", |doc| {
+            // Patch [agent] section
+            if let Some(agent_table) = doc.get_mut("agent").and_then(|v| v.as_table_mut()) {
+                agent_table.insert("name".into(), toml::Value::String(agent_name.into()));
+                agent_table.insert(
+                    "display_name".into(),
+                    toml::Value::String(format!("{company_name} Assistant")),
+                );
+            }
 
-    let mut doc: toml::Value = content.parse().map_err(|e: toml::de::Error| {
-        DuDuClawError::Agent(format!("Failed to parse agent.toml: {e}"))
-    })?;
+            // Patch [permissions].allowed_channels
+            let channel_lower = channel.to_lowercase();
+            if let Some(perms) = doc.get_mut("permissions").and_then(|v| v.as_table_mut()) {
+                perms.insert(
+                    "allowed_channels".into(),
+                    toml::Value::Array(vec![toml::Value::String(channel_lower)]),
+                );
+            }
 
-    // Patch [agent] section
-    if let Some(agent_table) = doc.get_mut("agent").and_then(|v| v.as_table_mut()) {
-        agent_table.insert("name".into(), toml::Value::String(agent_name.into()));
-        agent_table.insert(
-            "display_name".into(),
-            toml::Value::String(format!("{company_name} Assistant")),
-        );
-    }
+            // Add features as a custom field for reference
+            if !features.is_empty()
+                && let Some(agent_table) = doc.get_mut("agent").and_then(|v| v.as_table_mut())
+            {
+                let feat_array: Vec<toml::Value> = features
+                    .iter()
+                    .map(|f| toml::Value::String(f.to_string()))
+                    .collect();
+                agent_table.insert("features".into(), toml::Value::Array(feat_array));
+            }
 
-    // Patch [permissions].allowed_channels
-    let channel_lower = channel.to_lowercase();
-    if let Some(perms) = doc.get_mut("permissions").and_then(|v| v.as_table_mut()) {
-        perms.insert(
-            "allowed_channels".into(),
-            toml::Value::Array(vec![toml::Value::String(channel_lower)]),
-        );
-    }
-
-    // Add features as a custom field for reference
-    if !features.is_empty()
-        && let Some(agent_table) = doc.get_mut("agent").and_then(|v| v.as_table_mut())
-    {
-        let feat_array: Vec<toml::Value> = features
-            .iter()
-            .map(|f| toml::Value::String(f.to_string()))
-            .collect();
-        agent_table.insert("features".into(), toml::Value::Array(feat_array));
-    }
-
-    let serialized = toml::to_string_pretty(&doc)
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to serialize agent.toml: {e}")))?;
-
-    tokio::fs::write(path, serialized)
-        .await
-        .map_err(|e| DuDuClawError::Agent(format!("Failed to write agent.toml: {e}")))?;
-
+            Ok(())
+        },
+    ).map_err(DuDuClawError::Agent)?;
     Ok(())
 }
 
@@ -716,6 +710,7 @@ gvu_enabled = true            # 出廠即開 AEE（2026-09-29 K2）。演化目�
 strategy = "balanced"         # AEE 回合意圖配比：balanced / innovate / harden / repair_only
 max_silence_hours = 12.0
 skill_token_budget = 2500
+skill_budget_unlimited = false
 max_active_skills = 5
 
 [evolution.external_factors]
@@ -798,6 +793,37 @@ max_tool_calls_per_turn = 5
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn wizard_template_copy_refuses_odoo_requester_before_writing_profile() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let bad = "[agent]\nname='template'\n[odoo]\nact_as_requester=true\n";
+        std::fs::write(source.path().join("agent.toml"), bad).unwrap();
+        let error = copy_template_files(source.path(), target.path()).await.unwrap_err();
+        assert!(error.to_string().contains("這位 AI 員工的 Odoo 權限只能在該 AI 員工的編輯頁確認風險後變更。"));
+        assert!(!target.path().join("agent.toml").exists());
+        let safe = "# retained\n[agent]\nname='template'\n[odoo]\npermission_override='engine'\n";
+        std::fs::write(source.path().join("agent.toml"), safe).unwrap();
+        copy_template_files(source.path(), target.path()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(target.path().join("agent.toml")).unwrap(), safe);
+    }
+
+    #[tokio::test]
+    async fn wizard_patch_preserves_lifecycle_and_unrelated_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("agents/a1/agent.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# keep\n[agent]\nname='template'\nstatus='archived'\n[permissions]\nallowed_channels=[]\n").unwrap();
+        patch_agent_toml(home.path(), "a1", "Example", "WebChat", &["sales"]).await.unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("# keep"));
+        let table: toml::Table = text.parse().unwrap();
+        assert_eq!(table["agent"]["status"].as_str(), Some("archived"));
+        assert_eq!(table["agent"]["name"].as_str(), Some("a1"));
+        assert_eq!(table["agent"]["display_name"].as_str(), Some("Example Assistant"));
+        assert_eq!(table["permissions"]["allowed_channels"][0].as_str(), Some("webchat"));
+    }
+
     #[test]
     fn test_derive_agent_name_simple() {
         assert_eq!(derive_agent_name("My Company"), "my-company");
@@ -876,9 +902,8 @@ malicious_key = "pwned"#;
 
     /// K2 (2026-09-29): a scaffolded agent evolves from day one.
     ///
-    /// The key must be written **explicitly** — an absent key still reads as
-    /// `false` at the runtime gate (`gvu::trigger::agent_gvu_enabled`), so
-    /// "the default is on" has to be visible in the file, not implied.
+    /// The key is written explicitly so the default is visible in the file.
+    /// Valid files with an absent key also default to on since 2026-11-06.
     #[test]
     fn generated_agent_toml_ships_evolution_enabled() {
         let out = generate_agent_toml("acme", "Acme Co", "LINE", &[]);

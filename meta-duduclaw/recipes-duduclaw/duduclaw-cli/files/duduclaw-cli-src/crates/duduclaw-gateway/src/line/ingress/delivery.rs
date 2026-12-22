@@ -13,7 +13,7 @@
 //! pushed regardless of `line_late_reply`.
 
 use super::super::*;
-use super::revision::{RevisionError, line_revision};
+use super::revision::{RevisionError, line_revision_with};
 use super::{Binding, INGRESS_BINDING, PROGRESS, RUN, record_reply_failure};
 use crate::channel_ingress::REPLY_TOKEN_SECONDS;
 use crate::channel_ingress::config::LateReply;
@@ -160,7 +160,14 @@ pub(crate) async fn binding_validity(binding: &Binding) -> Validity {
             .await;
         let read = match lease {
             Ok(false) => return Validity::Changed,
-            Ok(true) => line_revision(state, &event, None).await,
+            Ok(true) => match store.route_agent(&binding.row.id).await {
+                Ok(stored) => {
+                    let stored = stored.map(|(agent, one_shot)| super::super::trigger::StoredRoute { agent, one_shot });
+                    let mode = super::super::trigger::RouteMode::Replay(stored.as_ref());
+                    line_revision_with(state, &event, None, mode).await
+                }
+                Err(_) => Err(RevisionError::Unavailable("route_unreadable")),
+            },
             Err(_) => Err(RevisionError::Unavailable("lease_unreadable")),
         };
         match read {
@@ -213,6 +220,22 @@ pub(crate) async fn deliver(
     reply_token: &str,
     messages: Vec<serde_json::Value>,
 ) -> bool {
+    deliver_with_reply_extra(http, token, reply_token, messages, None).await
+}
+
+/// [`deliver`] with one extra message that may only ride in a Reply call
+/// (the thinking footer). The route is decided here, at send time: the extra
+/// message goes into the Reply request only, and is dropped when the answer
+/// goes out by Push — because the token window passed, or because the Reply
+/// API refused the token and the same answer is pushed instead. Thinking
+/// display never costs a Push.
+pub(crate) async fn deliver_with_reply_extra(
+    http: &reqwest::Client,
+    token: &str,
+    reply_token: &str,
+    messages: Vec<serde_json::Value>,
+    reply_extra: Option<serde_json::Value>,
+) -> bool {
     let binding = INGRESS_BINDING.try_with(Clone::clone).ok();
     if let Some(binding) = &binding {
         let validity = binding_validity(binding).await;
@@ -231,7 +254,9 @@ pub(crate) async fn deliver(
             false
         }
         DeliveryRoute::Reply => {
-            match send_reply(http, token, reply_token, messages.clone()).await {
+            let reply_messages =
+                crate::thinking::channel_presenter::with_reply_extra(messages.clone(), reply_extra);
+            match send_reply(http, token, reply_token, reply_messages).await {
                 ReplyResult::Delivered => true,
                 ReplyResult::Failed => false,
                 ReplyResult::InvalidToken => {
@@ -303,6 +328,7 @@ async fn send_reply(
     {
         Ok(resp) if resp.status().is_success() => {
             note_delivered("reply", request_id(&resp));
+            record_group_messages(token, &messages, resp.json::<serde_json::Value>().await.ok()).await;
             ReplyResult::Delivered
         }
         Ok(resp) if resp.status() == reqwest::StatusCode::BAD_REQUEST => {
@@ -371,12 +397,14 @@ async fn push_to_conversation(
     {
         Ok(resp) if resp.status().is_success() => {
             note_delivered("push", request_id(&resp));
+            record_group_messages(token, &messages, resp.json::<serde_json::Value>().await.ok()).await;
             true
         }
         // 409: this retry key was already accepted (an earlier send of the
         // same request reached LINE).
         Ok(resp) if resp.status() == reqwest::StatusCode::CONFLICT => {
             note_delivered("push", request_id(&resp));
+            record_group_messages(token, &messages, resp.json::<serde_json::Value>().await.ok()).await;
             true
         }
         Ok(resp) => {
@@ -569,5 +597,50 @@ impl crate::channel_sender::ChannelSender for LineNoticeCollector {
 
     fn channel_type(&self) -> &'static str {
         "line"
+    }
+}
+
+
+tokio::task_local! {
+    /// Home, exact base conversation, stored row, answer item count.
+    pub(crate) static QUOTE_RECEIPT: Option<(std::path::PathBuf, String, i64, usize)>;
+}
+
+/// LINE accepts the whole batch and returns one sentMessages receipt per item.
+async fn record_group_messages(token: &str, messages: &[serde_json::Value], receipt: Option<serde_json::Value>) {
+    for (index, message) in messages.iter().enumerate() {
+        let id = receipt.as_ref().and_then(|v| v.get("sentMessages"))
+            .and_then(|v| v.get(index)).and_then(|v| v.get("id")).and_then(|v| v.as_str());
+        if let Some(id) = id {
+            if let Ok(Some((home, conversation, row, count))) = QUOTE_RECEIPT.try_with(Clone::clone) {
+                if index < count {
+                    crate::conversation_ledger::quote::record_reply(&home, "line", &conversation,
+                        &crate::conversation_ledger::quote::account_message_id("line", token, id), row).await;
+                }
+            }
+        }
+        crate::channel_reply::group_buffer::delivered(
+            &crate::channel_reply::group_buffer::payload_text(message), id).await;
+    }
+}
+
+#[cfg(test)]
+mod quote_receipt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn line_quote_receipt_binds_answer_but_not_thinking_footer() {
+        let home = tempfile::tempdir().unwrap();
+        let manager = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
+        manager.get_or_create("line:U1#agent:bot", "bot").await.unwrap();
+        let id = manager.append_message_with_id("line:U1#agent:bot", "assistant", "已送出的回答", 0).await.unwrap();
+        let messages = vec![serde_json::json!({"type":"text","text":"已送出的回答"}),
+            serde_json::json!({"type":"text","text":"思考時間"})];
+        let receipt = Some(serde_json::json!({"sentMessages":[{"id":"answer"},{"id":"footer"}]}));
+        QUOTE_RECEIPT.scope(Some((home.path().to_owned(), "line:U1".into(), id, 1)),
+            record_group_messages("token", &messages, receipt)).await;
+        assert_eq!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", &crate::conversation_ledger::quote::account_message_id("line", "token", "answer")).await.unwrap().text, "已送出的回答");
+        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", &crate::conversation_ledger::quote::account_message_id("line", "token", "footer")).await.is_none());
+        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U2", "answer").await.is_none());
     }
 }

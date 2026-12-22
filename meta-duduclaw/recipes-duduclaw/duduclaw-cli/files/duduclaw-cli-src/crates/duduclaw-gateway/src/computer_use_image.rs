@@ -38,9 +38,9 @@ pub(crate) const IMAGE_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Keys `[computer_use]` may carry. Anything else is a typo and makes the
 /// table invalid (fail closed) instead of silently using the default.
-/// `workspaces` is the `[computer_use.workspaces]` sub-table, parsed by
-/// `crate::computer_workspaces::config`.
-const KNOWN_KEYS: &[&str] = &["image", "workspaces"];
+/// The `workspaces` and `profiles` sub-tables have their own strict parsers;
+/// an invalid optional feature disables it without changing image selection.
+const KNOWN_KEYS: &[&str] = &["image", "workspaces", "profiles"];
 
 /// `ghcr.io/zhixuli0406/duduclaw-computer-use:v<this gateway's version>`.
 pub fn default_image() -> String {
@@ -410,19 +410,20 @@ pub async fn check(home: &Path) -> (Level, String) {
         text.push_str("\n         ");
         text.push_str(&line);
     }
-    with_limits_line((level, text), limits, !users.is_empty())
+    with_limits_line((level, text), limits)
 }
 
-/// Append the resource-limit self-check line when it failed: a warning when
-/// someone has computer use on, informational otherwise.
+/// Append the resource-limit self-check line when it failed, and always
+/// warn (see `task_sandbox::doctor::with_limits_line`): an engine that
+/// ignores resource limits is broken whether or not anyone has computer use
+/// on yet.
 pub fn with_limits_line(
     (level, text): (Level, String),
     limits: Option<duduclaw_core::container_engine::LimitVerdict>,
-    anyone_enabled: bool,
 ) -> (Level, String) {
     let Some(verdict) = limits else { return (level, text) };
     let text = format!("{text}\n         {}", verdict.reason_zh());
-    (if anyone_enabled { Level::Warn } else { level }, text)
+    (Level::Warn, text)
 }
 
 #[cfg(test)]
@@ -450,6 +451,17 @@ mod tests {
             format!("ghcr.io/zhixuli0406/duduclaw-computer-use:v{}", env!("CARGO_PKG_VERSION"))
         );
         assert!(!image.ends_with(":latest"));
+    }
+
+    #[test]
+    fn profile_settings_do_not_block_image_resolution_and_typos_still_fail() {
+        for settings in ["enabled=true", "enabled='invalid'", "unknown=true"] {
+            let config = table(&format!(
+                "[computer_use]\nimage='duduclaw-computer-use:latest'\n[computer_use.profiles]\n{settings}\n"
+            ));
+            assert_eq!(parse(&config).unwrap(), "duduclaw-computer-use:latest");
+        }
+        assert!(parse(&table("[computer_use.profiels]\nenabled=true\n")).is_err());
     }
 
     #[test]
@@ -512,10 +524,10 @@ mod tests {
         let m = presence_error("x:y", Presence::LimitsUnenforced(LimitVerdict::Ignored)).unwrap();
         assert!(m.starts_with("電腦操作無法啟動") && m.contains("rootless"), "{m}");
         assert!(missing_message("x:y").contains("CONTAINER_HOST"), "the DuDuClaw OS pull hint");
-        let (level, text) = with_limits_line((Level::Pass, "ok".into()), Some(LimitVerdict::ProbeFailed), true);
+        let (level, text) = with_limits_line((Level::Pass, "ok".into()), Some(LimitVerdict::ProbeFailed));
         assert_eq!(level, Level::Warn);
         assert!(text.contains("rootless"), "{text}");
-        assert_eq!(with_limits_line((Level::Pass, "ok".into()), None, true), (Level::Pass, "ok".into()));
+        assert_eq!(with_limits_line((Level::Pass, "ok".into()), None), (Level::Pass, "ok".into()));
     }
 
     #[tokio::test]

@@ -55,6 +55,8 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::audit_chain::SECURITY_AUDIT_FILE_MODE;
+
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -106,9 +108,8 @@ impl AuditEvent {
 /// B1 (OS security line P0): every line gains a `_prev_hash` SHA-256 chain
 /// field via [`crate::audit_chain::append_chained_line`] — tampering with
 /// any historical line is detectable via [`crate::audit_chain::verify_chain`].
-/// File creation mode is unchanged from before B1 (`None` — process umask,
-/// no explicit tightening), preserving this file's pre-existing permission
-/// behavior exactly.
+/// On Unix the file is owner-only (0600); existing wider permissions are
+/// tightened on the next append.
 pub fn append_audit_event(home_dir: &Path, event: &AuditEvent) {
     let path = home_dir.join("security_audit.jsonl");
     let map = match serde_json::to_value(event) {
@@ -122,9 +123,47 @@ pub fn append_audit_event(home_dir: &Path, event: &AuditEvent) {
             return;
         }
     };
-    if let Err(e) = crate::audit_chain::append_chained_line(&path, map, None) {
+    if let Err(e) = crate::audit_chain::append_chained_line(&path, map, Some(SECURITY_AUDIT_FILE_MODE)) {
         warn!("Failed to write audit event to {}: {e}", path.display());
     }
+}
+
+/// Record an access event before releasing protected content. Unlike the
+/// best-effort writer, lock, serialization, write and sync failures are
+/// returned to the caller, which must refuse access on any error.
+pub fn try_append_audit_event(home_dir: &Path, event: &AuditEvent) -> Result<(), String> {
+    let value = serde_json::to_value(event).map_err(|e| e.to_string())?;
+    let serde_json::Value::Object(map) = value else {
+        return Err("audit event must be an object".to_string());
+    };
+    crate::audit_chain::append_chained_line_strict(&home_dir.join("security_audit.jsonl"), map)
+        .map_err(|e| e.to_string())
+}
+
+/// Current length in bytes of the security audit log (0 when it does not
+/// exist yet): the `since` a caller of [`try_append_audit_event_once`]
+/// stores durably before its first attempt.
+pub fn audit_log_position(home_dir: &Path) -> Result<u64, String> {
+    crate::audit_chain::chained_len(&home_dir.join("security_audit.jsonl")).map_err(|e| e.to_string())
+}
+
+/// [`try_append_audit_event`] at most once per logical event: when a record
+/// appended at or after byte `since` already satisfies `present` (an earlier
+/// delivery whose acknowledgement was lost), nothing is written and
+/// `Ok(false)` is returned. The check and the append run under one lock;
+/// only the records after `since` are read.
+pub fn try_append_audit_event_once(
+    home_dir: &Path,
+    event: &AuditEvent,
+    since: u64,
+    present: &dyn Fn(&serde_json::Value) -> bool,
+) -> Result<bool, String> {
+    let value = serde_json::to_value(event).map_err(|e| e.to_string())?;
+    let serde_json::Value::Object(map) = value else {
+        return Err("audit event must be an object".to_string());
+    };
+    crate::audit_chain::append_chained_line_strict_once(&home_dir.join("security_audit.jsonl"), map, since, present)
+        .map_err(|e| e.to_string())
 }
 
 /// Read recent audit events (last N entries).
@@ -229,6 +268,55 @@ pub fn log_injection_detected(
     append_audit_event(home_dir, &event);
 }
 
+/// Where a scanned inbound message came from (RM-191): the conversation,
+/// the turn and the channel (the session id's prefix). Host-chosen ids, not
+/// message text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InjectionAuditContext<'a> {
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub channel: &'a str,
+}
+
+/// Longest context id kept in an injection record (chars).
+const INJECTION_CONTEXT_MAX_CHARS: usize = 256;
+
+/// [`log_injection_detected`] with the conversation it happened in: the same
+/// `prompt_injection` event (same severity rule) whose `details` also carry
+/// `session_id`, `turn_id`, `channel` and `relaxed_rules` — the matched rules
+/// that were relaxed for a verified member and so did not block on their own.
+pub fn log_injection_detected_in(
+    home_dir: &Path,
+    agent_id: &str,
+    risk_score: u32,
+    matched_rules: &[String],
+    relaxed_rules: &[String],
+    blocked: bool,
+    context: &InjectionAuditContext<'_>,
+) {
+    let severity = if blocked {
+        Severity::Critical
+    } else {
+        Severity::Warning
+    };
+    let id = |value: &str| duduclaw_core::truncate_chars(value, INJECTION_CONTEXT_MAX_CHARS);
+    let event = AuditEvent::new(
+        "prompt_injection",
+        agent_id,
+        severity,
+        serde_json::json!({
+            "risk_score": risk_score,
+            "matched_rules": matched_rules,
+            "blocked": blocked,
+            "relaxed_rules": relaxed_rules,
+            "session_id": id(context.session_id),
+            "turn_id": id(context.turn_id),
+            "channel": id(context.channel),
+        }),
+    );
+    append_audit_event(home_dir, &event);
+}
+
 /// Log a CONTRACT.toml `must_not` violation that blocked an outgoing reply (P2-3).
 pub fn log_contract_violation(home_dir: &Path, agent_id: &str, violated_rules: &[String]) {
     let event = AuditEvent::new(
@@ -264,6 +352,129 @@ pub fn log_git_credentials_granted(home_dir: &Path, agent_id: &str, env_names: &
         }),
     );
     append_audit_event(home_dir, &event);
+}
+
+/// `event_type` of [`log_hook_untrusted_caller`] (RM-166).
+pub const EVENT_HOOK_UNTRUSTED_CALLER: &str = "hook_untrusted_caller_blocked";
+
+/// How much of the end of `security_audit.jsonl` a refusal write searches for
+/// an existing row of the same (claimed id, minute) (RM-166 round 2).
+pub const HOOK_REFUSAL_DEDUPE_TAIL_BYTES: u64 = 256 * 1024;
+
+/// How much of the end of `security_audit.jsonl` [`count_event_type_since`]
+/// reads (RM-166 round 2, finding 4): the dashboard asks for a 24-hour
+/// window on every status read, and the log is never rotated.
+pub const COUNT_EVENT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// RM-166: the `agent-file-guard` hook refused a tool call because the
+/// caller's identity claim could not be verified in strict mode
+/// (`GuardDecision::BlockedUntrustedCaller`). `claimed` is the *unverified*
+/// id (truncated); `tool` is the Claude Code tool name. No path, command or
+/// token is recorded. The dashboard counts these to warn an operator that an
+/// AI employee cannot write its own folder.
+///
+/// Round 2 (finding 4): at most one row per (claimed id, UTC minute). A row
+/// for the same pair in the last [`HOOK_REFUSAL_DEDUPE_TAIL_BYTES`] of the
+/// log suppresses the write, so a looping or hostile caller cannot grow the
+/// log by one row per tool call. Two hook processes racing in the same
+/// minute may each write once; the bound is per process, not exact.
+pub fn log_hook_untrusted_caller(home_dir: &Path, claimed: &str, tool: &str) {
+    log_hook_untrusted_caller_at(home_dir, claimed, tool, Utc::now());
+}
+
+fn log_hook_untrusted_caller_at(
+    home_dir: &Path,
+    claimed: &str,
+    tool: &str,
+    now: chrono::DateTime<Utc>,
+) {
+    let claimed: String = claimed.chars().take(64).collect();
+    let tool: String = tool.chars().take(32).collect();
+    let minute = now.format("%Y-%m-%dT%H:%MZ").to_string();
+    if hook_refusal_recorded(home_dir, &claimed, &minute) {
+        return;
+    }
+    let mut event = AuditEvent::new(
+        EVENT_HOOK_UNTRUSTED_CALLER,
+        claimed,
+        Severity::Warning,
+        serde_json::json!({
+            "tool": tool,
+            "claim_verified": false,
+            "minute": minute,
+        }),
+    );
+    event.timestamp = now.to_rfc3339();
+    append_audit_event(home_dir, &event);
+}
+
+/// A refusal row for (`claimed`, `minute`) is already in the log's tail.
+fn hook_refusal_recorded(home_dir: &Path, claimed: &str, minute: &str) -> bool {
+    let Some(tail) = read_audit_tail(home_dir, HOOK_REFUSAL_DEDUPE_TAIL_BYTES) else {
+        return false;
+    };
+    tail.lines()
+        .rev()
+        .filter(|line| line.contains(EVENT_HOOK_UNTRUSTED_CALLER) && line.contains(minute))
+        .filter_map(|line| serde_json::from_str::<AuditEvent>(line).ok())
+        .any(|event| {
+            event.event_type == EVENT_HOOK_UNTRUSTED_CALLER
+                && event.agent_id == claimed
+                && event.details.get("minute").and_then(|m| m.as_str()) == Some(minute)
+        })
+}
+
+/// The last `max_bytes` of `security_audit.jsonl`, starting at a line
+/// boundary (a partial first line is dropped). `None` when absent or
+/// unreadable.
+fn read_audit_tail(home_dir: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(home_dir.join("security_audit.jsonl")).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    Some(if start > 0 {
+        text.split_once('\n').map_or(String::new(), |(_, rest)| rest.to_string())
+    } else {
+        text.into_owned()
+    })
+}
+
+/// Number of `event_type` events at or after `since` in the last
+/// [`COUNT_EVENT_TAIL_BYTES`] of `security_audit.jsonl` (older rows are not
+/// read: the log is append-only, so the window's rows are at its end).
+/// Absent or unreadable log ⇒ 0; unparsable lines are skipped.
+pub fn count_event_type_since(
+    home_dir: &Path,
+    event_type: &str,
+    since: chrono::DateTime<Utc>,
+) -> usize {
+    count_event_type_since_in_tail(home_dir, event_type, since, COUNT_EVENT_TAIL_BYTES)
+}
+
+fn count_event_type_since_in_tail(
+    home_dir: &Path,
+    event_type: &str,
+    since: chrono::DateTime<Utc>,
+    max_bytes: u64,
+) -> usize {
+    let Some(content) = read_audit_tail(home_dir, max_bytes) else {
+        return 0;
+    };
+    content
+        .lines()
+        // Cheap pre-filter: most lines are other event types.
+        .filter(|line| line.contains(event_type))
+        .filter_map(|line| serde_json::from_str::<AuditEvent>(line).ok())
+        .filter(|event| event.event_type == event_type)
+        .filter(|event| {
+            chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+                .is_ok_and(|t| t.with_timezone(&Utc) >= since)
+        })
+        .count()
 }
 
 /// Log an AI caller's refused attempt to create an employee under a name that
@@ -359,6 +570,49 @@ pub fn append_tool_call_with_extras(
     success: bool,
     extras: &[(&str, serde_json::Value)],
 ) {
+    let path = home_dir.join("tool_calls.jsonl");
+    let map = tool_call_record(agent_id, tool_name, params_summary, success, extras);
+    if let Err(e) = duduclaw_core::with_file_lock(&path, || {
+        maybe_rotate_tool_calls(&path);
+        crate::audit_chain::append_chained_line_locked(&path, map, Some(SECURITY_AUDIT_FILE_MODE))
+    }) {
+        warn!("Failed to write tool call record to {}: {e}", path.display());
+    }
+}
+
+/// Persist the same masked, chained tool-call record before releasing protected
+/// content. Lock, write and sync failures must cause the caller to refuse access.
+pub fn try_append_tool_call_with_extras(
+    home_dir: &Path,
+    agent_id: &str,
+    tool_name: &str,
+    params_summary: &str,
+    success: bool,
+    extras: &[(&str, serde_json::Value)],
+) -> Result<(), String> {
+    let path = home_dir.join("tool_calls.jsonl");
+    let map = tool_call_record(agent_id, tool_name, params_summary, success, extras);
+    duduclaw_core::with_file_lock(&path, || {
+        // Refuse non-files before rotation could move an invalid target away.
+        crate::audit_chain::chained_len(&path)?;
+        maybe_rotate_tool_calls(&path);
+        crate::audit_chain::append_chained_line_locked(&path, map, Some(SECURITY_AUDIT_FILE_MODE))?;
+        // The chained writer writes directly to File. Keep the family lock
+        // until the appended bytes and (on Unix) directory entry are durable.
+        std::fs::OpenOptions::new().append(true).open(&path)?.sync_all()?;
+        #[cfg(unix)]
+        std::fs::File::open(home_dir)?.sync_all()?;
+        Ok(())
+    }).map_err(|e| e.to_string())
+}
+
+fn tool_call_record(
+    agent_id: &str,
+    tool_name: &str,
+    params_summary: &str,
+    success: bool,
+    extras: &[(&str, serde_json::Value)],
+) -> serde_json::Map<String, serde_json::Value> {
     const RESERVED: &[&str] = &[
         "timestamp",
         "agent_id",
@@ -366,22 +620,26 @@ pub fn append_tool_call_with_extras(
         "params_summary",
         "success",
     ];
-    let path = home_dir.join("tool_calls.jsonl");
-    maybe_rotate_tool_calls(&path);
     let mut map = serde_json::Map::new();
     map.insert("timestamp".into(), Utc::now().to_rfc3339().into());
     map.insert("agent_id".into(), agent_id.into());
     map.insert("tool_name".into(), tool_name.into());
-    map.insert("params_summary".into(), params_summary.into());
+    let declaration = tool_name == "credential_declare";
+    let summary = if declaration { "credential declaration (arguments redacted)" } else { params_summary };
+    map.insert("params_summary".into(), mask_sensitive_text(summary).into());
     map.insert("success".into(), success.into());
+    if declaration { map.insert("arguments_redacted".into(), true.into()); }
     for (key, value) in extras {
+        // Rejected declarations may smuggle arbitrary text into any argument
+        // or error detail. Do not preserve any caller-derived declaration data.
+        if declaration { continue; }
         if RESERVED.contains(key) {
             warn!(
                 "tool_call extra field '{key}' collides with canonical name; ignored"
             );
             continue;
         }
-        map.insert((*key).to_string(), value.clone());
+        map.insert((*key).to_string(), mask_sensitive_json(value));
     }
     // F5-D: a call made inside a goal round names the round's task (the
     // gateway sets it at spawn), so readers can tell it apart from a
@@ -391,14 +649,32 @@ pub fn append_tool_call_with_extras(
             map.insert("task_id".into(), task_id.into());
         }
     }
-
-    // 0600 on create: since result_text landed, rows can carry business
-    // data (e.g. Odoo reads), so the file must not be world/group-readable.
-    // `append_chained_line` tightens an existing file's permissions if they
-    // drifted wider (upgraded installs), same discipline as before B1.
-    if let Err(e) = crate::audit_chain::append_chained_line(&path, map, Some(0o600)) {
-        warn!("Failed to write tool call record to {}: {e}", path.display());
+    // A call made for a person names them (the gateway sets
+    // `DUDUCLAW_ON_BEHALF_OF` at spawn; a malformed value is left out). The
+    // host value always replaces an extra of the same name.
+    if let Some(principal) = duduclaw_core::host_principal() {
+        map.insert("on_behalf_of".into(), principal.to_string().into());
     }
+
+    // Usage identity comes only from the gateway's spawn environment. A
+    // dispatched run has its own identity, separate from an upstream turn.
+    map.remove("session_id");
+    map.remove("turn_id");
+    let identity_pair = if std::env::var_os(duduclaw_core::ENV_DISPATCH_SESSION).is_some()
+        || std::env::var_os(duduclaw_core::ENV_DISPATCH_RUN_ID).is_some() {
+        (duduclaw_core::ENV_DISPATCH_SESSION, duduclaw_core::ENV_DISPATCH_RUN_ID)
+    } else {
+        (duduclaw_core::ENV_TRUST_SESSION_ID, duduclaw_core::ENV_TRUST_TURN_ID)
+    };
+    if let (Ok(session), Ok(turn)) = (std::env::var(identity_pair.0), std::env::var(identity_pair.1)) {
+        let valid = |s: &str| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control);
+        if valid(&session) && valid(&turn) {
+            map.insert("session_id".into(), session.into());
+            map.insert("turn_id".into(), turn.into());
+        }
+    }
+
+    map
 }
 
 // ── R4: input capture (TraceElephant) ─────────────────────────
@@ -490,10 +766,11 @@ fn mask_at_depth(v: &serde_json::Value, depth: usize) -> serde_json::Value {
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, val) in map {
+                let safe_key = crate::credential_detect::mask(k);
                 if is_sensitive_key(k) {
-                    out.insert(k.clone(), serde_json::Value::String("***".into()));
+                    out.insert(safe_key, serde_json::Value::String("***".into()));
                 } else {
-                    out.insert(k.clone(), mask_at_depth(val, depth + 1));
+                    out.insert(safe_key, mask_at_depth(val, depth + 1));
                 }
             }
             serde_json::Value::Object(out)
@@ -502,10 +779,9 @@ fn mask_at_depth(v: &serde_json::Value, depth: usize) -> serde_json::Value {
             items.iter().map(|i| mask_at_depth(i, depth + 1)).collect(),
         ),
         serde_json::Value::String(s) if is_sensitive_value(s) => {
-            // Keep a short, CJK-safe prefix for correlation, mask the rest.
-            let head = duduclaw_core::truncate_chars(s, 8);
-            serde_json::Value::String(format!("{head}***"))
+            serde_json::Value::String("***".into())
         }
+        serde_json::Value::String(s) => serde_json::Value::String(mask_sensitive_text(s)),
         other => other.clone(),
     }
 }
@@ -620,6 +896,9 @@ static SENSITIVE_TEXT_SLACK_WEBHOOK_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// guarantee — it shares the same key/prefix allowlists as
 /// [`mask_sensitive_json`] (now `-`/`_`-tolerant, see [`sensitive_keys_pattern`]).
 pub fn mask_sensitive_text(text: &str) -> String {
+    let run_masked = duduclaw_core::run_credential::redact(text);
+    let credential_masked = crate::credential_detect::mask(&run_masked);
+    let text = credential_masked.as_str();
     let masked = SENSITIVE_TEXT_JSON_KV_RE.replace_all(text, |caps: &regex::Captures| {
         format!("\"{}\":\"***\"", &caps[1])
     });
@@ -767,7 +1046,7 @@ pub fn append_tool_call_denied(
         extras.push(("input", serde_json::Value::String(rendered)));
         extras.push(("input_truncated", serde_json::Value::Bool(truncated)));
     }
-    let params_summary = format!("denied ({error_class}): {}", duduclaw_core::truncate_chars(detail, 200));
+    let params_summary = format!("denied ({error_class}): {}", duduclaw_core::truncate_chars(&mask_sensitive_text(detail), 200));
     append_tool_call_with_extras(home_dir, agent_id, tool_name, &params_summary, false, &extras);
 }
 
@@ -823,6 +1102,99 @@ pub fn read_tool_calls_since(
         .collect()
 }
 
+/// Most bytes [`read_session_tool_calls`] reads from the end of
+/// `tool_calls.jsonl` and from the end of its one rotated backup.
+pub const SESSION_TOOL_CALLS_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Most rows [`read_session_tool_calls`] returns (the newest are kept).
+const SESSION_TOOL_CALLS_MAX_ROWS: usize = 2000;
+
+/// Tool-call rows of one employee in one session: every row of `turn_id`
+/// (when given) plus every row stamped at or after `since`. Rows without a
+/// `session_id`, or of another employee or session, never match (exact
+/// equality on each field).
+///
+/// Reads under the stable family sidecar lock the writer holds across
+/// rotation and append (same lock as the gateway's pending-confirmation
+/// reader), so a rotation cannot happen mid-read. The lock wait is bounded
+/// by `lock_wait` (`with_file_lock_timeout`): a lock not acquired in time is
+/// an [`std::io::ErrorKind::TimedOut`] error, never an unbounded wait. When
+/// the live file fits in the read bound, the tail of `tool_calls.jsonl.old`
+/// is read too: the window may straddle a rotation. Bounded: at most
+/// [`SESSION_TOOL_CALLS_TAIL_BYTES`] from each file and
+/// [`SESSION_TOOL_CALLS_MAX_ROWS`] rows.
+///
+/// A missing file (or an empty agent / session id) is `Ok` with no rows;
+/// an unavailable lock or an unreadable file is `Err` — the caller must
+/// treat that as "unknown", not as "no rows". Unparsable lines are skipped.
+pub fn read_session_tool_calls(
+    home_dir: &Path,
+    agent_id: &str,
+    session_id: &str,
+    turn_id: Option<&str>,
+    since: chrono::DateTime<Utc>,
+    lock_wait: std::time::Duration,
+) -> std::io::Result<Vec<serde_json::Value>> {
+    if agent_id.is_empty() || session_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let turn_id = turn_id.filter(|t| !t.is_empty());
+    let path = home_dir.join("tool_calls.jsonl");
+    let backup = path.with_extension("jsonl.old");
+    let (old, live) = duduclaw_core::with_file_lock_timeout(&path, lock_wait, || {
+        let (live, whole) = read_file_tail(&path, SESSION_TOOL_CALLS_TAIL_BYTES)?;
+        let old = if whole {
+            read_file_tail(&backup, SESSION_TOOL_CALLS_TAIL_BYTES)?.0
+        } else {
+            String::new()
+        };
+        Ok((old, live))
+    })?;
+
+    let mut rows: Vec<serde_json::Value> = old
+        .lines()
+        .chain(live.lines())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|row| {
+            let field = |name: &str| row.get(name).and_then(|v| v.as_str());
+            if field("agent_id") != Some(agent_id) || field("session_id") != Some(session_id) {
+                return false;
+            }
+            let same_turn = turn_id.is_some_and(|t| field("turn_id") == Some(t));
+            let in_window = field("timestamp")
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .is_some_and(|dt| dt.with_timezone(&Utc) >= since);
+            same_turn || in_window
+        })
+        .collect();
+    if rows.len() > SESSION_TOOL_CALLS_MAX_ROWS {
+        rows.drain(..rows.len() - SESSION_TOOL_CALLS_MAX_ROWS);
+    }
+    Ok(rows)
+}
+
+/// The last `max_bytes` of `path`, starting at a line boundary (a partial
+/// first line is dropped), and whether the whole file was read. A missing
+/// file reads as empty and whole.
+fn read_file_tail(path: &Path, max_bytes: u64) -> std::io::Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), true)),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    if start == 0 {
+        return Ok((text.into_owned(), true));
+    }
+    Ok((text.split_once('\n').map_or(String::new(), |(_, rest)| rest.to_string()), false))
+}
+
 /// Rotation threshold for `tool_calls.jsonl`, in bytes.
 ///
 /// Raised from 5 MB to 16 MB (2026-08 M4 review): B3b's `result_text`
@@ -841,9 +1213,7 @@ pub const TOOL_CALLS_ROTATION_MAX_BYTES: u64 = 16 * 1024 * 1024; // 16 MB
 /// Renames the current file to `.jsonl.old` (overwriting any previous backup)
 /// and starts a fresh file. Only checks file size every 64 calls to avoid
 /// a `metadata()` syscall on every tool call (review R3-L1).
-/// Concurrent callers may both attempt `rename` — the loser gets ENOENT
-/// which is silently ignored since a fresh file will be created on the
-/// next `append` (review R3-L4).
+/// The caller holds the stable family sidecar lock across rotation and append.
 ///
 /// B1: the hash chain deliberately does NOT continue in-band across this
 /// rotation (see `crate::audit_chain`'s module doc, "Rotation boundary
@@ -872,7 +1242,7 @@ fn maybe_rotate_tool_calls(path: &std::path::Path) {
             // still starts at genesis on its own) — only the forensic
             // cross-link event is lost, not any audit data.
             let old_tail_hash = crate::audit_chain::last_line_hash(path).ok();
-            // Ignore ENOENT: a concurrent caller may have already rotated.
+            // Missing files need no rotation; the family lock serializes writers.
             match std::fs::rename(path, &backup) {
                 Ok(()) => {
                     if let Some(home_dir) = path.parent() {
@@ -927,6 +1297,47 @@ pub fn log_tool_hallucination(
         }),
     );
     append_audit_event(home_dir, &event);
+}
+
+/// [`log_tool_hallucination`] for a rate-limited workspace claim (mail /
+/// calendar / sheets / docs / tasks on the channel-reply path): the same
+/// Critical `tool_hallucination` row plus `suppressed_since_last_row`, the
+/// number of identical (employee, claim family) occurrences that were
+/// counted but not written since the previous row, and
+/// `limiter_overflow_total`, how many staff claims since start were not
+/// audited because the rate limiter's table was full.
+///
+/// Unlike the best-effort writers, the writer-lock wait is bounded by
+/// `lock_wait` ([`crate::audit_chain::append_chained_line_within`]) and
+/// every failure (lock timeout, serialization, write) is returned: the
+/// caller must not treat the row as written on `Err`.
+pub fn log_workspace_claim_hallucination(
+    home_dir: &Path,
+    agent_id: &str,
+    claimed_action: &str,
+    expected_tool: &str,
+    suppressed_since_last_row: u64,
+    limiter_overflow_total: u64,
+    lock_wait: std::time::Duration,
+) -> std::io::Result<()> {
+    let event = AuditEvent::new(
+        "tool_hallucination",
+        agent_id,
+        Severity::Critical,
+        serde_json::json!({
+            "claimed_action": claimed_action,
+            "expected_tool": expected_tool,
+            "explanation": "Agent claimed to perform an action without calling the corresponding MCP tool",
+            "suppressed_since_last_row": suppressed_since_last_row,
+            "limiter_overflow_total": limiter_overflow_total,
+        }),
+    );
+    let serde_json::Value::Object(map) = serde_json::to_value(&event)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+    else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "audit event must be an object"));
+    };
+    crate::audit_chain::append_chained_line_within(&home_dir.join("security_audit.jsonl"), map, lock_wait)
 }
 
 /// Log an OS ground-truth reconciliation discrepancy (P3-3).
@@ -1125,10 +1536,58 @@ pub fn log_os_boot(home_dir: &Path, image_version: Option<&str>) {
 }
 
 #[cfg(test)]
+#[path = "audit_strict_tests.rs"]
+mod strict_tests;
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_writer_family_lock_child() {
+        use std::io::Write;
+        let Some(home) = std::env::var_os("DUDUCLAW_TOOL_LOCK_TEST") else { return; };
+        println!("READY");
+        std::io::stdout().flush().unwrap();
+        super::append_tool_call(std::path::Path::new(&home), "test", "db_select", "", true);
+    }
+
+    #[test]
+    fn tool_writer_rotation_waits_for_family_snapshot_lock() {
+        use std::io::BufRead;
+        let home = fresh_home();
+        let path = home.join("tool_calls.jsonl");
+        // A valid legacy row large enough to rotate on the fresh child's first call.
+        let record = serde_json::json!({"padding":"x".repeat(super::TOOL_CALLS_ROTATION_MAX_BYTES as usize)});
+        let body = format!("{record}\n");
+        std::fs::write(&path, &body).unwrap();
+        let (mut child, _output) = duduclaw_core::with_file_lock(&path, || {
+            let mut child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "audit::tests::tool_writer_family_lock_child", "--nocapture"])
+                .env("DUDUCLAW_TOOL_LOCK_TEST", &home)
+                .stdout(std::process::Stdio::piped()).spawn()?;
+            let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                assert_ne!(output.read_line(&mut line)?, 0);
+                if line.trim() == "READY" { break; }
+                line.clear();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!path.with_extension("jsonl.old").exists());
+            assert_eq!(std::fs::metadata(&path)?.len(), body.len() as u64);
+            Ok((child, output))
+        }).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(path.with_extension("jsonl.old")).unwrap(), body);
+        assert!(crate::audit_chain::verify_chain(&path).unwrap().is_intact());
+        let value: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+        assert_eq!(value["tool_name"], "db_select");
+        assert_eq!(value["_prev_hash"], crate::audit_chain::genesis_hash());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     use super::*;
 
-    fn fresh_home() -> std::path::PathBuf {
+    pub(super) fn fresh_home() -> std::path::PathBuf {
         // No uuid dep in this crate — pid + monotonic counter + nanos is
         // unique enough for a test scratch dir.
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1204,8 +1663,7 @@ mod tests {
 
     #[test]
     fn mask_is_cjk_safe_on_prefixed_values() {
-        // Multi-byte content behind a secret prefix must not panic on the
-        // 8-char correlation head.
+        // Multi-byte content behind a secret prefix is fully masked.
         let v = serde_json::json!({ "content": "Bearer 憑證繁體中文金鑰內容" });
         let m = mask_sensitive_json(&v);
         assert!(m["content"].as_str().unwrap().ends_with("***"));
@@ -1305,7 +1763,9 @@ mod tests {
         let text = "postgres://admin:Sup3rS3cret@db.internal:5432/prod";
         let masked = mask_sensitive_text(text);
         assert!(!masked.contains("Sup3rS3cret"));
-        assert!(masked.contains("postgres://admin:***@db.internal:5432/prod"));
+        // C1 masks the complete credential-bearing connection string,
+        // including its account and endpoint, before the legacy passes.
+        assert_eq!(masked, "[已遮罩的連線字串]");
     }
 
     #[test]
@@ -1635,6 +2095,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[test]
+    fn strict_tool_call_writer_preserves_record_format_and_chain() {
+        let home = fresh_home();
+        let extras = [("tool", serde_json::json!("odoo_read")),
+            ("agent_id", serde_json::json!("forged"))];
+        append_tool_call_with_extras(&home, "alice", "odoo_identity", "identity decision", true, &extras);
+        try_append_tool_call_with_extras(&home, "alice", "odoo_identity", "identity decision", true, &extras).unwrap();
+        let path = home.join("tool_calls.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row["agent_id"], "alice");
+            assert_eq!(row["tool_name"], "odoo_identity");
+            assert_eq!(row["params_summary"], "identity decision");
+            assert_eq!(row["success"], true);
+            assert_eq!(row["tool"], "odoo_read");
+            assert!(row["timestamp"].is_string());
+        }
+        assert_eq!(crate::audit_chain::verify_chain(&path).unwrap(),
+            crate::audit_chain::ChainVerifyResult::Intact { lines_checked: 2 });
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn strict_tool_call_writer_returns_error_for_directory_target() {
+        let home = fresh_home();
+        let path = home.join("tool_calls.jsonl");
+        std::fs::create_dir(&path).unwrap();
+        assert!(try_append_tool_call_with_extras(&home, "alice", "odoo_identity", "identity decision", true, &[]).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn assert_security_audit_permissions(strict: bool, existing: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::audit_chain::{verify_chain, ChainVerifyResult};
+
+        let home = fresh_home();
+        let path = home.join("security_audit.jsonl");
+        let event = AuditEvent::new("permission_test", "agnes", Severity::Info, serde_json::json!({}));
+        if existing {
+            append_audit_event(&home, &event);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+        }
+
+        if strict {
+            try_append_audit_event(&home, &event).unwrap();
+        } else {
+            append_audit_event(&home, &event);
+        }
+
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(verify_chain(&path).unwrap(), ChainVerifyResult::Intact {
+            lines_checked: if existing { 2 } else { 1 },
+        });
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_audit_event_creates_owner_only_file() {
+        assert_security_audit_permissions(false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_append_audit_event_creates_owner_only_file() {
+        assert_security_audit_permissions(true, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_audit_event_tightens_existing_file_and_preserves_chain() {
+        assert_security_audit_permissions(false, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_append_audit_event_tightens_existing_file_and_preserves_chain() {
+        assert_security_audit_permissions(true, true);
+    }
+
     // ── B1: hash chain integration on the two production writers ─────
 
     #[test]
@@ -1785,5 +2330,238 @@ mod tests {
         assert_eq!(events[0].details["file"], "tool_calls.jsonl");
         assert_eq!(events[0].details["old_tail_hash"], "deadbeef");
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod credential_sink_tests {
+    use super::*;
+
+    #[test]
+    fn tool_json_and_text_mask_contextual_credentials() {
+        let input = serde_json::json!({"prompt":"帳號 alice@example.com 密碼：fixture-value"});
+        assert!(!mask_sensitive_json(&input).to_string().contains("fixture-value"));
+        assert!(!mask_sensitive_text("password: fixture-value").contains("fixture-value"));
+    }
+
+    #[test]
+    fn tool_text_over_scan_limit_is_not_stored_unscanned() {
+        let text = format!("{} password: fixture-value", "x".repeat(crate::credential_detect::MAX_SCAN_BYTES));
+        assert!(!mask_sensitive_text(&text).contains("fixture-value"));
+    }
+    #[test]
+    fn tool_append_boundary_masks_summary_extras_and_denied_detail() {
+        let home = super::tests::fresh_home();
+        append_tool_call_with_extras(&home, "tester", "tasks_create", "密碼：fixture-summary", true,
+            &[("note", serde_json::json!("password: fixture-extra"))]);
+        let detail = format!("{}password: fixture-denial", "字".repeat(190));
+        append_tool_call_denied(&home, "tester", "tasks_create", "denied", &detail, None);
+        let raw = std::fs::read_to_string(home.join("tool_calls.jsonl")).unwrap();
+        for secret in ["fixture-summary", "fixture-extra", "fixture-denial", "fixture-"] {
+            assert!(!raw.contains(secret));
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+}
+
+#[cfg(test)]
+mod rm166_untrusted_caller_audit_tests {
+    use super::*;
+
+    #[test]
+    fn rm166_untrusted_caller_refusals_are_counted_by_type_and_window() {
+        let home = super::tests::fresh_home();
+        log_hook_untrusted_caller(&home, "alice", "Write");
+        log_hook_untrusted_caller(&home, "bob", "Bash");
+        log_git_credentials_granted(&home, "alice", &["SSH_AUTH_SOCK"]);
+        // An old refusal outside the window is not counted.
+        let mut old = AuditEvent::new(EVENT_HOOK_UNTRUSTED_CALLER, "carol", Severity::Warning, serde_json::json!({}));
+        old.timestamp = (Utc::now() - chrono::Duration::hours(30)).to_rfc3339();
+        append_audit_event(&home, &old);
+
+        let since = Utc::now() - chrono::Duration::hours(24);
+        assert_eq!(count_event_type_since(&home, EVENT_HOOK_UNTRUSTED_CALLER, since), 2);
+        let raw = std::fs::read_to_string(home.join("security_audit.jsonl")).unwrap();
+        assert!(raw.contains(EVENT_HOOK_UNTRUSTED_CALLER) && raw.contains("Write"));
+        // Absent log ⇒ 0.
+        let empty = super::tests::fresh_home();
+        assert_eq!(count_event_type_since(&empty, EVENT_HOOK_UNTRUSTED_CALLER, since), 0);
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(empty).unwrap();
+    }
+
+    fn rows(home: &Path) -> Vec<AuditEvent> {
+        std::fs::read_to_string(home.join("security_audit.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// RM-166 round 2 (finding 4): one refusal row per (claimed id, minute).
+    #[test]
+    fn rm166b_refusals_are_deduped_per_claimed_id_and_minute() {
+        let home = super::tests::fresh_home();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-11-09T10:15:05Z").unwrap().with_timezone(&Utc);
+        for i in 0..50 {
+            log_hook_untrusted_caller_at(&home, "alice", "Write", t0 + chrono::Duration::seconds(i % 50));
+        }
+        log_hook_untrusted_caller_at(&home, "bob", "Bash", t0);
+        // Next minute: a new row for alice.
+        log_hook_untrusted_caller_at(&home, "alice", "Edit", t0 + chrono::Duration::seconds(60));
+        let refusals: Vec<_> = rows(&home)
+            .into_iter()
+            .filter(|e| e.event_type == EVENT_HOOK_UNTRUSTED_CALLER)
+            .collect();
+        assert_eq!(refusals.len(), 3, "{refusals:?}");
+        assert_eq!(refusals.iter().filter(|e| e.agent_id == "alice").count(), 2);
+        assert_eq!(refusals[0].details["minute"], "2026-11-09T10:15Z");
+        // Bounded fields stay: long ids and tool names are truncated, and
+        // the dedupe key uses the truncated id.
+        let long = "x".repeat(500);
+        log_hook_untrusted_caller_at(&home, &long, &"T".repeat(100), t0);
+        log_hook_untrusted_caller_at(&home, &long, "Write", t0);
+        let long_rows: Vec<_> = rows(&home).into_iter().filter(|e| e.agent_id.starts_with("xxx")).collect();
+        assert_eq!(long_rows.len(), 1);
+        assert_eq!(long_rows[0].agent_id.chars().count(), 64);
+        assert_eq!(long_rows[0].details["tool"].as_str().unwrap().chars().count(), 32);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// RM-166 round 2 (finding 4): the 24 h count reads only the log's tail.
+    #[test]
+    fn rm166b_count_reads_only_the_tail_of_the_log() {
+        let home = super::tests::fresh_home();
+        let now = Utc::now();
+        // A recent refusal at the very start of the file, then filler.
+        log_hook_untrusted_caller_at(&home, "early", "Write", now);
+        let filler = AuditEvent::new("filler", "x", Severity::Info, serde_json::json!({"pad": "p".repeat(900)}));
+        for _ in 0..40 {
+            append_audit_event(&home, &filler);
+        }
+        log_hook_untrusted_caller_at(&home, "late", "Write", now);
+        let since = now - chrono::Duration::hours(24);
+        // Whole file in range: both.
+        assert_eq!(count_event_type_since(&home, EVENT_HOOK_UNTRUSTED_CALLER, since), 2);
+        // A small tail sees only the last one; the cut first line is dropped.
+        assert_eq!(count_event_type_since_in_tail(&home, EVENT_HOOK_UNTRUSTED_CALLER, since, 4096), 1);
+        assert!(COUNT_EVENT_TAIL_BYTES <= 8 * 1024 * 1024);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod credential_json_key_tests {
+    #[test]
+    fn tool_json_dynamic_keys_do_not_preserve_detected_credentials() {
+        let input = serde_json::json!({"password: private-fixture":"ordinary value"});
+        assert!(!super::mask_sensitive_json(&input).to_string().contains("private-fixture"));
+    }
+}
+
+#[cfg(test)]
+mod credential_declaration_sink_tests {
+    use super::*;
+
+    // F5 regression test; not run (owner forbids builds).
+    #[test]
+    fn declarations_never_persist_arguments_results_or_denial_details() {
+        let home = super::tests::fresh_home();
+        let args = serde_json::json!({"service":"smuggled-service", "note":"smuggled-note"});
+        append_tool_call_with_input(&home, "bot", "credential_declare", "smuggled-summary", true, Some(&args), Some("smuggled-result"));
+        append_tool_call_denied(&home, "bot", "credential_declare", "denied_tools", "smuggled-denial", Some(&args));
+        let raw = std::fs::read_to_string(home.join("tool_calls.jsonl")).unwrap();
+        assert!(!raw.contains("smuggled"));
+        let rows: Vec<serde_json::Value> = raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["arguments_redacted"] == true));
+        assert_eq!(rows[0]["success"], true);
+        assert_eq!(rows[1]["success"], false);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod injection_context_tests {
+    use super::*;
+
+    fn records(home: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(home.join("security_audit.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    // RM-191; not run (owner forbids builds).
+    #[test]
+    fn context_record_carries_session_turn_channel_and_relaxed_rules() {
+        let home = super::tests::fresh_home();
+        let context = InjectionAuditContext {
+            session_id: "webchat:webchat:0123456789ab:c1",
+            turn_id: "turn-7",
+            channel: "webchat",
+        };
+        let matched = vec!["tool_abuse".to_string()];
+        log_injection_detected_in(&home, "agent-x", 30, &matched, &matched, false, &context);
+        let rows = records(&home);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["event_type"], "prompt_injection");
+        assert_eq!(row["agent_id"], "agent-x");
+        assert_eq!(row["severity"], "warning", "a relaxed, unblocked match is a warning");
+        let details = &row["details"];
+        assert_eq!(details["session_id"], "webchat:webchat:0123456789ab:c1");
+        assert_eq!(details["turn_id"], "turn-7");
+        assert_eq!(details["channel"], "webchat");
+        assert_eq!(details["relaxed_rules"], serde_json::json!(["tool_abuse"]));
+        assert_eq!(details["matched_rules"], serde_json::json!(["tool_abuse"]));
+        assert_eq!(details["risk_score"], 30);
+        assert_eq!(details["blocked"], false);
+        assert!(crate::audit_chain::verify_chain(&home.join("security_audit.jsonl")).unwrap().is_intact());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn blocked_context_record_is_critical() {
+        let home = super::tests::fresh_home();
+        let matched = vec!["instruction_override".to_string()];
+        log_injection_detected_in(&home, "agent-x", 40, &matched, &[], true, &InjectionAuditContext::default());
+        let rows = records(&home);
+        assert_eq!(rows[0]["severity"], "critical");
+        assert_eq!(rows[0]["details"]["relaxed_rules"], serde_json::json!([]));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// The pre-RM-191 writer keeps its exact `details` shape.
+    #[test]
+    fn legacy_record_is_unchanged() {
+        let home = super::tests::fresh_home();
+        log_injection_detected(&home, "agent-x", 40, &["instruction_override".to_string()], true);
+        let rows = records(&home);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["event_type"], "prompt_injection");
+        assert_eq!(rows[0]["severity"], "critical");
+        assert_eq!(
+            rows[0]["details"],
+            serde_json::json!({"risk_score": 40, "matched_rules": ["instruction_override"], "blocked": true})
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod run_identity_audit_tests {
+    #[test]
+    fn run_credential_never_reaches_tool_call_jsonl() {
+        let home = tempfile::tempdir().unwrap();
+        let credential = duduclaw_core::run_credential::RunCredential::from_bytes(&[24; 32]);
+        super::append_tool_call_with_extras(home.path(), "alice", "custom_update", credential.expose(), true,
+            &[("input", serde_json::json!({"unusual_field": credential.expose()})),
+              ("result_text", serde_json::json!(credential.expose()))]);
+        let log = std::fs::read_to_string(home.path().join("tool_calls.jsonl")).unwrap();
+        assert!(!log.contains(credential.expose()));
+        assert!(!log.contains(duduclaw_core::run_credential::PREFIX));
     }
 }

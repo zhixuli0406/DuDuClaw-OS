@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Odoo connection configuration from `config.toml [odoo]`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OdooConfig {
     pub url: String,
@@ -37,6 +37,15 @@ pub struct OdooConfig {
     /// Empty ⇒ the default block list is fully in force.
     #[serde(default)]
     pub unblock_models: Vec<String>,
+    /// Admin-only switch: allow the Odoo server (global url and per-agent
+    /// urls) to live on a private/internal network address. Default `false`.
+    /// Even when on, loopback (except the existing `http://localhost`
+    /// exception) and cloud-metadata addresses stay refused, the resolved
+    /// addresses are still pinned and no proxy is used.
+    #[serde(default)]
+    pub allow_private_network: bool,
+    /// Admin opt-in for personal member credentials; absent means disabled.
+    pub member_credentials: bool,
 }
 
 impl Default for OdooConfig {
@@ -71,6 +80,8 @@ impl Default for OdooConfig {
             features_project: false,
             features_hr: false,
             unblock_models: Vec::new(),
+            allow_private_network: false,
+            member_credentials: false,
         }
     }
 }
@@ -92,15 +103,13 @@ pub fn feature_module_for_model(model: &str) -> Option<&'static str> {
     }
 }
 
+/// The six switchable feature modules returned by [`feature_module_for_model`].
+pub const FEATURE_MODULES: &[&str] = &["crm", "sale", "inventory", "accounting", "project", "hr"];
+
 impl OdooConfig {
-    /// Whether the dashboard's 功能模組 switches allow a call on `model`.
-    /// Models outside the six modules are always allowed here (the security
-    /// block list and per-agent `allowed_models` still apply).
-    pub fn feature_allows_model(&self, model: &str) -> Result<(), &'static str> {
-        let Some(module) = feature_module_for_model(model) else {
-            return Ok(());
-        };
-        let on = match module {
+    /// Whether the 功能模組 switch for `module` (one of [`FEATURE_MODULES`]) is on.
+    pub fn feature_enabled(&self, module: &str) -> bool {
+        match module {
             "crm" => self.features_crm,
             "sale" => self.features_sale,
             "inventory" => self.features_inventory,
@@ -108,8 +117,17 @@ impl OdooConfig {
             "project" => self.features_project,
             "hr" => self.features_hr,
             _ => true,
+        }
+    }
+
+    /// Whether the dashboard's 功能模組 switches allow a call on `model`.
+    /// Models outside the six modules are always allowed here (the security
+    /// block list and per-agent `allowed_models` still apply).
+    pub fn feature_allows_model(&self, model: &str) -> Result<(), &'static str> {
+        let Some(module) = feature_module_for_model(model) else {
+            return Ok(());
         };
-        if on { Ok(()) } else { Err(module) }
+        if self.feature_enabled(module) { Ok(()) } else { Err(module) }
     }
 
     /// Check if Odoo integration is configured (URL and DB are set).
@@ -129,6 +147,14 @@ impl OdooConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_credentials_requires_boolean_opt_in() {
+        for raw in ["", "[odoo]", "[odoo]\nmember_credentials=false", "[odoo]\nmember_credentials='true'"] {
+            assert!(!OdooConfig::from_toml(&raw.parse().unwrap()).member_credentials);
+        }
+        assert!(OdooConfig::from_toml(&"[odoo]\nmember_credentials=true".parse().unwrap()).member_credentials);
+    }
 
     #[test]
     fn default_config_is_not_configured() {

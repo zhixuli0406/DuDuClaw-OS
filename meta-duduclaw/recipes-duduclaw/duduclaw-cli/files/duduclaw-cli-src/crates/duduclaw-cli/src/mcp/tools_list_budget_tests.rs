@@ -48,7 +48,7 @@ fn scaffold_home() -> tempfile::TempDir {
     std::fs::create_dir_all(&dir).expect("agent dir");
     std::fs::write(
         dir.join("agent.toml"),
-        "[agent]\nid = \"scaffold\"\nname = \"Scaffold\"\n",
+        "[agent]\nid = \"scaffold\"\nname = \"Scaffold\"\nstatus = \"active\"\n",
     )
     .expect("agent.toml");
     home
@@ -72,7 +72,7 @@ async fn scaffold_tools_list() -> Value {
 async fn scaffold_agent_tools_list_stays_within_budget() {
     let resp = scaffold_tools_list().await;
     let tools = resp["result"]["tools"].as_array().expect("tools array");
-    let bytes = serde_json::to_string(&resp["result"])
+    let bytes = serde_json::to_string(&prompt_visible(&resp["result"]))
         .expect("serialize")
         .len();
 
@@ -92,6 +92,22 @@ async fn scaffold_agent_tools_list_stays_within_budget() {
     );
 }
 
+/// The part of a `tools/list` result that reaches the model: each tool's
+/// `annotations` are dropped. Claude Code and Codex turn an MCP tool into a
+/// model tool from its name, description and input schema; the hints only
+/// steer the client's own confirmation prompts (`tools_def::annotations`).
+fn prompt_visible(result: &Value) -> Value {
+    let mut out = result.clone();
+    if let Some(tools) = out["tools"].as_array_mut() {
+        for t in tools {
+            if let Some(obj) = t.as_object_mut() {
+                obj.remove("annotations");
+            }
+        }
+    }
+    out
+}
+
 /// No single tool may carry more than [`TOOL_DESCRIPTION_MAX_BYTES`] of prose.
 #[test]
 fn every_tool_description_is_within_the_byte_cap() {
@@ -109,8 +125,9 @@ fn every_tool_description_is_within_the_byte_cap() {
 
 /// Parameter descriptions ride the same wire, so they carry the same cap.
 ///
-/// `build_tool_schema` types every parameter as a bare JSON-Schema string, so
-/// a parameter's *description* is the only place its real shape can be stated
+/// `build_tool_schema` types a parameter as a bare JSON-Schema string unless
+/// `PARAM_TYPES` names a scalar or string-array type for it, so for an object
+/// parameter the *description* is the only place its real shape can be stated
 /// — which is why exactly one entry is exempt below rather than being trimmed
 /// into uselessness.
 const PARAM_DESCRIPTION_MAX_BYTES: usize = 200;
@@ -183,6 +200,11 @@ fn home_with(agent: &str, body: &str) -> tempfile::TempDir {
     let home = tempfile::tempdir().expect("tempdir");
     let dir = home.path().join("agents").join(agent);
     std::fs::create_dir_all(&dir).expect("agent dir");
+    let body = if body.contains("[agent]") {
+        body.to_owned()
+    } else {
+        format!("[agent]\nname = \"{agent}\"\nstatus = \"active\"\n{body}")
+    };
     std::fs::write(dir.join("agent.toml"), body).expect("agent.toml");
     home
 }
@@ -197,7 +219,11 @@ fn principal_named(id: &str) -> crate::mcp_auth::Principal {
 }
 
 async fn names_for(home: &std::path::Path, agent: &str) -> Vec<&'static str> {
-    visible_tool_names(&principal_named(agent), home, agent).await
+    // Exercise capability/pause budgets without inheriting an unreadable human principal.
+    super::tools_list::visible_tools_for_principal(
+        &principal_named(agent), home, agent, false,
+        &crate::mcp_isolation::process_lane(), None,
+    ).await.into_iter().map(|tool| tool.name).collect()
 }
 
 /// Each deny-by-default master switch hides exactly its own family, and
@@ -382,4 +408,53 @@ fn list_changed_notification_is_well_formed() {
         n.get("id").is_none(),
         "a notification must not carry an id: {n}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn paused_caller_hides_background_tools_and_resume_restores_them() {
+    let home = home_with("w", "[capabilities]\n");
+    let before = names_for(home.path(), "w").await;
+    assert!(before.contains(&"tasks_create"));
+    assert!(before.contains(&"agent_update"));
+    duduclaw_core::autonomy_gate::set_pause(home.path(), Some("w"), "test", "operator")
+        .unwrap();
+    let paused = names_for(home.path(), "w").await;
+    assert!(paused.iter().all(|name| !creates_background_work(name)));
+    assert!(paused.contains(&"agent_update"), "argument-dependent tools stay listed");
+    assert!(paused.contains(&"plan_start"), "read-only planning remains available");
+    assert!(!paused.contains(&"tasks_create"));
+    let scaffold = crate::mcp_planner::handle_plan_start(
+        &json!({"task": "plan without creating work"}), home.path(), "w",
+    ).await;
+    assert_ne!(scaffold.get("isError").and_then(serde_json::Value::as_bool), Some(true));
+    duduclaw_core::autonomy_gate::resume(home.path(), Some("w")).unwrap();
+    assert_eq!(names_for(home.path(), "w").await, before);
+
+    std::fs::write(home.path().join(duduclaw_core::autonomy_gate::STATE_FILE), "bad state")
+        .unwrap();
+    assert_eq!(names_for(home.path(), "w").await, paused);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pause_resume_emit_tools_list_changed_once_per_visible_change() {
+    let home = home_with("w", "[capabilities]\n");
+    let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let mut advertised = Some(owned(names_for(home.path(), "w").await));
+    for paused in [true, false] {
+        if paused {
+            duduclaw_core::autonomy_gate::set_pause(home.path(), None, "test", "operator")
+                .unwrap();
+        } else {
+            duduclaw_core::autonomy_gate::resume(home.path(), None).unwrap();
+        }
+        let current = owned(names_for(home.path(), "w").await);
+        let messages = super::server::tools_list_change_notifications(
+            &mut advertised, current.clone(), true, false, &[],
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["method"], "notifications/tools/list_changed");
+        assert!(super::server::tools_list_change_notifications(
+            &mut advertised, current, true, false, &[],
+        ).is_empty());
+    }
 }

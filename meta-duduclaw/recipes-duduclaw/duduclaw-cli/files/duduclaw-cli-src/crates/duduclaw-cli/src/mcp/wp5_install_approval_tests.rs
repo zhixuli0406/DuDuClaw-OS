@@ -165,7 +165,7 @@ async fn dispatch_gate_skips_the_computer_tools_the_gateway_gates() {
             super::gate_tool_approval_dispatch(home.path(), "dudu", tool, serde_json::json!({})).await;
         assert!(out.is_ok(), "{tool} is gated in the gateway, not here");
     }
-    assert!(!home.path().join("approvals.db").exists(), "no broker was opened");
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists(), "no broker was opened");
 }
 
 #[tokio::test]
@@ -705,7 +705,7 @@ fn maybe_irreversible_entry_for_a_removed_name_marks_the_new_call() {
     );
     let dir = home.path().join("agents").join("dudu");
     let call = |tool: &str, args: serde_json::Value| {
-        super::static_gate_flags(&dir, tool, &serde_json::json!({ "arguments": args }))
+        super::static_gate_flags(&dir, tool, &serde_json::json!({ "arguments": args }), crate::mcp::approval::OdooApprovalMode::Engine)
     };
     assert_eq!(call("wiki_write", serde_json::json!({"scope": "shared"})), (false, true));
     assert_eq!(call("skill_search", serde_json::json!({"source": "bank"})), (false, true));

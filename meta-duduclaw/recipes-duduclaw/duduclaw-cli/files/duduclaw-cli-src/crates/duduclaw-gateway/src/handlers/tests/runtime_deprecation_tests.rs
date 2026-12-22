@@ -1,36 +1,15 @@
-//! R1 (2026-10) — Gemini CLI runtime deprecation on the dashboard write
-//! paths: `agents.create` / `agents.update` still write a deprecated runtime,
-//! but every such write leaves a `runtime_provider_deprecated` audit row that
-//! names the caller; a non-deprecated runtime leaves none. The save-time
-//! auto-align never writes a deprecated runtime.
 use super::*;
 
 fn ok(frame: &WsFrame) -> bool {
     matches!(frame, WsFrame::Response { ok: true, .. })
 }
 
-fn payload(frame: &WsFrame) -> Value {
-    match frame {
-        WsFrame::Response { payload: Some(p), .. } => p.clone(),
-        other => panic!("no payload: {other:?}"),
-    }
-}
-
-/// Every `runtime_provider_deprecated` row in the audit log.
-fn deprecated_rows(home: &std::path::Path) -> Vec<Value> {
-    let Ok(raw) = std::fs::read_to_string(home.join("security_audit.jsonl")) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["event_type"] == "runtime_provider_deprecated")
-        .collect()
-}
-
-fn caller() -> UserContext {
-    let mut c = UserContext::admin_fallback();
-    c.user_id = "user-42".into();
-    c
+fn caller(home: &std::path::Path) -> UserContext {
+    let db = UserDb::new(&home.join("users.db")).unwrap();
+    let user = db.create_user(
+        "runtime-admin@test.invalid", "Runtime Admin", "isolated-test-password", UserRole::Admin,
+    ).unwrap();
+    db.live_user_context(&user.id).unwrap().unwrap()
 }
 
 fn provider_on_disk(home: &std::path::Path, agent: &str) -> Option<String> {
@@ -43,241 +22,102 @@ fn provider_on_disk(home: &std::path::Path, agent: &str) -> Option<String> {
 }
 
 #[tokio::test]
-async fn create_with_gemini_succeeds_and_is_audited_with_the_caller() {
+async fn create_rejects_removed_runtimes() {
     let home = tempfile::tempdir().unwrap();
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
-    let ctx = caller();
-    let frame = handler
-        .handle_agents_create_as(
-            json!({
-                "name": "gem-agent",
-                "display_name": "Gem",
-                "runtime": { "provider": "gemini", "fallback": "gemini" },
-            }),
-            Some(&ctx),
-        )
-        .await;
-    assert!(ok(&frame), "{frame:?}");
-    assert_eq!(provider_on_disk(home.path(), "gem-agent").as_deref(), Some("gemini"));
-
-    let rows = deprecated_rows(home.path());
-    assert_eq!(rows.len(), 2, "one row per deprecated field: {rows:?}");
-    let fields: Vec<&str> = rows.iter().map(|r| r["details"]["field"].as_str().unwrap()).collect();
-    assert!(fields.contains(&"runtime.provider") && fields.contains(&"runtime.fallback"));
-    for r in &rows {
-        assert_eq!(r["agent_id"], "gem-agent");
-        let d = &r["details"];
-        assert_eq!(d["agent_id"], "gem-agent");
-        assert_eq!(d["value"], "gemini");
-        assert_eq!(d["replacement"], "antigravity");
-        assert_eq!(d["remove_in"], "v1.74.0");
-        assert_eq!(d["source"], "agents.create");
-        assert_eq!(d["user_id"], "user-42");
-    }
-}
-
-#[tokio::test]
-async fn create_with_a_live_runtime_is_not_audited() {
-    let home = tempfile::tempdir().unwrap();
-    let handler = MethodHandler::new(home.path().to_path_buf()).await;
-    let ctx = caller();
-    let frame = handler
-        .handle_agents_create_as(
-            json!({
-                "name": "agy-agent",
-                "display_name": "Agy",
-                "runtime": { "provider": "antigravity", "fallback": "claude" },
-            }),
-            Some(&ctx),
-        )
-        .await;
-    assert!(ok(&frame), "{frame:?}");
-    assert!(deprecated_rows(home.path()).is_empty());
-}
-
-#[tokio::test]
-async fn update_to_gemini_succeeds_and_is_audited_other_values_are_not() {
-    let home = tempfile::tempdir().unwrap();
-    let handler = MethodHandler::new(home.path().to_path_buf()).await;
-    let ctx = caller();
-    assert!(ok(&handler
-        .handle_agents_create_as(json!({ "name": "upd", "display_name": "Upd" }), Some(&ctx))
-        .await));
-    assert!(deprecated_rows(home.path()).is_empty());
-
-    // A gemini model keeps the provider/model pair consistent, so the
-    // auto-align has nothing to do and the written value is what lands.
-    let frame = handler
-        .handle_agents_update_as(
-            json!({
-                "agent_id": "upd",
-                "preferred": "gemini-2.5-pro",
-                "runtime": { "provider": "gemini" },
-            }),
-            Some(&ctx),
-        )
-        .await;
-    assert!(ok(&frame), "{frame:?}");
-    assert_eq!(provider_on_disk(home.path(), "upd").as_deref(), Some("gemini"));
-    let rows = deprecated_rows(home.path());
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["details"]["source"], "agents.update");
-    assert_eq!(rows[0]["details"]["field"], "runtime.provider");
-    assert_eq!(rows[0]["details"]["user_id"], "user-42");
-    let p = payload(&frame);
-    assert!(p.get("runtime_provider_align_skipped").is_some_and(|v| v.is_null()), "{p}");
-
-    // A non-deprecated value adds no row.
-    let frame = handler
-        .handle_agents_update_as(
-            json!({
-                "agent_id": "upd",
-                "preferred": "claude-sonnet-4-6",
-                "runtime": { "provider": "claude" },
-            }),
-            Some(&ctx),
-        )
-        .await;
-    assert!(ok(&frame), "{frame:?}");
-    assert_eq!(deprecated_rows(home.path()).len(), 1);
-}
-
-#[test]
-fn auto_align_never_targets_a_deprecated_runtime() {
-    use duduclaw_core::types::RuntimeType;
-    use crate::handlers::agents_update::auto_align_target;
-    assert_eq!(
-        auto_align_target(Some(RuntimeType::Gemini)),
-        (None, Some("deprecated_runtime"))
-    );
-    for rt in [RuntimeType::Claude, RuntimeType::OpenAiCompat, RuntimeType::Antigravity] {
-        assert_eq!(auto_align_target(Some(rt)), (Some(rt), None));
-    }
-    assert_eq!(auto_align_target(None), (None, None));
-}
-
-#[test]
-fn audit_payload_shape_is_stable() {
-    use super::super::runtime_apply::{DeprecatedRuntimeWrite, deprecated_runtime_audit_details};
-    let w = DeprecatedRuntimeWrite {
-        field: "fallback",
-        value: "gemini",
-        replacement: "antigravity",
-        remove_in: "v1.74.0",
-    };
-    assert_eq!(
-        deprecated_runtime_audit_details("a1", "agents.update", "u1", &w),
-        json!({
-            "agent_id": "a1",
-            "field": "runtime.fallback",
-            "value": "gemini",
-            "replacement": "antigravity",
-            "remove_in": "v1.74.0",
-            "source": "agents.update",
-            "user_id": "u1",
-        })
-    );
-}
-
-#[test]
-fn runtime_models_detect_row_carries_deprecation_fields() {
-    use super::super::runtime_models_rpc::runtime_detect_row;
-    for spec in duduclaw_core::runtime_catalog::cli_specs() {
-        let row = runtime_detect_row(spec, None, None);
-        if spec.id == "gemini" {
-            assert_eq!(row["deprecated"], true);
-            assert_eq!(row["replacement"], "antigravity");
-            assert_eq!(row["remove_in"], "v1.74.0");
-        } else {
-            assert_eq!(row["deprecated"], false, "{}", spec.id);
-            assert!(row["replacement"].is_null(), "{}", spec.id);
-            assert!(row["remove_in"].is_null(), "{}", spec.id);
+    let ctx = caller(home.path());
+    for removed in duduclaw_core::runtime_catalog::REMOVED_RUNTIMES {
+        for field in ["provider", "fallback"] {
+            let mut runtime = json!({"provider": "claude"});
+            runtime[field] = json!(removed.id);
+            let frame = handler.handle_agents_create_as(
+                json!({"name": "removed-agent", "display_name": "Removed", "runtime": runtime}),
+                Some(&ctx),
+            ).await;
+            assert!(!ok(&frame), "{frame:?}");
+            assert!(format!("{frame:?}").contains(removed.removed_in), "{frame:?}");
+            assert!(!home.path().join("agents/removed-agent/agent.toml").exists());
         }
+    }
+}
+
+#[tokio::test]
+async fn update_rejects_removed_runtimes_without_rewriting_config() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let ctx = caller(home.path());
+    assert!(ok(&handler.handle_agents_create_as(
+        json!({"name": "upd", "display_name": "Upd", "runtime": {"provider": "claude"}}),
+        Some(&ctx),
+    ).await));
+    let path = home.path().join("agents/upd/agent.toml");
+    let before = std::fs::read(&path).unwrap();
+    for removed in duduclaw_core::runtime_catalog::REMOVED_RUNTIMES {
+        for field in ["provider", "fallback"] {
+            let mut runtime = json!({});
+            runtime[field] = json!(removed.id);
+            let frame = handler.handle_agents_update_as(
+                json!({"agent_id": "upd", "runtime": runtime}), Some(&ctx),
+            ).await;
+            assert!(!ok(&frame), "{frame:?}");
+            assert!(format!("{frame:?}").contains(removed.removed_in), "{frame:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+    assert_eq!(provider_on_disk(home.path(), "upd").as_deref(), Some("claude"));
+}
+
+#[test]
+fn runtime_catalog_and_detect_rows_exclude_removed_clis() {
+    use super::super::runtime_models_rpc::runtime_detect_row;
+    for removed in duduclaw_core::runtime_catalog::REMOVED_RUNTIMES {
+        assert!(duduclaw_core::runtime_catalog::spec_for(removed.id).is_none());
+        assert!(duduclaw_core::types::RuntimeType::parse(removed.id).is_none());
+    }
+    for spec in duduclaw_core::runtime_catalog::cli_specs() {
+        assert!(duduclaw_core::runtime_catalog::removed_runtime(spec.id).is_none());
+        let row = runtime_detect_row(spec, None, None, None);
         assert_eq!(row["id"], spec.id);
         assert_eq!(row["installed"], false);
+        assert_eq!(row["deprecated"], false);
     }
 }
 
-/// R1 follow-up: choosing a Gemini model on a Claude-runtime agent saves the
-/// model, reports the skipped auto-align in the response and leaves the
-/// provider on disk untouched; the skip alone is not a change, so an update
-/// that carries no recognised field still fails (C1).
 #[tokio::test]
-async fn gemini_model_on_a_claude_agent_skips_align_and_no_field_update_still_errors() {
+async fn gemini_model_id_does_not_auto_align_to_a_cli() {
     let home = tempfile::tempdir().unwrap();
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
-    let ctx = caller();
-    assert!(ok(&handler
-        .handle_agents_create_as(
-            json!({ "name": "claude-agent", "display_name": "C", "runtime": { "provider": "claude" } }),
-            Some(&ctx),
-        )
-        .await));
-    let before = provider_on_disk(home.path(), "claude-agent");
-    assert_eq!(before.as_deref(), Some("claude"));
-    let toml_path = home.path().join("agents/claude-agent/agent.toml");
-
-    // As if the Gemini CLI were installed (the auto-align would otherwise
-    // pick openai_compat, which is not deprecated). Unique model id: no
-    // other test is affected.
-    let model = "gemini-2.5-pro-align-skip-probe";
-    crate::runtime_config::FAMILY_CLI_INSTALLED_FOR_MODEL.lock().unwrap().push(model.to_string());
-    assert_eq!(
-        crate::runtime_config::infer_provider_for_model(model),
-        Some(duduclaw_core::types::RuntimeType::Gemini)
-    );
-    let frame = handler
-        .handle_agents_update_as(json!({ "agent_id": "claude-agent", "preferred": model }), Some(&ctx))
-        .await;
+    let ctx = caller(home.path());
+    assert!(ok(&handler.handle_agents_create_as(
+        json!({"name": "claude-agent", "display_name": "C", "runtime": {"provider": "claude"}}),
+        Some(&ctx),
+    ).await));
+    let model = "gemini-2.5-pro";
+    assert_eq!(crate::runtime_config::infer_provider_for_model(model), None);
+    let frame = handler.handle_agents_update_as(
+        json!({"agent_id": "claude-agent", "preferred": model}), Some(&ctx),
+    ).await;
     assert!(ok(&frame), "{frame:?}");
-    assert_eq!(payload(&frame)["runtime_provider_align_skipped"], "deprecated_runtime");
-    assert_eq!(provider_on_disk(home.path(), "claude-agent"), before, "provider untouched");
-    assert!(deprecated_rows(home.path()).is_empty(), "nothing deprecated was written");
-
-    let on_disk = std::fs::read(&toml_path).unwrap();
-    let frame = handler
-        .handle_agents_update_as(json!({ "agent_id": "claude-agent", "no_such_field": 1 }), Some(&ctx))
-        .await;
-    assert!(!ok(&frame), "an update with no recognised field must fail: {frame:?}");
-    assert!(format!("{frame:?}").contains("No valid fields to update"), "{frame:?}");
-    assert_eq!(std::fs::read(&toml_path).unwrap(), on_disk, "agent.toml not rewritten");
+    assert_eq!(provider_on_disk(home.path(), "claude-agent").as_deref(), Some("claude"));
 }
 
-/// C2: re-saving an unchanged `gemini` provider while changing only the
-/// fallback writes no new `runtime_provider_deprecated` row; changing the
-/// provider back to gemini later does.
-#[tokio::test]
-async fn unchanged_deprecated_provider_is_not_audited_again() {
-    let home = tempfile::tempdir().unwrap();
-    let handler = MethodHandler::new(home.path().to_path_buf()).await;
-    let ctx = caller();
-    assert!(ok(&handler
-        .handle_agents_create_as(
-            json!({ "name": "gem", "display_name": "G", "runtime": { "provider": "gemini" } }),
-            Some(&ctx),
-        )
-        .await));
-    assert_eq!(deprecated_rows(home.path()).len(), 1);
 
-    let frame = handler
-        .handle_agents_update_as(
-            json!({ "agent_id": "gem", "preferred": "gemini-2.5-pro", "runtime": { "provider": "gemini", "fallback": "claude" } }),
-            Some(&ctx),
-        )
-        .await;
-    assert!(ok(&frame), "{frame:?}");
-    assert_eq!(provider_on_disk(home.path(), "gem").as_deref(), Some("gemini"));
-    assert_eq!(deprecated_rows(home.path()).len(), 1, "unchanged provider: no new row");
-
-    // A changed deprecated value is still audited.
-    let frame = handler
-        .handle_agents_update_as(
-            json!({ "agent_id": "gem", "preferred": "gemini-2.5-pro", "runtime": { "provider": "gemini", "fallback": "gemini" } }),
-            Some(&ctx),
-        )
-        .await;
-    assert!(ok(&frame), "{frame:?}");
-    let rows = deprecated_rows(home.path());
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[1]["details"]["field"], "runtime.fallback");
+#[test]
+fn runtime_update_row_shape_and_boundary() {
+    use super::super::runtime_models_rpc::runtime_detect_row;
+    for spec in duduclaw_core::runtime_catalog::cli_specs() {
+        let row = runtime_detect_row(spec, Some("/test/bin"), None, Some("codex-cli 0.163.0"));
+        assert_eq!(row["update_required"], cfg!(unix) && spec.id == "codex");
+        if spec.id == "codex" {
+            assert_eq!(row["version"], "0.163.0");
+            assert_eq!(row["minimum_version"], "0.164.0");
+            let boundary = runtime_detect_row(spec, Some("/test/bin"), None, Some("codex-cli 0.164.0"));
+            assert_eq!(boundary["update_required"], false);
+            assert_eq!(runtime_detect_row(spec, Some("/test/bin"), None, None)["update_required"], cfg!(unix));
+            assert_eq!(runtime_detect_row(spec, None, None, None)["update_required"], false);
+        } else {
+            assert!(row["version"].is_null());
+            assert!(row["minimum_version"].is_null());
+        }
+    }
 }

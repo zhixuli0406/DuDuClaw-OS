@@ -28,7 +28,13 @@ pub(super) fn mask_and_cap(text: &str, max_chars: usize) -> Option<String> {
 /// aborting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutcome {
+    /// Host-only absolute validity; only the actual Closed registry constructs it.
+    #[cfg(feature = "mcp-client")]
+    pub(crate) closed_postprocess: Option<crate::mcp_client::ClosedPostprocessPolicy>,
     pub content: String,
+    /// Trusted executor notice, never parsed from MCP result metadata. It is
+    /// delivered separately after content redaction and source/CCR checks.
+    pub host_notice: Option<String>,
     pub is_error: bool,
     /// Verified by the executor's trusted connector, never parsed from tool
     /// output text. Generic MCP results leave this unset.
@@ -47,7 +53,10 @@ pub struct ToolOutcome {
 impl ToolOutcome {
     pub fn ok(content: impl Into<String>) -> Self {
         Self {
+            #[cfg(feature = "mcp-client")]
+            closed_postprocess: None,
             content: content.into(),
+            host_notice: None,
             is_error: false,
             source_artifact: None,
             source_retention_at: None,
@@ -58,13 +67,23 @@ impl ToolOutcome {
 
     pub fn error(content: impl Into<String>) -> Self {
         Self {
+            #[cfg(feature = "mcp-client")]
+            closed_postprocess: None,
             content: content.into(),
+            host_notice: None,
             is_error: true,
             source_artifact: None,
             source_retention_at: None,
             ccr_eligible: false,
             ccr_revoke_call: false,
         }
+    }
+
+    pub fn with_host_notice(mut self, notice: &str) -> Self {
+        if !notice.trim().is_empty() {
+            self.host_notice = Some(duduclaw_core::truncate_chars(notice, 500));
+        }
+        self
     }
 
     pub fn with_source_artifact(mut self, artifact: CcrSourceArtifact) -> Self {
@@ -80,6 +99,16 @@ impl ToolOutcome {
     pub fn without_ccr(mut self) -> Self {
         self.ccr_eligible = false;
         self.ccr_revoke_call = true;
+        self
+    }
+
+    /// RM-130: an error with no text gets a fixed host reason naming the tool
+    /// (and server). Call only after accounting and redaction; a non-empty
+    /// error (e.g. a "result withheld" notice) and a success are untouched.
+    pub fn with_error_reason(mut self, tool_name: &str, server_label: Option<&str>) -> Self {
+        if self.is_error && self.content.trim().is_empty() {
+            self.content = duduclaw_core::missing_error_reason(tool_name, server_label, None, None);
+        }
         self
     }
 }

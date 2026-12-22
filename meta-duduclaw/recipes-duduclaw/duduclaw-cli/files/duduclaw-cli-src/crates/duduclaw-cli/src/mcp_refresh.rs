@@ -1,4 +1,4 @@
-//! MCP refresh-token authentication (v1.16.0).
+//! MCP stdio-only refresh-token authentication (v1.16.0).
 //!
 //! Long-lived, revocable, scoped credentials that supersede the legacy 30-day
 //! `ddc_<env>_<32hex>` API keys.  Behaviour summary:
@@ -13,7 +13,7 @@
 //!
 //! The choice of "long-lived refresh token but no separate access token" is
 //! deliberate.  MCP servers are spawned as long-running subprocesses that
-//! authenticate exactly once at startup; there is no subsequent request flow
+//! revalidate this credential on every call; there is no separate exchange flow
 //! that an access token would protect.  The refresh token therefore IS the
 //! credential, and "refresh" in this module means "renew before expiry by
 //! issuing a fresh token and revoking the old one" — managed via CLI.
@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use duduclaw_core::error::{DuDuClawError, Result as CliResult};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::Digest;
 
@@ -35,8 +36,10 @@ pub const REFRESH_TOKEN_TTL_DAYS: i64 = 90;
 /// SQLite filename relative to `~/.duduclaw/`.
 const TOKEN_DB_FILENAME: &str = "mcp_tokens.db";
 
-/// Token prefix that distinguishes refresh tokens from legacy API keys.
-/// Legacy: `ddc_<env>_<32hex>`. Refresh: `ddc_refresh_<env>_<64hex>`.
+/// This credential is not an OAuth refresh token or an HTTP bearer key.
+pub const STDIO_ONLY_NOTICE: &str = "ddc_refresh tokens are stdio-only (mcp-server). For http-server use an MCP API key or the OAuth authorization flow.";
+
+/// Token prefix: `ddc_refresh_<env>_<64hex>`; used only by stdio.
 pub const REFRESH_TOKEN_PREFIX: &str = "ddc_refresh_";
 
 // ── Public types ─────────────────────────────────────────────────────────────
@@ -114,6 +117,39 @@ pub fn init_schema(home: &Path) -> rusqlite::Result<()> {
         ",
     )?;
     Ok(())
+}
+
+/// CLI issuance with injectable markers; refuse before parsing or storage.
+pub(crate) fn issue_refresh_token_with_markers(
+    home: &Path,
+    env_label: &str,
+    client_id: &str,
+    scopes: &str,
+    is_external: bool,
+    ai_markers: &[&str],
+) -> CliResult<(String, RefreshTokenMeta)> {
+    crate::ai_session_guard::refuse_mcp_credentials_in_ai_session(
+        "duduclaw mcp issue-refresh-token",
+        ai_markers,
+    )?;
+    let scope_set = parse_scopes(scopes)
+        .map_err(|e| DuDuClawError::Config(format!("invalid --scopes: {e}")))?;
+    issue_refresh_token(home, env_label, client_id, &scope_set, is_external)
+        .map_err(|e| DuDuClawError::Config(format!("issue refresh token failed: {e}")))
+}
+
+/// CLI revocation with injectable markers; refuse before opening the DB.
+pub(crate) fn revoke_token_with_markers(
+    home: &Path,
+    jti: &str,
+    ai_markers: &[&str],
+) -> CliResult<bool> {
+    crate::ai_session_guard::refuse_mcp_credentials_in_ai_session(
+        "duduclaw mcp revoke-token",
+        ai_markers,
+    )?;
+    revoke_token(home, jti)
+        .map_err(|e| DuDuClawError::Config(format!("revoke failed: {e}")))
 }
 
 /// Issue a new refresh token for the given client + scopes.
@@ -261,7 +297,7 @@ pub fn authenticate_with_refresh_token(token: &str, home: &Path) -> Result<Princ
 
     Ok(Principal {
         client_id: meta.client_id,
-        scopes: meta.scopes,
+        scopes: crate::mcp_auth::non_person_key_scopes(meta.scopes),
         is_external: meta.is_external,
         created_at: meta.issued_at,
     })
@@ -351,6 +387,83 @@ mod tests {
         s.insert(Scope::MemoryRead);
         s.insert(Scope::WikiRead);
         s
+    }
+
+    #[test]
+    fn cli_issue_refuses_each_ai_marker_without_creating_db() {
+        let dir = TempDir::new().unwrap();
+        for marker in crate::ai_session_guard::AI_SESSION_ENV_VARS {
+            let err = issue_refresh_token_with_markers(
+                dir.path(), "dev", "client", "admin", false, &[*marker],
+            ).unwrap_err().to_string();
+            assert!(err.contains("duduclaw mcp issue-refresh-token refused"), "{err}");
+            assert!(err.contains(*marker), "{err}");
+            assert!(err.contains("只能由操作者"), "{err}");
+            assert!(!token_db_path(dir.path()).exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn cli_revoke_refuses_each_ai_marker_without_creating_db() {
+        let dir = TempDir::new().unwrap();
+        for marker in crate::ai_session_guard::AI_SESSION_ENV_VARS {
+            let err = revoke_token_with_markers(dir.path(), "0123456789abcdef", &[*marker])
+                .unwrap_err().to_string();
+            assert!(err.contains("duduclaw mcp revoke-token refused"), "{err}");
+            assert!(err.contains(*marker), "{err}");
+            assert!(err.contains("只能由操作者"), "{err}");
+            assert!(!token_db_path(dir.path()).exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn cli_ai_refusals_preserve_existing_tokens() {
+        let dir = TempDir::new().unwrap();
+        let (token, meta) = issue_refresh_token_with_markers(
+            dir.path(), "dev", "operator", "admin", false, &[],
+        ).unwrap();
+        let before = std::fs::read(token_db_path(dir.path())).unwrap();
+        for marker in crate::ai_session_guard::AI_SESSION_ENV_VARS {
+            assert!(issue_refresh_token_with_markers(
+                dir.path(), "dev", "employee", "admin", false, &[*marker],
+            ).is_err());
+            assert!(revoke_token_with_markers(dir.path(), &meta.jti, &[*marker]).is_err());
+        }
+        assert_eq!(std::fs::read(token_db_path(dir.path())).unwrap(), before);
+        let tokens = list_tokens(dir.path()).unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].jti, meta.jti);
+        assert!(!tokens[0].is_revoked());
+        assert!(authenticate_with_refresh_token(&token, dir.path()).is_ok());
+    }
+
+    #[test]
+    fn cli_operator_can_issue_and_revoke_without_ai_markers() {
+        let dir = TempDir::new().unwrap();
+        let (token, meta) = issue_refresh_token_with_markers(
+            dir.path(), "dev", "operator", "admin", false, &[],
+        ).unwrap();
+        assert!(is_refresh_token_format(&token));
+        assert!(meta.scopes.contains(&Scope::Admin));
+        assert_eq!(list_tokens(dir.path()).unwrap().len(), 1);
+        assert!(authenticate_with_refresh_token(&token, dir.path()).is_ok());
+        assert!(revoke_token_with_markers(dir.path(), &meta.jti, &[]).unwrap());
+        assert_eq!(
+            authenticate_with_refresh_token(&token, dir.path()).unwrap_err(),
+            AuthError::UnknownKey,
+        );
+    }
+
+    #[test]
+    fn refresh_authentication_drops_person_only_scopes() {
+        let dir = TempDir::new().unwrap();
+        let scopes = parse_scopes("memory:read,tasks:read,agents:status,odoo:read,odoo:write").unwrap();
+        let (token, _) = issue_refresh_token(dir.path(), "dev", "client", &scopes, false).unwrap();
+        let principal = authenticate_with_refresh_token(&token, dir.path()).unwrap();
+        assert_eq!(principal.scopes,
+            [Scope::MemoryRead, Scope::OdooRead, Scope::OdooWrite].into_iter().collect::<HashSet<Scope>>());
     }
 
     #[test]

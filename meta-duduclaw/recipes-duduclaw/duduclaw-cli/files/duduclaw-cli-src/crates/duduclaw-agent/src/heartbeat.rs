@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use chrono::{self, Utc};
 use cron::Schedule;
-use duduclaw_core::types::{AgentStatus, HeartbeatConfig};
+use duduclaw_core::types::HeartbeatConfig;
+use duduclaw_core::autonomy_gate::{self, AutonomyPath};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -210,6 +211,20 @@ const MAX_GLOBAL_CONCURRENT: usize = 8;
 /// silent; this crate cannot reach the gateway's task sandbox itself.
 pub type HostRunNotice = Arc<dyn Fn(&Path, &str, bool) + Send + Sync>;
 
+/// Gateway-supplied employee budget gate; runs before any proactive model spawn.
+pub type BudgetGate = Arc<dyn Fn(PathBuf, PathBuf, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// The gateway owns protected heartbeat authority and runtime dispatch. Passing
+/// content here never grants permission; the callback verifies the stored owner
+/// approval before the isolated runtime can reserve a run.
+pub type ProtectedProactiveInvoker = Arc<dyn Fn(PathBuf, String, String, serde_json::Value)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>> + Send + Sync>;
+static PROTECTED_PROACTIVE: std::sync::OnceLock<ProtectedProactiveInvoker> = std::sync::OnceLock::new();
+
+pub fn install_protected_proactive_invoker(invoker: ProtectedProactiveInvoker) -> Result<(), String> {
+    PROTECTED_PROACTIVE.set(invoker).map_err(|_| "protected heartbeat invoker already installed".into())
+}
+
 pub struct HeartbeatScheduler {
     home_dir: PathBuf,
     registry: Arc<RwLock<AgentRegistry>>,
@@ -227,6 +242,8 @@ pub struct HeartbeatScheduler {
     timing_deferrals: Arc<crate::proactive_timing::DeferralLedger>,
     /// See [`HostRunNotice`]. `None` (tests, standalone use) ⇒ no notice.
     host_run_notice: Option<HostRunNotice>,
+    // Without a gateway callback, proactive model execution is refused.
+    budget_gate: Option<BudgetGate>,
 }
 
 impl HeartbeatScheduler {
@@ -241,7 +258,13 @@ impl HeartbeatScheduler {
             silence_tx: None,
             timing_deferrals: Arc::new(crate::proactive_timing::DeferralLedger::new()),
             host_run_notice: None,
+            budget_gate: None,
         }
+    }
+
+    pub fn with_budget_gate(mut self, gate: BudgetGate) -> Self {
+        self.budget_gate = Some(gate);
+        self
     }
 
     /// Builder: install the [`HostRunNotice`] the proactive check calls before
@@ -277,12 +300,8 @@ impl HeartbeatScheduler {
         agents.retain(|name, _| current_names.contains(name));
 
         for la in &snapshot {
-            // Terminated / Archived / Deleted agents are off the scheduler —
-            // archived + soft-deleted (WP4) also halt heartbeat/evolution.
-            if matches!(
-                la.config.agent.status,
-                AgentStatus::Terminated | AgentStatus::Archived | AgentStatus::Deleted
-            ) {
+            // Only operational employees participate; Paused must also stop heartbeat.
+            if !la.config.agent.status.is_operational() {
                 agents.remove(&la.config.agent.name);
                 continue;
             }
@@ -341,8 +360,9 @@ impl HeartbeatScheduler {
             let ps = self.proactive_states.clone();
             let timing = self.timing_deferrals.clone();
             let notice = self.host_run_notice.clone();
+            let budget_gate = self.budget_gate.clone();
             tokio::spawn(async move {
-                execute_heartbeat(&home, &aid, &sem, &ps, &timing, notice.as_ref()).await;
+                execute_heartbeat(&home, &aid, &sem, &ps, &timing, notice.as_ref(), budget_gate.as_ref()).await;
             });
             true
         } else {
@@ -407,7 +427,9 @@ impl HeartbeatScheduler {
             {
                 let mut agents = self.agents.write().await;
                 for agent in agents.values_mut() {
-                    if !agent.config.enabled {
+                    if !agent.config.enabled
+                        || autonomy_gate::check(&self.home_dir, &agent.agent_id, AutonomyPath::Heartbeat).is_err()
+                    {
                         continue;
                     }
 
@@ -468,6 +490,9 @@ impl HeartbeatScheduler {
             // `[proactive] natural_timing = false` (kill switch) the gate
             // returns SendNow unconditionally — identical to pre-U1 behaviour.
             for (aid, hours) in silence_candidates {
+                if autonomy_gate::check(&self.home_dir, &aid, AutonomyPath::Heartbeat).is_err() {
+                    continue;
+                }
                 let key = format!("silence:{aid}");
                 let decision = crate::proactive_timing::gate_keyed_send(
                     &self.home_dir,
@@ -526,12 +551,13 @@ impl HeartbeatScheduler {
                 let proactive_states = self.proactive_states.clone();
                 let timing = self.timing_deferrals.clone();
                 let notice = self.host_run_notice.clone();
+                let budget_gate = self.budget_gate.clone();
                 tokio::spawn(async move {
                     let _global_permit = match global_sem.acquire().await {
                         Ok(p) => p,
                         Err(_) => return,
                     };
-                    execute_heartbeat(&home, &aid, &sem, &proactive_states, &timing, notice.as_ref())
+                    execute_heartbeat(&home, &aid, &sem, &proactive_states, &timing, notice.as_ref(), budget_gate.as_ref())
                         .await;
                 });
             }
@@ -564,7 +590,11 @@ async fn execute_heartbeat(
     proactive_states: &tokio::sync::Mutex<HashMap<String, crate::proactive::ProactiveState>>,
     timing_deferrals: &crate::proactive_timing::DeferralLedger,
     host_run_notice: Option<&HostRunNotice>,
+    budget_gate: Option<&BudgetGate>,
 ) {
+    if autonomy_gate::check(home_dir, agent_id, AutonomyPath::Heartbeat).is_err() {
+        return;
+    }
     let _permit = match semaphore.try_acquire() {
         Ok(p) => p,
         Err(_) => {
@@ -599,9 +629,18 @@ async fn execute_heartbeat(
     // No automatic recovery — that's a policy decision that needs human input
     // (was the change intentional? rollback or accept?).
     check_soul_integrity_with_audit(home_dir, agent_id).await;
+    // INSTRUCTIONS.md reaches every prompt too: same baseline, same audit
+    // shape (`_instructions_integrity_drift`); the first check establishes it.
+    for doc in [
+        duduclaw_security::soul_guard::ProtectedDoc::Instructions,
+        duduclaw_security::soul_guard::ProtectedDoc::Identity,
+        duduclaw_security::soul_guard::ProtectedDoc::User,
+    ] {
+        check_profile_integrity_with_audit(home_dir, agent_id, doc).await;
+    }
 
     // ── Proactive check (new) ──
-    execute_proactive_check(home_dir, agent_id, proactive_states, timing_deferrals, host_run_notice)
+    execute_proactive_check(home_dir, agent_id, proactive_states, timing_deferrals, host_run_notice, budget_gate)
         .await;
 
     info!(agent = agent_id, "Heartbeat cycle complete");
@@ -639,6 +678,15 @@ async fn check_soul_integrity_with_audit(home_dir: &Path, agent_id: &str) {
         return;
     }
 
+    // Once per drifted content, not on every heartbeat.
+    if !duduclaw_security::soul_guard::should_report_drift(
+        duduclaw_security::soul_guard::ProtectedDoc::Soul,
+        &agent_dir,
+        &result.current_hash,
+    ) {
+        return;
+    }
+
     warn!(
         agent = agent_id,
         current_hash = %result.current_hash,
@@ -656,6 +704,51 @@ async fn check_soul_integrity_with_audit(home_dir: &Path, agent_id: &str) {
             "drift: current={}, expected={}, msg={}",
             &result.current_hash.chars().take(16).collect::<String>(),
             &result.expected_hash.chars().take(16).collect::<String>(),
+            result.message,
+        ),
+        false,
+    );
+}
+
+/// Check every other operator-owned prompt file with its own baseline.
+async fn check_profile_integrity_with_audit(
+    home_dir: &Path,
+    agent_id: &str,
+    doc: duduclaw_security::soul_guard::ProtectedDoc,
+) {
+    use duduclaw_security::soul_guard::check_doc_integrity;
+    let agent_dir = home_dir.join("agents").join(agent_id);
+    if !agent_dir.join(doc.file_name()).exists() {
+        return;
+    }
+    let id = agent_id.to_string();
+    let result = match tokio::task::spawn_blocking(move || {
+        check_doc_integrity(doc, &id, &agent_dir)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(agent = agent_id, file = doc.file_name(), "Profile integrity check task panicked: {e}");
+            return;
+        }
+    };
+    if result.intact {
+        return;
+    }
+    let dir = home_dir.join("agents").join(agent_id);
+    if !duduclaw_security::soul_guard::should_report_drift(doc, &dir, &result.current_hash) {
+        return; // already reported for this content
+    }
+    warn!(agent = agent_id, file = doc.file_name(), "Profile integrity drift detected: {}", result.message);
+    duduclaw_security::audit::append_tool_call(
+        home_dir,
+        agent_id,
+        &format!("_{}_integrity_drift", doc.file_name().trim_end_matches(".md").to_ascii_lowercase()),
+        &format!(
+            "drift: current={}, expected={}, msg={}",
+            result.current_hash.chars().take(16).collect::<String>(),
+            result.expected_hash.chars().take(16).collect::<String>(),
             result.message,
         ),
         false,
@@ -735,6 +828,9 @@ fn append_task_board_activity(home: &Path, agent: &str, summary: &str) -> Result
 }
 
 async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), String> {
+    if autonomy_gate::check(home_dir, agent_id, AutonomyPath::Heartbeat).is_err() {
+        return Ok(());
+    }
     let tasks_db = home_dir.join("tasks.db");
     let queue_db = home_dir.join("message_queue.db");
     if !tasks_db.exists() || !queue_db.exists() {
@@ -778,11 +874,12 @@ async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), Stri
 
         // Legacy stores have no kind column. Once present, only the explicit
         // ordinary-worker kinds may wake this scheduler; unknown kinds deny.
-        let has_kind = {
+        let (has_kind, has_principal) = {
             let mut columns = tdb.prepare("PRAGMA table_info(tasks)").map_err(|e| e.to_string())?;
             let names = columns.query_map([], |row| row.get::<_,String>(1)).map_err(|e| e.to_string())?
                 .collect::<std::result::Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
-            names.iter().any(|name| name == "kind")
+            (names.iter().any(|name| name == "kind"),
+             names.iter().any(|name| name == "on_behalf_of"))
         };
         let kind_gate = if has_kind { "AND kind IN ('task','goal')" } else { "" };
         // P2-A M3-5: tasks inside a stopped tree are excluded in the query
@@ -860,6 +957,12 @@ async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), Stri
                     Some((id, title))
                 }
             });
+        // The person each task was handed over for (gateway-written
+        // `tasks.on_behalf_of`); the wake-up's run works for them.
+        let todo_principal = todo.as_ref()
+            .map(|(id, _, _)| task_principal(&tdb, id, has_principal)).transpose()?.flatten();
+        let stalled_principal = stalled.as_ref()
+            .map(|(id, _)| task_principal(&tdb, id, has_principal)).transpose()?.flatten();
         drop(tdb);
 
         if todo.is_none() && stalled.is_none() {
@@ -875,6 +978,7 @@ async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), Stri
         // agent within the last hour. We use the `payload` LIKE marker on
         // existing pending/acked rows so there's no extra schema.
         let cooldown_cutoff = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        ensure_queue_principal_column(&qdb);
 
         if let Some((task_id, title, priority)) = todo {
             let marker = format!("[heartbeat-pull task_id={task_id}]");
@@ -889,23 +993,14 @@ async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), Stri
             if already == 0 {
                 let id = uuid::Uuid::new_v4().to_string();
                 let now = chrono::Utc::now().to_rfc3339();
-                let payload = format!(
-                    "{marker} 任務看板有一筆指派給你的待辦任務尚未開始：\n\
-                     • Task ID: {task_id}\n\
-                     • 標題: {title}\n\
-                     • 優先級: {priority}\n\n\
-                     請使用 MCP 工具 `tasks_claim` 接手這項任務並開始執行；\
-                     若無法立即處理，使用 `tasks_block` 並說明阻塞原因。\n\
-                     接手後若任務需要較長時間，請每隔幾分鐘呼叫 `tasks_renew` 續約，\
-                     否則租約到期任務會被回收並重新派工。"
-                );
+                let payload = task_pull_prompt(&task_id, &title, &priority);
                 qdb.execute(
                     "INSERT INTO message_queue \
                      (id, sender, target, payload, status, retry_count, delegation_depth, \
-                      sender_agent, origin_agent, created_at) \
+                      sender_agent, origin_agent, created_at, on_behalf_of) \
                      VALUES (?1, 'heartbeat-scheduler', ?2, ?3, 'pending', 0, 0, \
-                      'heartbeat', 'heartbeat', ?4)",
-                    rusqlite::params![&id, &agent, &payload, &now],
+                      'heartbeat', 'heartbeat', ?4, ?5)",
+                    rusqlite::params![&id, &agent, &payload, &now, &todo_principal],
                 )
                 .map_err(|e| format!("enqueue todo wake-up: {e}"))?;
                 info!(
@@ -930,21 +1025,14 @@ async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), Stri
             if already == 0 {
                 let id = uuid::Uuid::new_v4().to_string();
                 let now = chrono::Utc::now().to_rfc3339();
-                let payload = format!(
-                    "{marker} 你 claim 的任務已停滯超過 30 分鐘無進度：\n\
-                     • Task ID: {task_id}\n\
-                     • 標題: {title}\n\n\
-                     請使用 MCP 工具 `activity_post` 回報目前進度，或在受阻時 \
-                     `tasks_block` 標記並說明原因；若仍在處理中，記得呼叫 \
-                     `tasks_renew` 續約以免任務被回收。"
-                );
+                let payload = task_stall_prompt(&task_id, &title);
                 qdb.execute(
                     "INSERT INTO message_queue \
                      (id, sender, target, payload, status, retry_count, delegation_depth, \
-                      sender_agent, origin_agent, created_at) \
+                      sender_agent, origin_agent, created_at, on_behalf_of) \
                      VALUES (?1, 'heartbeat-scheduler', ?2, ?3, 'pending', 0, 0, \
-                      'heartbeat', 'heartbeat', ?4)",
-                    rusqlite::params![&id, &agent, &payload, &now],
+                      'heartbeat', 'heartbeat', ?4, ?5)",
+                    rusqlite::params![&id, &agent, &payload, &now, &stalled_principal],
                 )
                 .map_err(|e| format!("enqueue stall wake-up: {e}"))?;
                 info!(
@@ -961,16 +1049,81 @@ async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), Stri
     .map_err(|e| format!("spawn_blocking: {e}"))?
 }
 
+/// `tasks.on_behalf_of` of one task: the person it was handed over for,
+/// written by the gateway when the task was created. `None` on a store
+/// without the column or an empty value. A lookup/type error skips the pass
+/// instead of converting someone's work into an employee-owned wake-up.
+/// The dispatcher validates non-empty values before any run uses them.
+fn task_principal(tdb: &rusqlite::Connection, task_id: &str, has_principal: bool) -> Result<Option<String>, String> {
+    if !has_principal {
+        return Ok(None);
+    }
+    tdb.query_row(
+        "SELECT on_behalf_of FROM tasks WHERE id = ?1",
+        rusqlite::params![task_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .map(|v| v.filter(|v| !v.trim().is_empty()))
+    .map_err(|e| format!("read task principal: {e}"))
+}
+
+/// The gateway adds `message_queue.on_behalf_of` at start; add it here too
+/// so a wake-up written before that migration ran still has the column
+/// ("duplicate column" is the normal case and ignored).
+fn ensure_queue_principal_column(qdb: &rusqlite::Connection) {
+    let _ = qdb.execute("ALTER TABLE message_queue ADD COLUMN on_behalf_of TEXT", []);
+}
+
 /// Execute proactive checks for an agent if PROACTIVE.md exists and conditions allow.
+fn proactive_command(
+    claude_path: &str, prompt_path: &std::path::Path, agent_dir: &std::path::Path,
+    max_turns: u32, capabilities: &duduclaw_core::types::CapabilitiesConfig,
+) -> tokio::process::Command {
+    let max_turns_str = max_turns.to_string();
+    let mut cmd = duduclaw_core::platform::async_command_for(claude_path);
+    duduclaw_core::ns_guard::guard_command(&mut cmd);
+    cmd.arg("--print")
+        .args(["--system-prompt-file", &prompt_path.to_string_lossy()])
+        .args(["--max-turns", &max_turns_str])
+        .args(["-p", "Execute the proactive checks now."])
+        .current_dir(agent_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    // Read-only explore lane (2026-10): a proactive check is
+    // background exploration, so it gets read-only tools only. The
+    // built-in surface is narrowed to `EXPLORE_LANE_BUILTIN_TOOLS`
+    // (minus the employee's own `denied_tools`; an allowlist can only
+    // remove more, never add Write/Edit/Bash back), and
+    // `DUDUCLAW_LANE=explore` reaches the DuDuClaw MCP server through
+    // the CLI's inherited environment (the `.mcp.json` entry does not
+    // set the variable, so nothing overrides it), where `tools/list`
+    // shows only `read` / `draft` tools and every other call is
+    // refused. A notification the check wants to send is still
+    // delivered by this function from the reply, not by a tool.
+    let explore_tools: Vec<String> = capabilities
+        .minimal_builtin_tools(duduclaw_core::tool_effect::EXPLORE_LANE_BUILTIN_TOOLS)
+        .into_iter()
+        .filter(|t| duduclaw_core::tool_effect::EXPLORE_LANE_BUILTIN_TOOLS.contains(&t.as_str()))
+        .collect();
+    cmd.args(["--tools", &explore_tools.join(",")]);
+    cmd.env(duduclaw_core::ENV_LANE, duduclaw_core::LANE_EXPLORE);
+    cmd
+}
+
 async fn execute_proactive_check(
     home_dir: &Path,
     agent_id: &str,
     proactive_states: &tokio::sync::Mutex<HashMap<String, crate::proactive::ProactiveState>>,
     timing_deferrals: &crate::proactive_timing::DeferralLedger,
     host_run_notice: Option<&HostRunNotice>,
+    budget_gate: Option<&BudgetGate>,
 ) {
     use crate::proactive;
 
+    if autonomy_gate::check(home_dir, agent_id, AutonomyPath::Heartbeat).is_err() {
+        return;
+    }
     // Validate agent_id format (defense in depth)
     if agent_id.contains("..") || agent_id.contains('/') || agent_id.contains('\\') || agent_id.contains('\0') {
         warn!(agent = agent_id, "Invalid agent_id in proactive check, skipping");
@@ -1081,9 +1234,29 @@ async fn execute_proactive_check(
             ));
         }
     }
-    let claude = duduclaw_core::which_claude();
-
-    let result = match claude {
+    let Some(gate) = budget_gate else {
+        warn!(agent = agent_id, "Proactive check refused: employee budget callback unavailable");
+        return;
+    };
+    if let Err(reason) = gate(home_dir.to_path_buf(), agent_dir.clone(), agent_id.to_owned()).await {
+        warn!(agent = agent_id, "Proactive check refused: {reason}");
+        return;
+    }
+    let result = if duduclaw_core::execution_gate::isolation_required() {
+        let Some(invoker) = PROTECTED_PROACTIVE.get() else {
+            warn!(agent = agent_id, "Protected heartbeat invoker unavailable");
+            return;
+        };
+        let material = serde_json::json!({"agent_id": agent_id,
+            "proactive": agent_config.proactive, "checks": proactive_md});
+        match invoker(home_dir.to_owned(), agent_id.to_owned(), prompt, material).await {
+            Ok(result) => result,
+            Err(error) => {
+                warn!(agent = agent_id, %error, "Protected heartbeat refused");
+                return;
+            }
+        }
+    } else { match duduclaw_core::which_claude() {
         Some(claude_path) => {
             // Not the task sandbox: the check needs the agent's MCP tools.
             // Report it for a sandbox-enabled employee (the gateway's notice
@@ -1130,35 +1303,8 @@ async fn execute_proactive_check(
             };
             let prompt_path = prompt_file.path().to_path_buf();
 
-            let max_turns_str = agent_config.proactive.max_turns.to_string();
-            let mut cmd = duduclaw_core::platform::async_command_for(&claude_path);
-            cmd.arg("--print")
-                .args(["--system-prompt-file", &prompt_path.to_string_lossy()])
-                .args(["--max-turns", &max_turns_str])
-                .args(["-p", "Execute the proactive checks now."])
-                .current_dir(&agent_dir)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-
-            // Read-only explore lane (2026-10): a proactive check is
-            // background exploration, so it gets read-only tools only. The
-            // built-in surface is narrowed to `EXPLORE_LANE_BUILTIN_TOOLS`
-            // (minus the employee's own `denied_tools`; an allowlist can only
-            // remove more, never add Write/Edit/Bash back), and
-            // `DUDUCLAW_LANE=explore` reaches the DuDuClaw MCP server through
-            // the CLI's inherited environment (the `.mcp.json` entry does not
-            // set the variable, so nothing overrides it), where `tools/list`
-            // shows only `read` / `draft` tools and every other call is
-            // refused. A notification the check wants to send is still
-            // delivered by this function from the reply, not by a tool.
-            let explore_tools: Vec<String> = agent_config
-                .capabilities
-                .minimal_builtin_tools(duduclaw_core::tool_effect::EXPLORE_LANE_BUILTIN_TOOLS)
-                .into_iter()
-                .filter(|t| duduclaw_core::tool_effect::EXPLORE_LANE_BUILTIN_TOOLS.contains(&t.as_str()))
-                .collect();
-            cmd.args(["--tools", &explore_tools.join(",")]);
-            cmd.env(duduclaw_core::ENV_LANE, duduclaw_core::LANE_EXPLORE);
+            let mut cmd = proactive_command(&claude_path, &prompt_path, &agent_dir,
+                agent_config.proactive.max_turns, &agent_config.capabilities);
 
             // Attach agent's MCP server definitions so Notion/Gmail/etc tools
             // are available during the proactive run. `--strict-mcp-config`
@@ -1167,8 +1313,8 @@ async fn execute_proactive_check(
             // Third-party stdio servers are routed through `duduclaw
             // mcp-proxy` (2026-10-08), which applies the explore lane to
             // their tools: only tools classed `read` are listed and callable,
-            // and a server's `readOnlyHint` counts only when the operator
-            // lists it in `[capabilities] trusted_read_hint_servers`. Remote
+            // third-party annotations never lower the Modify default, so
+            // no third-party tools qualify for this read-only lane. Remote
             // bridges gate themselves (they inherit `DUDUCLAW_LANE`). If the
             // rewritten config cannot be written the check is skipped rather
             // than started with ungated servers.
@@ -1191,14 +1337,50 @@ async fn execute_proactive_check(
                 cmd.arg("--strict-mcp-config");
             }
 
-            let output = cmd.output().await;
+            // Preparation can await disk and MCP validation; honor a pause
+            // that arrived during it before launching the employee.
+            let Ok(admission) = autonomy_gate::admit(home_dir, agent_id, AutonomyPath::Heartbeat).await else {
+                return;
+            };
+            cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let _run_identity = match duduclaw_core::run_credential::background_lease(
+                home_dir, agent_id, "claude", "heartbeat", 300) {
+                Ok(guard) => guard,
+                Err(_) => {
+                    warn!(agent = agent_id, "Proactive check skipped: run identity unavailable");
+                    return;
+                }
+            };
+            cmd.env(duduclaw_core::run_credential::ENV_RUN_CREDENTIAL, _run_identity.credential().expose());
+            cmd.env_remove(duduclaw_core::run_credential::ENV_IDENTITY_URL);
+            cmd.env_remove(duduclaw_core::run_credential::ENV_IDENTITY_ENDPOINT);
+            cmd.env(duduclaw_core::run_credential::ENV_IDENTITY_SERVER, _run_identity.identity_server().unwrap_or(""));
+            if let Some(url) = _run_identity.identity_endpoint() {
+                cmd.env(duduclaw_core::run_credential::ENV_IDENTITY_ENDPOINT, url);
+            }
+            let child = duduclaw_core::execution_gate::with_runtime(
+            duduclaw_core::execution_gate::RuntimeKind::Claude,
+            duduclaw_core::execution_gate::spawn_bound(&mut cmd,
+                duduclaw_core::execution_gate::ExecutionClass::Heartbeat, Some(_run_identity.spawn_binding()))).await;
+            drop(admission);
+            let output = match child {
+                Ok(child) => match tokio::time::timeout(
+                    std::time::Duration::from_secs(300), child.wait_with_output()).await {
+                    Ok(output) => output,
+                    Err(_) => {
+                        warn!(agent = agent_id, "Proactive check timed out");
+                        return;
+                    }
+                },
+                Err(error) => Err(error),
+            };
             drop(prompt_file); // explicit: temp file survives until after spawn exits
             match output {
                 Ok(o) if o.status.success() => {
-                    String::from_utf8_lossy(&o.stdout).to_string()
+                    duduclaw_core::run_credential::redact(&String::from_utf8_lossy(&o.stdout)).into_owned()
                 }
                 Ok(o) => {
-                    let stderr_snippet: String = String::from_utf8_lossy(&o.stderr).chars().take(200).collect();
+                    let stderr_snippet: String = duduclaw_core::run_credential::redact(&String::from_utf8_lossy(&o.stderr)).chars().take(200).collect();
                     warn!(agent = agent_id, stderr = %stderr_snippet, "Proactive Claude failed");
                     return;
                 }
@@ -1212,7 +1394,7 @@ async fn execute_proactive_check(
             warn!(agent = agent_id, "Proactive check: claude CLI not found");
             return;
         }
-    };
+    }};
 
     // Parse result — silent or actionable?
     match proactive::parse_proactive_result(&result) {
@@ -1245,6 +1427,9 @@ async fn execute_proactive_check(
             // pushable channel conversation (sessions.db) — an unset field no
             // longer silently discards the whole feature.
             let notify = &agent_config.proactive;
+            // B11: a fallback conversation that came in through an employee's
+            // own bot / app goes out through the same one.
+            let mut sender_agent: Option<String> = None;
             let target = if !notify.notify_channel.is_empty() && !notify.notify_chat_id.is_empty()
             {
                 Some((notify.notify_channel.clone(), notify.notify_chat_id.clone()))
@@ -1252,11 +1437,15 @@ async fn execute_proactive_check(
                 let home = home_dir.to_path_buf();
                 let aid = agent_id.to_string();
                 let fallback = tokio::task::spawn_blocking(move || {
-                    proactive::resolve_notify_fallback(&home, &aid)
+                    proactive::resolve_notify_fallback_with_sender(&home, &aid)
                 })
                 .await
                 .ok()
-                .flatten();
+                .flatten()
+                .map(|(ch, chat, sender)| {
+                    sender_agent = sender;
+                    (ch, chat)
+                });
                 if let Some((ch, chat)) = &fallback {
                     info!(
                         agent = agent_id,
@@ -1288,6 +1477,7 @@ async fn execute_proactive_check(
                     "channel": channel,
                     "chat_id": chat_id,
                     "thread_id": notify.notify_thread_id,
+                    "sender_agent": sender_agent,
                     "message": message,
                     "timestamp": chrono::Utc::now().to_rfc3339(),
                 });
@@ -1370,7 +1560,7 @@ pub fn start_heartbeat_scheduler(
     home_dir: PathBuf,
     registry: Arc<RwLock<AgentRegistry>>,
 ) -> Arc<HeartbeatScheduler> {
-    start_heartbeat_scheduler_with(home_dir, registry, None, None)
+    start_heartbeat_scheduler_with(home_dir, registry, None, None, None)
 }
 
 /// Same as [`start_heartbeat_scheduler`] but allows the caller to install a
@@ -1381,6 +1571,7 @@ pub fn start_heartbeat_scheduler_with(
     registry: Arc<RwLock<AgentRegistry>>,
     silence_tx: Option<tokio::sync::mpsc::UnboundedSender<SilenceBreakerEvent>>,
     host_run_notice: Option<HostRunNotice>,
+    budget_gate: Option<BudgetGate>,
 ) -> Arc<HeartbeatScheduler> {
     let mut sched = HeartbeatScheduler::new(home_dir, registry);
     if let Some(tx) = silence_tx {
@@ -1388,6 +1579,9 @@ pub fn start_heartbeat_scheduler_with(
     }
     if let Some(notice) = host_run_notice {
         sched = sched.with_host_run_notice(notice);
+    }
+    if let Some(gate) = budget_gate {
+        sched = sched.with_budget_gate(gate);
     }
     let scheduler = Arc::new(sched);
     let s = scheduler.clone();
@@ -1506,6 +1700,18 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn task_principal_read_errors_are_not_employee_owned_work() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE tasks (id TEXT PRIMARY KEY, on_behalf_of TEXT);
+            INSERT INTO tasks VALUES ('owned', 'user:person'), ('old', NULL), ('bad', X'FF');").unwrap();
+        assert_eq!(task_principal(&db, "owned", true).unwrap().as_deref(), Some("user:person"));
+        assert_eq!(task_principal(&db, "old", true).unwrap(), None);
+        assert!(task_principal(&db, "bad", true).is_err());
+        assert!(task_principal(&db, "missing", true).is_err());
+        assert_eq!(task_principal(&db, "legacy", false).unwrap(), None);
+    }
+
     fn make_test_agent_dir(home: &Path, name: &str, soul: Option<&str>) -> std::path::PathBuf {
         let agent_dir = home.join("agents").join(name);
         std::fs::create_dir_all(&agent_dir).unwrap();
@@ -1574,6 +1780,27 @@ mod tests {
             summary.contains("drift:") && summary.contains("current=") && summary.contains("expected="),
             "drift audit summary should include current + expected hash; got: {summary}"
         );
+        // The same drifted content is not reported again on the next tick.
+        check_soul_integrity_with_audit(home, "drifty").await;
+        assert_eq!(read_audit_rows(home, "_soul_integrity_drift").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn instructions_drift_is_audited_once_per_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let agent_dir = make_test_agent_dir(home, "ins", None);
+        std::fs::write(agent_dir.join("INSTRUCTIONS.md"), "v1").unwrap();
+        // First check establishes the baseline: no row.
+        check_profile_integrity_with_audit(home, "ins", duduclaw_security::soul_guard::ProtectedDoc::Instructions).await;
+        assert!(read_audit_rows(home, "_instructions_integrity_drift").is_empty());
+        std::fs::write(agent_dir.join("INSTRUCTIONS.md"), "edited outside").unwrap();
+        check_profile_integrity_with_audit(home, "ins", duduclaw_security::soul_guard::ProtectedDoc::Instructions).await;
+        check_profile_integrity_with_audit(home, "ins", duduclaw_security::soul_guard::ProtectedDoc::Instructions).await;
+        assert_eq!(read_audit_rows(home, "_instructions_integrity_drift").len(), 1);
+        std::fs::write(agent_dir.join("INSTRUCTIONS.md"), "edited again").unwrap();
+        check_profile_integrity_with_audit(home, "ins", duduclaw_security::soul_guard::ProtectedDoc::Instructions).await;
+        assert_eq!(read_audit_rows(home, "_instructions_integrity_drift").len(), 2);
     }
 
     // ── WP21 collateral fix: `poll_assigned_tasks` enqueues wake-ups by
@@ -1589,6 +1816,9 @@ mod tests {
     /// `duduclaw-gateway/src/task_store.rs` has far more; this mirrors just
     /// what's read).
     fn init_test_tasks_db(path: &Path) {
+        let agent_dir = path.parent().unwrap().join("agents/worker");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("agent.toml"), "[agent]\nname = \"worker\"\nstatus = \"active\"\n").unwrap();
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch(
             "CREATE TABLE tasks (
@@ -1627,6 +1857,52 @@ mod tests {
              );",
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn autonomy_pause_heartbeat_cycle_skips_work_then_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let agent_dir = make_test_agent_dir(home, "cycle", Some("original"));
+        std::fs::write(agent_dir.join("agent.toml"), "[agent]\nname = \"cycle\"\nstatus = \"active\"\n").unwrap();
+        duduclaw_security::soul_guard::accept_soul_change("cycle", &agent_dir).unwrap();
+        std::fs::write(agent_dir.join("SOUL.md"), "changed").unwrap();
+        let semaphore = tokio::sync::Semaphore::new(1);
+        let states = tokio::sync::Mutex::new(HashMap::new());
+        let timing = crate::proactive_timing::DeferralLedger::new();
+        autonomy_gate::set_pause(home, Some("cycle"), "maintenance", "user").unwrap();
+        execute_heartbeat(home, "cycle", &semaphore, &states, &timing, None, None).await;
+        assert!(read_audit_rows(home, "_soul_integrity_drift").is_empty());
+        autonomy_gate::resume(home, Some("cycle")).unwrap();
+        execute_heartbeat(home, "cycle", &semaphore, &states, &timing, None, None).await;
+        assert_eq!(read_audit_rows(home, "_soul_integrity_drift").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn autonomy_pause_heartbeat_task_pull_resumes_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        init_test_tasks_db(&home.join("tasks.db"));
+        init_test_queue_db(&home.join("message_queue.db"));
+        let tasks = rusqlite::Connection::open(home.join("tasks.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        tasks.execute("INSERT INTO tasks(id,title,status,assigned_to,goal_mode,created_at,updated_at) VALUES('pause-task','work','todo','worker',0,?1,?1)", [&now]).unwrap();
+        let queue = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+        let count = || queue.query_row("SELECT COUNT(*) FROM message_queue", [], |row| row.get::<_, i64>(0)).unwrap();
+        for target in [Some("worker"), None] {
+            autonomy_gate::set_pause(home, target, "maintenance", "user").unwrap();
+            poll_assigned_tasks(home, "worker").await.unwrap();
+            assert_eq!(count(), 0);
+            autonomy_gate::resume(home, target).unwrap();
+        }
+        // Lifecycle Paused has the same effect even without an autonomy entry.
+        let config = home.join("agents/worker/agent.toml");
+        std::fs::write(&config, "[agent]\nname = \"worker\"\nstatus = \"paused\"\n").unwrap();
+        poll_assigned_tasks(home, "worker").await.unwrap();
+        assert_eq!(count(), 0);
+        std::fs::write(&config, "[agent]\nname = \"worker\"\nstatus = \"active\"\n").unwrap();
+        poll_assigned_tasks(home, "worker").await.unwrap();
+        assert_eq!(count(), 1);
     }
 
     #[tokio::test]
@@ -2060,12 +2336,16 @@ fn explore_lane_mcp_config(
     let raw = std::fs::read_to_string(mcp_json).map_err(|e| format!("cannot read .mcp.json: {e}"))?;
     let parsed: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("malformed .mcp.json: {e}"))?;
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate the duduclaw binary: {e}"))?;
+    let exe = duduclaw_core::resolve_duduclaw_bin();
+    let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home_dir, agent_id, &exe);
+    duduclaw_core::mcp_proxy_rewrite::validate_raw_mcp_config(&parsed, &exe, &own)
+        .map_err(|e| crate::mcp_spawn_gate::spawn_gate_error(&e))?;
     let rewrite = rewrite_mcp_config_for_gate(
         &parsed,
         &exe,
-        ProxyPurpose { redaction: false, tool_gate: true },
-    );
+        ProxyPurpose { redaction: false, tool_gate: true, secret_env: true },
+        &own,
+    ).map_err(|e| crate::mcp_spawn_gate::spawn_gate_error(&e))?;
     // Direct `url` / `type` entries cannot be gated; they were removed.
     for server in &rewrite.dropped_remote {
         duduclaw_security::audit::append_audit_event(
@@ -2083,10 +2363,19 @@ fn explore_lane_mcp_config(
             ),
         );
     }
-    let rewritten = rewrite.config;
+    let mut rewritten = rewrite.config;
+    if duduclaw_core::mcp_proxy_rewrite::has_unrouted_mcp_secret_refs(&rewritten) {
+        return Err(crate::mcp_spawn_gate::spawn_gate_error(
+            "第三方 MCP 憑證引用無法交由代理解析，已拒絕啟動。",
+        ));
+    }
     if rewritten == parsed {
         return Ok(None);
     }
+    // RM-160: same per-spawn proxy identity as the gateway's Claude spawns
+    // (`redaction_proxy::maybe_proxy_mcp_config*`); only this owner-only temp
+    // copy carries it. No token source ⇒ nothing attached, as before.
+    duduclaw_core::mcp_proxy_rewrite::attach_proxy_identity(&mut rewritten, &exe, &own);
     let mut file = tempfile::Builder::new()
         .prefix("duduclaw-mcp-")
         .suffix(".json")
@@ -2101,4 +2390,162 @@ fn explore_lane_mcp_config(
     let path = file.into_temp_path();
     duduclaw_core::platform::set_owner_only(&path).ok();
     Ok(Some(path))
+}
+
+#[cfg(test)]
+mod secret_proxy_gate_tests {
+    #[test]
+    fn pl0_proactive_spawn_refuses_direct_remote_and_proxies_stdio() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".mcp.json");
+        let raw = serde_json::json!({"mcpServers": {
+            "remote": {"url":"https://example.invalid/mcp"},
+            "stdio": {"command":"test-upstream"}
+        }}).to_string();
+        std::fs::write(&path, &raw).unwrap();
+        let guard = super::explore_lane_mcp_config(home.path(), "alice", &path).unwrap().unwrap();
+        let effective: serde_json::Value = serde_json::from_slice(&std::fs::read(&guard).unwrap()).unwrap();
+        assert!(effective["mcpServers"].get("remote").is_none());
+        assert_eq!(effective["mcpServers"]["stdio"]["args"][0], "mcp-proxy");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("mcp.remote_connect"));
+        assert!(!audit.contains("example.invalid"));
+    }
+
+    #[test]
+    fn rm160_proactive_proxy_gets_the_spawn_identity_only_in_the_temp_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".mcp.json");
+        let raw = serde_json::json!({"mcpServers": {"stdio": {"command":"test-upstream"}}}).to_string();
+        std::fs::write(&path, &raw).unwrap();
+        // No identity.key: no token source, the entry is exactly as before.
+        let guard = super::explore_lane_mcp_config(home.path(), "alice", &path).unwrap().unwrap();
+        let effective: serde_json::Value = serde_json::from_slice(&std::fs::read(&guard).unwrap()).unwrap();
+        assert!(effective["mcpServers"]["stdio"]["env"].get(duduclaw_core::ENV_AGENT_TOKEN).is_none());
+        drop(guard);
+
+        duduclaw_core::identity_token::ensure_key(home.path()).unwrap();
+        let guard = super::explore_lane_mcp_config(home.path(), "alice", &path).unwrap().unwrap();
+        let effective: serde_json::Value = serde_json::from_slice(&std::fs::read(&guard).unwrap()).unwrap();
+        let env = &effective["mcpServers"]["stdio"]["env"];
+        assert_eq!(effective["mcpServers"]["stdio"]["args"][0], "mcp-proxy");
+        assert_eq!(duduclaw_core::identity_token::verify_claim(home.path(), "alice",
+            env[duduclaw_core::ENV_AGENT_TOKEN].as_str().unwrap(), true),
+            duduclaw_core::IdentityVerdict::Verified);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&guard).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw, "the employee's file is never written");
+    }
+
+    #[test]
+    fn unrouteable_secret_references_refuse_proactive_spawn() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".mcp.json");
+        let exe = std::env::current_exe().unwrap();
+        let defs = [
+            serde_json::json!({"env":{"API_KEY":"secret://mcp/vendor/API_KEY"}}),
+            serde_json::json!({"command":exe, "args":["mcp-proxy","--server","vendor","--","vendor-mcp"],
+                "env":{"API_KEY":"secret://mcp/vendor/API_KEY"}}),
+        ];
+        for def in defs {
+            let raw = serde_json::json!({"mcpServers":{"vendor":def}}).to_string();
+            std::fs::write(&path, &raw).unwrap();
+            let error = super::explore_lane_mcp_config(home.path(), "alice", &path).unwrap_err();
+            assert!(crate::mcp_spawn_gate::is_spawn_gate_error(&error));
+            assert!(!error.contains("secret://"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn budget_refusal_stops_proactive_check_before_host_spawn() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/evaluator");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config: duduclaw_core::types::AgentConfig = toml::from_str(
+            include_str!("../../../templates/evaluator/agent.toml"),
+        ).unwrap();
+        config.proactive.enabled = true;
+        config.proactive.quiet_hours_start = 0;
+        config.proactive.quiet_hours_end = 0;
+        std::fs::write(dir.join("agent.toml"), toml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(dir.join("PROACTIVE.md"), "Never execute").unwrap();
+        std::fs::write(home.path().join("config.toml"), "[proactive]\nnatural_timing = false\n").unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let gate: BudgetGate = Arc::new(move |_, _, agent| {
+            assert_eq!(agent, "evaluator");
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("budget refused".into()) })
+        });
+        let notice: HostRunNotice = Arc::new(|_, _, _| panic!("must not reach host spawn"));
+        execute_proactive_check(home.path(), "evaluator", &tokio::sync::Mutex::new(HashMap::new()),
+            &crate::proactive_timing::DeferralLedger::new(), Some(&notice), None).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        execute_proactive_check(home.path(), "evaluator", &tokio::sync::Mutex::new(HashMap::new()),
+            &crate::proactive_timing::DeferralLedger::new(), Some(&notice), Some(&gate)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod execution_backend_equivalence_tests {
+    use super::*;
+    #[tokio::test]
+    async fn heartbeat_backend_command_matches_legacy_argv_env_cwd() {
+        let capabilities = duduclaw_core::types::CapabilitiesConfig::default();
+        let command = proactive_command("claude", std::path::Path::new("prompt file"), std::path::Path::new("agent cwd"), 8, &capabilities);
+        let mut legacy = duduclaw_core::platform::async_command_for("claude");
+        duduclaw_core::ns_guard::guard_command(&mut legacy);
+        legacy.arg("--print").args(["--system-prompt-file", "prompt file"])
+            .args(["--max-turns", "8"]).args(["-p", "Execute the proactive checks now."])
+            .current_dir("agent cwd");
+        let tools: Vec<String> = capabilities.minimal_builtin_tools(duduclaw_core::tool_effect::EXPLORE_LANE_BUILTIN_TOOLS)
+            .into_iter().filter(|tool| duduclaw_core::tool_effect::EXPLORE_LANE_BUILTIN_TOOLS.contains(&tool.as_str())).collect();
+        legacy.args(["--tools", &tools.join(",")]);
+        legacy.env(duduclaw_core::ENV_LANE, duduclaw_core::LANE_EXPLORE);
+        assert_eq!(command.as_std().get_program(), legacy.as_std().get_program());
+        assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), legacy.as_std().get_args().collect::<Vec<_>>());
+        assert_eq!(command.as_std().get_envs().collect::<Vec<_>>(), legacy.as_std().get_envs().collect::<Vec<_>>());
+        assert_eq!(command.as_std().get_current_dir(), legacy.as_std().get_current_dir());
+        assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(),
+            duduclaw_core::execution_gate::command_snapshot(&legacy));
+    }
+}
+
+/// Host-rendered task wake-up; shared with gateway provenance validation.
+pub fn task_pull_prompt(task_id: &str, title: &str, priority: &str) -> String {
+    let marker = format!("[heartbeat-pull task_id={task_id}]");
+    format!(
+                    "{marker} 任務看板有一筆指派給你的待辦任務尚未開始：\n\
+                     • Task ID: {task_id}\n\
+                     • 標題: {title}\n\
+                     • 優先級: {priority}\n\n\
+                     請使用 MCP 工具 `tasks_claim` 接手這項任務並開始執行；\
+                     若無法立即處理，使用 `tasks_block` 並說明阻塞原因。\n\
+                     接手後若任務需要較長時間，請每隔幾分鐘呼叫 `tasks_renew` 續約，\
+                     否則租約到期任務會被回收並重新派工。"
+                )
+}
+
+/// Host-rendered task wake-up; shared with gateway provenance validation.
+pub fn task_stall_prompt(task_id: &str, title: &str) -> String {
+    let marker = format!("[heartbeat-stall task_id={task_id}]");
+    format!(
+                    "{marker} 你 claim 的任務已停滯超過 30 分鐘無進度：\n\
+                     • Task ID: {task_id}\n\
+                     • 標題: {title}\n\n\
+                     請使用 MCP 工具 `activity_post` 回報目前進度，或在受阻時 \
+                     `tasks_block` 標記並說明原因；若仍在處理中，記得呼叫 \
+                     `tasks_renew` 續約以免任務被回收。"
+                )
 }

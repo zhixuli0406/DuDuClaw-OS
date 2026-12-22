@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sync-platform.sh — bring the OS layer to one platform release in a single run.
 #
-#   scripts/sync-platform.sh <platform-version> [--src-root PATH] [--check] [--no-web-build] [--force]
+#   scripts/sync-platform.sh <platform-version> [--src-root PATH] [--platform-only] [--check] [--no-web-build] [--force]
 #
 # What "one platform release" means here (決策 B, 2026-09-08 — same release
 # cadence as the platform, the OS keeps its own 0.x VERSION until GA):
@@ -45,10 +45,11 @@ set -euo pipefail
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 
-NEW=""; SRC_ROOT="${DUDUCLAW_CLI_SRC_ROOT:-}"; CHECK=0; WEB_BUILD=1; FORCE=0
+NEW=""; SRC_ROOT="${DUDUCLAW_CLI_SRC_ROOT:-}"; CHECK=0; WEB_BUILD=1; FORCE=0; PLATFORM_ONLY=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --src-root) SRC_ROOT="$2"; shift 2 ;;
+        --platform-only) PLATFORM_ONLY=1; shift ;;
         --check) CHECK=1; shift ;;
         --no-web-build) WEB_BUILD=0; shift ;;
         --force) FORCE=1; shift ;;
@@ -74,6 +75,8 @@ INC="$OS_ROOT/meta-duduclaw/conf/distro/include/duduclaw-platform-version.inc"
 RECIPES_DIR="$OS_ROOT/meta-duduclaw/recipes-duduclaw"
 RECIPES=(duduclaw-cli duduclaw-sysd)               # vendored from the platform checkout
 OS_LOCAL_RECIPES=(duduclaw-comp duduclaw-shell)    # vendored from $OS_ROOT/crates/ (since 2026-09-29)
+ACTIVE_RECIPES=("${RECIPES[@]}")
+if [[ $PLATFORM_ONLY -eq 0 ]]; then ACTIVE_RECIPES+=("${OS_LOCAL_RECIPES[@]}"); fi
 OLD="$(sed -n 's/^DUDUCLAW_PLATFORM_VERSION = "\(.*\)"/\1/p' "$INC")"
 [[ -n "$OLD" ]] || { echo "sync-platform: cannot read DUDUCLAW_PLATFORM_VERSION from $INC" >&2; exit 1; }
 
@@ -107,17 +110,19 @@ lock_ver() { awk -v n="$2" '$0 == "name = \"" n "\"" { getline; sub(/^version = 
 manifest_ver() { awk '/^\[/{s=$0} (s=="[package]" || s=="[workspace.package]") && /^version = "/{gsub(/"/,"",$3); print $3; exit}' "$1"; }
 g3=0
 # These three crates live in THIS repo since 2026-09-29 (OS_ROOT, not SRC_ROOT).
-for c in duduclaw-shell duduclaw-comp duduclaw-native-gui; do
-    lock="$OS_ROOT/crates/$c/Cargo.lock"; [[ -f "$lock" ]] || continue
-    for entry in duduclaw-shell duduclaw-comp duduclaw-native-gui; do
-        lv="$(lock_ver "$lock" "$entry")"; [[ -n "$lv" ]] || continue
-        mv_="$(manifest_ver "$OS_ROOT/crates/$entry/Cargo.toml")"
-        if [[ "$lv" != "$mv_" ]]; then
-            bad "crates/$c/Cargo.lock has $entry $lv but crates/$entry/Cargo.toml says $mv_ — run: (cd $OS_ROOT/crates/$c && cargo metadata --offline --format-version 1 >/dev/null) and commit"; g3=1
-        fi
+if [[ $PLATFORM_ONLY -eq 0 ]]; then
+    for c in duduclaw-shell duduclaw-comp duduclaw-native-gui; do
+        lock="$OS_ROOT/crates/$c/Cargo.lock"; [[ -f "$lock" ]] || continue
+        for entry in duduclaw-shell duduclaw-comp duduclaw-native-gui; do
+            lv="$(lock_ver "$lock" "$entry")"; [[ -n "$lv" ]] || continue
+            mv_="$(manifest_ver "$OS_ROOT/crates/$entry/Cargo.toml")"
+            if [[ "$lv" != "$mv_" ]]; then
+                bad "crates/$c/Cargo.lock has $entry $lv but crates/$entry/Cargo.toml says $mv_ — run: (cd $OS_ROOT/crates/$c && cargo metadata --offline --format-version 1 >/dev/null) and commit"; g3=1
+            fi
+        done
     done
-done
-[[ $g3 -eq 0 ]] && ok "detached Cargo.lock files agree with their manifests"
+    [[ $g3 -eq 0 ]] && ok "detached Cargo.lock files agree with their manifests"
+fi
 
 # ── Guard 4: no dependency-table version line carries the platform version ─
 g4=0
@@ -131,12 +136,12 @@ done
 DIST="$SRC_ROOT/crates/duduclaw-dashboard/dist/index.html"
 web_ts="$(git -C "$SRC_ROOT" log -1 --format=%ct -- web/src web/index.html web/package.json web/package-lock.json 2>/dev/null || echo 0)"
 dist_ts="$( [[ -f "$DIST" ]] && stat -f %m "$DIST" 2>/dev/null || stat -c %Y "$DIST" 2>/dev/null || echo 0 )"
-if [[ "${dist_ts:-0}" -lt "${web_ts:-0}" ]]; then
+if [[ ! -f "$DIST" || "${dist_ts:-0}" -lt "${web_ts:-0}" ]]; then
     if [[ $CHECK -eq 1 ]]; then
         bad "dashboard dist/ is stale (or missing) vs the last web/ commit — sync would rebuild it (cd $SRC_ROOT/web && npm run build)"
     elif [[ $WEB_BUILD -eq 1 ]]; then
         say "info  dashboard dist/ stale — rebuilding (cd web && npm run build)"
-        (cd "$SRC_ROOT/web" && npm run build >/dev/null 2>&1) || { bad "npm run build failed in $SRC_ROOT/web"; }
+        (cd "$SRC_ROOT/web" && npm run build) || { bad "npm run build failed in $SRC_ROOT/web"; }
         [[ -f "$DIST" ]] && ok "dashboard dist/ rebuilt"
     else
         bad "dashboard dist/ is stale and --no-web-build was given"
@@ -149,14 +154,14 @@ if [[ $fail -ne 0 ]]; then echo "sync-platform: guards failed — nothing change
 if [[ $CHECK -eq 1 ]]; then say "check: all guards pass for $OLD → $NEW (nothing changed)"; exit 0; fi
 
 # ── 1. Refresh the snapshots (platform-vendored + OS-local) ───────────────
-for r in "${RECIPES[@]}" "${OS_LOCAL_RECIPES[@]}"; do
+for r in "${ACTIVE_RECIPES[@]}"; do
     say "==> refresh $r"
-    bash "$RECIPES_DIR/$r/refresh-src.sh" 2>&1 | grep -E '^(Wrote|refresh-src:)' || true
+    bash "$RECIPES_DIR/$r/refresh-src.sh"
 done
 
 # ── 2. crates.io dependency sets vs HEAD (→ *-crates.inc regeneration?) ───
 NEED_INC=()
-for r in "${RECIPES[@]}" "${OS_LOCAL_RECIPES[@]}"; do
+for r in "${ACTIVE_RECIPES[@]}"; do
     lock="meta-duduclaw/recipes-duduclaw/$r/files/$r-src/Cargo.lock"
     diff_out="$(cd "$OS_ROOT" && python3 - "$lock" <<'PY'
 import subprocess, sys
@@ -189,11 +194,11 @@ if [[ "$OLD" != "$NEW" ]]; then
             say "warn  $RECIPES_DIR/$r/${r}_$OLD.bb not found (already renamed?)"
         fi
     done
-    # comments that cite the recipe filenames / the DISTRO_VERSION example
-    # (only the two platform recipes: comp / shell keep their own PV)
+    # Update recipe filename references. Leave the independent rollback floor alone.
     while IFS= read -r f; do
-        sed -i.bak -E "s/(duduclaw-(cli|sysd))_${OLD//./\\.}\.bb/\1_$NEW.bb/g; s/${OLD//./\\.}-y1-bringup/$NEW-y1-bringup/g" "$f" && rm -f "$f.bak"
-    done < <(grep -rlE "duduclaw-(cli|sysd)_${OLD//./\\.}\.bb|${OLD//./\\.}-y1-bringup" "$OS_ROOT/meta-duduclaw" "$OS_ROOT/scripts" 2>/dev/null | grep -v "/files/" || true)
+        if [[ $PLATFORM_ONLY -eq 1 && "$f" =~ /duduclaw-(comp|shell)/ ]]; then continue; fi
+        sed -i.bak -E "s/(duduclaw-(cli|sysd))_${OLD//./\\.}\.bb/\1_$NEW.bb/g" "$f" && rm -f "$f.bak"
+    done < <(grep -rlE "duduclaw-(cli|sysd)_${OLD//./\\.}\.bb" "$OS_ROOT/meta-duduclaw" "$OS_ROOT/scripts" 2>/dev/null | grep -v "/files/" || true)
     sed -i.bak -E "s/e\.g\. \"${OLD//./\\.}\" — the vendored/e.g. \"$NEW\" — the vendored/" "$OS_ROOT/scripts/release-os.sh" && rm -f "$OS_ROOT/scripts/release-os.sh.bak"
     left="$(grep -rnE "\b${OLD//./\\.}\b" "$OS_ROOT/meta-duduclaw" "$OS_ROOT/scripts" --include='*.bb' --include='*.inc' --include='*.conf' --include='*.bbappend' --include='*.bbclass' --include='*.sh' 2>/dev/null | grep -v "/files/" || true)"
     [[ -z "$left" ]] && ok "no '$OLD' left in the layer outside snapshots" || { say "warn  '$OLD' still mentioned (review by hand):"; printf '        %s\n' "$left" | cut -c1-140; }
@@ -208,13 +213,14 @@ if grep -qE "同步到 v$NEW" "$CL"; then
 else
     commits="$(git -C "$SRC_ROOT" log --format='%h %s' "v$OLD..v$NEW" 2>/dev/null | head -15 | sed 's/^/    - /' || true)"
     inc_note="快照的 crates.io 依賴集合與 $OLD 相同，\`*-crates.inc\` 未動"
-    [[ ${#NEED_INC[@]} -eq 0 ]] || inc_note="crates.io 依賴集合有變（${NEED_INC[*]}），\`*-crates.inc\` 已重生"
-    python3 - "$CL" "$OLD" "$NEW" "$inc_note" "$commits" <<'PY'
+    [[ ${#NEED_INC[@]} -eq 0 ]] || inc_note="crates.io 依賴集合有變（${NEED_INC[*]}），須同步檢查 \`*-crates.inc\`"
+    python3 - "$CL" "$OLD" "$NEW" "$inc_note" "$commits" "$PLATFORM_ONLY" <<'PY'
 import sys
-p,old,new,inc_note,commits=sys.argv[1:6]
+p,old,new,inc_note,commits,platform_only=sys.argv[1:]
 s=open(p).read()
 head,sep,rest=s.partition("## [Unreleased]")
-line=(f"- **平台快照同步到 v{new}（{old}→{new}，`scripts/sync-platform.sh`）**：`duduclaw-cli`／`duduclaw-sysd` 快照自平台重新 vendor（`duduclaw-comp`／`duduclaw-shell` 自本 repo `crates/` 重新快照），"
+local_note = "" if platform_only == "1" else "（`duduclaw-comp`／`duduclaw-shell` 自本 repo `crates/` 重新快照）"
+line=(f"- **平台快照同步到 v{new}（{old}→{new}，`scripts/sync-platform.sh`）**：`duduclaw-cli`／`duduclaw-sysd` 快照自平台重新 vendor{local_note}，"
       f"`duduclaw-platform-version.inc` {old}→{new}（連動 `DISTRO_VERSION`、os-release `VERSION_ID`、UKI 檔名、A/B loader 項），兩個平台 recipe 改名 `_{new}.bb`。{inc_note}。OS 自己的 release 版本（`VERSION`）不受影響。"
       + ("\n  帶進的平台 commit：\n"+commits if commits.strip() else "") + "\n")
 if "### Changed\n" in rest.split("\n## [",1)[0]:

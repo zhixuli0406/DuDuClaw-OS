@@ -33,17 +33,17 @@ pub(crate) fn private_progress_body(task: &TaskRow, progress: &GoalProgress) -> 
     let what = match progress {
         GoalProgress::Dispatched { iter, cap, retry } => {
             let verb = if *retry { "重試" } else { "開始執行" };
-            format!("🐾 目標 #{short} {verb}（第 {iter}/{cap} 輪）。")
+            format!("🎯 目標 #{short} {verb}（第 {iter}/{cap} 輪）。")
         }
         GoalProgress::TeamDispatched { minutes } => {
-            format!("🐾 目標 #{short} 已交給團隊，預計 {minutes} 分鐘回報。")
+            format!("🎯 目標 #{short} 已交給團隊，預計 {minutes} 分鐘回報。")
         }
         GoalProgress::Reviewing => format!("🔍 目標 #{short} 已產出結果，驗收中。"),
         GoalProgress::Rejected { iter, cap } => {
             format!("↩️ 目標 #{short} 第 {iter}/{cap} 輪未通過，修正後重試。")
         }
         GoalProgress::Done => format!("✅ 目標 #{short} 已完成。"),
-        GoalProgress::NeedsHuman => format!("🧭 目標 #{short} 需要你的決定。"),
+        GoalProgress::NeedsHuman { .. } => format!("🧭 目標 #{short} 需要你的決定。"),
         GoalProgress::Kickoff => format!("⏳ 目標 #{short} 需先核准才會開始。"),
         GoalProgress::NoProgressReport { minutes } => {
             format!("⏱️ 目標 #{short} 已執行 {minutes} 分鐘未回報進度。")
@@ -56,6 +56,9 @@ pub(crate) fn private_progress_body(task: &TaskRow, progress: &GoalProgress) -> 
 pub(crate) fn private_decision_notice(task: &TaskRow, link: Option<&str>) -> String {
     let short = duduclaw_core::truncate_chars(&task.id, 8);
     let link = link.map(|l| format!("\n{l}")).unwrap_or_default();
+    if task.status == "needs_human" && task.pause_reason.as_deref() == Some("awaiting_reply") {
+        return format!("❓ 目標 #{short} 等你回答。{SEE_DASHBOARD}請至儀表板的任務頁回答；目前無法在此通道回答。{link}");
+    }
     format!("🧭 目標 #{short} 需要人處理。{SEE_DASHBOARD}這件事只能在儀表板決定。{link}")
 }
 
@@ -92,7 +95,7 @@ mod tests {
             },
             GoalProgress::Rejected { iter: 1, cap: 5 },
             GoalProgress::Done,
-            GoalProgress::NeedsHuman,
+            GoalProgress::NeedsHuman { buttons_elsewhere: false },
             GoalProgress::Kickoff,
             GoalProgress::NoProgressReport { minutes: 10 },
         ] {
@@ -161,11 +164,13 @@ mod tests {
             store.insert_task(&t).await.unwrap();
         }
         write_packet(home, &t.id, packet);
+        let receipt = crate::goal_notify::reply::prepare(home, &t.id, channel, "42", None).await.unwrap();
+        crate::goal_notify::reply::delivered(home, &receipt, "10").unwrap();
         crate::goal_notify::apply_needs_human(
             home,
             channel,
             "42",
-            &t.id,
+            &receipt,
             crate::decision_action::DecisionAct::Done,
         )
         .await

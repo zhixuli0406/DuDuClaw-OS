@@ -110,20 +110,74 @@ pub async fn invoke_oneshot(
     deadline: Duration,
     clear_env: bool,
 ) -> Result<OneshotOutput, PtyError> {
+    invoke_oneshot_bound(program, args, env_vars, work_dir, deadline, clear_env, None).await
+}
+
+pub async fn invoke_oneshot_bound(
+    program: impl Into<String>, args: Vec<String>, env_vars: HashMap<String, String>,
+    work_dir: Option<PathBuf>, deadline: Duration, clear_env: bool,
+    binding: Option<duduclaw_core::run_credential::SpawnBinding>,
+) -> Result<OneshotOutput, PtyError> {
+    let program = program.into();
+    let (program, args) = if duduclaw_core::ns_guard::is_active() {
+        std::env::current_exe()
+            .and_then(|exe| namespace_guard_invocation(program.clone(), args, exe))
+            .map_err(|source| PtyError::SpawnChild { program, source })?
+    } else {
+        (program, args)
+    };
     let mut inv = OneshotInvocation::new(program)
         .args(args)
         .envs(env_vars)
         .deadline(deadline)
         .clear_env(clear_env);
+    inv.spawn_binding = binding;
     if let Some(cwd) = work_dir {
         inv = inv.cwd(cwd);
     }
     oneshot_pty_invoke(inv).await
 }
 
+/// Pure argv rewrite shared by PTY transports. Reject non-UTF-8 executable
+/// paths because OneshotInvocation accepts strings; never run a lossy path.
+pub(crate) fn namespace_guard_invocation(
+    program: String,
+    args: Vec<String>,
+    current_exe: PathBuf,
+) -> std::io::Result<(String, Vec<String>)> {
+    let executable = current_exe.into_os_string().into_string().map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData,
+            "namespace guard executable path is not UTF-8; refusing unfiltered execution")
+    })?;
+    let mut wrapped = vec!["ns-guard-exec".into(), "--".into(), program];
+    wrapped.extend(args);
+    Ok((executable, wrapped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespace_guard_rewrites_pty_argv_without_reinterpreting_arguments() {
+        let args = vec!["--help".into(), "space and 'quotes'".into(), "".into()];
+        let (program, rewritten) = namespace_guard_invocation(
+            "original cli".into(), args.clone(), PathBuf::from("/path with spaces/duduclaw"),
+        ).unwrap();
+        assert_eq!(program, "/path with spaces/duduclaw");
+        assert_eq!(&rewritten[..3], &["ns-guard-exec", "--", "original cli"]);
+        assert_eq!(&rewritten[3..], args.as_slice());
+        assert_eq!(namespace_guard_invocation("echo".into(), vec![], PathBuf::from("/cli"))
+            .unwrap().1, vec!["ns-guard-exec", "--", "echo"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn namespace_guard_rejects_non_utf8_executable() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff]));
+        assert!(namespace_guard_invocation("echo".into(), vec![], path).is_err());
+    }
 
     // Spawns a real PTY and reads child echo — unreliable on headless Windows CI
     // (ConPTY). Covered on Unix.

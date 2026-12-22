@@ -87,6 +87,16 @@ pub fn set_contains_tool(set: &HashSet<String>, tool: &str) -> bool {
         .any(|e| duduclaw_core::tool_catalog::tool_entry_matches(e, tool) || tool_token_matches(e, tool))
 }
 
+/// Purchase and deletion always need call-specific authority, including for
+/// grants stored before this restriction was introduced. Normalize exactly
+/// as the historical grant matcher does before checking the effect class.
+pub fn standing_grant_allowed(tool: &str) -> bool {
+    !matches!(
+        duduclaw_core::effect_of(&tool_base(tool).to_ascii_lowercase()),
+        duduclaw_core::ToolEffect::Purchase | duduclaw_core::ToolEffect::Delete
+    )
+}
+
 // ── Grant row ───────────────────────────────────────────────
 
 /// One row of `capability_task_grants`.
@@ -193,19 +203,24 @@ fn select_nonrevoked_for_agent(conn: &Connection, agent_id: &str) -> Result<Vec<
 /// `ApprovalStore` / `CapabilityStore` idioms: `Mutex<Connection>`, WAL,
 /// `busy_timeout`, self-healing schema, parameterized SQL only.
 pub struct CapabilityGrantStore {
-    conn: Mutex<Connection>,
+    conn: Mutex<crate::approval::PrivateConnection>,
 }
 
 impl CapabilityGrantStore {
     /// Open (or create) the store at `<home>/approvals.db` (shared file, own
     /// table). Fail-closed: any open error propagates so callers can deny.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
+        #[cfg(not(windows))]
         let db_path = home_dir.join("approvals.db");
+        #[cfg(not(windows))]
         let conn =
             Connection::open(&db_path).map_err(|e| format!("open capability grant store: {e}"))?;
+        #[cfg(windows)]
+        let (conn, _) = crate::approval::open_private_sqlite(home_dir,
+            duduclaw_core::private_sqlite::APPROVALS_DB, "capability grant")?;
         init_schema(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(conn.into()),
         })
     }
 
@@ -214,7 +229,7 @@ impl CapabilityGrantStore {
         let conn = Connection::open_in_memory().map_err(|e| format!("open in-memory: {e}"))?;
         init_schema(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(conn.into()),
         })
     }
 
@@ -230,6 +245,9 @@ impl CapabilityGrantStore {
         granted_by: &str,
         ttl_seconds: i64,
     ) -> Result<String, String> {
+        if !standing_grant_allowed(tool) {
+            return Err("Purchase and Delete tools cannot receive standing grants".into());
+        }
         let ttl = if ttl_seconds > 0 {
             ttl_seconds
         } else {
@@ -275,13 +293,19 @@ impl CapabilityGrantStore {
         let now = Utc::now();
         let conn = self.conn.lock().await;
         let rows = select_nonrevoked_for_agent(&conn, agent_id)?;
-        Ok(rows.into_iter().filter(|r| r.is_active(now)).collect())
+        Ok(rows
+            .into_iter()
+            .filter(|r| r.is_active(now) && standing_grant_allowed(&r.tool))
+            .collect())
     }
 
     /// True when the agent currently holds an active grant for `tool`.
     /// **Fail-closed:** any store/query error resolves to `false` (deny).
     /// Tool match is token-anchored, never substring.
     pub async fn has_active_grant(&self, agent_id: &str, tool: &str) -> bool {
+        if !standing_grant_allowed(tool) {
+            return false;
+        }
         match self.active_grants(agent_id).await {
             Ok(rows) => rows.iter().any(|r| tool_token_matches(&r.tool, tool)),
             Err(e) => {
@@ -433,17 +457,82 @@ pub fn scoped_disallow_for_agent_dir(agent_dir: &Path) -> Vec<String> {
         _ => HashSet::new(),
     };
 
+    // RM-103 S3 (Daybreak round 2 #1): a team role member inherits the
+    // employee's `scoped_tools` complete. A `--disallowedTools` entry cannot
+    // carve the member's intrinsic (`team_handoff`) out of `*` / `team_*` /
+    // `mcp__duduclaw__*`, so for a verified member such an entry is expanded
+    // into every OTHER tool it covers (Claude built-ins and DuDuClaw MCP
+    // tools) instead of being passed through or dropped.
+    let member = crate::ephemeral::is_verified_role_member_dir(agent_dir);
     let mut out = Vec::new();
     for tool in scoped {
         let has_grant = granted.iter().any(|g| tool_token_matches(g, &tool));
-        if !has_grant {
-            out.push(format!("mcp__duduclaw__{tool}"));
-            out.push(tool);
+        if has_grant {
+            continue;
         }
+        if member && scoped_entry_covers_intrinsic(&tool) {
+            for covered in member_scoped_expansion(&tool) {
+                if !granted.iter().any(|g| tool_token_matches(g, &covered)) {
+                    if duduclaw_core::tool_effect::CLAUDE_CLI_BUILTIN_TOOLS.contains(&covered.as_str()) {
+                        out.push(covered);
+                    } else {
+                        out.push(format!("mcp__duduclaw__{covered}"));
+                        out.push(covered);
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(format!("mcp__duduclaw__{tool}"));
+        out.push(tool);
     }
     out.sort();
     out.dedup();
     out
+}
+
+/// Does the `scoped_tools` entry cover a team intrinsic
+/// ([`crate::ephemeral::TEAM_INTRINSIC_TOOLS`]), bare or
+/// `mcp__duduclaw__`-qualified, by the grant gate's own matcher?
+fn scoped_entry_covers_intrinsic(entry: &str) -> bool {
+    let set: HashSet<String> = std::iter::once(entry.to_string()).collect();
+    crate::ephemeral::TEAM_INTRINSIC_TOOLS.iter().any(|tool| {
+        set_contains_tool(&set, tool) || set_contains_tool(&set, &format!("mcp__duduclaw__{tool}"))
+    })
+}
+
+/// Every Claude built-in and DuDuClaw MCP tool (bare names) the `scoped_tools`
+/// entry covers, except the team intrinsics.
+///
+/// RM-103 S3 (round 3 #2): a server-qualified entry (`mcp__duduclaw__*`,
+/// `mcp__duduclaw`, `mcp__x__foo`) names MCP tools only — as a raw
+/// `--disallowedTools` entry it never reaches a Claude built-in — so it
+/// expands into MCP tools only. `tool_entry_matches` reads a bare built-in
+/// name (`Bash`) as a duduclaw tool, which would otherwise turn an inherited
+/// `mcp__duduclaw__*` into a refusal of every built-in. Same prefix test as
+/// `CapabilitiesConfig::native_tool_constraints`.
+fn member_scoped_expansion(entry: &str) -> Vec<String> {
+    let set: HashSet<String> = std::iter::once(entry.to_string()).collect();
+    let server_qualified = tool_base(entry).starts_with("mcp__");
+    let covers = |name: &str| {
+        set_contains_tool(&set, name) || set_contains_tool(&set, &format!("mcp__duduclaw__{name}"))
+    };
+    let intrinsic = |name: &str| {
+        crate::ephemeral::TEAM_INTRINSIC_TOOLS
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(name))
+    };
+    duduclaw_core::tool_effect::CLAUDE_CLI_BUILTIN_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| !server_qualified && set_contains_tool(&set, name))
+        .chain(
+            duduclaw_core::mcp_tool_defs::tools()
+                .map(|def| def.name)
+                .filter(|name| !intrinsic(*name) && covers(*name)),
+        )
+        .map(str::to_string)
+        .collect()
 }
 
 /// Synchronous read of the set of tools an agent currently holds an active
@@ -451,17 +540,23 @@ pub fn scoped_disallow_for_agent_dir(agent_dir: &Path) -> Vec<String> {
 /// (WAL → coexists with the async store). Returns `Err` on any store failure so
 /// the caller can fail closed.
 fn active_grant_tools_sync(home_dir: &Path, agent_id: &str) -> Result<HashSet<String>, String> {
+    #[cfg(not(windows))]
     let db_path = home_dir.join("approvals.db");
+    #[cfg(not(windows))]
     let conn = Connection::open(&db_path)
         .map_err(|e| format!("open capability grant store (sync): {e}"))?;
-    // busy_timeout for the WAL-shared file; ignore PRAGMA errors (best-effort).
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+    #[cfg(windows)]
+    let (conn, _) = crate::approval::open_private_sqlite(home_dir,
+        duduclaw_core::private_sqlite::APPROVALS_DB, "capability grant")?;
+    // busy_timeout for the WAL-shared file; fail closed if it cannot be set.
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .map_err(|e| format!("set capability grant store busy timeout (sync): {e}"))?;
     init_schema(&conn)?;
     let now = Utc::now();
     let rows = select_nonrevoked_for_agent(&conn, agent_id)?;
     Ok(rows
         .into_iter()
-        .filter(|r| r.is_active(now))
+        .filter(|r| r.is_active(now) && standing_grant_allowed(&r.tool))
         .map(|r| r.tool)
         .collect())
 }
@@ -469,6 +564,76 @@ fn active_grant_tools_sync(home_dir: &Path, agent_id: &str) -> Result<HashSet<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn purchase_and_delete_grants_cannot_be_created() {
+        let store = CapabilityGrantStore::open_in_memory().unwrap();
+        for tool in [
+            "odoo_sale_confirm",
+            "agent_remove",
+            "shared_wiki_delete",
+            "MCP__DUDUCLAW__DELETE_CRON_TASK",
+            "cancel_reminder(*)",
+        ] {
+            assert!(store.grant("alice", None, tool, GRANTED_BY_REQUEST, 60).await.is_err());
+        }
+        let conn = store.conn.lock().await;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM capability_task_grants", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn purchase_and_delete_grants_are_filtered_without_migration() {
+        let home = tempfile::tempdir().unwrap();
+        let store = CapabilityGrantStore::open(home.path()).unwrap();
+        for tool in [
+            "odoo_sale_confirm",
+            "agent_remove",
+            "shared_wiki_delete",
+            "MCP__DUDUCLAW__DELETE_CRON_TASK",
+            "cancel_reminder(*)",
+            "send_message",
+        ] {
+            // Seed historical rows directly: new restricted grants are refused.
+            let conn = store.conn.lock().await;
+            conn.execute(
+                "INSERT INTO capability_task_grants
+                 (id, agent_id, task_id, tool, granted_at, granted_by, expires_at)
+                 VALUES (?1, 'alice', NULL, ?2, ?3, ?4, ?5)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    tool,
+                    Utc::now().to_rfc3339(),
+                    GRANTED_BY_REQUEST,
+                    (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339(),
+                ],
+            ).unwrap();
+        }
+        let active = store.active_grants("alice").await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].tool, "send_message");
+        assert!(store.has_active_grant("alice", "send_message").await);
+        for tool in [
+            "odoo_sale_confirm",
+            "agent_remove",
+            "shared_wiki_delete",
+            "MCP__DUDUCLAW__DELETE_CRON_TASK",
+            "cancel_reminder",
+        ] {
+            assert!(!store.has_active_grant("alice", tool).await, "{tool}");
+        }
+        assert_eq!(
+            active_grant_tools_sync(home.path(), "alice").unwrap(),
+            HashSet::from(["send_message".into()])
+        );
+        let conn = store.conn.lock().await;
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM capability_task_grants", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 6, "stored grants remain untouched");
+    }
 
     fn store() -> CapabilityGrantStore {
         CapabilityGrantStore::open_in_memory().unwrap()
@@ -649,9 +814,10 @@ mod tests {
         .unwrap();
         // Make <home>/approvals.db a directory so open() fails.
         let home = dir.parent().unwrap();
-        let bad_db = home.join("approvals.db");
+        let bad_db = duduclaw_core::private_sqlite::approvals_db_path(home);
         // Only create the blocker if it doesn't already exist as a file.
         if !bad_db.exists() {
+            crate::fs_safe::sqlite::ensure_private_directory_for_tests(home);
             std::fs::create_dir_all(&bad_db).unwrap();
         }
         let disallow = scoped_disallow_for_agent_dir(&dir);
@@ -660,6 +826,73 @@ mod tests {
         assert!(disallow.contains(&"mcp__duduclaw__send_message".to_string()));
         let _ = std::fs::remove_dir_all(home.join(dir.file_name().unwrap()));
         let _ = std::fs::remove_dir_all(&bad_db);
+    }
+
+    /// RM-103 S3 (Daybreak round 2 #1): a verified role member's inherited
+    /// wildcard `scoped_tools` entry is expanded for `--disallowedTools`
+    /// into every covered tool except the intrinsic — never passed through
+    /// (it would block `team_handoff`) and never dropped (it would unscope
+    /// everything else). A non-member keeps the raw entry.
+    #[test]
+    fn spawn_disallow_expands_a_role_members_intrinsic_covering_wildcard() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home
+            .path()
+            .join("agents")
+            .join(crate::ephemeral::EPHEMERAL_DIR_NAME)
+            .join("eph-boss-r1-executor-ab12cd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let member_toml = |scoped: &str| {
+            format!(
+                "[agent]\nname = \"eph-boss-r1-executor-ab12cd\"\n\
+                 [team_member]\nrole = \"executor\"\ntask_id = \"t\"\nround = 1\nparent = \"boss\"\n\
+                 [capabilities]\nscoped_tools = [{scoped}]\n"
+            )
+        };
+        std::fs::write(
+            dir.join("ephemeral.toml"),
+            "parent = \"boss\"\ntier = \"standard\"\n\
+             created_at = \"2026-11-08T00:00:00Z\"\nexpires_at = \"2099-01-01T00:00:00Z\"\n",
+        )
+        .unwrap();
+        for scoped in ["\"*\"", "\"mcp__duduclaw__*\"", "\"team_*\"", "\"team_handoff\", \"memory_search\""] {
+            std::fs::write(dir.join("agent.toml"), member_toml(scoped)).unwrap();
+            assert!(crate::ephemeral::is_verified_role_member_dir(&dir));
+            let d = scoped_disallow_for_agent_dir(&dir);
+            for forbidden in ["team_handoff", "mcp__duduclaw__team_handoff", "*", "mcp__duduclaw__*", "team_*"] {
+                assert!(!d.contains(&forbidden.to_string()), "{scoped}: {forbidden} in {d:?}");
+            }
+            if scoped != "\"team_*\"" {
+                assert!(d.contains(&"mcp__duduclaw__memory_search".to_string()), "{scoped}: {d:?}");
+            }
+            if scoped == "\"*\"" {
+                assert!(d.contains(&"Bash".to_string()), "{d:?}");
+                assert!(d.contains(&"Write".to_string()), "{d:?}");
+            }
+        }
+
+        // Round 3 #2: a server-qualified entry names MCP tools only — it is
+        // never read as covering the Claude built-ins.
+        for scoped in ["\"mcp__duduclaw__*\"", "\"mcp__duduclaw\"", "\"mcp__duduclaw__team_*\""] {
+            std::fs::write(dir.join("agent.toml"), member_toml(scoped)).unwrap();
+            let d = scoped_disallow_for_agent_dir(&dir);
+            for builtin in duduclaw_core::tool_effect::CLAUDE_CLI_BUILTIN_TOOLS {
+                assert!(!d.contains(&builtin.to_string()), "{scoped}: built-in {builtin} in {d:?}");
+            }
+            assert!(!d.contains(&"mcp__duduclaw__team_handoff".to_string()), "{scoped}: {d:?}");
+            if scoped != "\"mcp__duduclaw__team_*\"" {
+                assert!(d.contains(&"mcp__duduclaw__memory_search".to_string()), "{scoped}: {d:?}");
+            }
+        }
+
+        // Not a verified member: the wildcard passes through unchanged.
+        std::fs::write(
+            dir.join("agent.toml"),
+            member_toml("\"*\"").replace("[team_member]", "[not_a_member]"),
+        )
+        .unwrap();
+        assert!(!crate::ephemeral::is_verified_role_member_dir(&dir));
+        assert!(scoped_disallow_for_agent_dir(&dir).contains(&"*".to_string()));
     }
 
     // ── scoped_tools parser ─────────────────────────────────

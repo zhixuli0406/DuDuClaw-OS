@@ -1,21 +1,43 @@
 use super::*;
+use serde_json::json;
+
+fn tools_list_watcher_enabled(member_transport: bool) -> bool {
+    // Member authentication charges the shared gateway quota. Scope changes
+    // are observed by the next real request, never by background polling.
+    !member_transport
+}
 
 pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
     info!("Starting DuDuClaw MCP server");
 
     // WP21 debt ⑧ — refuse to serve an unprovable caller identity when the
-    // operator has opted into strict mode. Same fail-closed shape as the M6
+    // policy/key is broken or the default strict check fails. Same shape as the M6
     // auth gate below: a server that cannot say *who* is calling cannot
     // authorize anything, and dying at boot with a legible reason beats
     // running as `__untrusted__` and answering every tool call with a
     // confusing "not in your team".
-    if caller_identity_verdict(home_dir) == duduclaw_core::IdentityVerdict::Rejected {
+    // A member transport has no employee identity. Its gateway authentication
+    // below is mandatory; an employee claim never participates in this lane.
+    let member_transport = std::env::var("DUDUCLAW_MCP_API_KEY").ok()
+        .is_some_and(|raw| duduclaw_auth::member_keys::is_member_key(&raw));
+    if !member_transport && caller_identity_verdict(home_dir) == duduclaw_core::IdentityVerdict::Rejected {
+        // A fresh standalone install lacks both credentials. Keep the identity
+        // refusal first, while still pointing the operator to initialization.
+        let init_hint = if std::env::var_os("DUDUCLAW_MCP_API_KEY").is_none()
+            && std::env::var(duduclaw_core::ENV_AGENT_ID).unwrap_or_default().trim().is_empty()
+        {
+            " Run: duduclaw mcp init --client claude-code"
+        } else {
+            ""
+        };
         return Err(DuDuClawError::Gateway(format!(
-            "MCP caller identity rejected: {} is missing or does not match {} \
-             (checked against {}). `[delegation] require_identity_token = true` \
-             in config.toml requires a DuDuClaw-issued token. Restart the gateway \
-             so it re-issues every agent's MCP config, or set the flag back to \
-             false to run in soft mode.",
+            "MCP caller identity rejected: cannot verify {} against {} using {}. \
+             The signing key must be readable, contain exactly 32 bytes, and have \
+             owner-only permissions (0600 on Unix). Restore the original key if \
+             it is damaged. Identity enforcement defaults to strict; the policy \
+             must be readable and valid, and system/queue sender names are refused. \
+             After repairing the key or policy, restart the gateway to re-issue \
+             agent MCP configs.{init_hint}",
             duduclaw_core::ENV_AGENT_TOKEN,
             duduclaw_core::ENV_AGENT_ID,
             duduclaw_core::identity_key_path(home_dir).display(),
@@ -50,17 +72,30 @@ pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
     // instead of trusting a `Principal` resolved once at boot. Key
     // rotation/revocation in `config.toml [mcp_keys]` is now observed on the
     // very next call, not only after a restart.
-    let auth_cache = crate::mcp_auth::KeyRegistryCache::new();
-    let principal = crate::mcp_auth::authenticate_from_env_cached(home_dir, &auth_cache)
-        .map_err(|e| DuDuClawError::Gateway(startup_auth_error(&e)))?;
+    let auth_cache = std::sync::Arc::new(crate::mcp_auth::KeyRegistryCache::new());
+    let initial_call = match stdio_auth_call(home_dir, &auth_cache).await {
+        Ok(call) => call,
+        Err(refusal) => {
+            // v1.82: the process exits right after this refusal, so wait for
+            // its `mcp_auth_failed` record — at most
+            // `mcp_auth_audit::STDIO_WRITE_TIMEOUT`, off this async thread.
+            crate::mcp_auth_audit::record_stdio_failure_before_exit(home_dir, &refusal).await;
+            return Err(DuDuClawError::Gateway(startup_auth_error(&refusal.error)));
+        }
+    };
+
+    let principal = initial_call.principal().clone();
+
     // Memory namespace unification (v1.68.0): an internal-key caller whose
     // `DUDUCLAW_AGENT_ID` is proven by `DUDUCLAW_AGENT_TOKEN` reads and writes
     // memory under the bare employee id — the same rows the gateway distils,
     // injects and shows on the dashboard. The environment does not change for
-    // the life of this process, so the proof is checked once here; without it
+    // the life of this process; identity is rechecked on each request below. Without it
     // the caller stays in the old shared pool (fail closed).
-    let verified_agent = crate::mcp_namespace::verified_employee_from_env(home_dir);
-    let resolve_ns = |p: &crate::mcp_auth::Principal| {
+    let verified_agent = if member_transport { None } else { crate::mcp_namespace::verified_employee_from_env(home_dir) };
+    let resolve_ns = |call: &crate::mcp_auth::AuthenticatedCall| {
+        if let Some(namespace) = call.namespace() { return Ok(namespace); }
+        let p = call.principal();
         crate::mcp_namespace::resolve_for_caller(
             p,
             crate::mcp_namespace::CallerIdentity {
@@ -69,8 +104,10 @@ pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
             },
         )
     };
-    let ns_ctx = resolve_ns(&principal)
+    let ns_ctx = resolve_ns(&initial_call)
         .map_err(|e| DuDuClawError::Gateway(format!("MCP namespace resolution failed: {e}")))?;
+
+    drop(initial_call);
 
     // RFC-22 P1-10: Distinguish API key owner (`client_id`, used for namespace
     // isolation) from the actual calling agent (`caller_agent`, taken from
@@ -164,11 +201,21 @@ pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
     // minted mid-session (PORTICO `capability_request`, a goal-loop kickoff),
     // an operator editing `agent.toml`, or a dashboard `agent_update` changes
     // what this caller may see. `last_advertised` holds the set we actually
-    // sent; `None` means no `tools/list` has been answered yet and there is
-    // therefore nothing to invalidate. The watcher compares SETS rather than
+    // sent, including backend-dependent schemas. `None` means no list has
+    // been answered yet, so there is nothing to invalidate. The watcher compares SETS rather than
     // file mtimes, so a touched-but-unchanged config emits nothing and a WAL
-    // write we cannot stat still gets noticed.
+    // write we cannot stat still gets noticed. Live autonomy state is also
+    // re-read by visible_tool_snapshot on every tick; backend changes need no mtime watch.
     let mut last_advertised: Option<Vec<String>> = None;
+    // Protocol era bookkeeping (MCP 2026-07-28, see `crate::mcp_protocol`).
+    // A legacy client (`initialize`) gets the unsolicited `list_changed`; a
+    // modern client only gets it on a `subscriptions/listen` it opened, keyed
+    // by that request's id. A process that has seen neither keeps the old
+    // unsolicited behaviour.
+    let mut legacy_initialized = false;
+    let mut modern_seen = false;
+    let mut tool_subscriptions: Vec<Value> = Vec::new();
+    let watch_tools = tools_list_watcher_enabled(member_transport);
     let mut watch = tokio::time::interval(TOOLS_LIST_WATCH_INTERVAL);
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // First tick completes immediately; burn it so the watcher does not fire
@@ -189,25 +236,22 @@ pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
                     }
                 }
             }
-            _ = watch.tick() => {
-                if let Some(previous) = last_advertised.as_ref()
-                    && let Ok(p) =
-                        crate::mcp_auth::authenticate_from_env_cached(home_dir, &auth_cache)
+            _ = watch.tick(), if watch_tools => {
+                if last_advertised.is_some()
+                    && let Ok(p) = authenticate_stdio(home_dir, &auth_cache).await
                 {
                     let current: Vec<String> =
-                        visible_tool_names(&p, home_dir, &default_agent)
-                            .await
-                            .into_iter()
-                            .map(str::to_string)
-                            .collect();
-                    if &current != previous {
-                        tracing::info!(
-                            before = previous.len(),
-                            after = current.len(),
-                            "MCP tools/list changed — notifying client"
-                        );
-                        last_advertised = Some(current);
-                        write_response(&mut stdout, &tools_list_changed_notification()).await?;
+                        crate::mcp_auth::with_authenticated_call(p.clone(),
+                            visible_tool_snapshot(p.principal(), home_dir, &default_agent))
+                            .await;
+                    for notification in tools_list_change_notifications(
+                        &mut last_advertised,
+                        current,
+                        legacy_initialized,
+                        modern_seen,
+                        &tool_subscriptions,
+                    ) {
+                        write_response(&mut stdout, &notification).await?;
                     }
                 }
                 continue;
@@ -233,38 +277,185 @@ pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
 
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = request.get("params").cloned().unwrap_or(Value::Null);
 
-        let response = match method {
-            "initialize" => {
-                let mut response = handle_initialize(&id, &request);
-                if workflow_available {
-                    response["result"]["capabilities"]["experimental"] =
-                        serde_json::json!({"duduclaw_workflow":{"version":1}});
+        // A JSON-RPC notification (no `id`) is never answered, known or not.
+        if request.get("id").is_none() {
+            if method == "notifications/cancelled" {
+                // Ends a modern subscription; after it nothing more is sent
+                // for that id. Other requests here finish synchronously, so
+                // there is nothing else to stop.
+                if let Some(rid) = params.get("requestId") {
+                    tool_subscriptions.retain(|s| s != rid);
                 }
+            }
+            continue;
+        }
+
+        // `initialize` only exists in the legacy era; anything else carrying
+        // the modern `_meta` revision is served statelessly (2026-07-28).
+        let era = if method == "initialize" {
+            crate::mcp_protocol::RequestEra::Legacy
+        } else {
+            crate::mcp_protocol::request_era(&params)
+        };
+        let modern = match era {
+            crate::mcp_protocol::RequestEra::Unsupported(requested) => {
+                let err = crate::mcp_protocol::unsupported_version_error(&id, &requested);
+                write_response(&mut stdout, &err).await?;
+                continue;
+            }
+            crate::mcp_protocol::RequestEra::Modern(_) => true,
+            crate::mcp_protocol::RequestEra::Legacy => false,
+        };
+        if modern {
+            modern_seen = true;
+            if let Some(problem) = crate::mcp_protocol::modern_meta_problem(&params) {
+                let err =
+                    crate::mcp_protocol::modernize_response(jsonrpc_error(&id, -32602, &problem));
+                write_response(&mut stdout, &err).await?;
+                continue;
+            }
+        }
+        let capabilities = || {
+            let mut caps = stdio_capabilities();
+            caps["tools"]["listChanged"] = json!(watch_tools);
+            if workflow_available {
+                caps["experimental"] = serde_json::json!({"duduclaw_workflow":{"version":1}});
+            }
+            caps
+        };
+
+        // A process started during grace must not retain an unverified identity
+        // after the deadline. Keep this stdio-only gate ahead of all dispatch.
+        if !member_transport && caller_identity_verdict(home_dir) == duduclaw_core::IdentityVerdict::Rejected {
+            let err = jsonrpc_error(&id, -32003,
+                "MCP caller identity rejected: strict tokens required or identity policy/key unavailable");
+            let err = if modern { crate::mcp_protocol::modernize_response(err) } else { err };
+            write_response(&mut stdout, &err).await?;
+            continue;
+        }
+        let response = match (method, modern) {
+            ("initialize", _) => {
+                legacy_initialized = true;
+                let mut response = handle_initialize(&id, &params);
+                response["result"]["capabilities"] = capabilities();
                 response
             }
-            "tools/list" => {
+            // Removed in 2026-07-28; still part of every legacy revision.
+            ("ping", false) => jsonrpc_response(&id, serde_json::json!({})),
+            ("server/discover", true) => {
+                jsonrpc_response(&id, crate::mcp_protocol::discover_result(capabilities()))
+            }
+            ("subscriptions/listen", true) => {
+                // Acknowledge first (spec MUST), then deliver tagged
+                // `list_changed` until the client cancels. No response is
+                // written now: the request stays open.
+                let wants = watch_tools && crate::mcp_protocol::wants_tools_list_changed(&params);
+                if wants
+                    && !tool_subscriptions.contains(&id)
+                    && tool_subscriptions.len() >= crate::mcp_protocol::MAX_SUBSCRIPTIONS
+                {
+                    let err = crate::mcp_protocol::modernize_response(jsonrpc_error(
+                        &id,
+                        -32000,
+                        &format!(
+                            "at most {} open subscriptions per process",
+                            crate::mcp_protocol::MAX_SUBSCRIPTIONS
+                        ),
+                    ));
+                    write_response(&mut stdout, &err).await?;
+                    continue;
+                }
+                // A subscriber the watcher cannot authenticate would never be
+                // compared against, so refuse instead of acknowledging.
+                let baseline = if wants {
+                    match authenticate_stdio(home_dir, &auth_cache).await {
+                        Ok(p) => Some(
+                            crate::mcp_auth::with_authenticated_call(
+                                p.clone(),
+                                visible_tool_snapshot(p.principal(), home_dir, &default_agent),
+                            )
+                            .await,
+                        ),
+                        Err(e) => {
+                            let err = crate::mcp_protocol::modernize_response(jsonrpc_error(
+                                &id,
+                                -32003,
+                                &format!("MCP authentication failed: {e}"),
+                            ));
+                            write_response(&mut stdout, &err).await?;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let ack = crate::mcp_protocol::subscription_ack(&id, wants);
+                write_response(&mut stdout, &ack).await?;
+                if !wants {
+                    // Nothing this server offers was asked for: end the
+                    // subscription at once instead of leaving it open.
+                    write_response(
+                        &mut stdout,
+                        &crate::mcp_protocol::subscription_complete(&id),
+                    )
+                    .await?;
+                    continue;
+                }
+                if last_advertised.is_none() {
+                    last_advertised = baseline;
+                }
+                if !tool_subscriptions.contains(&id) {
+                    tool_subscriptions.push(id.clone());
+                }
+                continue;
+            }
+            ("server/discover" | "subscriptions/listen", false) => jsonrpc_error(
+                &id,
+                -32602,
+                &format!(
+                    "{method} needs _meta[\"{}\"] (MCP 2026-07-28)",
+                    crate::mcp_protocol::META_PROTOCOL_VERSION
+                ),
+            ),
+            ("tools/list", _) => {
                 // Gap (a): re-authenticate per call instead of reusing the
                 // boot-time `principal` — a revoked/rescoped key must stop
                 // (or start) seeing tools without a restart.
-                match crate::mcp_auth::authenticate_from_env_cached(home_dir, &auth_cache) {
+                match authenticate_stdio(home_dir, &auth_cache).await {
                     Ok(p) => {
-                        let resp =
-                            handle_tools_list_for_agent(&id, &p, home_dir, &default_agent).await;
+                        let resp = crate::mcp_auth::with_authenticated_call(
+                            p.clone(),
+                            handle_tools_list_for_agent(
+                                &id,
+                                p.principal(),
+                                home_dir,
+                                &default_agent,
+                            ),
+                        )
+                        .await;
                         // O7: remember exactly what we advertised — read back
                         // off the response we are about to send, not from a
                         // second evaluation, so the watcher above compares
                         // against the real wire content and the hot path pays
                         // for one pass, not two.
-                        last_advertised = Some(advertised_tool_names(&resp));
-                        resp
+                        last_advertised = Some(advertised_tool_snapshot(&resp));
+                        if modern {
+                            crate::mcp_protocol::with_cache_hints(
+                                resp,
+                                crate::mcp_protocol::TOOLS_LIST_TTL_MS,
+                            )
+                        } else {
+                            resp
+                        }
                     }
                     Err(e) => {
                         jsonrpc_error(&id, -32003, &format!("MCP authentication failed: {e}"))
                     }
                 }
             }
-            "tools/call" => {
+            ("tools/call", _) => {
                 // W20-P1 Phase 2A + P2-4: delegate to McpDispatcher, which now
                 // enforces the full pipeline — including RFC-23 egress ("secret
                 // in-use") arg-restoration and result redaction — inside the one
@@ -275,10 +466,15 @@ pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
                 // `auth_cache` above) instead of reusing the boot-time
                 // `principal` for the whole life of this long-running
                 // subprocess.
-                let params = request.get("params").cloned().unwrap_or(Value::Null);
-                match crate::mcp_auth::authenticate_from_env_cached(home_dir, &auth_cache) {
+                match authenticate_stdio(home_dir, &auth_cache).await {
                     Ok(p) => match resolve_ns(&p) {
-                        Ok(ns) => dispatcher.dispatch_tool_call(&p, &ns, &params, &id).await,
+                        Ok(ns) => {
+                            crate::mcp_auth::with_authenticated_call(
+                                p.clone(),
+                                dispatcher.dispatch_tool_call(p.principal(), &ns, &params, &id),
+                            )
+                            .await
+                        }
                         Err(e) => jsonrpc_error(
                             &id,
                             -32003,
@@ -290,11 +486,12 @@ pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
                     }
                 }
             }
-            "notifications/initialized" => {
-                // This is a notification (no id expected in response), skip
-                continue;
-            }
             _ => jsonrpc_error(&id, -32601, &format!("Method not found: {method}")),
+        };
+        let response = if modern {
+            crate::mcp_protocol::modernize_response(response)
+        } else {
+            response
         };
 
         write_response(&mut stdout, &response).await?;
@@ -303,22 +500,93 @@ pub async fn run_mcp_server(home_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The stdio server's re-authentication of its own `DUDUCLAW_MCP_API_KEY`
+/// on the paths that keep serving (`mcp_auth::authenticate_from_env_cached_call`,
+/// same decision). v1.82: a refusal starts the process's one
+/// `mcp_auth_failed` security-audit record on a blocking thread and does not
+/// wait for it (`mcp_auth_audit::record_stdio_failure`); the startup refusal
+/// above waits for it, bounded, because the process exits.
+async fn authenticate_stdio(
+    home_dir: &Path,
+    cache: &std::sync::Arc<crate::mcp_auth::KeyRegistryCache>,
+) -> std::result::Result<crate::mcp_auth::AuthenticatedCall, crate::mcp_auth::AuthError> {
+    stdio_auth_call(home_dir, cache).await.map_err(|refusal| {
+        crate::mcp_auth_audit::record_stdio_failure(home_dir, &refusal);
+        refusal.error
+    })
+}
+
+/// Only the synchronous registry uses a blocking worker. Member gateway I/O
+/// is async and bounded to five seconds; authority is request-scoped.
+async fn stdio_auth_call(
+    home: &Path, cache: &std::sync::Arc<crate::mcp_auth::KeyRegistryCache>,
+) -> std::result::Result<crate::mcp_auth::AuthenticatedCall, crate::mcp_auth::Refusal> {
+    if let Ok(raw) = std::env::var("DUDUCLAW_MCP_API_KEY")
+        && duduclaw_auth::member_keys::is_member_key(&raw) {
+        return super::person_key_client::authenticate(home, &raw).await
+            .map_err(crate::mcp_auth::Refusal::from);
+    }
+    let home = home.to_path_buf();
+    let cache = cache.clone();
+    tokio::task::spawn_blocking(move || crate::mcp_auth::authenticate_from_env_cached_call_refusal(&home, &cache))
+        .await.map_err(|_| crate::mcp_auth::Refusal::from(crate::mcp_auth::AuthError::StoreUnavailable))?
+}
+
 /// The boot-time authentication failure message. A missing key is the first
 /// thing a developer arriving from an MCP directory listing hits, so it names
 /// the one command that issues one.
 pub(crate) fn startup_auth_error(e: &crate::mcp_auth::AuthError) -> String {
     match e {
-        crate::mcp_auth::AuthError::MissingKey => format!(
-            "MCP authentication failed: {e}. Run: duduclaw mcp init --client claude-code"
-        ),
+        crate::mcp_auth::AuthError::MissingKey => {
+            format!("MCP authentication failed: {e}. Run: duduclaw mcp init --client claude-code")
+        }
         _ => format!("MCP authentication failed: {e}"),
     }
+}
+
+/// Compare the advertised set and build the actual watcher notifications.
+/// Keeping this shared with tests covers pause/resume without running stdio.
+pub(super) fn tools_list_change_notifications(
+    previous: &mut Option<Vec<String>>,
+    current: Vec<String>,
+    legacy_initialized: bool,
+    modern_seen: bool,
+    subscriptions: &[Value],
+) -> Vec<Value> {
+    let Some(before) = previous.as_ref() else {
+        return Vec::new();
+    };
+    if before == &current {
+        return Vec::new();
+    }
+    tracing::info!(
+        before = before.len(),
+        after = current.len(),
+        "MCP tools/list changed — notifying client"
+    );
+    *previous = Some(current);
+    let mut notifications = Vec::new();
+    if legacy_initialized || !modern_seen {
+        notifications.push(tools_list_changed_notification());
+    }
+    for sub in subscriptions {
+        notifications.push(crate::mcp_protocol::tagged_tools_list_changed(sub));
+    }
+    notifications
 }
 
 #[cfg(test)]
 mod startup_auth_error_tests {
     use super::startup_auth_error;
     use crate::mcp_auth::AuthError;
+
+    #[test]
+    fn member_transport_disables_background_authentication_and_subscription_baseline() {
+        // The same switch guards the tick branch and subscription acceptance:
+        // false skips both authenticate_stdio calls, even after tools/list.
+        assert!(!super::tools_list_watcher_enabled(true));
+        assert!(super::tools_list_watcher_enabled(false));
+    }
 
     #[test]
     fn missing_key_names_the_init_command() {

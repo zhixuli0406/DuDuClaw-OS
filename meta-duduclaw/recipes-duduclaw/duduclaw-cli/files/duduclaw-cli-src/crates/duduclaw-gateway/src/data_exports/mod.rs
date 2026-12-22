@@ -3,6 +3,7 @@
 mod lifecycle;
 mod limits;
 mod source;
+mod conversation_privacy;
 pub use lifecycle::{initialize, sweep};
 use lifecycle::{job_dir, private_directory, private_file};
 pub use limits::DownloadPermit;
@@ -127,7 +128,11 @@ pub(super) fn authorize(
         if !valid_agent(id) {
             return Err("EXPORT_INVALID_REQUEST".into());
         }
-        if !live.has_agent_access(id, AccessLevel::Viewer) {
+        // v1.81 P1g (F1): another person's Personal employee is never
+        // exported — create, status, cancel and the HTTP download all pass
+        // here (`owned`), and bulk export accepts no break-glass (the export
+        // is built and re-verified outside the audited request).
+        if live.hides_agent(id) || !live.has_agent_access(id, AccessLevel::Viewer) {
             return Err("EXPORT_PERMISSION_DENIED".into());
         }
     }
@@ -150,6 +155,10 @@ pub(super) fn authorize(
         || (shared && request.agent_id.is_some())
     {
         return Err("EXPORT_INVALID_REQUEST".into());
+    }
+    if shared {
+        crate::handlers::SharedWikiReader::new(home, &live)
+            .map_err(|_| "EXPORT_PERMISSION_DENIED".to_string())?;
     }
     if !shared
         && request.agent_id.is_none()

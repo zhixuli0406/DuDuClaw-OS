@@ -112,7 +112,7 @@ pub async fn resolve_channel_target(
 
     let users = db.list_users().ok()?;
     for approver in approvers_for(&users, req) {
-        if let Ok(channels) = db.verified_channels_for_user(&approver.id) {
+        if let Ok(channels) = db.verified_dm_destinations_for_user(&approver.id) {
             if let Some(ident) = channels.into_iter().next() {
                 return Some((ident.channel, ident.channel_user_id, None));
             }
@@ -177,10 +177,10 @@ pub async fn notify_install_approvers(home_dir: &Path, db: &UserDb, req: &Instal
         return;
     }
 
-    // A clickable deep link to the unified inbox — `None` when no
-    // dashboard base URL is configured/derivable.
+    // A clickable deep link to the unified inbox — `None` when no valid
+    // public dashboard address is configured (never a localhost link).
     let link =
-        crate::deep_link::deep_link(home_dir, crate::deep_link::DeepLinkKind::Approval, &req.id);
+        crate::deep_link::public_deep_link(home_dir, crate::deep_link::DeepLinkKind::Approval, &req.id);
     let body = notify_body(req);
     let card = DecisionCard {
         source: DecisionSource::Install,
@@ -194,7 +194,7 @@ pub async fn notify_install_approvers(home_dir: &Path, db: &UserDb, req: &Instal
     // below moved into `notify_push` (O5).
     let mut targets: Vec<(String, String)> = Vec::new();
     for approver in &approvers {
-        let channels = match db.verified_channels_for_user(&approver.id) {
+        let channels = match db.verified_dm_destinations_for_user(&approver.id) {
             Ok(c) => c,
             Err(e) => {
                 warn!(user = %approver.id, error = %e, "install-notify: channel lookup failed");
@@ -216,7 +216,7 @@ pub async fn notify_install_approvers(home_dir: &Path, db: &UserDb, req: &Instal
 /// Notify the requester of their request's FINAL outcome (approved+executed /
 /// approved-but-failed / denied) on their linked channels. Best-effort.
 pub async fn notify_requester(home_dir: &Path, db: &UserDb, req: &InstallRequest, text: &str) {
-    let channels = match db.verified_channels_for_user(&req.requester_id) {
+    let channels = match db.verified_dm_destinations_for_user(&req.requester_id) {
         Ok(c) => c,
         Err(e) => {
             warn!(user = %req.requester_id, error = %e, "install-notify: requester channel lookup failed");
@@ -343,7 +343,9 @@ pub(crate) async fn apply_decision(
     // row means "someone typed this channel id into the binding form" — with
     // the old call, filing an unverified binding against a manager/admin
     // account was enough to inherit their approval rights from that chat.
-    let user_id = match db.find_verified_user_id_by_channel(channel, channel_user_id) {
+    // Through the single resolver (RM-152): a Google Chat sender whose two
+    // identity sources disagree is nobody, never the administrator binding.
+    let user_id = match crate::googlechat_identity::verified_user_id(home_dir, &db, channel, channel_user_id) {
         Ok(Some(uid)) => uid,
         Ok(None) => {
             return Err(crate::decision_notify::refusal_text(
@@ -351,7 +353,13 @@ pub(crate) async fn apply_decision(
                 "核准",
             ));
         }
-        Err(e) => return Err(format!("查詢身分失敗：{e}")),
+        Err(e) => {
+            tracing::warn!(error = %e, "Install sign-off identity lookup refused");
+            return Err(crate::decision_notify::refusal_text(
+                crate::decision_notify::PressAuth::DenyUnknown,
+                "核准",
+            ));
+        }
     };
     let user = match db.get_user(&user_id) {
         Ok(Some(u)) if u.status == UserStatus::Active => u,
@@ -370,14 +378,16 @@ pub(crate) async fn apply_decision(
     };
     let decider = format!("{}:{}", user.role, user.id);
     let dept = user.department.as_deref();
+    let grants = crate::dept_grants::DeptGrantView::load_verified_approver(home_dir, &user.id);
     let outcome = match store
-        .decide(
+        .decide_with_skill_grant(
             request_id,
             &decider,
             &user.role.to_string(),
             dept,
             approve,
             "",
+            Some(&grants),
         )
         .await
     {
@@ -421,7 +431,7 @@ pub(crate) async fn apply_decision(
             );
             Ok("已同意（主管關卡），現在等管理員同意。".into())
         }
-        DecideOutcome::ReadyToExecute => {
+        DecideOutcome::ReadyToExecute | DecideOutcome::ApprovedByManager => {
             let req = match store.get(request_id).await {
                 Ok(Some(r)) => r,
                 _ => return Err("已同意，但讀取申請失敗，安裝未執行".into()),
@@ -434,7 +444,12 @@ pub(crate) async fn apply_decision(
                 user.display_name.clone(),
                 crate::decision_card::DecisionVerb::Approved,
             );
-            match apply_install_request(home_dir, &req).await {
+            if outcome == DecideOutcome::ApprovedByManager {
+                db.record_dept_grant_use(&user.id,
+                    req.payload.get("scope").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    crate::dept_grants::GrantGroup::SkillsInstall, "decide", "install_requests.decide")?;
+            }
+            match apply_install_request(home_dir, &req, Some(&db), &user.id).await {
                 Ok(_) => {
                     let _ = store.mark_executed(request_id, true, None).await;
                     notify_requester(
@@ -587,10 +602,39 @@ pub(crate) fn sanitize_tmp_file_stem(name: &str) -> String {
 /// path has no handler, so a skill installed this way is hot-loaded on the
 /// gateway's next registry scan rather than instantly. Re-scans fail-closed so
 /// a payload whose risk changed since filing is still blocked here.
+///
+/// SR5 item 1: like the dashboard twin, a Personal employee's install runs
+/// only for its owner's request, audited in `audit_db` as a config write
+/// (`handlers::skills_install_target::authorize_requested_write`; protected
+/// mode, fail closed), and only into a live employee tree — never one this
+/// call would create.
 pub async fn apply_install_request(
     home_dir: &Path,
     req: &InstallRequest,
+    audit_db: Option<&UserDb>,
+    decider: &str,
 ) -> Result<serde_json::Value, String> {
+    use crate::handlers::skills_install_target as target;
+    if req.status != crate::install_requests::RequestStatus::Approved
+        || (req.admin_by.is_none() && req.manager_by.is_none())
+    {
+        return Err("Install request requires final Admin or authorized manager approval".into());
+    }
+    req.recheck_manager_install(home_dir, decider)?;
+    if let Some(employee) = target::request_employee(req) {
+        target::authorize_requested_write(
+            home_dir,
+            audit_db,
+            crate::runtime_readiness::isolation_active(),
+            &target::RequestedWrite {
+                method: target::request_method(req),
+                request_id: &req.id,
+                requester: &req.requester_id,
+                decider,
+                employee,
+            },
+        )?;
+    }
     match req.kind.as_str() {
         "skill" => {
             let scope = req
@@ -645,19 +689,23 @@ pub async fn apply_install_request(
                 )
                 .await
             } else {
-                if !crate::handlers::is_valid_agent_id(scope) {
-                    let _ = std::fs::remove_file(&tmp_file);
-                    return Err("invalid agent_id for scope".into());
-                }
-                let dir = home_dir.join("agents").join(scope).join("SKILLS");
-                duduclaw_agent::skill_loader::install_skill(&tmp_file, &dir, &quarantine).await
+                // SR5 item 1: live employee only; `agents/<label>` is never created.
+                let dir = match target::live_employee_dir(home_dir, scope) {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_file);
+                        return Err(e.into());
+                    }
+                };
+                // SR5 round 3 N8: only SKILLS/ inside the checked tree is created.
+                duduclaw_agent::skill_loader::install_skill_into_employee(&tmp_file, &dir, &quarantine).await
             };
             let _ = std::fs::remove_file(&tmp_file);
             let parsed = result?;
             Ok(json!({ "skill_name": parsed.meta.name, "scope": scope }))
         }
         "mcp" => {
-            use duduclaw_agent::mcp_template::{McpServerDef, add_server_to_config};
+            use duduclaw_agent::mcp_template::{McpServerDef};
             let agent_id = req
                 .payload
                 .get("agent_id")
@@ -688,14 +736,19 @@ pub async fn apply_install_request(
                     scan.risk_level
                 ));
             }
-            let agent_dir = home_dir.join("agents").join(agent_id);
-            if !agent_dir.is_dir() {
-                return Err(format!("agent '{agent_id}' not found"));
-            }
-            let ad = agent_dir.clone();
+            // SR5 item 1: live employee only (F6h gate + lifecycle read).
+            let _agent_dir = target::live_employee_dir(home_dir, agent_id)
+                .map_err(|e| format!("agent '{agent_id}': {e}"))?;
+            let home = home_dir.to_path_buf();
+            let aid = agent_id.to_owned();
+            let actor = decider.to_owned();
             let sn = server_name.to_string();
             let d = def.clone();
-            tokio::task::spawn_blocking(move || add_server_to_config(&ad, &sn, &d))
+            tokio::task::spawn_blocking(move || {
+                let (installed, _) = crate::remote_mcp::bridge_def::prepare_for_install(&home, &aid, &sn, &d)?;
+                crate::company_tools_install::install_to_agent(&home, &aid, &sn, &installed, &actor,
+                    duduclaw_core::company_tools::Origin::Import)
+            })
                 .await
                 .map_err(|e| format!("join: {e}"))??;
             Ok(json!({ "server_name": server_name, "agent_id": agent_id }))
@@ -711,6 +764,8 @@ mod tests {
 
     fn user(id: &str, role: UserRole, dept: Option<&str>) -> User {
         User {
+            avatar_agent_id: None,
+            credential_epoch: 0,
             id: id.into(),
             email: format!("{id}@x"),
             display_name: id.into(),
@@ -721,6 +776,7 @@ mod tests {
             last_login: None,
             must_change_password: false,
             department: dept.map(str::to_string),
+            manager_user_id: None,
         }
     }
 
@@ -968,5 +1024,69 @@ mod tests {
         u.status = UserStatus::Suspended;
         let got = approvers_for(&[u], &req("employee", None, None));
         assert!(got.is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_install_request_requires_live_final_approval() {
+        use crate::install_requests::{InstallRequestStore, RequestStatus};
+
+        let f = crate::dept_grants::tests::fixture().await;
+        crate::team_edition::record(&f.home, duduclaw_core::EditionProfile::Enterprise);
+        let store = InstallRequestStore::open(&f.home).unwrap();
+        let content = |name: &str| format!(
+            "name: {name}\ndescription: A helpful guide\n\n# Guide\n\nHelpful, harmless steps.\n"
+        );
+        let id = store.create(
+            "skill", "test", "test", &f.emp.user_id, "emp@example.test", "employee",
+            Some("sales"), "Low", &json!([]),
+            &json!({"scope": "a1", "content": content("channel-admin-final")}), 3600,
+        ).await.unwrap();
+        let mut request = store.get(&id).await.unwrap().unwrap();
+        request.status = RequestStatus::Approved;
+        request.admin_by = Some(format!("admin:{}", f.admin.user_id));
+        let result = apply_install_request(&f.home, &request, Some(&f.db), &f.admin.user_id).await;
+        assert!(result.is_ok(), "Admin final approval: {result:?}");
+        assert!(f.home.join("agents/a1/SKILLS/channel-admin-final.md").is_file());
+
+        request.admin_by = None;
+        request.manager_by = Some(format!("manager:{}", f.mgr_a.user_id));
+        request.payload = json!({"scope": "a2", "content": content("channel-manager-final")});
+        let result = apply_install_request(&f.home, &request, Some(&f.db), &f.mgr_a.user_id).await;
+        assert!(result.is_ok(), "Manager final approval with live grant: {result:?}");
+        assert!(f.home.join("agents/a2/SKILLS/channel-manager-final.md").is_file());
+
+        let approval_error = "Install request requires final Admin or authorized manager approval";
+        let manager_error = "主管的直接安裝技能授權已失效，未安裝。";
+        request.payload = json!({"scope": "a1", "content": content("channel-refused-final")});
+        // Every non-approved status refuses, even with an Admin signature.
+        for status in [RequestStatus::Pending, RequestStatus::Denied, RequestStatus::Expired] {
+            request.status = status;
+            for admin_by in [None, Some(format!("admin:{}", f.admin.user_id))] {
+                request.admin_by = admin_by;
+                assert_eq!(
+                    apply_install_request(&f.home, &request, Some(&f.db), &f.mgr_a.user_id).await,
+                    Err(approval_error.into()),
+                );
+            }
+        }
+        request.status = RequestStatus::Approved;
+        request.admin_by = None;
+        request.manager_by = None;
+        assert_eq!(
+            apply_install_request(&f.home, &request, Some(&f.db), &f.mgr_a.user_id).await,
+            Err(approval_error.into()),
+        );
+        request.manager_by = Some(format!("manager:{}", f.mgr_a.user_id));
+        assert_eq!(
+            apply_install_request(&f.home, &request, Some(&f.db), &f.mgr_b.user_id).await,
+            Err(manager_error.into()),
+        );
+        // The same final approval stops authorizing execution after revocation.
+        f.db.set_dept_grants(&f.admin.user_id, &f.mgr_a.user_id, "sales", &[], true).unwrap();
+        assert_eq!(
+            apply_install_request(&f.home, &request, Some(&f.db), &f.mgr_a.user_id).await,
+            Err(manager_error.into()),
+        );
+        assert!(!f.home.join("agents/a1/SKILLS/channel-refused-final.md").exists());
     }
 }

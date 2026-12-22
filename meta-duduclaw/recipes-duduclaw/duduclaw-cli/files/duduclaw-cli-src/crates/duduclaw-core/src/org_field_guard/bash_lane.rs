@@ -12,7 +12,8 @@ use super::bash_parse::{refused_targets, Ctx};
 use super::matcher::{write_verb, HomeTarget};
 use super::rules::HOOK_SETTINGS_FILES;
 use super::matcher::{
-    agents_dir_segments, mentions_other_agent_dir, mentions_own_contract_toml, mentions_own_soul_md,
+    agents_dir_segments, mentions_other_agent_dir, mentions_own_contract_toml,
+    mentions_own_instructions_md, mentions_own_soul_md,
     mentions_removed_agent_area,
 };
 use super::HookCaller;
@@ -80,6 +81,7 @@ pub(super) fn bash_home_state_write(
 pub(super) fn bash_protected_basenames(normalized: &str, home: &Path) -> GuardDecision {
     // `agent.toml` anywhere: the basename is DuDuClaw-specific, and writing
     // one outside the canonical tree is already forbidden by `agent_guard`.
+    let mentions_autonomy = normalized.contains("autonomy_pause.");
     let mentions_agent_toml = normalized.contains("agent.toml");
 
     // `config.toml`: only the DuDuClaw home one. Any other `config.toml`
@@ -110,21 +112,51 @@ pub(super) fn bash_protected_basenames(normalized: &str, home: &Path) -> GuardDe
         normalized.contains(&home_path) || normalized.contains(&format!(".duduclaw/{basename}"))
     });
 
+    // RM-027 — the global org mutation lock and the org-change journal. The
+    // names are DuDuClaw-specific. Any command naming the lock is refused, not
+    // only a "write": `flock … sleep`, `exec 9>…` or `python -c` holds it
+    // without a write verb and would stall every org change. The journal is
+    // refused for write-shaped commands like the store itself.
+    // RM-149 round 2: the seat admission lock the same way — holding it
+    // would stall every employee create / restore.
+    for lock in [crate::org_store::ORG_MUTATION_LOCK, crate::agent_seats::SEAT_ADMISSION_LOCK] {
+        if normalized.contains(&format!("locks/{lock}")) {
+            return GuardDecision::BlockedBashProtectedWrite {
+                file_name: format!("{lock}.lock"),
+                verb: "lock".to_string(),
+            };
+        }
+    }
+    let mentions_org_journal = normalized.contains(crate::org_store::ORG_CHANGE_JOURNAL_DIR);
+
     // Identity / enforcement surface (see `check_identity_surface_write`).
     // `.mcp.json` and `identity.key` are DuDuClaw-specific basenames; the hook
     // settings file is matched only through its `.claude/` parent so a
     // project's own `settings.json` is untouched.
     let mentions_mcp_json = normalized.contains(".mcp.json");
     let mentions_identity_key = normalized.contains(crate::identity_token::IDENTITY_KEY_FILE);
+    // RM-166 round 2: the gateway-owned identity-transition record. The
+    // basename is DuDuClaw-specific, like `identity.key`.
+    // NOTE (RM-166 N4): this record is NOTICE-ONLY. It only drives the
+    // dashboard banner's "first started" / notice window; deleting or editing
+    // it can at most reopen or close that notice and never weakens strict
+    // identity verification (the enforced setting lives in config.toml). This
+    // substring match is a courtesy against accidental edits, NOT an
+    // enforcement boundary — do not rely on it for security.
+    let mentions_identity_state =
+        normalized.contains(crate::identity_token::IDENTITY_TRANSITION_FILE);
     let mentions_hook_settings = HOOK_SETTINGS_FILES
         .iter()
         .any(|f| normalized.contains(&format!(".claude/{f}")));
 
-    if !mentions_agent_toml
+    if !mentions_autonomy
+        && !mentions_agent_toml
         && !mentions_home_config
         && !mentions_org_store
+        && !mentions_org_journal
         && !mentions_mcp_json
         && !mentions_identity_key
+        && !mentions_identity_state
         && !mentions_hook_settings
     {
         return GuardDecision::NotAgentFile;
@@ -134,14 +166,20 @@ pub(super) fn bash_protected_basenames(normalized: &str, home: &Path) -> GuardDe
         return GuardDecision::NotAgentFile;
     };
 
-    let file_name = if mentions_agent_toml {
+    let file_name = if mentions_autonomy {
+        crate::autonomy_gate::STATE_FILE
+    } else if mentions_agent_toml {
         "agent.toml"
     } else if mentions_org_store {
         crate::org_store::ORG_STORE_FILE
+    } else if mentions_org_journal {
+        crate::org_store::ORG_CHANGE_JOURNAL_DIR
     } else if mentions_home_config {
         "config.toml"
     } else if mentions_identity_key {
         crate::identity_token::IDENTITY_KEY_FILE
+    } else if mentions_identity_state {
+        crate::identity_token::IDENTITY_TRANSITION_FILE
     } else if mentions_mcp_json {
         ".mcp.json"
     } else {
@@ -163,7 +201,8 @@ pub(super) fn bash_name_rules(normalized: &str, home: &Path, caller: &HookCaller
         let names_agents_area = mentions_removed_agent_area(normalized)
             || !agents_dir_segments(normalized).is_empty()
             || mentions_own_soul_md(normalized, claimed)
-            || mentions_own_contract_toml(normalized, claimed);
+            || mentions_own_contract_toml(normalized, claimed)
+            || mentions_own_instructions_md(normalized, claimed);
         if names_agents_area && write_verb(normalized).is_some() {
             return GuardDecision::BlockedUntrustedCaller {
                 caller: claimed.clone(),
@@ -223,6 +262,26 @@ pub(super) fn bash_name_rules(normalized: &str, home: &Path, caller: &HookCaller
                 attempted_path: home.join("agents").join(caller_id).join("CONTRACT.toml"),
             };
         }
+
+        // Instructions lock — identical matcher, own `INSTRUCTIONS.md`.
+        if mentions_own_instructions_md(normalized, caller_id) && write_verb(normalized).is_some() {
+            return GuardDecision::BlockedOwnInstructionsWrite {
+                caller: caller_id.clone(),
+                attempted_path: home.join("agents").join(caller_id).join("INSTRUCTIONS.md"),
+            };
+        }
+
+        // v1.84.0 (RM-200): own `wiki/auto/**` and `wiki/.auto-pages*`. Same
+        // speed bump as the three rules above (see `own_auto_wiki`); the
+        // gateway hides any auto page its own registry did not record.
+        if super::own_auto_wiki::mentions_own_auto_wiki(normalized, caller_id)
+            && write_verb(normalized).is_some()
+        {
+            return GuardDecision::BlockedOwnAutoWikiWrite {
+                caller: caller_id.clone(),
+                attempted_path: home.join("agents").join(caller_id).join("wiki").join("auto"),
+            };
+        }
     }
 
     GuardDecision::NotAgentFile
@@ -230,10 +289,10 @@ pub(super) fn bash_name_rules(normalized: &str, home: &Path, caller: &HookCaller
 
 /// Operator-only memory subcommands (P2-B C-1): an employee must not run
 /// them through Bash, not even the read-only `list`.
-const OPERATOR_MEMORY_SUBCOMMANDS: &[&str] = &["forget-source", "migrate-namespace"];
+const OPERATOR_MEMORY_SUBCOMMANDS: &[&str] = &["forget-source", "migrate-namespace", "convert-script"];
 
 /// Refuses `duduclaw` / `duduclaw-pro` `memory forget-source …` and
-/// `memory migrate-namespace …` for agent and untrusted callers. `normalized`
+/// `memory migrate-namespace …` / `memory convert-script …` for agent and untrusted callers. `normalized`
 /// is the lower-cased command. A speed bump like the rest of the lane (a
 /// renamed binary or a computed command word evades it); the dashboard
 /// approval in front of `apply` is the real gate.

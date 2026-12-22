@@ -291,6 +291,22 @@ fn a_future_capability_key_is_frozen_without_a_list_update() {
     }
 }
 
+#[test]
+fn recipient_policy_keys_are_frozen() {
+    for key in ["recipient_guard = 'ask'", "recipients = ['line:U123']"] {
+        let configured = BASE_WITH_CAPS.replace("[capabilities]\n", &format!("[capabilities]\n{key}\n"));
+        for (before, after) in [
+            (BASE_WITH_CAPS, configured.as_str()),
+            (configured.as_str(), BASE_WITH_CAPS),
+        ] {
+            assert!(matches!(
+                check_protected_toml_write(&agent_toml(), &home(), Some(before), after),
+                GuardDecision::BlockedProtectedField { .. }
+            ));
+        }
+    }
+}
+
 /// `[capabilities] action_rules` (2026-10) is frozen like every other
 /// capability key: an employee can neither add a rule list, nor loosen an
 /// existing one, nor rewrite a single verdict. This is why the key lives in
@@ -581,3 +597,23 @@ fn bash_unrelated_command_is_allowed() {
     );
 }
 
+
+#[test]
+fn tool_pruning_is_frozen_with_the_capabilities_section() {
+    let new = BASE_WITH_CAPS.replace("os_native = false", "os_native = false\ntool_pruning = 'off'");
+    let decision = check_protected_toml_write(&agent_toml(), &home(), Some(BASE_WITH_CAPS), &new);
+    assert!(!decision.is_allowed());
+    match decision {
+        GuardDecision::BlockedProtectedField { changed, .. } => assert!(changed.iter().any(|key| key.contains("tool_pruning"))),
+        other => panic!("expected frozen capability, got {other:?}"),
+    }
+}
+
+#[test]
+fn guard_blocks_admin_ai_section() {
+    let enabled = format!("{CONFIG}\n[admin_ai]\nenabled = true\n");
+    for (before, after) in [(CONFIG, enabled.as_str()), (enabled.as_str(), CONFIG)] {
+        assert!(matches!(check_protected_toml_write(&home().join("config.toml"), &home(), Some(before), after),
+            GuardDecision::BlockedProtectedSection { .. }));
+    }
+}

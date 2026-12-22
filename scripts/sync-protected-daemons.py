@@ -20,15 +20,27 @@ WORKSPACES = {
 }
 UNIT_ROOT = "scripts/linux-protected"
 SPAWND_INPUTS = (
+    # duduclaw-run includes this module by path without a Cargo dependency.
+    "crates/duduclaw-execution/src/linux_syscalls.rs",
     f"{UNIT_ROOT}/spawnd",
     "crates/duduclaw-egress/systemd/duduclaw-egress.service",
     "crates/duduclaw-egress/systemd/duduclaw-egress.socket",
 )
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+RUST_MODULE_PATH = re.compile(r'#\[\s*path\s*=\s*"([^"\n]+)"\s*\]')
 
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
+
+
+def verify_module_paths(source):
+    source = source.resolve()
+    for module in sorted(source.joinpath("crates").rglob("*.rs")):
+        for reference in RUST_MODULE_PATH.findall(module.read_text()):
+            target = (module.parent / reference).resolve()
+            if not target.is_relative_to(source) or not target.is_file():
+                raise ValueError(f"{module.relative_to(source)}: invalid snapshot module path {reference}")
 
 
 def production_manifest(original, member):
@@ -87,6 +99,7 @@ def stage(platform, scratch, package, members):
         run("git", "-C", str(platform), "archive", COMMIT, "--", *paths, stdout=output)
     run("tar", "-xf", str(archive), "-C", str(source))
     archive.unlink()
+    verify_module_paths(source)
 
     root_manifest = source / "Cargo.toml"
     upstream_manifest = root_manifest.read_text()

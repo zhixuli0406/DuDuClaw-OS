@@ -677,9 +677,9 @@ mod tests {
         // One PTY login owns the machine at a time — a double click, or a
         // second row's button, must not spawn another.
         let mut ui = OobeUiState::default();
-        ui.open_runtime_login_disclosure("gemini");
+        ui.open_runtime_login_disclosure("xai");
         ui.toggle_runtime_login_acknowledged();
-        assert_eq!(ui.start_runtime_login(), Some("gemini"));
+        assert_eq!(ui.start_runtime_login(), Some("xai"));
         assert_eq!(ui.start_runtime_login(), None);
         ui.set_runtime_login_session("sess-1".to_string());
         assert_eq!(ui.start_runtime_login(), None);
@@ -743,15 +743,15 @@ mod tests {
     #[test]
     fn a_settled_login_stops_being_busy_and_keeps_naming_its_provider() {
         let mut ui = OobeUiState::default();
-        ui.open_runtime_login_disclosure("gemini");
+        ui.open_runtime_login_disclosure("xai");
         ui.toggle_runtime_login_acknowledged();
         ui.start_runtime_login();
         ui.set_runtime_login_session("s".to_string());
         ui.set_runtime_login_succeeded();
-        assert_eq!(ui.runtime_login, RuntimeLoginState::Succeeded { provider: "gemini" });
+        assert_eq!(ui.runtime_login, RuntimeLoginState::Succeeded { provider: "xai" });
         assert!(!ui.runtime_login.is_busy());
         assert_eq!(ui.runtime_login.session_id(), None, "a settled login has no session left to cancel");
-        assert_eq!(ui.runtime_login.provider(), Some("gemini"));
+        assert_eq!(ui.runtime_login.provider(), Some("xai"));
 
         ui.close_runtime_login();
         assert_eq!(ui.runtime_login, RuntimeLoginState::Idle);

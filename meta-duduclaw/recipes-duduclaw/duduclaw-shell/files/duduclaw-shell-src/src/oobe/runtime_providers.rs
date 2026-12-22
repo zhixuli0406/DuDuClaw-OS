@@ -1,31 +1,10 @@
-// The `RuntimeAuth` step's provider catalog — WP-C of
-// `docs/todo/TODO-ai-runtimes-2026-09.md` (2026-09-05).
+// The `RuntimeAuth` step lists the nine CLIs bundled with DuDuClaw OS,
+// optional Kiro CLI, and additional API-key providers.
 //
-// Until this round the step collected ONE Anthropic API key. The TODO's
-// decision 2 ("首版內建 runtime 範圍：全部") means a freshly installed
-// appliance ships a dozen-plus AI CLIs, and OOBE is the one screen where an
-// operator is actually asked to hand the machine a credential — so the step
-// lists every provider the platform knows how to use, not just the one it
-// happened to start with.
-//
-// ── Why a SHELL-SIDE static table, not `duduclaw_core::provider_env` ─────
-// This crate does not depend on `duduclaw-core` (see `Cargo.toml` — its
-// whole dependency set is gpui + the native-gui facade + serde/tokio; the
-// shell is a separate workspace with its own `Cargo.lock`, deliberately not
-// wired into the platform workspace). The table below MIRRORS
-// `duduclaw_core::provider_env::KNOWN_PROVIDER_IDS` (the ids `accounts.add`
-// accepts as `provider` once WP-A lands) plus the CLI runtimes WP-B adds,
-// and the mirror is stated here explicitly so a future divergence is a
-// documented drift rather than a silent one. `provider_ids_mirror_core` in
-// the test module below pins the KNOWN_PROVIDER_IDS half literally.
-//
-// ── The `google` / `gemini` duplicate ────────────────────────────────────
-// `KNOWN_PROVIDER_IDS` carries both, and `provider_env_key_names` maps them
-// onto the SAME pair of env vars (`GEMINI_API_KEY`, `GOOGLE_API_KEY`) — they
-// are two spellings of one credential, not two providers. Listing both would
-// put two rows on screen that write the same key twice under different ids,
-// so this table keeps the canonical `gemini` and says so here rather than
-// pretending the duplicate does not exist.
+// The shell is a separate workspace without a `duduclaw-core` dependency.
+// Keep this table aligned with the runtime bundle and the gateway's
+// `accounts.add` provider ids. The gateway can recognize legacy ids that
+// are no longer offered during setup.
 //
 // ── Login: fail closed on a runtime the gateway cannot name ──────────────
 // `auth.cli_login.start` takes a `runtime` string which the gateway resolves
@@ -37,7 +16,7 @@
 // for unknown ids (the gateway now refuses), and `cli_auth::spec_for` reads
 // each runtime's login argv from `duduclaw_core::runtime_catalog`. This
 // step still keeps its own explicit allow-list
-// ([`ProviderEntry::login_dispatchable`]): it names exactly the catalog
+// ([`ProviderEntry::login_dispatchable`]): it names the offered catalog
 // runtimes whose `LoginMethod` is not `None`, so a provider row whose CLI
 // is API-key-only (Qwen, Mistral Vibe) never renders a login button, and a
 // gateway older than WP-B is still never sent an id it would misroute.
@@ -73,7 +52,7 @@ impl ProviderEntry {
     /// The one-line note under the row's name. Derived from `login_runtime`
     /// rather than stored per entry: the honest difference between rows IS
     /// "can this one take a subscription login, or only a key", and writing
-    /// seventeen near-identical strings per locale would invite exactly the
+    /// near-identical strings per locale would invite exactly the
     /// vendor-specific claims ("logs in with your Moonshot account") this
     /// crate has no way to verify.
     pub(crate) fn note_key(&self) -> Key {
@@ -91,28 +70,27 @@ impl ProviderEntry {
     }
 }
 
-/// Runtime ids whose `duduclaw_core::runtime_catalog` entry carries a
+/// Offered runtime ids whose `duduclaw_core::runtime_catalog` entry carries a
 /// `LoginMethod` other than `None` (checked against that table, not
 /// assumed), i.e. the ones `duduclaw-gateway::cli_auth::spec_for` answers
 /// with a real `CliAuthSpec`. `antigravity` is absent because it is not a
 /// provider this step offers; `qwen` (free OAuth retired 2026-04-15) and
 /// `vibe` (API key only) are absent because their catalog login is `None`.
 const GATEWAY_KNOWN_LOGIN_RUNTIMES: &[&str] =
-    &["claude", "codex", "gemini", "grok", "kimi", "copilot", "kiro", "cursor", "opencode"];
+    &["claude", "codex", "grok", "kimi", "copilot", "kiro", "cursor", "opencode"];
 
 /// Every provider the `RuntimeAuth` step offers, in the order it renders
-/// them: the four with a first-party agent CLI the platform already drives,
-/// then the rest of the CLI runtimes, then the plain API-key providers.
+/// them: CLI runtimes first, then the plain API-key providers.
 pub(crate) const PROVIDERS: &[ProviderEntry] = &[
     ProviderEntry { id: "anthropic", name: "Claude Code (Anthropic)", login_runtime: Some("claude") },
     ProviderEntry { id: "openai", name: "Codex (OpenAI)", login_runtime: Some("codex") },
-    ProviderEntry { id: "gemini", name: "Gemini CLI (Google)", login_runtime: Some("gemini") },
     ProviderEntry { id: "xai", name: "Grok (xAI)", login_runtime: Some("grok") },
     // Qwen's free OAuth was retired 2026-04-15 (TODO §2) — key only, on
     // purpose, not an omission.
     ProviderEntry { id: "qwen", name: "Qwen Code", login_runtime: None },
     ProviderEntry { id: "kimi", name: "Kimi Code", login_runtime: Some("kimi") },
     ProviderEntry { id: "copilot", name: "GitHub Copilot CLI", login_runtime: Some("copilot") },
+    // Kiro can be installed separately and is supported by the gateway.
     ProviderEntry { id: "kiro", name: "Kiro CLI", login_runtime: Some("kiro") },
     ProviderEntry { id: "cursor", name: "Cursor Agent", login_runtime: Some("cursor") },
     // Mistral Vibe authenticates with an API key only (catalog `vibe`:
@@ -206,25 +184,11 @@ mod tests {
         }
     }
 
-    /// The mirror this file's header comment promises. Written as a literal
-    /// list (not derived) precisely so a change to `duduclaw_core::
-    /// provider_env::KNOWN_PROVIDER_IDS` that this crate cannot see at
-    /// compile time still shows up as a failing assertion the moment someone
-    /// updates one side.
     #[test]
-    fn provider_ids_mirror_core() {
-        // `duduclaw_core::provider_env::KNOWN_PROVIDER_IDS`, verbatim as of
-        // 2026-09-05.
-        const KNOWN_PROVIDER_IDS: &[&str] =
-            &["anthropic", "openai", "gemini", "google", "deepseek", "minimax", "groq", "together", "mistral", "openrouter", "xai", "qwen"];
-        for id in KNOWN_PROVIDER_IDS {
-            // `google` is the documented exception — see this file's header
-            // comment ("The `google` / `gemini` duplicate").
-            if *id == "google" {
-                assert!(find("google").is_none(), "`google` must stay folded into the canonical `gemini` row");
-                continue;
-            }
-            assert!(find(id).is_some(), "core knows provider `{id}` but the OOBE list has no row for it");
+    fn supported_core_api_key_providers_are_offered() {
+        // The subset of core's KNOWN_PROVIDER_IDS offered in OOBE.
+        for id in ["anthropic", "openai", "deepseek", "minimax", "groq", "together", "mistral", "openrouter", "xai", "qwen"] {
+            assert!(find(id).is_some(), "OOBE has no API-key row for supported provider `{id}`");
         }
     }
 
@@ -256,7 +220,7 @@ mod tests {
         // operator clicking "登入 X" through whatever the gateway does with an
         // id it cannot resolve (pre-WP-B: an ANTHROPIC login), so the button
         // only fires for runtimes the catalog gives a real login flow.
-        for id in ["anthropic", "openai", "gemini", "xai", "kimi", "copilot", "kiro", "cursor", "opencode"] {
+        for id in ["anthropic", "openai", "xai", "kimi", "copilot", "kiro", "cursor", "opencode"] {
             let entry = find(id).expect(id);
             assert!(entry.login_runtime.is_some(), "`{id}` offers a login button");
             assert!(entry.login_dispatchable(), "`{id}` must be startable — its catalog login is not `None`");
@@ -281,14 +245,13 @@ mod tests {
     #[test]
     fn find_returns_nothing_for_an_unknown_id() {
         assert!(find("").is_none());
-        assert!(find("google").is_none());
         assert!(find("not-a-provider").is_none());
     }
 
     #[test]
-    fn the_nine_login_capable_providers_are_exactly_the_catalog_ones() {
+    fn the_eight_login_capable_providers_are_exactly_the_offered_catalog_ones() {
         let with_login: Vec<&str> = PROVIDERS.iter().filter(|p| p.login_runtime.is_some()).map(|p| p.id).collect();
-        assert_eq!(with_login, vec!["anthropic", "openai", "gemini", "xai", "kimi", "copilot", "kiro", "cursor", "opencode"]);
+        assert_eq!(with_login, vec!["anthropic", "openai", "xai", "kimi", "copilot", "kiro", "cursor", "opencode"]);
     }
 
     #[test]

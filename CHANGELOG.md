@@ -7,6 +7,9 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 
 ## [Unreleased]
 
+### Fixed
+- Yocto 建置 `duduclaw-cli` 時保留二進位檔的符號，交由 Yocto 在打包時分離除錯符號，避免觸發 `already-stripped` QA 錯誤。
+
 ## [0.5.0] - 待發布
 
 ### Added

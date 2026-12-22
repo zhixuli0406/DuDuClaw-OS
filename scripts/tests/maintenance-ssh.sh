@@ -42,6 +42,9 @@ wants="$etc/systemd/system/sockets.target.wants"
 helper=duduclaw-maint-helper.socket
 mkdir -p "$etc" "$units/duduclaw-gateway.service.d" "$stage" "$fixture/usr/lib/duduclaw"
 mkdir -m 0555 -p "$home"
+run_policy="$fixture/usr/lib/tmpfiles.d/duduclaw-maint-run.conf"
+mkdir -p "$(dirname "$run_policy")"
+install -m 0644 "$dropbear/files/duduclaw-maint-run.conf" "$run_policy"
 mkdir -p "$wants" "$units/dropbear@.service.d" "$units/dropbear.socket.d"
 cp "$maint/files/$helper" "$maint/files/duduclaw-maint-helper@.service" "$units/"
 ln -s "/usr/lib/systemd/system/$helper" "$wants/$helper"
@@ -77,6 +80,14 @@ reject() {
     fi
     grep -F "$expected" "$fixture/result"
 }
+mv "$run_policy" "$fixture/run-policy"
+reject '0755 /run tmpfiles policy'
+for rule in 'z /run 1777 root root -' 'Z /run 0755 root root -'; do
+    printf '%s\n' "$rule" > "$run_policy"
+    chmod 0644 "$run_policy"
+    reject '0755 /run tmpfiles policy'
+done
+mv "$fixture/run-policy" "$run_policy"
 for mount in /boot /data; do
     cp "$etc/fstab" "$fixture/fstab"
     printf 'UUID=12345678 %s auto defaults 0 0\n' "$mount" >> "$etc/fstab"

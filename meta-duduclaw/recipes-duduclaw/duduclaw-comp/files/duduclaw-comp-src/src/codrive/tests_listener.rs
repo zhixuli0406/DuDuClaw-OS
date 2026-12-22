@@ -25,6 +25,105 @@ use super::protocol::InjectCmd;
 use super::CodriveShared;
 
 #[test]
+fn text_socket_validation_accepts_unicode_and_rejects_unsupported_controls() {
+    let unicode = serde_json::from_str::<InjectCmd>(
+        r#"{"op":"text","s":"hello \u7e41\u9ad4 \ud83e\udd8b\t"}"#,
+    ).unwrap();
+    assert!(unicode.is_keyboard_op());
+    assert!(validate(&unicode).is_ok());
+
+    let nul = serde_json::from_str::<InjectCmd>(r#"{"op":"text","s":"before\u0000after"}"#).unwrap();
+    assert!(validate(&nul).is_err());
+}
+
+#[test]
+fn authenticated_unicode_socket_enforces_bounds_gates_and_backpressure() {
+    let sock_path = std::env::temp_dir().join(format!("duduclaw-codrive-text-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let shared = Arc::new(CodriveShared::for_test(Some("tok".into())));
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
+    spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("listener failed to bind");
+
+    let conn = UnixStream::connect(&sock_path).expect("failed to connect");
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    let mut writer = conn.try_clone().unwrap();
+    let mut reader = BufReader::new(&conn);
+    let mut request = |line: &str| {
+        writeln!(writer, "{line}").unwrap();
+        let mut reply = String::new();
+        reader.read_line(&mut reply).unwrap();
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()
+    };
+    assert_eq!(request(r#"{"op":"auth","token":"tok"}"#)["ok"], true);
+
+    let text = "\u{7e41}\u{9ad4}\u{1f98b}";
+    let unicode = serde_json::json!({"op":"text","s":text}).to_string();
+    let invalid = request(r#"{"op":"text","s":"before\u0000after"}"#);
+    assert_eq!(invalid["ok"], false);
+    assert_eq!(invalid["error"], "text contains an unsupported control character");
+    let too_long = serde_json::json!({"op":"text","s":"\u{4e2d}".repeat(248)}).to_string();
+    assert_eq!(request(&too_long)["ok"], false);
+    assert!(rx.try_recv().is_err());
+
+    shared.frozen.store(true, Ordering::SeqCst);
+    let frozen = request(&unicode);
+    assert_eq!(frozen["ok"], false);
+    assert_eq!(frozen["reason"], "agent_seat_frozen");
+    assert!(rx.try_recv().is_err());
+
+    shared.frozen.store(false, Ordering::SeqCst);
+    shared.ime_paused.store(true, Ordering::SeqCst);
+    let paused = request(&unicode);
+    assert_eq!(paused["ok"], false);
+    assert_eq!(paused["error"], "paused_by_ime");
+    assert!(rx.try_recv().is_err());
+
+    shared.ime_paused.store(false, Ordering::SeqCst);
+    // Queue a full gesture and a key press/release pair before the
+    // compositor has drained any input.
+    let burst = [
+        r#"{"op":"highlight","x":1,"y":2,"w":3,"h":4}"#,
+        r#"{"op":"move","x":1,"y":2}"#,
+        r#"{"op":"button","btn":"left","state":"press"}"#,
+        r#"{"op":"button","btn":"left","state":"release"}"#,
+        r#"{"op":"key","keycode":38,"state":"press"}"#,
+        r#"{"op":"key","keycode":38,"state":"release"}"#,
+    ];
+    for line in burst {
+        assert_eq!(request(line)["ok"], true, "{line}");
+    }
+    for _ in burst.len()..super::INJECT_QUEUE_CAPACITY {
+        assert_eq!(request(&unicode)["ok"], true);
+    }
+    let busy = request(&unicode);
+    assert_eq!(busy["ok"], false);
+    assert_eq!(busy["error"], "injection_queue_busy");
+
+    assert!(matches!(rx.try_recv(), Ok(InjectCmd::Highlight { .. })));
+    assert!(matches!(rx.try_recv(), Ok(InjectCmd::Move { .. })));
+    for expected in ["press", "release"] {
+        assert!(matches!(rx.try_recv(), Ok(InjectCmd::Button { btn, state }) if btn == "left" && state == expected));
+    }
+    for expected in ["press", "release"] {
+        assert!(matches!(rx.try_recv(), Ok(InjectCmd::Key { keycode: 38, state }) if state == expected));
+    }
+    for _ in burst.len()..super::INJECT_QUEUE_CAPACITY {
+        assert!(matches!(rx.try_recv(), Ok(InjectCmd::Text { s }) if s == text));
+    }
+    assert!(rx.try_recv().is_err());
+
+    drop(request);
+    let oversized = vec![b' '; super::listener::MAX_LINE_BYTES + 3];
+    writer.write_all(&oversized).unwrap();
+    let mut reply = String::new();
+    reader.read_line(&mut reply).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&reply).unwrap()["error"], "line_too_long");
+    assert!(rx.try_recv().is_err());
+
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
 fn validate_rejects_non_finite_highlight() {
     let cmd = InjectCmd::Highlight { x: f64::NAN, y: 0.0, w: 10.0, h: 10.0, ms: None };
     assert!(validate(&cmd).is_err());
@@ -71,7 +170,7 @@ fn unauthenticated_connection_does_not_clear_terminated() {
     let shared = Arc::new(CodriveShared::for_test(Some("expected-token".to_string())));
     shared.terminated.store(true, Ordering::SeqCst);
 
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -106,7 +205,7 @@ fn unauthenticated_connection_does_not_set_session_active() {
     let shared = Arc::new(CodriveShared::for_test(Some("expected-token".to_string())));
     assert!(!shared.session_active.load(Ordering::SeqCst), "precondition");
 
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -141,7 +240,7 @@ fn authenticated_connection_publishes_the_session_and_status_reports_codrive() {
     let _ = std::fs::remove_file(&sock_path);
 
     let shared = Arc::new(CodriveShared::for_test(Some("right-token".to_string())));
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -178,7 +277,7 @@ fn correctly_authenticated_connection_is_accepted() {
     let _ = std::fs::remove_file(&sock_path);
 
     let shared = Arc::new(CodriveShared::for_test(Some("right-token".to_string())));
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -200,7 +299,7 @@ fn resume_over_socket_is_always_denied_and_never_clears_frozen() {
 
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
     shared.frozen.store(true, Ordering::SeqCst); // simulate an active human freeze
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -232,7 +331,7 @@ fn status_answers_even_while_frozen_without_touching_seat_state() {
 
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
     shared.frozen.store(true, Ordering::SeqCst);
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -268,7 +367,7 @@ fn rotate_token_over_socket_invalidates_old_token_without_dropping_the_caller() 
     let _ = std::fs::remove_file(&token_path);
 
     let shared = Arc::new(CodriveShared::for_test_with_token_path(Some("old-token".to_string()), token_path.clone()));
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     // Connection A authenticates with the original token, then asks
@@ -347,7 +446,7 @@ fn frozen_without_shadow_active_denies_move_before_reaching_channel() {
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
     shared.frozen.store(true, Ordering::SeqCst);
     // shadow_active left false (the default) — deliberately not set.
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -380,7 +479,7 @@ fn frozen_with_shadow_active_forwards_non_shadow_op_to_channel() {
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
     shared.frozen.store(true, Ordering::SeqCst);
     shared.shadow_active.store(true, Ordering::SeqCst);
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -419,7 +518,7 @@ fn frozen_shadow_toggle_always_denied_even_when_shadow_already_active() {
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
     shared.frozen.store(true, Ordering::SeqCst);
     shared.shadow_active.store(true, Ordering::SeqCst);
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -480,7 +579,7 @@ fn frozen_denies_activate_window_before_reaching_channel() {
 
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
     shared.frozen.store(true, Ordering::SeqCst);
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -510,7 +609,7 @@ fn activate_window_forwarded_to_channel_when_not_frozen() {
     let _ = std::fs::remove_file(&sock_path);
 
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -579,7 +678,7 @@ fn window_geometry_without_a_main_thread_bridge_fails_closed() {
     let _ = std::fs::remove_file(&sock_path);
 
     let shared = Arc::new(CodriveShared::for_test(Some("tok".to_string())));
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");
@@ -617,7 +716,7 @@ fn window_geometry_is_answered_while_frozen() {
     // every successful auth (a fresh connection IS a fresh session), so it
     // could never be observed by a command on this connection anyway.
     shared.frozen.store(true, Ordering::SeqCst);
-    let (tx, _rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, _rx) = calloop::channel::sync_channel::<InjectCmd>(super::INJECT_QUEUE_CAPACITY);
     spawn(sock_path.clone(), Arc::clone(&shared), tx).expect("test listener failed to bind");
 
     let conn = UnixStream::connect(&sock_path).expect("test client failed to connect");

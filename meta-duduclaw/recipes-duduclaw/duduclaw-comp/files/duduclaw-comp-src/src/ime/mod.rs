@@ -43,6 +43,7 @@
 //! hidden from every client except the allow-listed session shell. That
 //! module also documents what breaks when the filter cannot arm.
 
+mod input_method;
 pub mod popup;
 pub mod seat_filter;
 
@@ -51,9 +52,9 @@ use smithay::{
         element::{surface::render_elements_from_surface_tree, Kind},
         gles::GlesRenderer,
     },
-    delegate_input_method_manager, delegate_text_input_manager, delegate_virtual_keyboard_manager,
+    delegate_text_input_manager, delegate_virtual_keyboard_manager,
     desktop::utils::bbox_from_surface_tree,
-    reexports::wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle},
+    reexports::wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface, DisplayHandle},
     utils::{Logical, Physical, Point, Rectangle, Scale},
     wayland::{
         input_method::{InputMethodHandler, InputMethodManagerState, PopupSurface},
@@ -79,6 +80,7 @@ pub struct ImeState {
     /// observation, so [`DuduclawComp::ime_note_grab_state`] can log only the
     /// transitions rather than once per tick. `None` until the first look.
     last_grabs: Option<(bool, bool)>,
+    compositions: std::collections::HashMap<ObjectId, input_method::Composition>,
 
     /// The live candidate window, if the input method has one open.
     ///
@@ -99,6 +101,17 @@ impl std::fmt::Debug for ImeState {
 }
 
 impl ImeState {
+    pub(crate) fn composition_busy(&self) -> bool {
+        self.compositions.values().any(input_method::Composition::busy)
+    }
+
+    pub(crate) fn human_focus_changed(&mut self) {
+        self.compositions.retain(|_, composition| {
+            composition.focused_surface_left();
+            composition.busy()
+        });
+    }
+
     /// Creates the three globals.
     ///
     /// Must run **before** the Wayland socket starts accepting connections
@@ -116,6 +129,7 @@ impl ImeState {
                 seat_filter::client_may_use_input_method,
             ),
             last_grabs: None,
+            compositions: Default::default(),
             popup: None,
         };
         tracing::info!(
@@ -174,7 +188,6 @@ impl InputMethodHandler for DuduclawComp {
 }
 
 delegate_text_input_manager!(DuduclawComp);
-delegate_input_method_manager!(DuduclawComp);
 delegate_virtual_keyboard_manager!(DuduclawComp);
 
 impl DuduclawComp {

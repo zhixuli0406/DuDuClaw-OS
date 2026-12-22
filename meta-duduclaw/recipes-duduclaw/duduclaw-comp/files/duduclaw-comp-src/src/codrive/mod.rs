@@ -95,6 +95,7 @@ mod debug_sim;
 mod highlight;
 mod human_seat;
 mod keymap_ascii;
+mod text;
 mod listener;
 // A2 共駕復活 (2026-08-24): the driving-mode state machine and its
 // screen-edge indicator — see `mode.rs`'s module doc.
@@ -178,6 +179,10 @@ use audit::AuditLog;
 use highlight::clamp_highlight_ms;
 use keymap_ascii::{ascii_to_xkb, key_name_to_xkb, SHIFT_XKB_KEYCODE};
 use protocol::{parse_button_code, parse_press_state};
+
+// Allow complete input gestures to queue while a frame is rendering.
+// Calloop handles at most capacity + 1 commands per dispatch for this source.
+const INJECT_QUEUE_CAPACITY: usize = 32;
 
 /// Reads exactly 32 bytes from `/dev/urandom` for this run's socket-auth
 /// token (CD-1, DESIGN §3.3.1's "EIS 界線" — the injection socket now
@@ -312,7 +317,7 @@ pub fn init(
 
     let shared = Arc::new(CodriveShared::new(audit, auth_token, token_path));
 
-    let (tx, rx) = calloop::channel::channel::<InjectCmd>();
+    let (tx, rx) = calloop::channel::sync_channel::<InjectCmd>(INJECT_QUEUE_CAPACITY);
 
     // WP-CD4b-fix (B3): a SECOND, separate channel for the read-only
     // `window_geometry` query. Deliberately not folded into the `InjectCmd`
@@ -500,6 +505,12 @@ impl DuduclawComp {
     /// freeze re-check here, not just the socket thread's, is the
     /// authoritative one.
     pub fn handle_agent_inject(&mut self, cmd: InjectCmd) {
+        if self.codrive.terminated.load(Ordering::SeqCst) {
+            let (op, x, y) = cmd.describe();
+            self.codrive.record("inject_dropped", Some(op), x, y, Some("session_terminated".into()));
+            return;
+        }
+
         // D3-c backstop. Keeps the socket thread's mirror honest AND is the
         // authoritative read for the keyboard gate below.
         let ime_paused = self.codrive_refresh_ime_pause();
@@ -601,7 +612,8 @@ impl DuduclawComp {
         // Kept for the human-seat mirror below: the agent-seat `match` takes
         // `cmd` by value. Injection commands are small (a `String` at worst),
         // and this clone only happens on the synthesis path.
-        let mirror = routing.mirror_to_human_seat.then(|| cmd.clone());
+        let unicode_text = matches!(&cmd, InjectCmd::Text { s } if !s.is_ascii());
+        let mirror = (routing.mirror_to_human_seat && !unicode_text).then(|| cmd.clone());
 
         match cmd {
             InjectCmd::Move { x, y } => {
@@ -687,11 +699,20 @@ impl DuduclawComp {
                 };
                 self.agent_key(xkb, pressed);
             }
+            InjectCmd::Text { s } if unicode_text => {
+                if let Err(reason) = self.codrive_type_text(&s, routing.mirror_to_human_seat) {
+                    self.codrive.record("inject_dropped", Some(op), x, y, Some(reason.into()));
+                    return;
+                }
+            }
             InjectCmd::Text { s } => {
+                if text::validate_text(&s).is_err() {
+                    self.codrive.record("inject_dropped", Some(op), x, y, Some("invalid_text".into()));
+                    return;
+                }
                 for c in s.chars() {
                     let Some((xkb, shift)) = ascii_to_xkb(c) else {
-                        tracing::warn!(char = ?c, "codrive: text op — character outside the ASCII-only synthesis table, skipped (see keymap_ascii.rs)");
-                        continue;
+                        continue; // Validation excludes unmapped ASCII controls.
                     };
                     if shift {
                         self.agent_key(SHIFT_XKB_KEYCODE, true);
@@ -793,7 +814,7 @@ impl DuduclawComp {
         // E1a-1a: a synthesised command gets its OWN audit kind rather than a
         // tagged `inject_applied`, so existing `inject_applied` counts keep
         // meaning "delivered on the agent seat" (DESIGN §6.1.1 item ③).
-        if mirror.is_some() {
+        if routing.mirror_to_human_seat {
             let app = target_app();
             self.codrive.record(
                 "inject_via_human_seat",

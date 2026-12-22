@@ -40,6 +40,9 @@
 
 use serde::Deserialize;
 
+pub(super) const MAX_TEXT_BYTES: usize = 1024;
+pub(super) const MAX_TEXT_SCALARS: usize = 247;
+
 /// Hard cap on `take_over`'s `reason` field, bytes. This crate has no
 /// `duduclaw_core::truncate_chars` dependency (deliberately dependency-thin,
 /// see Cargo.toml's workspace-detach comment) — reject-not-truncate avoids
@@ -68,8 +71,9 @@ pub const MAX_ACTIVATE_WINDOW_QUERY_BYTES: usize = 255;
 ///   functional key from a fixed allowlist (see `keymap_ascii::
 ///   key_name_to_xkb`) that has no printable-ASCII representation for
 ///   `text` to reach — press/release.
-/// - `{"op":"text","s":"hello"}` — synthesized key-by-key from an ASCII-only
-///   table (see `keymap_ascii.rs` for the honest limitation).
+/// - `{"op":"text","s":"hello"}` — UTF-8 text for the focused target. Printable
+///   ASCII, Tab and Return retain their existing key-based path. Unicode
+///   can use Wayland text-input or an agent-only text keymap.
 /// - `{"op":"resume"}` — CD-1: always denied over this channel now
 ///   (`resume_is_human_only`) — "交還" moved to the human side (Super+Enter,
 ///   `DuduclawComp::human_resume`). Kept as a variant so a caller still

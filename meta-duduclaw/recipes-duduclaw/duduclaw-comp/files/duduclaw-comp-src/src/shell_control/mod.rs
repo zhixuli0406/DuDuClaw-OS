@@ -159,135 +159,15 @@
 //! are audited regardless of outcome (this crate is the only process that
 //! owns `Output`, so this is structurally the only place these ops can live).
 //!
-//! ### Wire shape
-//! ```text
-//! -> {"op":"get_outputs"}
-//! <- {"ok":true,"outputs":[
-//!      {"name":"Virtual-1","description":"DuDuClaw - duduclaw-comp (winit) - Virtual-1",
-//!       "make":"DuDuClaw","model":"duduclaw-comp (winit)",
-//!       "width":1920,"height":1080,"refresh_mhz":60000,"scale_pct":100,
-//!       "physical_width_mm":0,"physical_height_mm":0,
-//!       "modes":[{"width":1920,"height":1080,"refresh_mhz":60000,
-//!                 "preferred":true,"current":true}],
-//!       "mode_switch_supported":false}
-//!    ]}
+//! An atomic DRM output advertises the connector's modes. A request must match
+//! the output name, pixel dimensions and refresh in millihertz exactly. KMS
+//! validation, rendering and the first successful commit precede publication
+//! to clients. A failed switch retains the active mode. A flip already in
+//! flight returns `output_busy`. The nested winit output follows the host
+//! window size, and legacy DRM keeps its initial mode. Asking for the active
+//! mode is idempotent on either backend.
 //!
-//! -> {"op":"set_output_mode","params":{"output":"Virtual-1","width":1920,
-//!                                       "height":1080,"refresh_mhz":60000}}
-//! <- {"ok":false,"error":"mode_switch_unsupported"}
-//!
-//! -> {"op":"set_output_scale","params":{"output":"Virtual-1","scale_pct":200}}
-//! <- {"ok":true,"outputs":[
-//!      {"name":"Virtual-1", … ,"scale_pct":200, … }
-//!    ]}
-//! ```
-//! (D4b-3, 2026-08-24: `set_output_scale` now applies for real — see "Scale,
-//! real as of D4b-3" below. `set_output_mode` is unchanged and still always
-//! refuses — see the section right after this one.)
-//! The CD-2 shadow workspace's headless output never appears in `outputs` —
-//! same exclusion `state.rs::primary_output` already applies, for the same
-//! reason: it is not a screen a human can see.
-//!
-//! ### `modes` is `Output::modes()`, verbatim — checked, not assumed
-//! Read against smithay 0.7.0's actual `src/output.rs`: `Output::
-//! change_current_state(Some(mode), …)` and `Output::set_preferred(mode)`
-//! both push their argument onto the output's internal `modes` list if it
-//! isn't already there. Both `winit_backend.rs::init_winit` and
-//! `udev_backend.rs::build_surfaces` call exactly that pair before an output
-//! is ever mapped into `space` — so in practice `modes()` is **not** empty
-//! on either backend; it holds at least the one mode the output was created
-//! with, reported as both `current` and `preferred`. Two things this crate
-//! deliberately does NOT do, which is why the list stays that short:
-//! - `Output::add_mode` is never called anywhere in this crate, so no
-//!   backend ever advertises modes it cannot already produce.
-//! - The udev/DRM backend never calls `change_current_state` again after
-//!   `build_surfaces` — a real monitor's other EDID modes (`connector::
-//!   Info::modes()`, plural, already read by `pick_mode` to choose the ONE
-//!   mode a surface is created with) are simply never surfaced here.
-//!
-//! The one path that can genuinely grow this list at runtime is the winit
-//! backend's `WinitEvent::Resized` handler, which calls `change_current_state`
-//! again with the host window's new size — each distinct size the nested
-//! window has ever been resized to accumulates as its own entry (nothing
-//! is ever removed; `Output::delete_mode` is never called either). This is
-//! real smithay behaviour, not a bug introduced here, and is reported
-//! honestly rather than papered over. `get_outputs` does not synthesize,
-//! pad, or deduplicate beyond what `Output::modes()` itself already
-//! deduplicates (by exact `Mode` equality) — an empty `modes` array is left
-//! as the correct answer for the (currently unreached, but not assumed
-//! impossible) case of an output with no current mode at all.
-//!
-//! ### Why `mode_switch_supported` is always `false`, and `set_output_mode`
-//! ### always answers `mode_switch_unsupported`
-//! The op parses and validates fully — `unknown_output` for a name that
-//! doesn't match any real output, `invalid_mode` for a triple that isn't
-//! one of that output's own known modes (`protocol::mode_request_matches`)
-//! — before ever reaching the refusal. But actually applying a different
-//! mode is out of reach of a contained change to this module on **either**
-//! backend, checked by reading both:
-//! - **winit** (`winit_backend.rs`): the only handle to the host `winit::
-//!   window::Window` lives inside the `move` closure `init_winit` builds
-//!   for the event source, captured by value — it is not stored on
-//!   `DuduclawComp` or reachable from anywhere `shell_control` can see, and
-//!   there is no public accessor to an owned/cloneable handle either
-//!   (checked against smithay 0.7.0 source: `WinitGraphicsBackend` holds
-//!   `window: Arc<WinitWindow>` PRIVATELY and exposes only `fn window(&self)
-//!   -> &WinitWindow`, so the `Arc` itself cannot be cloned out through the
-//!   public API).
-//!
-//!   **Revised finding, D4b-3 (2026-08-24) — this is NOT a hard wall.** A
-//!   *mailbox* pattern is genuinely available and was not in scope for this
-//!   round: add `DuduclawComp::pending_output_mode_request: Option<(String,
-//!   Mode)>`; `shell_control_set_output_mode` sets it (a plain data write,
-//!   no window handle needed) instead of refusing; `init_winit`'s own
-//!   `WinitEvent::Redraw` arm — which already captures `backend` by move and
-//!   therefore already HAS `backend.window()` in scope every frame — polls
-//!   and clears it, calling `output.change_current_state(...)` (cheap,
-//!   already proven safe: this is exactly what `set_output_scale` below
-//!   does) followed by `backend.window().request_inner_size(...)`. This is
-//!   the same "the consumer already holds the resource; hand it a mailbox
-//!   instead of trying to extract the resource" shape `codrive_sync_mode`/
-//!   `codrive_check_watch_idle` already use for other main-thread-only
-//!   state. It is explicitly NOT the "on-demand winit" refactor
-//!   `winit_backend.rs`'s own doc comment records as attempted and reverted
-//!   (that one hoisted the REDRAW SCHEDULING itself out of the closure and
-//!   regressed to ~780k skipped frames/5s under CPU measurement — a
-//!   different, larger, unrelated change).
-//!
-//!   **Deferred anyway**, for reasons independent of the mailbox's
-//!   feasibility: (1) the host window manager is free to grant a DIFFERENT
-//!   size than requested (`request_inner_size` is a request, not a
-//!   guarantee), so the synchronous `set_output_mode` reply cannot honestly
-//!   report the outcome without either blocking a frame or echoing state it
-//!   has not observed yet — the existing `Ok(None) ⇒ shell re-reads`
-//!   contract handles this, but it is untested for a resize specifically;
-//!   (2) the winit backend only ever runs nested in a host Wayland/X11
-//!   session for local development/CI (`BUILD.md`: "The appliance runs the
-//!   udev backend") — it has ZERO production value on the duty-machine
-//!   appliance this crate ships on, which is the udev backend below; (3) no
-//!   test coverage exists yet for a live resize racing the tight unthrottled
-//!   winit redraw loop. Left as a scoped, bounded follow-up rather than
-//!   implemented under this round's time budget — the point of writing this
-//!   down is that "impossible" was the WRONG conclusion the first time this
-//!   doc was written, and the corrected one is "possible, low production
-//!   value, deferred".
-//! - **udev/DRM** (`udev_backend.rs`): the surface's mode is fixed at
-//!   `DrmDevice::create_surface(crtc, drm_mode, …)` and baked into the
-//!   `GbmBufferedSurface` swapchain's buffer size (`build_surfaces`). A
-//!   different mode means a new `DrmSurface` and a new, differently-sized
-//!   `GbmBufferedSurface` — i.e. rebuilding the `SurfaceData` this backend's
-//!   whole render/vblank/damage-tracking lifecycle is built around, while
-//!   `UdevBackendState` (in `CalloopData::udev`) is not even reachable from
-//!   `DuduclawComp`, which is all `shell_control`'s handlers ever get. This
-//!   is the backend that actually ships (see above) and the surface-rebuild
-//!   risk here is real, not a documentation gap — still refused, on purpose,
-//!   this round.
-//!
-//! Given that, `get_outputs`'s `mode_switch_supported` is always `false` —
-//! the one thing the task's own instructions call out as unacceptable is a
-//! `true` here that a real request would then refuse, so this errs the
-//! other way. A future round that actually threads a mode-change request
-//! into one backend can flip this per-output without lying about the other.
+//! The co-drive shadow output is excluded from display settings.
 //!
 //! ### Scale, real as of D4b-3 (2026-08-24)
 //! `Output::change_current_state` could always set a new `Scale` live —
@@ -413,7 +293,7 @@ use smithay::{
     // two different types with the same bare name — this file only ever
     // needs the former, but the alias keeps that unambiguous at every call
     // site rather than relying on nobody importing the other one later.
-    output::{Output, Scale as OutputScale},
+    output::{Mode, Output, Scale as OutputScale},
     reexports::calloop::{self, EventLoop},
     utils::SERIAL_COUNTER,
 };
@@ -421,6 +301,7 @@ use smithay::{
 use crate::{
     codrive::{self, window_target::WindowMatch},
     state::DuduclawComp,
+    udev_backend::UdevBackendState,
     CalloopData,
 };
 use audit::ShellControlAuditLog;
@@ -555,7 +436,7 @@ pub fn init(event_loop: &mut EventLoop<CalloopData>) -> Arc<ShellControlShared> 
         .handle()
         .insert_source(rx, |event, _, data: &mut CalloopData| {
             if let calloop::channel::Event::Msg(msg) = event {
-                let resp = data.state.handle_shell_control_request(msg.req, msg.actor);
+                let resp = data.state.handle_shell_control_request(msg.req, msg.actor, data.udev.as_mut());
                 // Best-effort: if the socket thread already gave up
                 // waiting (`listener::MAIN_THREAD_REPLY_TIMEOUT` elapsed)
                 // the receiver is gone and this send simply fails — no
@@ -581,6 +462,7 @@ impl DuduclawComp {
         &mut self,
         req: ShellControlRequest,
         actor: listener::PeerAuthority,
+        udev: Option<&mut UdevBackendState>,
     ) -> ShellControlResponse {
         match req {
             ShellControlRequest::ListWindows => ShellControlResponse::windows(self.shell_control_list_windows()),
@@ -590,12 +472,12 @@ impl DuduclawComp {
                 self.shell_control_set_cursor_source(&source, actor)
             }
             ShellControlRequest::SetCursorSize { size } => self.shell_control_set_cursor_size(size, actor),
-            ShellControlRequest::GetOutputs => ShellControlResponse::outputs(self.shell_control_get_outputs()),
+            ShellControlRequest::GetOutputs => ShellControlResponse::outputs(self.shell_control_get_outputs(udev.as_deref())),
             ShellControlRequest::SetOutputMode { output, width, height, refresh_mhz } => {
-                self.shell_control_set_output_mode(&output, width, height, refresh_mhz)
+                self.shell_control_set_output_mode(&output, width, height, refresh_mhz, udev)
             }
             ShellControlRequest::SetOutputScale { output, scale_pct } => {
-                self.shell_control_set_output_scale(&output, scale_pct, actor)
+                self.shell_control_set_output_scale(&output, scale_pct, actor, udev.as_deref())
             }
             ShellControlRequest::SetTheme { theme } => self.shell_control_set_theme(&theme, actor),
             ShellControlRequest::TakeShellIntents => self.shell_control_take_shell_intents(),
@@ -874,11 +756,11 @@ impl DuduclawComp {
     /// excluded — see this module's own doc). Read-only, never audited —
     /// same "queries aren't audited, actions are" rule as `list_windows`/
     /// `get_cursor_source`.
-    fn shell_control_get_outputs(&self) -> Vec<ShellOutputInfo> {
+    fn shell_control_get_outputs(&self, udev: Option<&UdevBackendState>) -> Vec<ShellOutputInfo> {
         self.space
             .outputs()
             .filter(|o| *o != &self.shadow_output)
-            .filter_map(shell_output_info)
+            .filter_map(|output| shell_output_info(output, udev.is_some_and(|backend| backend.mode_switch_supported(output))))
             .collect()
     }
 
@@ -890,45 +772,31 @@ impl DuduclawComp {
         self.space.outputs().find(|o| *o != &self.shadow_output && o.name() == name)
     }
 
-    /// WP-comp-shell-display: `set_output_mode` — validates fully
-    /// (`unknown_output` / `invalid_mode`) but never actually switches a
-    /// mode on this build. See this module's own doc for the concrete,
-    /// checked-not-assumed reason on each backend. Audited regardless of
-    /// outcome: this is an ACTION (an attempted mutation), like
-    /// `set_cursor_source`/`set_cursor_size`/`focus_window` above, even
-    /// though every path today ends in a refusal — the trail is what will
-    /// tell a later round how often this is actually requested.
     fn shell_control_set_output_mode(
         &mut self,
         output_name: &str,
         width: i64,
         height: i64,
         refresh_mhz: i64,
+        mut udev: Option<&mut UdevBackendState>,
     ) -> ShellControlResponse {
-        let Some(output) = self.shell_control_find_output(output_name) else {
-            self.shell_control.record(
-                "set_output_mode_failed",
-                Some(format!("output={output_name:?} error=unknown_output")),
-            );
-            return ShellControlResponse::err("unknown_output");
-        };
-
-        let modes = output.modes();
+        let result = (|| {
+            let output = self.shell_control_find_output(output_name).cloned().ok_or("unknown_output")?;
+            apply_output_mode(&output, width, height, refresh_mhz, |mode| {
+                udev.as_deref_mut().ok_or("mode_switch_unsupported")?.set_output_mode(self, &output, mode)
+            })
+        })();
         let detail = format!("output={output_name:?} width={width} height={height} refresh_mhz={refresh_mhz}");
-
-        if !protocol::mode_request_matches(width, height, refresh_mhz, &modes) {
-            self.shell_control.record("set_output_mode_failed", Some(format!("{detail} error=invalid_mode")));
-            return ShellControlResponse::err("invalid_mode");
+        match result {
+            Ok(()) => {
+                self.shell_control.record("set_output_mode", Some(detail));
+                ShellControlResponse::outputs(self.shell_control_get_outputs(udev.as_deref()))
+            }
+            Err(error) => {
+                self.shell_control.record("set_output_mode_failed", Some(format!("{detail} error={error}")));
+                ShellControlResponse::err(error)
+            }
         }
-
-        // A real, known mode of a real output — and still refused. See this
-        // module's own doc ("Why `mode_switch_supported` is always `false`")
-        // for exactly why neither backend can apply this from here today.
-        self.shell_control.record(
-            "set_output_mode_failed",
-            Some(format!("{detail} error=mode_switch_unsupported")),
-        );
-        ShellControlResponse::err("mode_switch_unsupported")
     }
 
     /// WP-comp-shell-display D4b-3: `set_output_scale` — validates fully
@@ -948,6 +816,7 @@ impl DuduclawComp {
         output_name: &str,
         scale_pct: i64,
         actor: listener::PeerAuthority,
+        udev: Option<&UdevBackendState>,
     ) -> ShellControlResponse {
         let Some(output) = self.shell_control_find_output(output_name).cloned() else {
             self.shell_control.record(
@@ -1042,7 +911,7 @@ impl DuduclawComp {
         // settings page a second round trip to see its own change take
         // effect (`scale_pct`/`modes[].current` etc. all reflect the output
         // exactly as it stands after this call, not a locally-guessed copy).
-        ShellControlResponse::outputs(self.shell_control_get_outputs())
+        ShellControlResponse::outputs(self.shell_control_get_outputs(udev))
     }
 
     /// D2: switch comp's own decoration appearance live, then audit the
@@ -1130,6 +999,21 @@ impl DuduclawComp {
     }
 }
 
+fn apply_output_mode(
+    output: &Output,
+    width: i64,
+    height: i64,
+    refresh_mhz: i64,
+    switch: impl FnOnce(Mode) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mode = protocol::find_output_mode(width, height, refresh_mhz, &output.modes())
+        .ok_or("invalid_mode")?;
+    if output.current_mode() == Some(mode) {
+        return Ok(());
+    }
+    switch(mode)
+}
+
 /// WP-comp-shell-display: converts one real `Output` into its
 /// `get_outputs` wire row. `None` only when the output has no
 /// `current_mode()` yet — both backends always call `change_current_state`
@@ -1137,7 +1021,7 @@ impl DuduclawComp {
 /// doc traces exactly where), so this is not reachable in practice; skipping
 /// rather than reporting fabricated `0×0` data is the honest choice if it
 /// ever is.
-fn shell_output_info(output: &Output) -> Option<ShellOutputInfo> {
+fn shell_output_info(output: &Output, mode_switch_supported: bool) -> Option<ShellOutputInfo> {
     let current = output.current_mode()?;
     let preferred = output.preferred_mode();
     let physical = output.physical_properties();
@@ -1168,8 +1052,71 @@ fn shell_output_info(output: &Output) -> Option<ShellOutputInfo> {
         physical_width_mm: physical.size.w as i64,
         physical_height_mm: physical.size.h as i64,
         modes,
-        // Always false — see this module's own doc for the concrete,
-        // checked-not-assumed reason on each backend.
-        mode_switch_supported: false,
+        mode_switch_supported,
     })
+}
+
+#[cfg(test)]
+mod output_mode_tests {
+    use super::*;
+    use smithay::output::{PhysicalProperties, Subpixel};
+
+    fn fixture() -> (Output, Mode, Mode, Mode) {
+        let output = Output::new("test".into(), PhysicalProperties {
+            size: (600, 340).into(),
+            subpixel: Subpixel::Unknown,
+            make: "test".into(),
+            model: "test".into(),
+        });
+        let initial = Mode { size: (1920, 1080).into(), refresh: 60_000 };
+        let alternate_refresh = Mode { size: initial.size, refresh: 59_940 };
+        let smaller = Mode { size: (1280, 720).into(), refresh: 60_000 };
+        output.change_current_state(Some(initial), None, Some(OutputScale::Fractional(1.25)), None);
+        output.set_preferred(initial);
+        output.add_mode(alternate_refresh);
+        output.add_mode(smaller);
+        (output, initial, alternate_refresh, smaller)
+    }
+
+    #[test]
+    fn output_mode_noop_skips_backend_and_unknown_timing_is_rejected() {
+        let (output, initial, _, _) = fixture();
+        assert_eq!(apply_output_mode(&output, 1920, 1080, 60_000, |_| panic!("already active")), Ok(()));
+        assert_eq!(apply_output_mode(&output, 1920, 1080, 59_941, |_| panic!("unlisted timing")), Err("invalid_mode"));
+        assert_eq!(apply_output_mode(&output, 0, 1080, 60_000, |_| panic!("zero width")), Err("invalid_mode"));
+        assert_eq!(output.current_mode(), Some(initial));
+    }
+
+    #[test]
+    fn output_mode_routes_exact_refresh_and_resolution_without_mutating_on_error() {
+        let (output, initial, alternate_refresh, smaller) = fixture();
+        for (mode, error) in [(alternate_refresh, "output_busy"), (smaller, "mode_switch_failed")] {
+            let result = apply_output_mode(
+                &output, mode.size.w.into(), mode.size.h.into(), mode.refresh.into(),
+                |requested| {
+                    assert_eq!(requested, mode);
+                    Err(error)
+                },
+            );
+            assert_eq!(result, Err(error));
+            assert_eq!(output.current_mode(), Some(initial));
+        }
+    }
+
+    #[test]
+    fn output_listing_reflects_committed_mode_without_replacing_preferred_or_scale() {
+        let (output, initial, alternate_refresh, _) = fixture();
+        apply_output_mode(&output, 1920, 1080, 59_940, |mode| {
+            output.change_current_state(Some(mode), None, None, None);
+            Ok(())
+        }).unwrap();
+
+        let info = shell_output_info(&output, true).unwrap();
+        assert!(info.mode_switch_supported);
+        assert!(!shell_output_info(&output, false).unwrap().mode_switch_supported);
+        assert_eq!(info.refresh_mhz, i64::from(alternate_refresh.refresh));
+        assert_eq!(info.scale_pct, 125);
+        assert_eq!(info.modes.iter().filter(|mode| mode.current).count(), 1);
+        assert!(info.modes.iter().any(|mode| mode.preferred && !mode.current && mode.refresh_mhz == i64::from(initial.refresh)));
+    }
 }

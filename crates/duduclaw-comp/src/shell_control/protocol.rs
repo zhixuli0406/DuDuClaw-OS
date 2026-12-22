@@ -229,9 +229,8 @@ pub enum ShellControlRequest {
     ///
     /// The CD-2 shadow workspace's headless output (`DuduclawComp::
     /// shadow_output`) is always excluded — it is not a screen a human can
-    /// see, same exclusion `state.rs::primary_output` already applies. See
-    /// `mod.rs`'s module doc for the full wire shape and for why
-    /// `mode_switch_supported` is always `false` on this build.
+    /// see, same exclusion `state.rs::primary_output` already applies.
+    /// `mode_switch_supported` is reported per output.
     GetOutputs,
     /// `{"op":"set_output_mode","params":{"output":"Virtual-1","width":1920,
     /// "height":1080,"refresh_mhz":60000}}` — switch an output to one of its
@@ -245,11 +244,8 @@ pub enum ShellControlRequest {
     /// (`{"width":3.5}`, `{"width":"1920"}`) is still `parse_error`: that
     /// genuinely IS a schema violation, not an out-of-range mode.
     ///
-    /// This ACTION is always audited — but on this build it always answers
-    /// `mode_switch_unsupported` for an otherwise-valid request. See
-    /// `mod.rs`'s module doc for exactly why (a real modeset would need
-    /// backend-lifecycle restructuring out of scope for this socket) and
-    /// why that is the honest answer rather than a coerced success.
+    /// Always audited. A successful request returns the current output rows.
+    /// Unsupported backends can only accept the already active mode.
     SetOutputMode { output: String, width: i64, height: i64, refresh_mhz: i64 },
     /// `{"op":"set_output_scale","params":{"output":"Virtual-1","scale_pct":125}}`
     /// — switch an output's UI scale factor.
@@ -419,10 +415,8 @@ impl ShellControlRequest {
     /// (agent reaching those would let it hand the wheel to/from itself),
     /// `take_shell_intents` drains a HUMAN global-hotkey queue, and
     /// `set_session_locked` is a security-relevant signal the session shell
-    /// alone should ever send. `set_output_mode` is also excluded even
-    /// though it always refuses today (see `mod.rs`'s doc) — narrowest
-    /// allowlist that satisfies the task, not "whatever happens to be
-    /// harmless right now".
+    /// alone should ever send. `set_output_mode` remains Human-only because
+    /// it reconfigures the connector's scanout and the desktop layout.
     pub fn agent_allowed(&self) -> bool {
         matches!(
             self,
@@ -489,35 +483,19 @@ pub struct ShellOutputInfo {
     /// by reading `Output::change_current_state`/`set_preferred`'s own
     /// source, not assumed).
     pub modes: Vec<ShellOutputMode>,
-    /// Whether `set_output_mode` can actually apply a mode change to this
-    /// output on this build. **Always `false`** today — see `mod.rs`'s
-    /// module doc for the concrete reason. Per-output (not a global
-    /// constant) so a future round that lands real modesetting for one
-    /// backend does not have to lie about the other.
+    /// Whether the backend supports changing to another advertised mode.
     pub mode_switch_supported: bool,
 }
 
-/// True iff `(width, height, refresh_mhz)` exactly matches one of `modes` —
-/// the "is this a real, known mode for this output" check `set_output_mode`
-/// needs before it can even consider a switch. Pure and typed against
-/// `smithay::output::Mode` directly (a plain, GPU-free struct — both
-/// backends construct it the same way, e.g. `winit_backend.rs`'s
-/// `Mode { size: backend.window_size(), refresh: 60_000 }`), so this is
-/// testable with no real backend, same reasoning `codrive::window_target`'s
-/// pure matching functions already established for this crate.
-///
-/// `i64 -> i32` uses `try_from`, never `as`: a caller-sent value outside
-/// `i32`'s range (only pre-filtered to `> 0` by `listener::validate`, which
-/// has no access to the real output and so cannot bound the top) must read
-/// as "not a match" — never wrap into a bogus in-range value via a lossy
-/// cast, which could otherwise coincide with a real mode by accident.
-pub(crate) fn mode_request_matches(width: i64, height: i64, refresh_mhz: i64, modes: &[Mode]) -> bool {
-    let (Ok(w), Ok(h), Ok(refresh)) =
-        (i32::try_from(width), i32::try_from(height), i32::try_from(refresh_mhz))
-    else {
-        return false;
-    };
-    modes.iter().any(|m| m.size.w == w && m.size.h == h && m.refresh == refresh)
+/// Match the exact timing and size of an advertised mode.
+pub(crate) fn find_output_mode(width: i64, height: i64, refresh_mhz: i64, modes: &[Mode]) -> Option<Mode> {
+    let size = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+    let refresh = i32::try_from(refresh_mhz).ok()?;
+    if size.0 <= 0 || size.1 <= 0 || refresh <= 0 {
+        return None;
+    }
+    let requested = Mode { size: size.into(), refresh };
+    modes.iter().copied().find(|mode| *mode == requested)
 }
 
 /// One `list_windows` row. `app_id`/`title` mirror
@@ -1324,12 +1302,12 @@ mod tests {
         }
     }
 
-    // ── `mode_request_matches` — pure, no real backend needed ──────────────
+    // ── `find_output_mode` — pure, no real backend needed ──────────────
 
     #[test]
     fn mode_request_matches_an_exact_known_mode() {
         let modes = [Mode { size: (1920, 1080).into(), refresh: 60000 }];
-        assert!(mode_request_matches(1920, 1080, 60000, &modes));
+        assert_eq!(find_output_mode(1920, 1080, 60000, &modes), Some(modes[0]));
     }
 
     #[test]
@@ -1337,26 +1315,26 @@ mod tests {
         // All three fields must match — a mode is the whole triple, not
         // just its resolution.
         let modes = [Mode { size: (1920, 1080).into(), refresh: 60000 }];
-        assert!(!mode_request_matches(1920, 1080, 144000, &modes));
+        assert!(find_output_mode(1920, 1080, 144000, &modes).is_none());
     }
 
     #[test]
     fn mode_request_rejects_anything_not_in_the_list() {
         let modes = [Mode { size: (1920, 1080).into(), refresh: 60000 }];
-        assert!(!mode_request_matches(1280, 720, 60000, &modes));
+        assert!(find_output_mode(1280, 720, 60000, &modes).is_none());
     }
 
     #[test]
     fn mode_request_against_an_empty_list_never_matches() {
-        assert!(!mode_request_matches(1920, 1080, 60000, &[]));
+        assert!(find_output_mode(1920, 1080, 60000, &[]).is_none());
     }
 
     #[test]
     fn mode_request_out_of_i32_range_never_panics_and_never_matches() {
         let modes = [Mode { size: (1920, 1080).into(), refresh: 60000 }];
-        assert!(!mode_request_matches(9_999_999_999_999, 1080, 60000, &modes));
-        assert!(!mode_request_matches(1920, i64::MIN, 60000, &modes));
-        assert!(!mode_request_matches(1920, 1080, i64::MAX, &modes));
+        assert!(find_output_mode(9_999_999_999_999, 1080, 60000, &modes).is_none());
+        assert!(find_output_mode(1920, i64::MIN, 60000, &modes).is_none());
+        assert!(find_output_mode(1920, 1080, i64::MAX, &modes).is_none());
     }
 
     // ── A7c: agent_allowed — the closed allowlist an Agent-authority peer

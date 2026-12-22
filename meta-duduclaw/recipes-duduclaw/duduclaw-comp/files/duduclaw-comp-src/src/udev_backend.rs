@@ -21,12 +21,14 @@
 //! - Connector enumeration on that one GPU: every **connected** connector
 //!   gets its preferred mode, a free CRTC, a `DrmSurface`, and a wayland
 //!   `Output` mapped left-to-right into the shared `Space`.
-//! - GBM allocator + EGL/GLES renderer, one `GbmBufferedSurface` swapchain
+//! - GBM allocator + EGL/GLES renderer, one `DrmCompositor` swapchain
 //!   per output.
 //! - libinput seat feeding the **existing** `DuduclawComp::process_input_event`
 //!   path — no new input semantics, no second copy of the codrive
 //!   freeze/emergency-stop rules.
 //! - Damage-driven, on-demand repaint (see "Repaint scheduling" below).
+//! - Live resolution and refresh changes for modes advertised by atomic DRM
+//!   connectors. The current mode is published only after the KMS commit.
 //!
 //! What is **NOT** implemented, and is not pretended to be:
 //!
@@ -62,8 +64,7 @@
 //!   handback semantics this work package is explicitly forbidden to
 //!   change. Session **pause/activate** events *are* handled, so an
 //!   externally-driven VT switch (e.g. `chvt`) still works correctly.
-//! - **VRR, 10-bit colour, explicit sync fences on the plane.** `ARGB8888`/
-//!   `XRGB8888` only.
+//! - **VRR and 10-bit colour.** `ARGB8888` / `XRGB8888` only.
 //!
 //! ## Repaint scheduling (the CPU requirement)
 //!
@@ -79,7 +80,7 @@
 //! 2. `dispatch_render` runs after every calloop dispatch and renders only
 //!    the outputs whose `needs_redraw` flag is set and that are not already
 //!    waiting on a page flip.
-//! 3. `render_output` returns `damage: None` when the frame is pixel-identical
+//! 3. `render_frame` returns `is_empty` when the frame is pixel-identical
 //!    to the last one. In that case **no page flip is queued at all** — the
 //!    scanout keeps showing the buffer it already has and the process goes
 //!    back to blocking in `epoll`.
@@ -103,14 +104,18 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
             Fourcc,
         },
-        drm::{DrmDevice, DrmDeviceFd, DrmEvent, GbmBufferedSurface},
+        drm::{
+            compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement},
+            exporter::gbm::GbmFramebufferExporter,
+            DrmDevice, DrmDeviceFd, DrmEvent,
+        },
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{damage::OutputDamageTracker, gles::GlesRenderer, gles::GlesTexture, Bind},
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer, gles::GlesTexture},
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent},
     },
-    output::{Mode as WlMode, Output, PhysicalProperties, Subpixel},
+    output::{Mode as WlMode, Output, OutputModeSource, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{
             timer::{TimeoutAction, Timer},
@@ -136,7 +141,7 @@ use crate::{render::CodriveElement, state::DuduclawComp, CalloopData};
 /// so a nested dev run and a real-hardware run look identical.
 const CLEAR_COLOR: [f32; 4] = [0.1, 0.1, 0.1, 1.0];
 
-/// Colour formats offered to `GbmBufferedSurface`, in preference order.
+/// Colour formats offered to `DrmCompositor`, in preference order.
 /// Deliberately 8-bit only — see the module doc's "not implemented" list.
 const SUPPORTED_FORMATS: &[Fourcc] = &[Fourcc::Argb8888, Fourcc::Xrgb8888];
 
@@ -187,7 +192,14 @@ pub struct UdevBackendState {
     throttle_armed: bool,
 }
 
-/// One scanout pipeline: connector → CRTC → swapchain → wayland `Output`.
+type KmsCompositor = DrmCompositor<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    (),
+    DrmDeviceFd,
+>;
+
+/// One scanout pipeline: connector → CRTC → swapchain → Wayland `Output`.
 struct SurfaceData {
     /// Purely informational (logs / vblank routing).
     crtc: crtc::Handle,
@@ -195,12 +207,15 @@ struct SurfaceData {
     output: Output,
     /// Held so the `wl_output` global lives as long as the surface does.
     _global: GlobalId,
-    gbm_surface: GbmBufferedSurface<GbmAllocator<DrmDeviceFd>, ()>,
-    damage_tracker: OutputDamageTracker,
+    connector: connector::Handle,
+    compositor: KmsCompositor,
+    /// If KMS refused to restore the pending mode, keep the active scanout
+    /// and avoid rendering the failed mode until recovery succeeds.
+    restore_mode: Option<PendingModeRestore>,
     /// Set by `dispatch_render` from the compositor-wide
     /// `DuduclawComp::pending_redraw`; cleared when this output is composited.
     needs_redraw: bool,
-    /// True between `queue_buffer` and the matching vblank. Rendering again
+    /// True between `queue_frame` and the matching vblank. Rendering again
     /// while true would starve the swapchain.
     awaiting_vblank: bool,
     /// When the last composite happened, for [`min_render_gap`] throttling of
@@ -208,6 +223,26 @@ struct SurfaceData {
     last_render: Instant,
     /// Cached from the output mode so the throttle doesn't re-read it.
     frame_interval: Duration,
+}
+
+struct PendingModeRestore {
+    mode: drm::control::Mode,
+    retry: ModeRestoreRetry,
+}
+
+#[derive(Default)]
+struct ModeRestoreRetry {
+    retry_at: Option<Instant>,
+}
+
+impl ModeRestoreRetry {
+    fn due(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn attempted(&mut self, now: Instant) {
+        self.retry_at = Some(now + TICK_IDLE);
+    }
 }
 
 /// Minimum gap between two composites of the same output when the previous
@@ -359,7 +394,7 @@ pub fn init_udev(
     );
 
     // ---- 5. connectors → outputs ------------------------------------
-    let surfaces = build_surfaces(&mut drm, &allocator, &render_formats, data)?;
+    let surfaces = build_surfaces(&mut drm, &gbm, &allocator, &render_formats, data)?;
     if surfaces.is_empty() {
         return Err(UdevInitError::NoOutput(format!(
             "no connected connector on {} could be given a CRTC",
@@ -435,10 +470,15 @@ pub fn init_udev(
                         tracing::error!(error = %e, "udev: DrmDevice::activate failed");
                     }
                     for s in udev.surfaces.iter_mut() {
-                        if let Err(e) = s.gbm_surface.surface().reset_state() {
-                            tracing::warn!(error = %e, connector = %s.connector_name, "udev: DrmSurface::reset_state failed");
+                        if let Err(e) = s.compositor.reset_state() {
+                            tracing::warn!(error = %e, connector = %s.connector_name, "udev: failed to reset the CRTC state");
                         }
-                        s.gbm_surface.reset_buffers();
+                        // The old pending vblank may have been lost while inactive.
+                        if let Err(e) = s.compositor.frame_submitted() {
+                            tracing::warn!(error = %e, connector = %s.connector_name, "udev: failed to retire the pre-pause frame");
+                        }
+                        s.compositor.reset_buffers();
+                        let _ = s.restore_pending_mode(Instant::now());
                         s.awaiting_vblank = false;
                         s.needs_redraw = true;
                     }
@@ -475,6 +515,13 @@ pub fn init_udev(
         .handle()
         .insert_source(Timer::immediate(), move |_, _, data: &mut CalloopData| {
             let now = Instant::now();
+            if let Some(udev) = data.udev.as_mut().filter(|udev| udev.session_active) {
+                for surface in &mut udev.surfaces {
+                    if surface.restore_mode.as_ref().is_some_and(|restore| restore.retry.due(now)) {
+                        let _ = surface.restore_pending_mode(now);
+                    }
+                }
+            }
             // These two are per-redraw hooks on the winit backend. On an
             // on-demand backend "per redraw" can mean "never", so they get
             // their own clock.
@@ -539,6 +586,7 @@ pub fn init_udev(
 /// `codrive::SHADOW_ORIGIN` (`(0, 100_000)`) and can never collide with them.
 fn build_surfaces(
     drm: &mut DrmDevice,
+    gbm: &GbmDevice<DrmDeviceFd>,
     allocator: &GbmAllocator<DrmDeviceFd>,
     render_formats: &smithay::backend::allocator::format::FormatSet,
     data: &mut CalloopData,
@@ -582,19 +630,6 @@ fn build_surfaces(
             }
         };
 
-        let gbm_surface = match GbmBufferedSurface::new(
-            drm_surface,
-            allocator.clone(),
-            SUPPORTED_FORMATS,
-            render_formats.clone(),
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(connector = %name, error = %e, "udev: GbmBufferedSurface::new failed, skipping this connector");
-                continue;
-            }
-        };
-
         let wl_mode = WlMode::from(drm_mode);
         let (phys_w, phys_h) = info.size().unwrap_or((0, 0));
         let output = Output::new(
@@ -606,7 +641,6 @@ fn build_surfaces(
                 model: "duduclaw-comp (drm)".into(),
             },
         );
-        let global = output.create_global::<DuduclawComp>(&data.display_handle);
         // `Transform::Normal`, unlike the winit backend's `Flipped180` — the
         // flip there is a winit/EGL surface-orientation quirk, not something
         // real scanout needs.
@@ -629,6 +663,29 @@ fn build_surfaces(
             Some((next_x, 0).into()),
         );
         output.set_preferred(wl_mode);
+        for mode in info.modes().iter().copied().map(WlMode::from).filter(valid_mode) {
+            output.add_mode(mode);
+        }
+
+        let compositor = match DrmCompositor::new(
+            &output,
+            drm_surface,
+            None,
+            allocator.clone(),
+            GbmFramebufferExporter::new(gbm.clone(), None),
+            SUPPORTED_FORMATS.iter().copied(),
+            render_formats.clone(),
+            drm.cursor_size(),
+            None,
+        ) {
+            Ok(compositor) => compositor,
+            Err(e) => {
+                tracing::error!(connector = %name, error = %e, "udev: failed to initialize the KMS compositor");
+                continue;
+            }
+        };
+
+        let global = output.create_global::<DuduclawComp>(&data.display_handle);
         data.state.space.map_output(&output, (next_x, 0));
 
         tracing::info!(
@@ -640,15 +697,18 @@ fn build_surfaces(
             "udev: output created"
         );
 
-        next_x += wl_mode.size.w;
+        if let Some(geometry) = data.state.space.output_geometry(&output) {
+            next_x = next_x.saturating_add(geometry.size.w);
+        }
         used_crtcs.push(crtc);
         surfaces.push(SurfaceData {
             crtc,
             connector_name: name,
-            damage_tracker: OutputDamageTracker::from_output(&output),
             output,
             _global: global,
-            gbm_surface,
+            connector: info.handle(),
+            compositor,
+            restore_mode: None,
             needs_redraw: true,
             awaiting_vblank: false,
             last_render: Instant::now() - Duration::from_secs(60),
@@ -662,11 +722,13 @@ fn build_surfaces(
 /// Preferred mode if the connector declares one, otherwise the first mode it
 /// lists (which the kernel orders best-first).
 fn pick_mode(info: &connector::Info) -> Option<drm::control::Mode> {
-    info.modes()
-        .iter()
-        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .or_else(|| info.modes().first())
-        .copied()
+    let modes = info.modes().iter().copied().filter(|mode| valid_mode(&WlMode::from(*mode)));
+    modes.clone().find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .or_else(|| modes.into_iter().next())
+}
+
+fn valid_mode(mode: &WlMode) -> bool {
+    mode.size.w > 0 && mode.size.h > 0 && mode.refresh > 0
 }
 
 /// First CRTC reachable from any of this connector's encoders that no
@@ -703,7 +765,7 @@ fn on_vblank(data: &mut CalloopData, crtc: crtc::Handle) {
     {
         let s = &mut udev.surfaces[idx];
         s.awaiting_vblank = false;
-        if let Err(e) = s.gbm_surface.frame_submitted() {
+        if let Err(e) = s.compositor.frame_submitted() {
             tracing::error!(error = %e, connector = %s.connector_name, "udev: frame_submitted failed");
         }
     }
@@ -738,6 +800,9 @@ pub fn dispatch_render(data: &mut CalloopData) {
     let mut retry_after: Option<Duration> = None;
     for idx in 0..udev.surfaces.len() {
         let s = &udev.surfaces[idx];
+        if s.restore_mode.is_some() {
+            continue;
+        }
         let since = now.duration_since(s.last_render);
         if should_render(s.needs_redraw, s.awaiting_vblank, since, s.frame_interval) {
             render_surface(state, display_handle, udev, idx);
@@ -780,18 +845,33 @@ fn render_surface(
     udev: &mut UdevBackendState,
     idx: usize,
 ) {
-    let UdevBackendState {
-        renderer,
-        surfaces,
-        pip_texture,
-        pip_damage_tracker,
-        ..
-    } = udev;
-    let surface = &mut surfaces[idx];
-    surface.needs_redraw = false;
-    surface.last_render = Instant::now();
+    let output = udev.surfaces[idx].output.clone();
+    let Some(mode) = output.current_mode() else {
+        return;
+    };
+    if let Err(error) = udev.render_kms_frame(state, idx, mode) {
+        tracing::error!(%error, output = %output.name(), "udev: failed to render or queue the frame");
+        return;
+    }
 
-    let output = surface.output.clone();
+    let elapsed = state.start_time.elapsed();
+    state.space.elements().for_each(|window| {
+        window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()))
+    });
+    state.send_cursor_frames(&output, elapsed);
+    state.send_layer_frames_and_cleanup(&output, elapsed);
+    state.space.refresh();
+    state.popups.cleanup();
+    let _ = display_handle.flush_clients();
+}
+
+fn output_elements(
+    state: &mut DuduclawComp,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    mode: WlMode,
+    pip: Option<(&mut Option<GlesTexture>, &mut OutputDamageTracker)>,
+) -> Vec<CodriveElement> {
     // Custom render elements are built in this output's own coordinate
     // space, but the two codrive cursors and the highlight box live in the
     // global logical space of `Space`. On a single output at (0, 0) — the
@@ -803,12 +883,12 @@ fn render_surface(
     // reused below for the mode indicator's frame instead of the raw
     // physical `Mode::size` every caller here used to feed it mislabeled as
     // `Logical` (only harmless while scale was always 1.0).
-    let output_geo = state.space.output_geometry(&output).unwrap_or_default();
+    let output_geo = state.space.output_geometry(output).unwrap_or_default();
     let output_loc = output_geo.loc;
     let offset = Point::<f64, Logical>::from((-(output_loc.x as f64), -(output_loc.y as f64)));
     // Single source of truth for every overlay element built below — see
     // `render::output_render_scale`'s own doc.
-    let scale = crate::render::output_render_scale(&output);
+    let scale = crate::render::output_render_scale(output);
 
     let now = Instant::now();
     let agent_pos = state.agent_seat.get_pointer().unwrap().current_location() + offset;
@@ -853,90 +933,146 @@ fn render_surface(
     // mode to catch up with a session that just started or ended.
     state.codrive_sync_mode();
 
-    // PiP preview of the shadow workspace goes on the first output only —
-    // it is a single fixed-corner overlay, not a per-monitor decoration.
-    if idx == 0 {
-        let mode_size = surface.gbm_surface.current_mode().size();
-        let size = smithay::utils::Size::from((mode_size.0 as i32, mode_size.1 as i32));
-        if let Some(pip) = state.codrive_render_pip(renderer, pip_texture, pip_damage_tracker, size) {
+    if let Some((pip_texture, pip_damage_tracker)) = pip {
+        if let Some(pip) = state.codrive_render_pip(renderer, pip_texture, pip_damage_tracker, mode.size) {
             elements.push(CodriveElement::Pip(pip));
         }
     }
 
-    // WM-2: fold the per-window decorations and the windows themselves into
-    // one interleaved list. Replaces `desktop::space::render_output`, which
-    // could only stack every custom element above every window — see
-    // `decor/paint.rs`'s module doc. Built BEFORE `next_buffer`/`bind`, like
-    // the cursor and PiP elements above, so nothing holds a second mutable
-    // borrow of the renderer across the bind.
-    let elements = state.build_output_elements(renderer, &output, elements);
+    state.build_output_elements(renderer, output, elements)
+}
 
-    let (mut dmabuf, age) = match surface.gbm_surface.next_buffer() {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!(error = %e, connector = %surface.connector_name, "udev: next_buffer failed — skipping this frame");
-            return;
+impl SurfaceData {
+    fn restore_pending_mode(&mut self, now: Instant) -> Result<(), &'static str> {
+        if let Some(restore) = &mut self.restore_mode {
+            restore.retry.attempted(now);
+            self.compositor.use_mode(restore.mode).map_err(|error| {
+                tracing::error!(%error, connector = %self.connector_name, "udev: failed to restore the pending mode");
+                "mode_rollback_failed"
+            })?;
+            self.restore_mode = None;
+            self.needs_redraw = true;
         }
-    };
-
-    let damage: Option<Vec<smithay::utils::Rectangle<i32, smithay::utils::Physical>>>;
-    let sync;
-    {
-        let mut framebuffer = match renderer.bind(&mut dmabuf) {
-            Ok(fb) => fb,
-            Err(e) => {
-                tracing::error!(error = %e, connector = %surface.connector_name, "udev: renderer.bind failed — skipping this frame");
-                return;
-            }
-        };
-        match surface.damage_tracker.render_output(
-            renderer,
-            &mut framebuffer,
-            age as usize,
-            &elements,
-            CLEAR_COLOR,
-        ) {
-            Ok(res) => {
-                damage = res.damage.cloned();
-                sync = res.sync;
-            }
-            Err(e) => {
-                tracing::error!(error = ?e, connector = %surface.connector_name, "udev: render_output failed — skipping this frame");
-                return;
-            }
-        }
+        Ok(())
     }
-
-    if let Some(damage) = damage {
-        // Something actually changed — pay for a page flip.
-        match surface.gbm_surface.queue_buffer(Some(sync), Some(damage), ()) {
-            Ok(()) => surface.awaiting_vblank = true,
-            Err(e) => {
-                tracing::error!(error = %e, connector = %surface.connector_name, "udev: queue_buffer failed");
-            }
-        }
-    } else {
-        // Pixel-identical frame. Do NOT flip: the scanout already shows this
-        // exact content. This branch is the entire reason idle CPU is not
-        // pinned the way the cage+winit stack was.
-        tracing::trace!(connector = %surface.connector_name, "udev: no damage — skipping page flip");
-    }
-
-    let elapsed = state.start_time.elapsed();
-    state.space.elements().for_each(|window| {
-        window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()))
-    });
-    // CUR-1: see the identical call in `winit_backend.rs` — a client-provided
-    // cursor surface lives outside `space` and needs its own frame callback.
-    state.send_cursor_frames(&output, elapsed);
-    // WM-3: and so do layer surfaces (`crate::layer_shell`).
-    state.send_layer_frames_and_cleanup(&output, elapsed);
-    state.space.refresh();
-    state.popups.cleanup();
-    let _ = display_handle.flush_clients();
 }
 
 impl UdevBackendState {
+    fn render_kms_frame(
+        &mut self,
+        state: &mut DuduclawComp,
+        idx: usize,
+        mode: WlMode,
+    ) -> Result<bool, String> {
+        let surface = &mut self.surfaces[idx];
+        surface.needs_redraw = false;
+        surface.last_render = Instant::now();
+        let pip = (idx == 0).then_some((&mut self.pip_texture, &mut self.pip_damage_tracker));
+        let elements = output_elements(state, &mut self.renderer, &surface.output, mode, pip);
+        // Compose all elements in GLES, as before. Keep scanout on the
+        // primary plane and avoid changing hardware-plane allocation mid-mode.
+        let frame = surface.compositor.render_frame(
+            &mut self.renderer, &elements, CLEAR_COLOR, FrameFlags::empty(),
+        ).map_err(|error| format!("{error:?}"))?;
+        if frame.is_empty {
+            return Ok(false);
+        }
+        if frame.needs_sync() {
+            if let PrimaryPlaneElement::Swapchain(element) = frame.primary_element {
+                element.sync.wait().map_err(|error| format!("{error:?}"))?;
+            }
+        }
+
+        // With no flip in flight queue_frame submits immediately, including
+        // a pending modeset. Smithay retains the scanout slot until vblank,
+        // where frame_submitted transfers it to current_frame.
+        surface.compositor.queue_frame(()).map_err(|error| format!("{error:?}"))?;
+        surface.awaiting_vblank = true;
+        Ok(true)
+    }
+
+    pub(crate) fn mode_switch_supported(&self, output: &Output) -> bool {
+        self.surfaces.iter().any(|surface| {
+            surface.output == *output && !surface.compositor.surface().is_legacy()
+        })
+    }
+
+    pub(crate) fn set_output_mode(
+        &mut self,
+        state: &mut DuduclawComp,
+        output: &Output,
+        requested: WlMode,
+    ) -> Result<(), &'static str> {
+        let idx = self.surfaces.iter().position(|surface| surface.output == *output)
+            .ok_or("mode_switch_unsupported")?;
+        let surface = &mut self.surfaces[idx];
+        if surface.compositor.surface().is_legacy() {
+            return Err("mode_switch_unsupported");
+        }
+        if !self.session_active || !surface.compositor.surface().is_active() {
+            return Err("output_inactive");
+        }
+        if surface.awaiting_vblank {
+            return Err("output_busy");
+        }
+        surface.restore_pending_mode(Instant::now())?;
+        let connector = self.drm.get_connector(surface.connector, false).map_err(|error| {
+            tracing::warn!(%error, output = %output.name(), "udev: failed to query modes");
+            "output_inactive"
+        })?;
+        if connector.state() != connector::State::Connected {
+            return Err("output_inactive");
+        }
+        let previous = surface.compositor.pending_mode();
+        let target = connector.modes().iter().copied().find(|mode| WlMode::from(*mode) == requested)
+            .ok_or("invalid_mode")?;
+        surface.compositor.use_mode(target).map_err(|error| {
+            tracing::warn!(%error, output = %output.name(), "udev: KMS rejected the mode");
+            "mode_switch_failed"
+        })?;
+        // Stage the new geometry for rendering without exposing it to clients.
+        surface.compositor.set_output_mode_source(OutputModeSource::Static {
+            size: requested.size,
+            scale: output.current_scale().fractional_scale().into(),
+            transform: output.current_transform(),
+        });
+        commit_staged_mode(
+            self,
+            |backend| {
+                let result = backend.render_kms_frame(state, idx, requested);
+                backend.surfaces[idx].compositor.set_output_mode_source(OutputModeSource::from(output));
+                if !matches!(result, Ok(true)) {
+                    tracing::warn!(?result, output = %output.name(), "udev: mode frame was not committed");
+                }
+                result
+            },
+            |backend| {
+                let surface = &mut backend.surfaces[idx];
+                surface.restore_mode = Some(PendingModeRestore { mode: previous, retry: ModeRestoreRetry::default() });
+                surface.restore_pending_mode(Instant::now())
+            },
+        )?;
+
+        output.change_current_state(Some(requested), None, None, None);
+        self.surfaces[idx].frame_interval = min_render_gap(requested.refresh);
+        // Restore adjacent logical output positions after a resize.
+        let mut x = 0i32;
+        for surface in &self.surfaces {
+            let location = (x, 0).into();
+            if surface.output.current_location() != location {
+                surface.output.change_current_state(None, None, None, Some(location));
+            }
+            state.space.map_output(&surface.output, location);
+            if let Some(geometry) = state.space.output_geometry(&surface.output) {
+                x = x.saturating_add(geometry.size.w);
+            }
+        }
+        state.rearrange_layers();
+        state.reapply_window_policy_all();
+        state.queue_redraw();
+        Ok(())
+    }
+
     /// Seat name this backend runs on — logged at shutdown and useful in
     /// tests/diagnostics.
     pub fn seat_name(&self) -> String {
@@ -944,9 +1080,65 @@ impl UdevBackendState {
     }
 }
 
+/// Publish only when a real modeset frame reached KMS. An empty frame can
+/// leave a staged mode pending just as a failed render or commit can.
+fn commit_staged_mode<T>(
+    backend: &mut T,
+    commit: impl FnOnce(&mut T) -> Result<bool, String>,
+    restore: impl FnOnce(&mut T) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if matches!(commit(backend), Ok(true)) {
+        return Ok(());
+    }
+    restore(backend)?;
+    Err("mode_switch_failed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_retry_is_throttled_even_during_fast_housekeeping() {
+        let start = Instant::now();
+        let mut retry = ModeRestoreRetry::default();
+        assert!(retry.due(start));
+        retry.attempted(start);
+        assert!(!retry.due(start + Duration::from_millis(100)));
+        assert!(retry.due(start + TICK_IDLE));
+        retry.attempted(start + TICK_IDLE);
+        assert!(!retry.due(start + TICK_IDLE + Duration::from_millis(100)));
+        assert!(retry.due(start + TICK_IDLE * 2));
+    }
+
+    #[test]
+    fn committed_modeset_does_not_restore_pending_mode() {
+        let mut pending = 144_000;
+        assert_eq!(
+            commit_staged_mode(&mut pending, |_| Ok(true), |_| panic!("already committed")),
+            Ok(()),
+        );
+        assert_eq!(pending, 144_000);
+    }
+
+    #[test]
+    fn empty_and_failed_modesets_restore_pending_mode() {
+        for failure in [Ok(false), Err("render error".into()), Err("commit error".into())] {
+            let mut pending = 144_000;
+            let result = commit_staged_mode(&mut pending, |_| failure, |mode| {
+                *mode = 60_000;
+                Ok(())
+            });
+            assert_eq!(result, Err("mode_switch_failed"));
+            assert_eq!(pending, 60_000);
+        }
+    }
+
+    #[test]
+    fn modeset_rollback_failure_cannot_report_success() {
+        let result = commit_staged_mode(&mut (), |_| Ok(false), |_| Err("mode_rollback_failed"));
+        assert_eq!(result, Err("mode_rollback_failed"));
+    }
 
     #[test]
     fn sixty_hertz_gap_is_one_frame() {

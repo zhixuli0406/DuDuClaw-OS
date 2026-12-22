@@ -82,6 +82,7 @@ do_install() {
 
     # Root helper for the menu (logs and the two restarts): socket-activated,
     # one instance per connection (see the units' headers).
+    install -d "${D}${systemd_system_unitdir}"
     install -m 0644 ${UNPACKDIR}/duduclaw-maint-helper.socket \
         ${D}${systemd_system_unitdir}/duduclaw-maint-helper.socket
     install -m 0644 ${UNPACKDIR}/duduclaw-maint-helper@.service \

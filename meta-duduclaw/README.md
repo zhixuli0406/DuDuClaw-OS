@@ -89,6 +89,50 @@ meta-duduclaw/
 | `duduclaw-image` | `duduclaw-sysd` + `duduclaw` payload on top of `-minimal` | Building block |
 | `duduclaw-image-minimal` | Console-only UKI + systemd-boot image | Bring-up / smoke |
 
+### Optional protected daemons
+
+`duduclaw-spawnd` and `duduclaw-updated` are base packages from DuDuClaw
+`v1.88.0` (`df4c5a7feca7067fc982d498f58d3fb7de90262c`). Build the recipes
+by name or add the packages to an integration image in `local.conf`:
+
+```bitbake
+IMAGE_INSTALL:append = " duduclaw-spawnd duduclaw-updated"
+```
+
+Both units are disabled by default. Protected deployment must provision the
+upstream accounts, trust, slot state and runtime evidence before enabling the
+services. Install both packages together for protected deployment. Spawnd owns
+the shared `duduclaw-tcb.slice` definition, including its 512 MiB memory
+reservation, which updated also uses.
+
+Full spawnd activation requires the account management tools from `shadow`,
+`getent` from `glibc-utils`, `mkfs.ext4` from `e2fsprogs-mke2fs`, and the
+SSH client and key generator from `openssh-ssh` and `openssh-keygen`. The
+image must provide GNU `id` from `coreutils` for `id --groups`.
+
+The spawnd control socket is systemd-activated and owned by
+`root:duduclaw` with mode `0660`. Spawnd creates `allocation.sock` itself.
+Its allocation journal uses schema 3 and its socket accepts wire schemas 1
+and 2. Updated creates its control socket with mode `0660` and owner
+`root:<gateway gid>`. Set `DUDUCLAW_BOOTSTRAP_ROOT_SHA256` in BitBake
+configuration to the independently published lowercase root fingerprint.
+An empty value disables bootstrap staging.
+
+Refresh the checked-in source workspaces, lockfiles and crate fetch lists from
+the layer repository root with Python 3.11+, Cargo, rsync and a populated Cargo
+registry cache:
+
+```sh
+scripts/sync-protected-daemons.sh /path/to/DuDuClaw
+```
+
+The script reads the pinned Git objects and resolves both production
+workspaces offline. BitBake fetches the lockfile's checksummed registry crates
+in `do_fetch` and compiles with Cargo's frozen mode.
+Cargo and CMake honor Yocto's `PARALLEL_MAKE` up to four jobs, including the
+single-job limit from `kas/serial1.yml`. An explicit Cargo jobs flag within
+that limit can reduce parallelism further.
+
 ### Service accounts and privileges
 
 In the layer since 2026-10-15 and shipped in v0.4.0 (rootless gateway; v0.3.0

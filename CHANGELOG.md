@@ -10,6 +10,7 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 ### Added
 - **維護模式 SSH 登入**：管理員可由受信任的本機佈署或離線掛載登錄公鑰。Dropbear 只接受 `duduclaw-maintenance` 帳號的公鑰登入，禁止 root、密碼登入及 TCP 轉送。公鑰存於 `/data/maintenance-ssh/authorized_keys`，工廠重置時清除。
 - **儲存庫 CI**：檢查發佈版號、shell 語法、開機日誌判定與維護 SSH、官網 JSON-LD 和 compositor 的 Yocto 快照。
+- **Optional protected daemon packages**. The Yocto layer can build `duduclaw-spawnd` and `duduclaw-updated` from platform v1.88.0 with offline Cargo compilation. Image inclusion and service activation are opt-in.
 - **官網的 SEO／GEO 檔案**（`website/`）：兩頁加上 `robots` meta、canonical 與 hreflang（`zh-TW`、`x-default`）；首頁加 JSON-LD（`Organization` 為 Dudu Technology Ltd.／嘟嘟數位科技有限公司，`SoftwareApplication` 寫 v0.4.0、pre-GA、所有驗證在 QEMU、Apache-2.0），下載頁加 `BreadcrumbList`。新增 `robots.txt`（明列允許 GPTBot、ClaudeBot、PerplexityBot、Google-Extended 等 AI 爬蟲，列出 `sitemap.xml` 與文件站的 `docs/sitemap-index.xml`）、`sitemap.xml`、`llms.txt` 與 `llms-full.txt`，內容取自兩頁現有文案與 `site.js` 的 `RELEASE`。這組檔案原本寫在 #15 的分支上（v0.3.0 時的內容），#15 關閉沒有合併，正式站的 `/robots.txt`、`/llms.txt` 一直是 404；這次在 C1 版面上重做，版本與公司名稱改成現況。`scripts/build-site.sh` 組完 `_site/` 會檢查這四個檔案都在。`deploy/cloudrun/mime.types` 的 `.xml` 改送 `application/xml`，`nginx.conf` 加 `charset utf-8`，`.txt` 送 `text/plain; charset=utf-8`。`website/README.md` 補上 SEO 一節與出新版時要改的地方。
 
 ### Changed

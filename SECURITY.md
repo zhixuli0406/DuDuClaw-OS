@@ -132,11 +132,31 @@ hardware.
 - SSH (dropbear) is off by default on both editions. The dashboard's
   maintenance mode starts it and opens port 22 in the default-deny
   firewall; closing the window stops dropbear, ends every session and
-  closes the port. No account can log in over SSH yet (root is locked), so
-  the switch currently controls only the port.
+  closes the port. See [Maintenance SSH](#maintenance-ssh) for key enrollment
+  on development images.
 - What remains: kernel bugs reachable from an unprivileged user namespace,
   and whatever `duduclaw-sysd`'s request handlers allow a uid-1000 caller to
   do (that code is in the platform repo).
+
+## Maintenance SSH
+
+On development images, enroll the public key through trusted local
+provisioning or an offline mount of the persistent data partition. On a
+running device the directory is `/data/maintenance-ssh` (owner `root:root`,
+mode `0700`). Put the public keys into its `authorized_keys` file (one key
+per line, owner `root:root`, mode `0600`). It accepts up to 64 ED25519,
+RSA or NIST ECDSA public keys and blank or comment lines. The file may be
+up to 64 KiB, with a 4096-byte limit per line. Replace the file atomically
+when changing the enrolled keys.
+
+Open a maintenance window in the dashboard and enable SSH, then connect as
+`duduclaw-maintenance` with the private key that matches an enrolled public
+key. This is a dedicated unprivileged shell account. Dropbear rejects root and
+password login and disables TCP port forwarding. Close the maintenance window
+to terminate open sessions. Each window uses the keys enrolled when it opened.
+To revoke a key, close the window before replacing the file. The device stores
+its host key in the same persistent directory. Factory reset removes both the
+enrolled public keys and the host key.
 
 ## Disclosure Policy
 

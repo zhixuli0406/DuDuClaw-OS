@@ -1,0 +1,42 @@
+name: Repository checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Release version audit
+        run: scripts/release-os.sh audit
+      - name: Smoke log patterns
+        run: scripts/tests/smoke-patterns.sh
+      - name: Maintenance SSH
+        run: sudo bash scripts/tests/maintenance-ssh.sh
+      - name: Shell syntax
+        run: bash scripts/tests/shell-syntax.sh
+      - name: Website JSON-LD
+        run: python3 scripts/tests/website-jsonld.py
+      - name: Compositor snapshot parity
+        run: |
+          snapshot=meta-duduclaw/recipes-duduclaw/duduclaw-comp/files/duduclaw-comp-src
+          # The refresh script drops Cargo output and copies the repository license.
+          diff -rq -x LICENSE -x target crates/duduclaw-comp "$snapshot"
+          cmp LICENSE "$snapshot/LICENSE"
+      - name: Shell recipe snapshot parity
+        run: |
+          snapshots=meta-duduclaw/recipes-duduclaw/duduclaw-shell/files
+          diff -rq -x LICENSE -x target crates/duduclaw-shell "$snapshots/duduclaw-shell-src"
+          diff -rq -x LICENSE -x target crates/duduclaw-native-gui "$snapshots/duduclaw-native-gui"
+          cmp LICENSE "$snapshots/duduclaw-shell-src/LICENSE"
+          cmp LICENSE "$snapshots/duduclaw-native-gui/LICENSE"

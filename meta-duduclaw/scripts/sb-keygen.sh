@@ -290,6 +290,40 @@ gen_keypair "PK"        "DuDuClaw OS Platform Key"                    "$PK_KEY" 
 gen_keypair "KEK"       "DuDuClaw OS Key Exchange Key"                "$KEK_KEY"       "$KEK_CRT"
 gen_keypair "db"        "DuDuClaw OS Signature Database"              "$DB_KEY"        "$DB_CRT"
 gen_keypair "db-backup" "DuDuClaw OS Signature Database (Backup)"     "$DB_BACKUP_KEY" "$DB_BACKUP_CRT" "crt_only"
+# This policy key must survive Secure Boot key rotation and A/B updates.
+generate_pcr_keypair() (
+  umask 077
+  private="$OUT_DIR/pcr-private.pem"
+  public="$OUT_DIR/pcr-public.pem"
+  for path in "$private" "$public"; do
+    if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+      die "PCR key paths must be regular files"
+    fi
+  done
+  scratch="$(mktemp -d "$OUT_DIR/.pcr-keygen.XXXXXX")"
+  trap 'rm -f -- "$scratch/private.pem" "$scratch/public.pem"; rmdir "$scratch"' EXIT
+  if [[ ! -e "$private" ]]; then
+    [[ ! -e "$public" ]] || die "Existing PCR public key has no corresponding private key"
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$scratch/private.pem"
+    chmod 0400 "$scratch/private.pem"
+    mv -- "$scratch/private.pem" "$private"
+  fi
+  chmod 0400 "$private"
+  openssl pkey -passin pass: -in "$private" -pubout -out "$scratch/public.pem"
+  description="$(openssl rsa -pubin -in "$scratch/public.pem" -text -noout)" ||
+    die "PCR signing requires an RSA-2048 key"
+  grep -Eq '^(RSA )?Public-Key: \(2048 bit\)$' <<< "$description" ||
+    die "Retained PCR key is not RSA-2048. Review it before signing; it was not replaced."
+  if [[ -e "$public" ]]; then
+    cmp -s "$scratch/public.pem" "$public" ||
+      die "Existing PCR public key does not match the retained private key"
+  else
+    chmod 0444 "$scratch/public.pem"
+    mv -- "$scratch/public.pem" "$public"
+  fi
+  chmod 0444 "$public"
+)
+generate_pcr_keypair
 
 # ---------------------------------------------------------------------
 # key<->cert self-verification (catches a corrupt/mismatched pair before
@@ -447,7 +481,7 @@ log "owner GUID:        $GUID"
 log "ESL backend used:  $ESL_BACKEND"
 log ""
 log "files:"
-for f in PK.key PK.crt KEK.key KEK.crt db.key db.crt db-backup.crt GUID.txt \
+for f in PK.key PK.crt KEK.key KEK.crt db.key db.crt db-backup.crt pcr-private.pem pcr-public.pem GUID.txt \
          PK.esl KEK.esl db.esl PK.auth KEK.auth db.auth offline-backup/db-backup.key; do
   if [ -f "$OUT_DIR/$f" ]; then
     size="$(wc -c < "$OUT_DIR/$f" 2>/dev/null | tr -d ' ')"
@@ -466,6 +500,8 @@ log ""
 log "NEXT STEPS:"
 log "  1. Stage db.key, db.crt, PK.auth, KEK.auth and db.auth on the"
 log "     short-lived tmpfs mounted at /workspace/sb-keys for release builds."
+log "     For TPM builds, stage pcr-private.pem (0400) and pcr-public.pem (0444)."
+log "     Retain the same PCR keypair across releases and keep its backup offline."
 log "     Keep PK and KEK private keys offline. A build with Secure Boot"
 log "     enabled requires the complete enrollment set."
 log "  2. Move the OFFLINE backup private key off this machine NOW:"

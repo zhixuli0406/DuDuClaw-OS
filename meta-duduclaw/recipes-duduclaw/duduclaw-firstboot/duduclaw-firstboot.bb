@@ -146,7 +146,7 @@ FILES:${PN} += " \
 # image this recipe targets, not listed explicitly per this layer's
 # existing convention (see duduclaw-rescue.bb, which does not list
 # coreutils either).
-RDEPENDS:${PN} += "bash util-linux-findmnt util-linux-lsblk systemd"
+RDEPENDS:${PN} += "bash util-linux-blkid util-linux-findmnt util-linux-lsblk e2fsprogs-tune2fs systemd"
 # 2026-10-15 (rootless gateway): the provision script refuses to run
 # without the `duduclaw` account and uses duduclaw-cli's private tmpfiles
 # file (duduclaw-cli), writes into the gateway home through setpriv

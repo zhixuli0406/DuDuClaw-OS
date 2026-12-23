@@ -94,6 +94,7 @@ python do_uki_slotb() {
                  "(see classes/duduclaw-ab-dualsign-uki.bbclass's own header comment); "
                  "refusing to bake an empty root= into a signed UKI.")
 
+    # The TPM class appends signed PCR arguments to this shared command.
     ukify_cmd = d.getVar('UKIFY_CMD')
     deploy_dir_image = d.getVar('DEPLOY_DIR_IMAGE')
 

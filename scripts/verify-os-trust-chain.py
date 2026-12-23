@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Verify Secure Boot and dm-verity release artifacts without mounting the WIC."""
+import argparse
+import base64
+import hashlib
 import json
 import re
 import ssl
@@ -71,7 +74,38 @@ def cmdline_tokens(raw):
     return raw.decode().split()
 
 
-def verify(wic, deploy, version):
+def verify_pcr_sections(uki, scratch, expected_public):
+    public = scratch / "pcr-public.pem"
+    signatures = scratch / "pcr-signature.json"
+    public.unlink(missing_ok=True)
+    signatures.unlink(missing_ok=True)
+    run("objcopy", "--dump-section", f".pcrpkey={public}",
+        "--dump-section", f".pcrsig={signatures}", uki, scratch / "objcopy.efi")
+    require(public.is_file() and signatures.is_file(), f"{uki.name}: missing PCR sections")
+    require(public.read_bytes().rstrip(b"\0") == expected_public,
+            f"{uki.name}: embedded PCR public key differs from the staged key")
+    # systemd hashes i2d_PublicKey(), the PKCS#1 RSAPublicKey DER for RSA.
+    key_der = subprocess.check_output(
+        ("openssl", "rsa", "-pubin", "-in", public, "-RSAPublicKey_out", "-outform", "DER"),
+        stderr=subprocess.DEVNULL,
+    )
+    fingerprint = hashlib.sha256(key_der).hexdigest()
+    banks = json.loads(signatures.read_bytes().rstrip(b"\0"))
+    require(isinstance(banks, dict) and isinstance(banks.get("sha256"), list),
+            f"{uki.name}: missing SHA-256 PCR signature bank")
+    entries = banks["sha256"]
+    require(any(isinstance(entry, dict) and entry.get("pkfp") == fingerprint for entry in entries),
+            f"{uki.name}: PCR signature public key fingerprint mismatch")
+    require(any(isinstance(entry, dict) and entry.get("pcrs") == [11] and
+                entry.get("pkfp") == fingerprint and
+                not entry.get("phase") and isinstance(entry.get("pol"), str) and
+                re.fullmatch(r"[a-f0-9]{64}", entry["pol"]) and
+                isinstance(entry.get("sig"), str) and
+                base64.b64decode(entry["sig"], validate=True)
+                for entry in entries), f"{uki.name}: missing signed PCR 11 policy")
+
+
+def verify(wic, deploy, version, tpm=False):
     run("sfdisk", "--verify", wic)
     table = json.loads(subprocess.check_output(("sfdisk", "--json", wic)))["partitiontable"]
     parts = table["partitions"]
@@ -99,6 +133,13 @@ def verify(wic, deploy, version):
                 f"GPT partition {index + 1} lacks required attributes "
                 f"GUID:{','.join(sorted(required))} (attrs={attrs!r})")
     sector_size = table["sectorsize"]
+    if tpm:
+        with wic.open("rb") as image:
+            image.seek(parts[5]["start"] * sector_size + 1024)
+            superblock = image.read(1024)
+        require(superblock[0x38:0x3A] == b"\x53\xef" and
+                superblock[0x78:0x88].rstrip(b"\0") == b"duduclaw-new",
+                "TPM factory /data lacks the ext4 factory marker")
     esp = f"{wic}@@{parts[0]['start'] * sector_size}"
     keys = deploy / "duduclaw-sb-keys"
     root_hash = (deploy / f"{prefix}.verity-x86-64.roothash").read_text().strip()
@@ -135,8 +176,14 @@ def verify(wic, deploy, version):
         slot_a = extract(f"EFI/Linux/{prefix}.efi", scratch / "slot-a.efi")
         rescue = extract("EFI/Linux/duduclaw-os-rescue.efi", scratch / "rescue.efi")
         slot_b = deploy / f"{prefix}.slot-b.efi"
+        if tpm:
+            pcr_public = (keys / "pcr-public.pem").read_bytes()
+            require(re.fullmatch(rb"-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+-----END PUBLIC KEY-----\n",
+                                 pcr_public), "invalid staged PCR public key PEM")
         for uki, index in ((slot_a, 1), (rescue, 1), (slot_b, 3)):
             run("sbverify", "--cert", cert, uki)
+            if tpm:
+                verify_pcr_sections(uki, scratch, pcr_public)
             cmdline = scratch / f"{uki.stem}.cmdline"
             # Give objcopy a separate output so the verified PE stays untouched.
             run("objcopy", "--dump-section", f".cmdline={cmdline}", uki, scratch / "objcopy.efi")
@@ -150,9 +197,14 @@ def verify(wic, deploy, version):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("wic", type=Path)
+    parser.add_argument("deploy", type=Path)
+    parser.add_argument("version")
+    parser.add_argument("--tpm", action="store_true")
+    args = parser.parse_args()
     try:
-        wic_path, deploy_path, distro_version = sys.argv[1:]
-        verify(Path(wic_path), Path(deploy_path), distro_version)
+        verify(args.wic, args.deploy, args.version, args.tpm)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         sys.exit(f"Error: trust chain verification failed: {error}")
     print("Trust chain verification PASS: GPT, ESP enrollment, PE signatures and verity artifacts.")

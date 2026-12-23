@@ -340,4 +340,4 @@ ${DUDUCLAW_AB_ROOTB_VERITY_WKS_LINE}
 # re-verified (V-list).
 #
 # The associated mount options are installed by duduclaw-ab-partflags.
-part /data --fstype=ext4 --label duduclaw-data --align 1024 --uuid="${DUDUCLAW_AB_DATA_PARTUUID}" --part-name="duduclaw-data" --part-type=0FC63DAF-8483-4772-8E79-3D69D8477DE4 --size ${DUDUCLAW_AB_DATA_SIZE_MB}
+part /data --fstype=ext4 --label "${DUDUCLAW_AB_DATA_FS_LABEL}" --align 1024 --uuid="${DUDUCLAW_AB_DATA_PARTUUID}" --part-name="duduclaw-data" --part-type=0FC63DAF-8483-4772-8E79-3D69D8477DE4 --size ${DUDUCLAW_AB_DATA_SIZE_MB}

@@ -248,7 +248,7 @@ image_metadata() {
     fi
     builder_exec bash -o pipefail -c '
         kas shell "$1" -c "bitbake -e $2" |
-            grep -E "^(export )?(DEPLOY_DIR_IMAGE|IMAGE_LINK_NAME|DISTRO_VERSION|DUDUCLAW_SB_ENABLE|DUDUCLAW_VERITY_ENABLE|DUDUCLAW_TPM_ENABLE|UKI_SB_KEY|UKI_SB_CERT|DUDUCLAW_SB_ENROLL_KEYDIR|BB_NUMBER_THREADS|PARALLEL_MAKE)="
+            grep -E "^(export )?(DEPLOY_DIR_IMAGE|IMAGE_LINK_NAME|DISTRO_VERSION|DUDUCLAW_SB_ENABLE|DUDUCLAW_VERITY_ENABLE|DUDUCLAW_TPM_ENABLE|UKI_SB_KEY|UKI_SB_CERT|DUDUCLAW_SB_ENROLL_KEYDIR|DUDUCLAW_PCR_PRIVATE_KEY|DUDUCLAW_PCR_PUBLIC_KEY|BB_NUMBER_THREADS|PARALLEL_MAKE)="
     ' _ "$1" "$image"
 }
 
@@ -264,8 +264,10 @@ trust_chain_requested() {
 }
 
 require_option_a_config() {
-    if [[ "$(metadata_value "$1" DUDUCLAW_TPM_ENABLE)" == 1 ]]; then
-        echo "Error: TPM2-LUKS is deferred to v0.6.1 for the release trust chain." >&2
+    if [[ "$(metadata_value "$1" DUDUCLAW_TPM_ENABLE)" == 1 &&
+          ( "$(metadata_value "$1" DUDUCLAW_PCR_PRIVATE_KEY)" != /workspace/sb-keys/pcr-private.pem ||
+            "$(metadata_value "$1" DUDUCLAW_PCR_PUBLIC_KEY)" != /workspace/sb-keys/pcr-public.pem ) ]]; then
+        echo "Error: TPM2 builds require the Option A PCR keypair paths." >&2
         return 1
     fi
     if [[ "$(metadata_value "$1" DUDUCLAW_SB_ENABLE)" != 1 ||
@@ -279,9 +281,10 @@ require_option_a_config() {
 }
 
 check_option_a_keydir() {
-    docker exec -i -u 1000 "$BUILDER_CONTAINER" bash -s -- /workspace/sb-keys <<'KEYCHECK'
+    docker exec -i -u 1000 "$BUILDER_CONTAINER" bash -s -- /workspace/sb-keys "${1:-0}" <<'KEYCHECK'
 set -euo pipefail
 dir="$1"
+tpm="${2:-0}"
 if [[ ! -d "$dir" || -L "$dir" || "$(stat -f -c %T -- "$dir")" != tmpfs ]]; then
     echo "Error: $dir must be backed by a short-lived tmpfs." >&2
     exit 1
@@ -294,10 +297,16 @@ shopt -s dotglob nullglob
 for path in "$dir"/*; do
     case "${path##*/}" in
         db.key|db.crt|PK.auth|KEK.auth|db.auth) ;;
+        pcr-private.pem|pcr-public.pem)
+            [[ "$tpm" == 1 ]] || { echo "Error: unexpected PCR key on tmpfs." >&2; exit 1; } ;;
         *) echo "Error: Secure Boot key directory contains an unexpected entry." >&2; exit 1 ;;
     esac
 done
-for file in db.key db.crt PK.auth KEK.auth db.auth; do
+files=(db.key db.crt PK.auth KEK.auth db.auth)
+if [[ "$tpm" == 1 ]]; then
+    files+=(pcr-private.pem pcr-public.pem)
+fi
+for file in "${files[@]}"; do
     path="$dir/$file"
     if [[ -L "$path" || ! -f "$path" || ! -r "$path" || ! -s "$path" ||
           "$(stat -f -c %T -- "$path")" != tmpfs ]]; then
@@ -305,7 +314,12 @@ for file in db.key db.crt PK.auth KEK.auth db.auth; do
         exit 1
     fi
     mode="$(stat -c %a -- "$path")"
-    if [[ "$file" == db.key ]]; then
+    if [[ "$file" == pcr-private.pem || "$file" == pcr-public.pem ]]; then
+        if [[ "$file:$mode" != pcr-private.pem:400 && "$file:$mode" != pcr-public.pem:444 ]]; then
+            echo "Error: PCR signing key modes must be 0400 and 0444." >&2
+            exit 1
+        fi
+    elif [[ "$file" == db.key ]]; then
         if [[ ! "$mode" =~ ^[46]00$ ]]; then
             echo "Error: db.key permissions must be 0400 or 0600." >&2
             exit 1
@@ -315,6 +329,11 @@ for file in db.key db.crt PK.auth KEK.auth db.auth; do
         exit 1
     fi
 done
+if [[ "$tpm" == 1 ]] &&
+   ! openssl pkey -in "$dir/pcr-private.pem" -pubout | cmp -s - "$dir/pcr-public.pem"; then
+    echo "Error: PCR public key does not match the staged private key." >&2
+    exit 1
+fi
 KEYCHECK
 }
 
@@ -329,7 +348,11 @@ check_release_jobs() {
 }
 
 verify_trust_chain() {
-    builder_exec python3 scripts/verify-os-trust-chain.py "$1" "$2" "$3"
+    local -a options=()
+    if [[ "$(metadata_value "${4:-}" DUDUCLAW_TPM_ENABLE)" == 1 ]]; then
+        options+=(--tpm)
+    fi
+    builder_exec python3 scripts/verify-os-trust-chain.py "$1" "$2" "$3" "${options[@]}"
 }
 
 live_payload_image() {
@@ -718,7 +741,7 @@ run_build() {
     metadata="$(image_metadata "$kas_cfg" "$image")" || return 1
     check_release_jobs "$metadata" || return 1
     if trust_chain_requested "$metadata"; then
-        require_option_a_config "$metadata" && check_option_a_keydir || return 1
+        require_option_a_config "$metadata" && check_option_a_keydir "$(metadata_value "$metadata" DUDUCLAW_TPM_ENABLE)" || return 1
     fi
 
     echo "Starting real build inside $BUILDER_CONTAINER (KAS_TARGET=$image)..."
@@ -742,7 +765,7 @@ run_build() {
             image_link="$(metadata_value "$payload_metadata" IMAGE_LINK_NAME)"
             version_full="$(metadata_value "$payload_metadata" DISTRO_VERSION)"
         fi
-        verify_trust_chain "$deploy_dir/$image_link.wic" "$deploy_dir" "$version_full" || return 1
+        verify_trust_chain "$deploy_dir/$image_link.wic" "$deploy_dir" "$version_full" "${payload_metadata:-$metadata}" || return 1
         if [[ -n "${iso:-}" ]]; then
             verify_iso_payload "$iso" "$deploy_dir/$image_link.wic" || return 1
         fi
@@ -1085,7 +1108,7 @@ run_package() (
     local -a extra_sources=() extra_names=()
     if trust_chain_requested "$metadata"; then
         require_option_a_config "$metadata" || return 1
-        verify_trust_chain "$wic_real" "$deploy_dir" "$version_full" || return 1
+        verify_trust_chain "$wic_real" "$deploy_dir" "$version_full" "$metadata" || return 1
         if [[ "$machine" == duduclaw-qemux86-64 ]]; then
             firmware=ovmf.secboot
         fi

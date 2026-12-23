@@ -115,6 +115,209 @@ AMBIGUOUS=1 run_repart /dev/mapper/duduclaw-vroot ''
 run_repart /dev/unknown ''
 run_repart '' ''
 
+# Exercise the real generator with sandboxed device paths and blkid exports.
+data_files=meta-duduclaw/recipes-duduclaw/duduclaw-data-open/files
+touch "$tmp/data-device"
+sed -e "s|^DATA_DEV=.*|DATA_DEV=$tmp/data-device|" \
+    -e "s|/dev/tpm0|$tmp/tpm0|g" -e "s|/dev/tpmrm0|$tmp/tpmrm0|g" \
+    -e "s|/run/duduclaw-tpm-|$tmp/duduclaw-tpm-|g" \
+    "$data_files/duduclaw-data-open-generator" > "$tmp/data-generator"
+mv "$tmp/bin/blkid" "$tmp/lookup-blkid"
+cat > "$tmp/bin/blkid" <<'MOCK'
+#!/bin/sh
+[ "$FS_TYPE" != unavailable ] || exit 2
+printf 'TYPE=%s\nLABEL=%s\n' "$FS_TYPE" "$FS_LABEL"
+MOCK
+chmod +x "$tmp/bin/blkid"
+check_data_state() {
+    local type="$1" label="$2" tpm="$3" expected="$4"
+    rm -rf "$tmp/early"
+    rm -f "$tmp/tpm0" "$tmp/duduclaw-tpm-status.json"
+    if [[ "$tpm" == yes ]]; then touch "$tmp/tpm0"; fi
+    FS_TYPE="$type" FS_LABEL="$label" bash "$tmp/data-generator" "$tmp/normal" "$tmp/early"
+    if [[ "$expected" == mapper ]]; then
+        grep -qx 'What=/dev/mapper/duduclaw-data' "$tmp/early/data.mount"
+        grep -qx 'Requires=duduclaw-data-open.service' "$tmp/early/data.mount"
+        [[ -e "$tmp/duduclaw-tpm-managed-data" ]]
+    else
+        [[ ! -e "$tmp/early/data.mount" && ! -e "$tmp/duduclaw-tpm-managed-data" ]]
+        grep -q "\"mode\":\"$expected\"" "$tmp/duduclaw-tpm-status.json"
+    fi
+}
+check_data_state crypto_LUKS '' yes mapper
+check_data_state crypto_LUKS '' no mapper
+check_data_state ext4 duduclaw-new yes mapper
+check_data_state ext4 duduclaw-data yes plain-legacy-upgrade
+check_data_state ext4 duduclaw-new no plain-fail-open
+check_data_state ext4 duduclaw-data no plain-fail-open
+rm -rf "$tmp/early"
+rm -f "$tmp/duduclaw-tpm-status.json"
+touch "$tmp/tpm0"
+FS_TYPE=unavailable FS_LABEL= bash "$tmp/data-generator" "$tmp/normal" "$tmp/early"
+[[ ! -e "$tmp/early/data.mount" && ! -e "$tmp/duduclaw-tpm-status.json" ]] ||
+    fail "unavailable device replaced the plain fstab mount"
+mv "$tmp/lookup-blkid" "$tmp/bin/blkid"
+
+# Use the staging code on a disposable tree with no block-device commands.
+# Redirect the inventory tempfile to this fixture on non-Linux hosts.
+sed -e '/^main "\$@"$/d' -e "s|/run/duduclaw-data-inventory|$tmp/inventory|" \
+    -e "s|^HANDOFF=.*|HANDOFF=$tmp/handoff|" \
+    "$data_files/duduclaw-data-open.sh" > "$tmp/staging.sh"
+mkdir -p "$tmp/plain/duduclaw-kiosk/shell" "$tmp/plain/duduclaw" "$tmp/handoff"
+for file in duduclaw-kiosk/shell/oobe_state.json duduclaw/pending-account.json duduclaw/pending-network.json; do
+    printf '{"fixture":"%s"}\n' "$file" > "$tmp/plain/$file"
+done
+# GNU stat syntax is required by the target script; translate it on macOS.
+cat > "$tmp/bin/stat" <<'MOCK'
+#!/bin/sh
+case "$(uname)" in
+    Darwin) case "$2" in
+        %s) exec /usr/bin/stat -f %z "$4" ;;
+        %h) exec /usr/bin/stat -f %l "$4" ;;
+    esac ;;
+esac
+exec /usr/bin/stat "$@"
+MOCK
+chmod +x "$tmp/bin/stat"
+run_stage() { bash -c 'source "$1"; stage_installer_files "$2"' _ "$tmp/staging.sh" "$tmp/plain"; }
+run_stage || fail "installer handoff rejected valid input"
+for file in duduclaw-kiosk/shell/oobe_state.json duduclaw/pending-account.json duduclaw/pending-network.json; do
+    cmp "$tmp/plain/$file" "$tmp/handoff/payload/$file"
+    [[ "$(find "$tmp/handoff/payload/$file" -perm 0600 -print)" ]]
+done
+mkdir "$tmp/plain/duduclaw/system"
+touch "$tmp/plain/duduclaw/system/.provisioned"
+if run_stage; then fail "provisioned data accepted for conversion"; fi
+rm "$tmp/plain/duduclaw/system/.provisioned"
+rmdir "$tmp/plain/duduclaw/system"
+rm "$tmp/plain/duduclaw/pending-account.json"
+ln -s "$tmp/plain/duduclaw/pending-network.json" "$tmp/plain/duduclaw/pending-account.json"
+if run_stage; then fail "symlink accepted for handoff"; fi
+rm "$tmp/plain/duduclaw/pending-account.json"
+dd if=/dev/zero of="$tmp/plain/duduclaw/pending-account.json" bs=1048576 count=1 2>/dev/null
+if run_stage; then fail "oversized aggregate handoff accepted"; fi
+rm "$tmp/bin/stat"
+
+# Fault injection uses shell functions and private directories. These cases
+# never mount a filesystem, touch a GPT or enroll a real key.
+sed -e '/^main "\$@"$/d' -e "s|/dev/tpm0|$tmp/tpm0|g" \
+    -e "s|/run/duduclaw-data-|$tmp/runtime/data-|g" \
+    -e "s|/sys/firmware/efi/efivars/SecureBoot-[a-f0-9-]*|$tmp/runtime/secure-boot|" \
+    "$data_files/duduclaw-data-open.sh" > "$tmp/runtime-open.sh"
+mkdir "$tmp/runtime"
+printf '\000\000\000\000\001' > "$tmp/runtime/secure-boot"
+cat > "$tmp/runtime-fixture.sh" <<'MOCK'
+source "$1/runtime-open.sh"
+fixture="$(cd "$1/runtime" && pwd -P)"
+scenario="$2"
+STATUS_FILE="$fixture/status.json"
+HANDOFF="$fixture/data-handoff"
+DATA_DEV="$fixture/partition"
+PUBLIC_KEY="$fixture/public"
+SIGNATURE="$fixture/signature"
+tpm_present=true
+printf 'fixture' > "$PUBLIC_KEY"
+printf 'fixture' > "$SIGNATURE"
+touch "$DATA_DEV"
+findmnt() { echo /dev/testroot; }
+parent_disk() { echo /dev/testdisk; }
+lsblk() { printf '%s 0fc63daf-8483-4772-8e79-3d69d8477de4\n' "$DATA_DEV"; }
+tune2fs() { printf 'Filesystem state: clean\n'; }
+udevadm() { :; }
+systemd-creds() {
+    case "$*" in
+        *' encrypt /dev/null -')
+            [[ "$1" == --with-key=tpm2-with-public-key ]] || return 97
+            [[ "$*" == *--tpm2-pcrs=7* && "$*" == *--tpm2-public-key-pcrs=11* ]] || return 98
+            printf 'probe' ;;
+        *' decrypt - -')
+            [[ "$1" == --name=duduclaw-probe && "$2" == "--tpm2-signature=$SIGNATURE" ]] || return 99
+            [[ "$(cat)" == probe && "$scenario" != signature-failure ]] ;;
+    esac
+}
+mount() {
+    local target="${!#}"
+    if [[ "$scenario" == recovery ]]; then
+        mkdir "$target/system"
+        touch "$target/system/.enroll-recovery" "$target/system/recovery-key.pending"
+    fi
+}
+umount() {
+    if [[ "$scenario" == first-unmount && ! -e "$fixture/unmount-attempt" ]]; then
+        touch "$fixture/unmount-attempt"
+        return 1
+    fi
+    if [[ "$scenario" == recovery ]]; then
+        [[ -z "$(find "$1/system" -name '.recovery-key.*')" ]] || return 99
+        rm -r -- "$1/system"
+    fi
+}
+stage_installer_files() {
+    echo secret > "$HANDOFF/payload/installer.json"
+}
+stat() { echo 0:0:700; }
+systemd-repart() {
+    touch "$fixture/repart-called"
+    [[ "$scenario" != repart-failure ]]
+}
+blkid() {
+    if [[ "$scenario" == recovery ]]; then
+        echo TYPE=crypto_LUKS
+    elif [[ "$scenario" != publish-failure ]]; then
+        echo crypto_LUKS
+    fi
+}
+systemd-cryptsetup() { echo "$1" >> "$fixture/mapper"; }
+systemd-cryptenroll() {
+    echo "$*" > "$fixture/recovery-attempt"
+    return 1
+}
+if [[ "$scenario" == recovery ]]; then
+    main
+else
+    convert_to_luks
+fi
+MOCK
+for case_name in signature-failure first-unmount repart-failure publish-failure recovery; do
+    if bash "$tmp/runtime-fixture.sh" "$tmp" "$case_name" >"$tmp/out" 2>&1; then
+        fail "runtime failure accepted: $case_name"
+    fi
+    case "$case_name" in
+        signature-failure) detail=signed-pcr-preflight-failed ;;
+        first-unmount) detail=factory-data-unmount-failed ;;
+        repart-failure) detail=repart-failed ;;
+        publish-failure) detail=repart-did-not-publish-luks ;;
+        recovery) detail=recovery-enrollment-failed ;;
+    esac
+    grep -q "\"detail\":\"$detail\"" "$tmp/runtime/status.json" ||
+        fail "wrong boot failure for $case_name"
+    [[ ! -e "$tmp/runtime/data-handoff" ]] || fail "installer handoff leaked: $case_name"
+    [[ -z "$(find "$tmp/runtime" -name 'data-source.*' -o -name 'data-init.*')" ]] ||
+        fail "temporary mount leaked: $case_name"
+    if [[ "$case_name" == signature-failure || "$case_name" == first-unmount ]]; then
+        [[ ! -e "$tmp/runtime/repart-called" ]] || fail "repart ran before successful preparation"
+    fi
+done
+grep -qx detach "$tmp/runtime/mapper" || fail "failed recovery left mapper attached"
+grep -q -- '--tpm2-signature=' "$tmp/runtime/recovery-attempt" || fail "empty recovery file skipped enrollment"
+grep -q recovery-enrollment-failed "$tmp/runtime/status.json" || fail "recovery failure did not reach status"
+bash "$tmp/runtime-fixture.sh" "$tmp" success || fail "retry could not acquire a clean handoff"
+[[ ! -e "$tmp/runtime/data-handoff" ]] || fail "successful conversion left installer data in tmpfs"
+
+# The keygen must retain the policy identity across reruns.
+sed -n '/^generate_pcr_keypair() ($/,/^generate_pcr_keypair$/p' meta-duduclaw/scripts/sb-keygen.sh > "$tmp/pcr-keygen"
+mkdir "$tmp/keygen"
+(
+    die() { echo "$*" >&2; exit 1; }
+    OUT_DIR="$tmp/keygen"
+    source "$tmp/pcr-keygen"
+    cp "$OUT_DIR/pcr-public.pem" "$tmp/original-public.pem"
+    source "$tmp/pcr-keygen"
+    cmp "$OUT_DIR/pcr-public.pem" "$tmp/original-public.pem"
+    [[ "$(find "$OUT_DIR/pcr-private.pem" -perm 0400 -print)" ]]
+    [[ "$(find "$OUT_DIR/pcr-public.pem" -perm 0444 -print)" ]]
+) 2>"$tmp/out" || { cat "$tmp/out" >&2; fail "PCR keygen did not retain a valid RSA-2048 pair"; }
+
 # Run the actual preflight body against fixtures, with stat reporting the
 # backing filesystem and leaving all enrollment files synthetic.
 sed -n "/^set -euo pipefail$/,/^KEYCHECK$/p" scripts/release-os.sh |
@@ -123,6 +326,8 @@ cat > "$tmp/bin/stat" <<'MOCK'
 #!/bin/sh
 case "$*" in
     '-f -c %T -- '*) echo "${KEY_FS:-tmpfs}" ;;
+    '-c %a -- '*/pcr-private.pem) echo "${PCR_PRIVATE_MODE:-400}" ;;
+    '-c %a -- '*/pcr-public.pem) echo "${PCR_PUBLIC_MODE:-444}" ;;
     '-c %a -- '*/db.key) echo "${KEY_MODE:-600}" ;;
     '-c %a -- '*/db.crt|'-c %a -- '*.auth) echo "${PUBLIC_MODE:-644}" ;;
     '-c %a -- '*) echo "${DIR_MODE:-700}" ;;
@@ -145,6 +350,50 @@ grep -q 'directory permissions' "$tmp/out" || fail "missing directory permission
 if PUBLIC_MODE=664 bash "$tmp/keycheck.sh" "$keys" 2>"$tmp/out"; then fail "group-writable enrollment accepted"; fi
 grep -q 'writable by group' "$tmp/out" || fail "missing public file permissions diagnostic"
 DIR_MODE=500 KEY_MODE=400 bash "$tmp/keycheck.sh" "$keys"
+if bash "$tmp/keycheck.sh" "$keys" 1 2>"$tmp/out"; then fail "missing PCR keypair accepted"; fi
+# Use a synthetic signing pair. OpenSSL handles the PEM and key comparison.
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$keys/pcr-private.pem" 2>"$tmp/out"
+openssl pkey -in "$keys/pcr-private.pem" -pubout -out "$keys/pcr-public.pem"
+bash "$tmp/keycheck.sh" "$keys" 1
+if PCR_PRIVATE_MODE=600 bash "$tmp/keycheck.sh" "$keys" 1 2>"$tmp/out"; then
+    fail "writable PCR private key accepted"
+fi
+if PCR_PUBLIC_MODE=644 bash "$tmp/keycheck.sh" "$keys" 1 2>"$tmp/out"; then
+    fail "writable PCR public key accepted"
+fi
+cp "$keys/pcr-public.pem" "$tmp/fixture-pcr-public.pem"
+tpm_class=meta-duduclaw/classes/duduclaw-tpm.bbclass
+sed -n '/^do_duduclaw_pcr_keys() {$/,/^}$/p' "$tpm_class" > "$tmp/pcr-task"
+run_pcr_task() (
+    set -e
+    bbfatal() { echo "$*" >&2; exit 1; }
+    export DUDUCLAW_TPM_ENABLE=1 DUDUCLAW_SB_ENABLE=1 DUDUCLAW_VERITY_ENABLE=1
+    export DUDUCLAW_PCR_PRIVATE_KEY="$keys/pcr-private.pem"
+    export DUDUCLAW_PCR_PUBLIC_KEY="$keys/pcr-public.pem"
+    export DEPLOY_DIR_IMAGE="$tmp/pcr-deploy"
+    source "$tmp/pcr-task"
+    # macOS install does not support -D. Translate only this packaging call.
+    install() {
+        if [[ "$1" == -Dm ]]; then
+            command install -d "${4%/*}"
+            command install -m "$2" "$3" "$4"
+        else
+            command install "$@"
+        fi
+    }
+    do_duduclaw_pcr_keys
+)
+run_pcr_task
+cmp "$keys/pcr-public.pem" "$tmp/pcr-deploy/duduclaw-sb-keys/pcr-public.pem"
+[[ ! -e "$tmp/pcr-deploy/duduclaw-sb-keys/pcr-private.pem" ]]
+if DIR_MODE=1777 run_pcr_task 2>"$tmp/out"; then fail "BitBake accepted a shared PCR key directory"; fi
+grep -q 'requires mode' "$tmp/out"
+printf 'mismatched public key\n' > "$keys/pcr-public.pem"
+if bash "$tmp/keycheck.sh" "$keys" 1 2>"$tmp/out"; then fail "mismatched PCR keypair accepted"; fi
+if run_pcr_task 2>"$tmp/out"; then fail "BitBake accepted a mismatched PCR keypair"; fi
+grep -q 'does not match' "$tmp/out"
+rm "$keys/pcr-private.pem" "$keys/pcr-public.pem"
+
 : > "$keys/db.auth"
 if bash "$tmp/keycheck.sh" "$keys" 2>"$tmp/out"; then fail "empty enrollment payload accepted"; fi
 grep -q db.auth "$tmp/out" || fail "missing enrollment diagnostic"
@@ -224,6 +473,12 @@ UKI_SB_KEY="/workspace/sb-keys/db.key"
 UKI_SB_CERT="/workspace/sb-keys/db.crt"
 DUDUCLAW_SB_ENROLL_KEYDIR="/workspace/sb-keys"'
 require_option_a_config "$valid_config"$'\n''DUDUCLAW_SB_ENABLE="1"'
+tpm_config="$valid_config"$'\n''DUDUCLAW_SB_ENABLE="1"'$'\n''DUDUCLAW_TPM_ENABLE="1"'
+if require_option_a_config "$tpm_config" 2>"$tmp/out"; then
+    fail "TPM Option A accepted missing PCR keys"
+fi
+require_option_a_config "$tpm_config"$'\n''DUDUCLAW_PCR_PRIVATE_KEY="/workspace/sb-keys/pcr-private.pem"'$'\n''DUDUCLAW_PCR_PUBLIC_KEY="/workspace/sb-keys/pcr-public.pem"'
+
 if require_option_a_config "$valid_config"$'\n''DUDUCLAW_SB_ENABLE="0"' 2>"$tmp/out"; then
     fail "Option A accepted explicit Secure Boot disablement"
 fi
@@ -268,9 +523,11 @@ grep -q 'does not embed the selected WIC' "$tmp/out" || fail "missing ISO mismat
 # external disk/PE tools while exercising the real byte and layout checks.
 python3 -B - "$tmp" <<'PYTEST'
 import base64
+import hashlib
 import importlib.util
 import json
 import struct
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -322,8 +579,25 @@ parts = [
     for index, (kind, suffix, name, attrs) in
     enumerate(zip(part_types, "eacbdf", names, ["", "", "", "GUID:60,63", "GUID:60,63", "GUID:59"]))
 ]
+superblock = bytearray(1024)
+superblock[0x38:0x3A] = b"\x53\xef"
+superblock[0x78:0x88] = b"duduclaw-new".ljust(16, b"\0")
+with wic.open("r+b") as image:
+    image.seek(parts[5]["start"] * 512 + 1024)
+    image.write(superblock)
 table = {"partitiontable": {"label": "gpt", "sectorsize": 512, "partitions": parts}}
 extra_cmdline = b""
+pcr_public = (fixture / "fixture-pcr-public.pem").read_bytes()
+(keys / "pcr-public.pem").write_bytes(pcr_public)
+real_check_output = subprocess.check_output
+pcr_der = real_check_output(
+    ("openssl", "rsa", "-pubin", "-RSAPublicKey_out", "-outform", "DER"),
+    input=pcr_public, stderr=subprocess.DEVNULL,
+)
+fingerprint = hashlib.sha256(pcr_der).hexdigest()
+pcr_signature = {"sha256": [{"pcrs": [11], "pkfp": fingerprint, "pol": "a" * 64, "sig": "QUJD"}]}
+pcr_missing_from = None
+pcr_seen = set()
 
 
 def mock_run(*args):
@@ -337,6 +611,12 @@ def mock_run(*args):
             contents = b"fixture PE"
         args[-1].write_bytes(contents)
     elif args[0] == "objcopy":
+        if args[2].startswith(".pcrpkey="):
+            pcr_seen.add(args[-2].name)
+            if args[-2].name != pcr_missing_from:
+                Path(args[2].split("=", 1)[1]).write_bytes(pcr_public + b"\0")
+                Path(args[4].split("=", 1)[1]).write_text(json.dumps(pcr_signature))
+            return
         part = 3 if args[-2].name.endswith(".slot-b.efi") else 1
         root_uuid, hash_uuid = parts[part]["uuid"], parts[part + 1]["uuid"]
         line = f"root=PARTUUID={root_uuid} hashdev=PARTUUID={hash_uuid} roothash={roothash}"
@@ -345,15 +625,21 @@ def mock_run(*args):
         assert args[0] in {"sfdisk", "sbverify"}, args
 
 
-def verify():
+def mock_check_output(args, **kwargs):
+    if args[0] == "sfdisk":
+        return json.dumps(table)
+    return real_check_output(args, **kwargs)
+
+
+def verify(tpm=False):
     with patch.object(module, "run", side_effect=mock_run), \
-         patch.object(module.subprocess, "check_output", return_value=json.dumps(table)):
-        module.verify(wic, deploy, version)
+         patch.object(module.subprocess, "check_output", side_effect=mock_check_output):
+        module.verify(wic, deploy, version, tpm)
 
 
-def expect_failure(message):
+def expect_failure(message, tpm=False):
     try:
-        verify()
+        verify(tpm)
     except ValueError as error:
         assert message in str(error), error
     else:
@@ -361,6 +647,20 @@ def expect_failure(message):
 
 
 verify()
+verify(tpm=True)
+assert pcr_seen == {"slot-a.efi", "rescue.efi", f"{prefix}.slot-b.efi"}
+pcr_missing_from = "rescue.efi"
+expect_failure("missing PCR sections", tpm=True)
+pcr_missing_from = None
+pcr_signature["sha256"][0]["pcrs"] = [7]
+expect_failure("missing signed PCR 11 policy", tpm=True)
+pcr_signature["sha256"][0]["pcrs"] = [11]
+pcr_signature["sha256"][0]["pkfp"] = "0" * 64
+expect_failure("public key fingerprint mismatch", tpm=True)
+pcr_signature["sha256"][0]["pkfp"] = fingerprint
+(keys / "pcr-public.pem").write_bytes(pcr_public.replace(b"PUBLIC KEY-----\n", b"PUBLIC KEY-----\nA", 1))
+expect_failure("embedded PCR public key differs", tpm=True)
+(keys / "pcr-public.pem").write_bytes(pcr_public)
 db_auth = keys / "db.auth"
 db_auth.write_bytes(auth(other_cert))
 expect_failure("db.crt is absent")
@@ -398,4 +698,4 @@ parts[2]["name"] = "unexpected"
 expect_failure("unexpected GPT partition labels")
 PYTEST
 
-echo "trust-chain: overlays, disk lookup, key safety, enrollment, GPT, cmdline, asset cap and ISO payload fixtures passed"
+echo "trust-chain: overlays, disk lookup, key safety, enrollment, GPT, cmdline, TPM state, installer handoff, recovery failures, signed PCR 11, asset cap and ISO payload fixtures passed"

@@ -117,63 +117,9 @@
 # against a later wave enabling it, at zero cost.
 #
 # =========================================================================
-# BIND-FILE-ONTO-FILE, THEN UMOUNT THE SOURCE MOUNTPOINT — mount/superblock
-# reference-counting reasoning (HONESTLY UNVERIFIED empirically in this
-# read-only-reconnaissance session — see this module's own do_duduclaw_
-# persist_run() comment at the umount call site for the live first-boot
-# verification this needs, and private_scratch/os-security-harness/
-# wavepersist.py's own PS1/PS2 for the harness that will actually prove it)
-# =========================================================================
+# Copy the machine ID to the initramfs /run tmpfs before unmounting /data.
+# A file bind from /data would retain its ext4 superblock across switch_root.
 #
-# `mount --bind ${DATA_MNT}/duduclaw/system/machine-id
-# ${ROOTFS_DIR}/etc/machine-id` creates a SEPARATE vfsmount entry in this
-# mount namespace, at a path (${ROOTFS_DIR}/etc/machine-id) that is NOT
-# nested under ${DATA_MNT} at all — reasoned from standard Linux VFS mount
-# semantics: `umount <mountpoint>` only checks busyness of THAT mountpoint
-# (open files/cwd reached through it, or other mounts stacked directly on
-# top of it), not whether some OTHER, unrelated vfsmount elsewhere in the
-# namespace happens to reference the same underlying superblock. The
-# underlying ext4 superblock (the /data filesystem instance) is kept alive
-# by ANY vfsmount that still references it — once ${DATA_MNT} is unmounted,
-# the bind mount at ${ROOTFS_DIR}/etc/machine-id is the ONLY surviving
-# reference, and the superblock stays mounted (readable, with the
-# machine-id content intact) through that single reference, exactly the
-# same way an open file descriptor keeps an inode alive after its last
-# directory entry is unlinked. This module deliberately DOES `umount
-# ${DATA_MNT}` after the bind mount is established (not the "leave /data
-# mounted" fallback this ticket's own brief offered as an alternative)
-# because leaving it mounted is the WORSE, PROVEN-BAD choice on this exact
-# codebase: initramfs-framework/finish's own header comment states outright
-# "leaving anything mounted will prevent the next rootfs from modifying the
-# block device" — an orphaned initramfs-stage mount of the SAME
-# DUDUCLAW_AB_DATA_PARTUUID device would make the main system's own /data
-# mount (classes/duduclaw-verity.bbclass's static fstab line, or
-# duduclaw-data-open-generator's dynamic LUKS graph) fail outright with the
-# device already busy — a guaranteed, not merely possible, regression of
-# the exact "everything Requires=data.mount... collapses" failure class
-# duduclaw-ro-root.inc's own header already documents for a related gap.
-# A failed umount here is therefore logged loudly but treated as NON-FATAL
-# (this module continues to switch_root regardless) — the failure surfaces
-# a layer later, as the main system's own data.mount failing with a
-# familiar, diagnosable systemd error, rather than this amenity-feature
-# module being allowed to hang the entire boot over it.
-#
-# =========================================================================
-# machine-id(5) FORMAT — cited from THIS project's own pinned systemd
-# 259.5 target sysroot header (not recalled from training data): read
-# directly inside the builder's own target sysroot components this
-# session (the buildpaths QA check forbids quoting the literal TMPDIR
-# path here) — systemd/usr/include/systemd/sd-id128.h defines
-# `#define SD_ID128_STRING_MAX 33U` — the string form of a 128-bit id is
-# 33 bytes: 32 lowercase hex digits + one terminator, matching
-# machine-id(5)'s own documented on-disk shape (32 hex chars, newline-
-# terminated as a file). /proc/sys/kernel/random/uuid (used below to
-# generate a fresh id when none exists yet) yields a hyphenated RFC4122
-# string with MORE structure than machine-id strictly needs — stripping
-# the hyphens leaves exactly 32 hex chars, a convenient and already-
-# kernel-provided source for this purpose.
-#
-# =========================================================================
 # TOOLING ASSUMPTIONS — reasoned from this SAME image's own already-proven
 # boot behavior, not independently re-verified this session
 # =========================================================================
@@ -274,10 +220,18 @@ duduclaw_persist_enabled() {
 	# INITRAMFS_SCRIPTS gate on DUDUCLAW_VERITY_ENABLE + runtime
 	# bootparam_roothash check) — reused here rather than inventing a
 	# second convention.
-	[ -n "$bootparam_ro" ]
+	[ -n "$bootparam_ro" ] || [ -s /.extra/tpm2-pcr-signature.json ]
 }
 
 duduclaw_persist_run() {
+	# sd-stub supplies these files in the initrd, and 99-finish moves /run
+	# into the real root. This initrd does not run systemd's copy service.
+	if [ -s /.extra/tpm2-pcr-signature.json ] && [ -s /.extra/tpm2-pcr-public-key.pem ]; then
+		mkdir -p /run/systemd
+		cp /.extra/tpm2-pcr-signature.json /.extra/tpm2-pcr-public-key.pem /run/systemd/
+	fi
+	[ -n "$bootparam_ro" ] || return 0
+
 	if [ -z "$ROOTFS_DIR" ] || ! mountpoint -q "$ROOTFS_DIR"; then
 		msg "duduclaw-persist: \$ROOTFS_DIR is not a mountpoint yet -- this module ran out of its intended order (see this file's own header, 'MODULE ORDERING') or 90-rootfs itself failed. Skipping (fail-open, not fatal -- see this module's own header on why an amenity feature must never be allowed to hang the boot)."
 		return
@@ -301,24 +255,13 @@ duduclaw_persist_run() {
 		c=$(( c + 1 ))
 	done
 
-	# --- LUKS compatibility skip -----------------------------------------
-	# TPM wave (classes/duduclaw-tpm.bbclass, recipes-duduclaw/
-	# duduclaw-data-open/) converts /data into a TPM2-sealed LUKS2 volume
-	# on first boot AFTER a TPM chip is detected -- entirely a MAIN-SYSTEM
-	# concern (duduclaw-data-open-generator + duduclaw-data-open.sh, both
-	# running well after switch_root). This initrd has no TPM2 unlock
-	# machinery at all (no tpm2-tools, no systemd-cryptenroll/cryptsetup
-	# keyed against a PCR policy) and MUST NOT attempt one -- the correct,
-	# honest behavior on a LUKS-converted /data is to skip cleanly and let
-	# the main system's own generator handle the real unlock later, not to
-	# guess or to block boot. Same blkid probe shape as
-	# duduclaw-data-open-generator's own (`blkid -o value -s TYPE`) --
-	# reused verbatim rather than inventing a second detection method for
-	# the identical fact.
-	fstype=$(blkid -o value -s TYPE "$DUDUCLAW_PERSIST_DATA_DEV" 2>/dev/null)
-	if [ "$fstype" = "crypto_LUKS" ]; then
-		msg "duduclaw-persist: ${DUDUCLAW_PERSIST_DATA_DEV} is crypto_LUKS (TPM-converted /data) -- this initrd has no TPM2 unlock path (that lives in the main system's duduclaw-data-open generator/service, which runs after switch_root). Skipping machine-id/seed persistence for THIS boot; machine-id falls back to systemd's own transient per-boot bind, the entropy seed is not preloaded. This is a KNOWN, INTENTIONAL degrade (T7-class fail-open), not a bug -- do not treat this console line as an error."
-		return
+
+	fstype=$(blkid -p -o value -s TYPE "$DUDUCLAW_PERSIST_DATA_DEV" 2>/dev/null)
+	[ "$fstype" = ext4 ] || return 0
+	label=$(blkid -p -o value -s LABEL "$DUDUCLAW_PERSIST_DATA_DEV" 2>/dev/null)
+	# Leave factory /data untouched even when the TPM probe is still pending.
+	if [ "$label" = duduclaw-new ]; then
+		return 0
 	fi
 
 	mkdir -p "$DUDUCLAW_PERSIST_MNT"
@@ -354,19 +297,8 @@ duduclaw_persist_run() {
 	fi
 
 	if [ -s "$mid_file" ]; then
-		# Bind FILE onto FILE. ${ROOTFS_DIR}/etc/machine-id already exists
-		# as the empty file oe-core's own systemd_handle_machine_id()
-		# ships unconditionally in every systemd image (already cited by
-		# recipes-duduclaw/duduclaw-data-binds.bb's own header) -- a bind
-		# mount's target must already exist as the same file TYPE it is
-		# about to receive (regular-file-onto-regular-file here), which
-		# this project's own rootfs-postcommands output already
-		# guarantees with no extra provisioning needed from this module.
-		if mount --bind "$mid_file" "${ROOTFS_DIR}/etc/machine-id" 2>/dev/console; then
-			msg "duduclaw-persist: bind-mounted persisted machine-id onto /etc/machine-id (see this module's own header for why this survives switch_root)."
-		else
-			msg "duduclaw-persist: bind-mount of machine-id onto ${ROOTFS_DIR}/etc/machine-id failed -- falling back to systemd's own transient per-boot bind (fail-open; see this module's own header, 'TOOLING ASSUMPTIONS', for the most likely cause)."
-		fi
+		(umask 022; cat "$mid_file" > /run/duduclaw-machine-id) ||
+			rm -f /run/duduclaw-machine-id
 	fi
 
 	# --- entropy seed ------------------------------------------------
@@ -390,15 +322,12 @@ duduclaw_persist_run() {
 		fi
 	fi
 
-	# --- release the block device for the main system's own /data mount --
-	# See this module's own header, "BIND-FILE-ONTO-FILE, THEN UMOUNT THE
-	# SOURCE MOUNTPOINT", for the full reasoning on why this is both safe
-	# (the bind mount above lives at an unrelated path, so it does not
-	# keep THIS mountpoint busy) and REQUIRED (an orphaned mount here
-	# would make the main system's own /data mount fail with the device
-	# already in use). Non-fatal on failure by design -- see that same
-	# header section for why.
 	if ! umount "$DUDUCLAW_PERSIST_MNT" 2>/dev/console; then
-		msg "duduclaw-persist: WARNING -- umount of ${DUDUCLAW_PERSIST_MNT} failed; ${DUDUCLAW_PERSIST_DATA_DEV} may still be busy. Not fatal here (see this module's own header) -- if the main system's OWN data.mount then fails, this line is the first place to look."
+		msg "duduclaw-persist: could not release the /data mount."
+		return 0
+	fi
+	if [ -s /run/duduclaw-machine-id ]; then
+		mount --bind /run/duduclaw-machine-id "${ROOTFS_DIR}/etc/machine-id" ||
+			msg "duduclaw-persist: could not bind the persisted machine ID."
 	fi
 }

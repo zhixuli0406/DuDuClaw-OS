@@ -403,15 +403,11 @@ DUDUCLAW_AB_VERITY_SIZE_MB ?= "128"
 # --- root-A source-mechanism + wks-line overrides (parse time) ---------
 #
 # Strong `=` (not `?=`) deliberately: classes/duduclaw-ab-partflags.bbclass
-# already provides the "off" default for each of these five variables
-# (DUDUCLAW_AB_ROOTA_WIC_SOURCE, DUDUCLAW_AB_ROOTA_VERITY_WKS_LINE,
-# DUDUCLAW_AB_ROOTB_VERITY_WKS_LINE, DUDUCLAW_AB_ROOTB_PARTNUM,
-# DUDUCLAW_AB_DATA_PARTNUM); this block's whole job is to OVERRIDE them, and only when
-# DUDUCLAW_VERITY_ENABLE=1. Runs at recipe-parse time (anonymous python,
-# no task involved) — by the time files/wic/duduclaw-ab-bootdisk.wks.in
-# gets expanded (image_types_wic.bbclass's do_write_wks_template, itself a
-# task-time operation, necessarily AFTER all parsing) these four variables
-# already hold their final value regardless of bbclass inherit order.
+# provides the defaults for the WKS source, label, and optional verity
+# lines. This callback updates those template inputs when verity is enabled.
+# The WKS template is expanded at task time. The partition numbers used
+# by IMAGE_CMD are derived separately in duduclaw-ab-partflags.bbclass
+# because OE-Core expands that command earlier, during recipe parsing.
 #
 # Each `part ...` line is built with plain Python string formatting
 # (%-substitution against values already pulled out via d.getVar()), NOT
@@ -474,14 +470,6 @@ python () {
              '--part-type=2c7357ed-ebd2-46d9-aec1-23d437ec2bf5 '
              '--no-fstab-update --fixed-size %s'
              % (rootb_verity_uuid, verity_size))
-
-    # Renumber root-B/data — root-a-verity now sits between root-A and
-    # root-B (see classes/duduclaw-ab-partflags.bbclass's own
-    # DUDUCLAW_AB_ROOTB_PARTNUM/DUDUCLAW_AB_DATA_PARTNUM comments for the
-    # full six-partition contract this produces:
-    # ESP=1/root-A=2/root-a-verity=3/root-B=4/root-b-verity=5/data=6).
-    d.setVar('DUDUCLAW_AB_ROOTB_PARTNUM', '4')
-    d.setVar('DUDUCLAW_AB_DATA_PARTNUM', '6')
 }
 
 # --- root-b-verity GPT attribute bits (post do_image_wic) --------------

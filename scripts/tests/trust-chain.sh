@@ -355,11 +355,20 @@ extra_cmdline = b""
 root.write_bytes(b"root-b")
 expect_failure("root-a-content.ext4 differs")
 root.write_bytes(b"root-a")
+parts[3]["attrs"] = "RequiredPartition GUID:60,63"
+verify()
+parts[3]["attrs"] = "GUID:59"
+expect_failure("partition 4 lacks required attributes GUID:60,63 (attrs='GUID:59')")
+parts[3]["attrs"] = "RequiredPartition"
+expect_failure("partition 4 lacks required attributes GUID:60,63 (attrs='RequiredPartition')")
+del parts[3]["attrs"]
+expect_failure("partition 4 lacks required attributes GUID:60,63 (attrs='')")
+parts[3]["attrs"] = "GUID:60,63"
 parts[4]["attrs"] = "GUID:60"
-expect_failure("partition 5 lacks required attributes")
+expect_failure("partition 5 lacks required attributes GUID:60,63 (attrs='GUID:60')")
 parts[4]["attrs"] = "GUID:60,63"
 parts[5]["attrs"] = "GUID:60"
-expect_failure("partition 6 lacks required attributes")
+expect_failure("partition 6 lacks required attributes GUID:59 (attrs='GUID:60')")
 parts[5]["attrs"] = "GUID:59"
 parts[2]["name"] = "unexpected"
 expect_failure("unexpected GPT partition labels")

@@ -216,16 +216,13 @@ ROOTFS_POSTPROCESS_COMMAND += "duduclaw_ab_static_fstab; "
 # ${DUDUCLAW_AB_ROOTA_VERITY_WKS_LINE}/${DUDUCLAW_AB_ROOTB_VERITY_WKS_LINE}
 # below are blank (the DUDUCLAW_VERITY_ENABLE-unset default), the wks
 # collapses back to EXACTLY today's 4-partition text and root-B/data are
-# still partitions 3/4 -- these two `?=` defaults are that exact,
-# unchanged value. classes/duduclaw-verity.bbclass's own anonymous python
-# block overrides both (to 4/6) with a strong `=` ONLY when
-# DUDUCLAW_VERITY_ENABLE=1, at which point root-a-verity becomes partition
-# 3 (between root-A and root-B) and root-b-verity becomes partition 5
-# (between root-B and data) -- see that class's header for the full
-# six-partition contract (ESP/root-A/root-a-verity/root-B/root-b-verity/
-# data).
-DUDUCLAW_AB_ROOTB_PARTNUM ?= "3"
-DUDUCLAW_AB_DATA_PARTNUM ?= "4"
+# still partitions 3/4. With verity they are 4/6, because the hash trees
+# occupy partitions 3/5. Derive the numbers when IMAGE_CMD is expanded:
+# OE-Core inlines that command into do_image_wic before the verity class's
+# anonymous Python callback sets the WKS lines. That callback runs in time
+# for the WKS template task but is too late to renumber the inlined command.
+DUDUCLAW_AB_ROOTB_PARTNUM ?= "${@'4' if d.getVar('DUDUCLAW_VERITY_ENABLE') == '1' else '3'}"
+DUDUCLAW_AB_DATA_PARTNUM ?= "${@'6' if d.getVar('DUDUCLAW_VERITY_ENABLE') == '1' else '4'}"
 
 # Root-b-verity's own partition number, ONLY meaningful when
 # DUDUCLAW_VERITY_ENABLE=1 (there is no partition 5 at all otherwise) --

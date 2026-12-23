@@ -240,6 +240,30 @@ grep -q '2 GiB' "$tmp/out" || fail "missing asset size diagnostic"
 DUDUCLAW_OS_ALLOW_OVERSIZE=1 check_asset_bytes synthetic.iso 2147483648 2>"$tmp/out"
 grep -q 'Warning' "$tmp/out" || fail "missing override warning"
 
+# Exercise the release pipeline with the memory suffix accepted by zstd 1.5.7.
+sed -n '/^verify_iso_payload() {$/,/^}$/p' scripts/release-os.sh > "$tmp/iso-check"
+source "$tmp/iso-check"
+builder_exec() { "$@"; }
+cat > "$tmp/bin/bsdtar" <<'MOCK'
+#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = -xOf ] && [ "$3" = duduclaw-install.wic.zst ] || exit 1
+cat "$2"
+MOCK
+cat > "$tmp/bin/zstd" <<'MOCK'
+#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = -dc ] && [ "$2" = --memory=1024MiB ] || exit 1
+cat
+MOCK
+chmod +x "$tmp/bin/bsdtar" "$tmp/bin/zstd"
+printf 'embedded WIC bytes\n' > "$tmp/fixture.iso"
+cp "$tmp/fixture.iso" "$tmp/expected.wic"
+verify_iso_payload "$tmp/fixture.iso" "$tmp/expected.wic" || fail "ISO payload comparison"
+printf 'different WIC bytes\n' > "$tmp/expected.wic"
+if verify_iso_payload "$tmp/fixture.iso" "$tmp/expected.wic" >"$tmp/out" 2>&1; then
+    fail "mismatched ISO payload accepted"
+fi
+grep -q 'does not embed the selected WIC' "$tmp/out" || fail "missing ISO mismatch diagnostic"
+
 # Pass a complete synthetic release through the Python verifier. Mock the
 # external disk/PE tools while exercising the real byte and layout checks.
 python3 -B - "$tmp" <<'PYTEST'
@@ -374,4 +398,4 @@ parts[2]["name"] = "unexpected"
 expect_failure("unexpected GPT partition labels")
 PYTEST
 
-echo "trust-chain: overlays, disk lookup, key safety, enrollment, GPT, cmdline and asset cap fixtures passed"
+echo "trust-chain: overlays, disk lookup, key safety, enrollment, GPT, cmdline, asset cap and ISO payload fixtures passed"

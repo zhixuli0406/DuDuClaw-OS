@@ -342,7 +342,7 @@ live_payload_image() {
 
 verify_iso_payload() {
     builder_exec bash -o pipefail -c '
-        bsdtar -xOf "$1" duduclaw-install.wic.zst | zstd -dc --memory=1GB | cmp - "$2"
+        bsdtar -xOf "$1" duduclaw-install.wic.zst | zstd -dc --memory=1024MiB | cmp - "$2"
     ' _ "$1" "$2" || {
         echo "Error: $1 does not embed the selected WIC: $2" >&2
         return 1
@@ -1437,7 +1437,7 @@ Verify before flashing:
     shasum -a 256 -c $artifact_wic.sha256
 
 Artifacts:
-- $artifact_wic — zstd-compressed whole-disk image (decompress with zstd -d --long=$OS_ZSTD_LONG, then flash with bmaptool/dd; --long=$OS_ZSTD_LONG on the decompressor is REQUIRED, or use --memory=128MB)
+- $artifact_wic — zstd-compressed whole-disk image (decompress with zstd -d --long=$OS_ZSTD_LONG, then flash with bmaptool/dd; --long=$OS_ZSTD_LONG on the decompressor is REQUIRED, or use --memory=128MiB)
 - $artifact_wic.sha256, $artifact_wic.minisig — integrity
 - $artifact_base.manifest.json — build provenance (NOT part of the trust chain)"; then
             echo "Error: gh release create failed." >&2

@@ -9,23 +9,10 @@
 # per-block comments for the exact "does nothing" argument at each point;
 # the summary contract is:
 #
-#   UKI_SB_KEY / UKI_SB_CERT unset  -> DEPENDS unchanged, IMAGE_EFI_BOOT_FILES
-#                                       unchanged, byte-identical to before
-#                                       this class existed.
-#   UKI_SB_KEY / UKI_SB_CERT set,
-#   DUDUCLAW_SB_ENROLL_KEYDIR unset -> sbsigntool-native pulled in (do_uki /
-#                                       do_uki_rescue can find `sbsign` on
-#                                       PATH), no /loader/keys/ shipped —
-#                                       signed UKIs, manual enrollment only.
-#   all three set                   -> + PK.auth/KEK.auth/db.auth staged to
-#                                       /loader/keys/auto/ for factory
-#                                       auto-enroll (see
-#                                       recipes-core/images/duduclaw-image-ab/
-#                                       duduclaw-ab-loader.conf's own
-#                                       `secure-boot-enroll force` line and
-#                                       duduclaw-firstboot-provision.sh's
-#                                       downgrade-to-off step).
-#
+# Unsigned builds ship no enrollment files. Setting UKI_SB_KEY, UKI_SB_CERT,
+# DUDUCLAW_SB_ENABLE=1, or an enrollment directory requires a complete
+# enrollment set before WIC can run.
+
 # --- Why sbsigntool-native, not systemd-sbsign -----------------------
 # See recipes-support/sbsigntool/sbsigntool_0.9.5.bb's own header for the
 # full three-point evidence trail (oe-core's uki.bbclass comment + ukify's
@@ -66,6 +53,7 @@ DEPENDS:append = "${@ ' sbsigntool-native' if d.getVar('UKI_SB_KEY') else ''}"
 # also exactly what a pre-this-ticket image already did (no /loader/keys/
 # directory at all) — see the IMAGE_EFI_BOOT_FILES:append guard below.
 DUDUCLAW_SB_ENROLL_KEYDIR ?= ""
+DUDUCLAW_SB_ENABLE ?= "0"
 
 # WHY THE ON-ESP DIRECTORY NAME IS "auto", NOT "duduclaw" (a real, load-
 # bearing correction against the naively-expected `keys/<vendor-name>/`
@@ -106,37 +94,42 @@ do_deploy_duduclaw_sb_keys[nostamp] = "1"
 do_deploy_duduclaw_sb_keys[dirs] = "${DEPLOY_DIR_IMAGE}/duduclaw-sb-keys"
 
 do_deploy_duduclaw_sb_keys() {
-    if [ -z "${DUDUCLAW_SB_ENROLL_KEYDIR}" ]; then
-        # Disabled -- matches IMAGE_EFI_BOOT_FILES:append's own guard below,
-        # nothing else to do.
+    if [ -z "${DUDUCLAW_SB_ENROLL_KEYDIR}" ] && [ "${DUDUCLAW_SB_ENABLE}" != "1" ] &&
+       [ -z "${UKI_SB_KEY}${UKI_SB_CERT}" ]; then
         exit 0
     fi
-    if [ ! -d "${DUDUCLAW_SB_ENROLL_KEYDIR}" ]; then
-        bbwarn "DUDUCLAW_SB_ENROLL_KEYDIR=${DUDUCLAW_SB_ENROLL_KEYDIR} does not exist -- skipping Secure Boot enrollment asset staging (image ships with no /loader/keys/ at all, same as if this variable were never set)."
-        exit 0
+    enroll_dir="${DUDUCLAW_SB_ENROLL_KEYDIR}"
+    if [ ! -d "$enroll_dir" ] || [ -L "$enroll_dir" ]; then
+        bbfatal "Secure Boot requires a non-symlink DUDUCLAW_SB_ENROLL_KEYDIR with PK.auth, KEK.auth and db.auth."
     fi
 
-    missing=""
-    for f in PK.auth KEK.auth db.auth; do
-        if [ ! -f "${DUDUCLAW_SB_ENROLL_KEYDIR}/$f" ]; then
-            missing="$missing $f"
+    for path in "${UKI_SB_KEY}" "${UKI_SB_CERT}" "$enroll_dir/PK.auth" "$enroll_dir/KEK.auth" "$enroll_dir/db.auth"; do
+        if [ ! -f "$path" ] || [ -L "$path" ] || [ ! -s "$path" ] || [ ! -r "$path" ]; then
+            bbfatal "Secure Boot requires readable, nonempty regular files for UKI_SB_KEY, UKI_SB_CERT and all three .auth files (invalid: '$path')."
         fi
     done
-    if [ -n "$missing" ]; then
-        # Partial set is worse than no set at all: systemd-boot's own
-        # secure_boot_enroll_at() loads all three sb_vars[] entries before
-        # enrolling ANY of them (this class's own header comment has the
-        # source citation) -- a partial /loader/keys/auto/ would fail to
-        # enroll at BOOT time, with zero signal at build time. Fail loudly
-        # here instead, where a human is actually looking.
-        bbfatal "DUDUCLAW_SB_ENROLL_KEYDIR=${DUDUCLAW_SB_ENROLL_KEYDIR} is missing:${missing} -- systemd-boot enrolls PK.auth+KEK.auth+db.auth as an atomic set (secure-boot.c's own required-files check) or not at all. Provide all three, or unset DUDUCLAW_SB_ENROLL_KEYDIR to ship no enrollment assets."
-    fi
 
+    # Check both directories so a separately configured signing pair
+    # cannot accidentally expose the offline private keys to the builder.
+    for dir in "$enroll_dir" "$(dirname -- "${UKI_SB_KEY}")" "$(dirname -- "${UKI_SB_CERT}")"; do
+        for name in PK.key KEK.key db-backup.key offline-backup; do
+            if [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then
+                bbfatal "Secure Boot private keys for offline use must stay out of builder directories ($name)."
+            fi
+        done
+    done
+    case "$(stat -c %a -- "${UKI_SB_KEY}")" in
+        400|600) ;;
+        *) bbfatal "UKI_SB_KEY permissions must be 0400 or 0600." ;;
+    esac
+
+    # Publish only the certificate for post-build PE verification.
+    install -m 0444 "${UKI_SB_CERT}" "${DEPLOY_DIR_IMAGE}/duduclaw-sb-keys/db.crt"
     for f in PK.auth KEK.auth db.auth; do
         install -m 0444 "${DUDUCLAW_SB_ENROLL_KEYDIR}/$f" "${DEPLOY_DIR_IMAGE}/duduclaw-sb-keys/$f"
     done
 }
-addtask deploy_duduclaw_sb_keys before do_image_wic
+addtask deploy_duduclaw_sb_keys before do_uki do_uki_rescue do_uki_slotb do_image_wic
 
 # Staged into a dedicated duduclaw-sb-keys/ subdirectory of DEPLOY_DIR_IMAGE
 # (not the flat DEPLOY_DIR_IMAGE root every other deploy task in this layer

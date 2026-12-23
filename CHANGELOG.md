@@ -7,7 +7,11 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 
 ## [Unreleased]
 
+### Added
+- 發版腳本支援依序疊加 kas 設定。Secure Boot 與 dm-verity 發版可檢查暫存金鑰、EFI 簽章、ESP、GPT 與 roothash，並收錄 Live ISO 和 slot B OTA 所需產物。
+
 ### Fixed
+- Live 安裝器依 GPT 中的分割區名稱或 UUID 寫入初始設定，四分割區與六分割區映像都能定位 `/data`。首次開機經 dm-verity 開機時會沿裝置依賴找到整顆磁碟，再執行擴容。
 - 維護 SSH 在開機時將 `/run` 設為 root 擁有、權限 `0755`，讓 Dropbear 接受維護時段的暫存公鑰。
 - A/B 手動回滾只將具版號的系統槽 UKI 視為回滾目標。最低版本檢查涵蓋 ESP 上所有大小寫的 `.efi` 項目，僅豁免名稱及中繼資料均符合規格的獨立救援 UKI，讓 v0.4.0 安裝碟可以切回上一槽。
 - 首次開機會建立私有的 `/data/duduclaw/agents` 目錄，避免尚未建立代理時 `duduclaw doctor` 回報目錄缺失。

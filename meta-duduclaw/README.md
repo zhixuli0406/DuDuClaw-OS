@@ -70,7 +70,7 @@ meta-duduclaw/
 │   ├── sb-signing.yml                       # Secure Boot signing overlay (mounts repo-root sb-keys/)
 │   ├── tpm-luks.yml                         # TPM2 + LUKS overlay (pins meta-security / meta-tpm)
 │   ├── serial1.yml                          # release overlay: -j1 serial build (OOM guard), SPDX off
-│   └── release-linux-builder.yml            # release overlay for a 16 vCPU / 64 GB Linux builder: SPDX off, 8 threads
+│   └── release-linux-builder.yml            # release overlay for a 16 vCPU / 64 GB Linux builder: SPDX off, 4 threads
 ├── docker/Dockerfile.yocto-builder          # Linux build container for macOS hosts
 └── scripts/sb-keygen.sh                     # self-signed PK/KEK/db generation
 ```
@@ -174,25 +174,50 @@ only by `duduclaw-image-appliance` — deliberately not by `desktop.inc`,
 which `duduclaw-image-live` shares, so ~2 GB of coding agents stays out of
 the installer ISO. It is also why `DUDUCLAW_AB_SLOT_SIZE_MB` is 8192 on the
 appliance image; see [`../docs/guides/ai-runtimes.md`](../docs/guides/ai-runtimes.md)
-for the budget and the refresh procedure. Secure Boot signing and
-dm-verity are enabled by the `kas/sb-signing.yml` overlay, TPM2 + LUKS by
-`kas/tpm-luks.yml`; a build without those overlays (which is what
-`scripts/release-os.sh build` does today, and what every release through
-v0.4.0 has shipped) produces unsigned UKIs, no verity partition and no TPM
-stack. Release builds do chain `kas/serial1.yml` by default (SPDX off,
-`-j1`), or `kas/release-linux-builder.yml` on a large Linux builder (SPDX
-off, 8 parallel tasks; v0.3.0 was built with it, and so was the v0.4.0
-test build) — neither overlay touches
-the trust chain.
+for the budget and the refresh procedure.
 
 ## Usage
 
-The release pipeline (`scripts/release-os.sh build / smoke / package /
-publish`, see the repo-root README) wraps everything below with builder
-concurrency guards. It currently passes only the base kas config, so signed /
-verity / TPM builds and the SPDX-off `serial1.yml` overlay have to be added by
-hand (`kas build a.yml:b.yml`); the manual steps below are for development
-and debugging.
+The release pipeline (`scripts/release-os.sh build / smoke / package / sign /
+publish`) uses `kas/serial1.yml` by default. Set
+`DUDUCLAW_OS_KAS_OVERLAY` to a colon-separated list of overlay paths in merge
+order. An empty value uses the base config. The release Linux builder
+overlay permits four jobs and disables SPDX generation.
+
+### Secure Boot and dm-verity release builds
+
+Append `kas/sb-signing.yml` to enable the v0.6.0 trust chain. Generate the
+enrollment payloads offline with `scripts/sb-keygen.sh` in this layer
+(requires `efitools`). Mount a short-lived tmpfs at `/workspace/sb-keys`
+in the builder with mode `0700` (or `0500` after staging) and stage only `db.key` (mode 0400 or 0600, readable by
+the builder), `db.crt`, and the pre-signed `PK.auth`, `KEK.auth` and
+`db.auth`. Public enrollment files must be writable only by their owner.
+Use a non-swapping tmpfs or a builder with swap disabled.
+Keep the PK, KEK, and backup private keys offline. Clear the staged key
+material after the last build, including on failure. Smoke and package
+use public verification artifacts and can run after key cleanup.
+
+```sh
+export DUDUCLAW_OS_KAS_OVERLAY=meta-duduclaw/kas/serial1.yml:meta-duduclaw/kas/sb-signing.yml
+scripts/release-os.sh build --image duduclaw-image-live-desktop
+scripts/release-os.sh smoke --ovmf-secboot
+scripts/release-os.sh package v0.6.0 --no-sign
+```
+
+The desktop ISO build also builds its appliance WIC dependency. For
+`duduclaw-image-ab`, build `duduclaw-image-live` and pass
+`--image duduclaw-image-ab` when packaging. Packaging checks the WIC
+partition table, the ESP enrollment files, EFI signatures and verity
+metadata, and confirms the corresponding release ISO embeds that WIC.
+QEMU packaging selects OVMF Secure Boot firmware and gates on a serial
+login prompt. ISO media boot and Secure Boot enrollment status require
+separate acceptance.
+
+The output includes the WIC, the matching live ISO for the stock release
+recipe, and slot B UKI, verity tree and roothash inputs for OTA tooling.
+Each payload has a 2 GiB per-asset limit and its own checksum and
+signature. Run `sign` on the offline minisign key host after
+`package --no-sign`. TPM2-LUKS activation is deferred to v0.6.1.
 
 ### Host prerequisites
 
@@ -292,10 +317,11 @@ docker exec -u 1000 duduclaw-yocto bash -c \
 
 ### Secure Boot keys
 
-`scripts/sb-keygen.sh` generates the self-signed PK/KEK/db chain into
-`~/.duduclaw-sb/`. Copy the signing pair to the repo-root `sb-keys/`
-(gitignored) and add the `kas/sb-signing.yml` overlay so the builder can
-sign the UKIs. Key material must never be committed.
+Generate the PK/KEK/db chain offline with `scripts/sb-keygen.sh` (default
+output `~/.duduclaw-sb/`). Follow the [release key staging procedure](#secure-boot-and-dm-verity-release-builds)
+to mount the leaf signing pair and authenticated enrollment payloads on a
+short-lived builder tmpfs. Keep the offline chain and backup private keys on
+the key host.
 
 ## Machine-name aliasing gotchas
 

@@ -1,20 +1,4 @@
 SUMMARY = "DuDuClaw OS /data TPM2+LUKS2 unlock (trust chain P1 wave TPM)"
-DESCRIPTION = "${SUMMARY}. commercial/docs/DESIGN-os-trust-chain-2026-09.md \
-§4 + 2026-09-02 拍板紀錄 T5(靜態 PCR 7+11)/T6(LUKS /data 解鎖優先)/ \
-T7(TPM 缺席 fail-open). A systemd generator (installed to \
-${nonarch_libdir}/systemd/system-generators/) decides, on every boot, \
-whether /data needs a TPM2+LUKS2 unit graph in place of the plain \
-PARTUUID mount classes/duduclaw-verity.bbclass's own static /etc/fstab \
-line already provides — writing into the HIGHEST-priority generator \
-output directory (generator.early) only when relevant, so a device with \
-no TPM chip stays byte-identical to the pre-existing plain path (T7). \
-The actual first-boot conversion (wipe+luksFormat+TPM2-enroll+recovery-key) \
-and every-boot unlock (fail-closed on a PCR mismatch) live in a separate \
-oneshot service the generator writes, never in the generator itself \
-(generators must stay fast; see files/duduclaw-data-open-generator's own \
-header). See files/duduclaw-data-open.sh's own header for the full \
-four-cell fail-open/fail-closed truth table and one-hand CLI citations \
-for every cryptsetup/systemd-cryptenroll/systemd-cryptsetup invocation."
 HOMEPAGE = "https://github.com/duduclaw/duduclaw"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
@@ -22,6 +6,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda
 SRC_URI = " \
     file://duduclaw-data-open-generator \
     file://duduclaw-data-open.sh \
+    file://30-data-tpm.conf \
     file://duduclaw-data-status.service \
 "
 
@@ -39,6 +24,14 @@ inherit systemd allarch
 inherit duduclaw-ab-partflags
 
 do_install() {
+    printf '%s\n' "${DUDUCLAW_AB_DATA_PARTUUID}" |
+        grep -Eq '^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$' ||
+        bbfatal "DUDUCLAW_AB_DATA_PARTUUID must be a GPT UUID."
+    install -d ${D}${nonarch_libdir}/duduclaw/repart-tpm.d
+    sed 's/^UUID=.*/UUID=${DUDUCLAW_AB_DATA_PARTUUID}/' ${UNPACKDIR}/30-data-tpm.conf \
+        > ${D}${nonarch_libdir}/duduclaw/repart-tpm.d/30-data-tpm.conf
+    chmod 0644 ${D}${nonarch_libdir}/duduclaw/repart-tpm.d/30-data-tpm.conf
+
     # Generator — NOT a systemd unit, installed to the generator
     # directory, not ${systemd_system_unitdir}. ${nonarch_libdir}/systemd/
     # system-generators/ is the exact path systemd's OWN recipe installs
@@ -72,7 +65,6 @@ do_install() {
     # (UKI_CMDLINE/UKI_RESCUE_CMDLINE/UKI_SLOTB_CMDLINE) consumed by a
     # LATER bitbake task, not an installed file read by the running
     # system; the two problems are only superficially similar).
-    [ -n "${DUDUCLAW_AB_DATA_PARTUUID}" ] || bbfatal "DUDUCLAW_AB_DATA_PARTUUID resolved empty -- refusing to bake a generator probing /dev/disk/by-partuuid/ (a directory). Check the duduclaw-ab-partflags inherit."
     sed -i "s|@DUDUCLAW_AB_DATA_PARTUUID@|${DUDUCLAW_AB_DATA_PARTUUID}|" \
         ${D}${nonarch_libdir}/systemd/system-generators/duduclaw-data-open-generator \
         ${D}${sbindir}/duduclaw-data-open.sh
@@ -92,45 +84,10 @@ SYSTEMD_SERVICE:${PN} = "duduclaw-data-status.service"
 SYSTEMD_AUTO_ENABLE:${PN} = "enable"
 
 FILES:${PN} += " \
+    ${nonarch_libdir}/duduclaw/repart-tpm.d/30-data-tpm.conf \
     ${nonarch_libdir}/systemd/system-generators/duduclaw-data-open-generator \
     ${sbindir}/duduclaw-data-open.sh \
     ${systemd_system_unitdir}/duduclaw-data-status.service \
 "
 
-# bash: both shipped scripts use `set -euo pipefail`/`[[ ]]` (bash-isms),
-# same requirement recipes-duduclaw/duduclaw-firstboot.bb's own scripts
-# already state (and the SAME shell this recipe's own generator runs
-# under too — see that script's own header for why a generator being
-# written in bash, not POSIX /bin/sh, is a deliberate, documented choice,
-# not an oversight).
-#
-# cryptsetup: `cryptsetup luksFormat` (duduclaw-data-open.sh's own first-
-# boot conversion path). Listed explicitly here even though classes/
-# duduclaw-verity.bbclass's own IMAGE_INSTALL:append ALSO pulls this
-# package in when DUDUCLAW_VERITY_ENABLE=1 (a hard prerequisite state for
-# DUDUCLAW_TPM_ENABLE=1 to make sense at all per this design's own §5.1
-# SB→verity→TPM order) — this recipe does not rely on that cross-wave
-# coupling staying true; RDEPENDS document the ACTUAL, direct dependency,
-# duplicate RDEPENDS across two packages on the same image are harmless.
-#
-# systemd-crypt: `systemd-cryptenroll` (${bindir}/systemd-cryptenroll,
-# FILES:${PN}-crypt in systemd_259.5.bb) — the enrollment side. See
-# classes/duduclaw-tpm.bbclass's own header for why this is an EXPLICIT
-# RDEPENDS rather than relying on systemd's own RRECOMMENDS-only pull.
-# `systemd-cryptsetup` (the unlock side) needs no separate RDEPENDS — it
-# lands in the main, always-installed `systemd` package (unclaimed by any
-# PACKAGE_BEFORE_PN entry, confirmed by reading systemd_259.5.bb
-# directly).
-#
-# util-linux-blkid: `blkid -o value -s TYPE` (both this recipe's own
-# generator AND duduclaw-data-open.sh call it). Same "name the split
-# package explicitly, don't trust an implicit pull" discipline
-# recipes-duduclaw/duduclaw-firstboot.bb's own header already states for
-# util-linux-findmnt/util-linux-lsblk — confirmed via util-linux_2.41.3.bb
-# directly: `blkid` is in that recipe's own `sbinprogs_a` list, auto-split
-# into `${PN}-blkid` by `util_linux_binpackages()` (the SAME mechanism
-# that produces -findmnt/-lsblk), package name confirmed via that same
-# recipe's own `RCONFLICTS:${PN}-blkid`/`RREPLACES:${PN}-blkid` lines
-# (which would be meaningless if the package were not named exactly
-# that).
-RDEPENDS:${PN} += "bash cryptsetup systemd-crypt util-linux-blkid"
+RDEPENDS:${PN} += "bash coreutils findutils systemd systemd-crypt systemd-extra-utils util-linux-blkid util-linux-findmnt util-linux-lsblk e2fsprogs-mke2fs e2fsprogs-tune2fs"

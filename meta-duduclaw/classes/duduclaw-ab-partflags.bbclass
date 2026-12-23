@@ -355,3 +355,7 @@ IMAGE_CMD:wic:append () {
 # design doc itself used on the Debian line (`sgdisk -i <partnum>
 # duduclaw-*.wic` or a raw GPT attribute-field read) rather than assuming
 # this shell-out succeeds just because it type-checks.
+
+# ext4 volume labels are limited to 16 bytes. Only TPM-enabled factory
+# images carry the disposable filesystem marker; the GPT name is stable.
+DUDUCLAW_AB_DATA_FS_LABEL = "${@'duduclaw-new' if d.getVar('DUDUCLAW_TPM_ENABLE') == '1' else 'duduclaw-data'}"

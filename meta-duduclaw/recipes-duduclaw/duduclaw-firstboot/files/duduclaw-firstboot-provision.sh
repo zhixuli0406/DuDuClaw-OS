@@ -46,6 +46,16 @@ GATEWAY_USER=duduclaw
 HOME_TMPFILES=/usr/share/duduclaw/tmpfiles.d/duduclaw-home.conf
 KIOSK_TMPFILES=/usr/share/duduclaw/tmpfiles.d/duduclaw-kiosk-home.conf
 
+# Retire the factory marker before provisioning a plain volume. A TPM
+# added on a later boot must not make this filesystem eligible for reset.
+data_source="$(findmnt -n -o SOURCE --mountpoint /data)"
+data_probe="$(blkid -p -o export "$data_source")"
+data_label="$(sed -n 's/^LABEL=//p' <<< "$data_probe")"
+if [[ "$data_label" == duduclaw-new ]]; then
+    e2label "$data_source" duduclaw-data
+    sync
+fi
+
 # --- Gateway account and home ownership (rootless gateway, 2026-10-15) ---
 # The gateway runs as `duduclaw` (uid 1000). Without that account nothing
 # could own the home this script is about to create and the gateway could

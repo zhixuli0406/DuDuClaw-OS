@@ -90,11 +90,14 @@ def verify(wic, deploy, version):
     require([part["name"] for part in parts] ==
             ["ESP", prefix, f"duduclaw-verity_{version}", "_empty", "_empty", "duduclaw-data"],
             "unexpected GPT partition labels or order")
-    # sfdisk reports type-specific bits as GUID:60,63 (ReadOnly, NoAuto).
+    # sfdisk reports type-specific bits as GUID:60,63 (ReadOnly, NoAuto),
+    # optionally preceded by named attributes such as RequiredPartition.
     for index, required in ((3, {"60", "63"}), (4, {"60", "63"}), (5, {"59"})):
-        bits = re.search(r"(?:^|\s)GUID:(\d+(?:,\d+)*)(?:\s|$)", parts[index].get("attrs", ""))
+        attrs = parts[index].get("attrs", "")
+        bits = re.search(r"(?:^|\s)GUID:(\d+(?:,\d+)*)(?:\s|$)", attrs)
         require(bits and required <= set(bits[1].split(",")),
-                f"GPT partition {index + 1} lacks required attributes")
+                f"GPT partition {index + 1} lacks required attributes "
+                f"GUID:{','.join(sorted(required))} (attrs={attrs!r})")
     sector_size = table["sectorsize"]
     esp = f"{wic}@@{parts[0]['start'] * sector_size}"
     keys = deploy / "duduclaw-sb-keys"

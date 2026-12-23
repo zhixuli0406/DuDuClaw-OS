@@ -140,13 +140,14 @@ install image. The whole flow is guided step by step, but you trigger and
 confirm every one of those steps yourself.
 
 **Container engine on DuDuClaw OS v0.4.0 and later (experimental).**
-Through v0.3.0 the desktop edition ran this VM under rootful Docker. From
-v0.4.0 it uses rootless Podman running as the gateway's own account (uid
-1000): `docker` on the device is Podman's compatibility shim and `docker
-compose` is provided by `podman-compose`. Nobody has yet booted the
-dockur/windows container under rootless Podman (v0.4.0 was verified under
-QEMU without KVM, which this VM needs, and not on real hardware), so treat
-the Windows VM as experimental on v0.4.0.
+Through v0.3.0 the desktop edition ran this VM under rootful Docker. Since
+v0.4.0 (including v0.6.0) it uses rootless Podman running as the gateway's
+own account (uid 1000): `docker` on the device is Podman's compatibility
+shim and `docker compose` is provided by `podman-compose`. Nobody has yet
+booted the dockur/windows container under rootless Podman (verification
+through v0.6.0 runs under QEMU without KVM, which this VM needs; real-hardware
+KVM acceptance is pending for v1.0.0 GA), so treat the Windows VM as
+experimental.
 `podman`/`docker` typed in a root shell talks to the gateway's Podman (the
 shell sets `CONTAINER_HOST`), so images you pull there are the ones the
 gateway uses.

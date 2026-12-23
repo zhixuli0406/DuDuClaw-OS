@@ -2,8 +2,9 @@
 
 ## Supported Versions
 
-DuDuClaw OS is in bring-up (`0.x`, pre-GA). Only the latest tagged release
-receives fixes; there is no long-term support line yet.
+DuDuClaw OS is in pre-GA preview (`v0.6.0`, with `v1.0.0` planned as the
+first GA release). Only the latest tagged release receives fixes; there is
+no long-term support line yet.
 
 | Version | Supported |
 |---------|-----------|
@@ -49,34 +50,51 @@ maintained for security fixes.
 
 ## Release Artifact Security
 
-Every release publishes, per machine, three artifact forms:
+Starting in v0.6.0, releases publish signed disk/ISO artifacts and A/B OTA
+inputs across three target groups (`qemux86-64` live-desktop/appliance,
+`genericx86-64` live-desktop/appliance, and `genericx86-64` minimal live):
 
-- a whole-disk image (`duduclaw-os-<machine>-v<version>.wic.zst`, the
-  desktop edition),
-- a base-edition installer ISO (`duduclaw-os-installer-<machine>-v<version>.iso`),
-- a desktop-edition installer ISO
-  (`duduclaw-os-installer-desktop-<machine>-v<version>.iso`).
+- whole-disk images (`duduclaw-os-<machine>-v<version>.wic.zst` for the
+  desktop edition and `duduclaw-os-duduclaw-genericx86-64-v<version>.live.wic.zst`
+  for the minimal base edition),
+- desktop-edition installer ISOs
+  (`duduclaw-os-<machine>-v<version>.live-desktop.iso`),
+- base-edition installer ISO
+  (`duduclaw-os-duduclaw-genericx86-64-v<version>.live.iso`),
+- per-group OTA inputs (`.slot-b.efi`, `.verity-x86-64.raw`,
+  `.verity-x86-64.roothash`) and `.manifest.json`.
 
-Every one of the three ships with a `.sha256` sidecar and a `.minisig`
-signature made with the OS release key, whose public key is pinned in
-`scripts/release-os.sh` (`OS_RELEASE_PUBKEY`) and re-verified fail-closed
-before anything is uploaded. The whole-disk image additionally ships a
-`.manifest.json` recording the OS version, the embedded platform version,
-the machine, and the image recipe; the two installer ISOs do not carry one.
+Every binary/roothash payload (`.wic.zst`, `.live-desktop.iso`, `.live.iso`,
+`.slot-b.efi`, `.verity-x86-64.raw`, `.verity-x86-64.roothash`) ships with
+an individual `.sha256` sidecar and `.minisig` signature. Each
+`.manifest.json` ships with a `.minisig` signature and has its SHA-256
+digest recorded in the signed `SHA256SUMS` / `SHA256SUMS.minisig` (not as a
+standalone `.manifest.json.sha256` sidecar). All signatures use the OS
+release key pinned in `scripts/release-os.sh` (`OS_RELEASE_PUBKEY`) and
+re-verified fail-closed before anything is uploaded.
 
 Verify before flashing:
 
 ```bash
+minisign -V -P RWQyI00ugZ/+WVisQ2ZnKeTqFs8Ze8h2X11FO9Z8le0YubFMXYTwQD7n -m SHA256SUMS
+shasum -a 256 -c SHA256SUMS
+# or verify a single binary/roothash payload:
 minisign -V -P RWQyI00ugZ/+WVisQ2ZnKeTqFs8Ze8h2X11FO9Z8le0YubFMXYTwQD7n -m <file>
 shasum -a 256 -c <file>.sha256
 ```
 
-Artifacts are distributed only via GitHub Releases on this repo. The build
-layer supports Secure Boot signing with self-signed keys, dm-verity root
-verification and TPM2-sealed LUKS as build-time overlays; every release
-through v0.4.0 has been built without them (unsigned UKIs, no verity
-partition, no TPM stack — see the README's Trust chain section). The
-desktop edition ships with a read-only root.
+Artifacts are distributed only via GitHub Releases on this repo. Starting
+in **v0.6.0**, published WIC images (both standalone `.wic.zst` and the
+embedded WIC installed onto the target SSD by the Live ISO) are built with
+`kas/sb-signing.yml` and enable **self-signed Secure Boot** (`PK`/`KEK`/`db`
+enrollment payloads in ESP, dual-signed UKIs) and **SHA-256 dm-verity**
+block verification on a six-partition GPT layout (verified on QEMU OVMF
+booting to login prompt with rootfs mounted read-only as `dm-0`). The
+disposable Live installer ISO media itself boots an unsigned `bzImage` via
+`boot.conf` with no Secure Boot auto-enrollment. **TPM2-sealed LUKS** disk
+encryption is not yet enabled in v0.6.0 and is targeted for v1.0.0 GA.
+Releases through v0.5.0 were built without Secure Boot signing or
+dm-verity.
 
 ## Runtime Privilege Model
 
@@ -138,6 +156,10 @@ hardware.
   do (that code is in the platform repo).
 
 ## Maintenance SSH
+
+Shipped in the desktop appliance (`duduclaw-image-appliance`) starting in
+v0.5.0; the minimal base image (`duduclaw-image-ab`) keeps SSH disabled by
+default and does not include the `duduclaw-maint` package.
 
 An administrator supplies one public key when opening an SSH maintenance
 window in the dashboard. Connect from an allowed LAN or VPN address as

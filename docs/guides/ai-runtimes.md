@@ -1,34 +1,23 @@
 # AI runtimes and local models on DuDuClaw OS
 
-DuDuClaw OS ships the AI coding CLIs in the image. A factory-fresh box can
-be handed an API key and put to work without installing anything: `claude`,
-`codex`, `gemini`, `qwen`, `kimi`, `copilot`, `grok`, `agent` (Cursor),
-`opencode` and `vibe` are all on `PATH` at first boot, and `llama-server`
-is there for running a model locally with no network at all.
+DuDuClaw OS ships **nine** AI coding CLIs in the desktop image (ten
+`/usr/bin` symlinks because `agent` and `cursor-agent` both point to
+Cursor). A factory-fresh box can be handed an API key and put to work
+without installing anything: `claude`, `codex`, `qwen`, `kimi`, `copilot`,
+`grok`, `agent` / `cursor-agent` (Cursor), `opencode` and `vibe` are all on
+`PATH` at first boot, and Vulkan-enabled `llama-server` (with x86-64-v3 CPU
+fallback) is there for running a model locally with no network at all.
 
-The v0.5.0 development recipe targets bundle stamp `20261222` and ships
-nine vendor CLIs. Gemini CLI was removed from the dependency list, license
-manifest and dispatcher. Build that bundle with the generator before baking
-an image from this tree. The published v0.4.0 inventory and measurements
-below describe bundle `20260905`.
-
-The payload is the bundle generated on 2026-09-05
-(`DUDUCLAW_AI_RUNTIMES_DATE = "20260905"` in the recipe). v0.2.0, v0.3.0
-and v0.4.0 ship the same bundle, so the CLI versions below did not change
-when v0.3.0 moved the embedded platform from 1.63.0 to 1.73.1, or when
-v0.4.0 moved it to 1.73.4. Every bundled CLI is a runtime in platform
-1.73.4's runtime catalog
+Starting in **v0.5.0** (and carried into **v0.6.0**, embedding platform
+**v1.88.0**), the recipe targets bundle stamp `20261222`
+(`DUDUCLAW_AI_RUNTIMES_DATE = "20261222"`) and ships **nine vendor CLIs**.
+Gemini CLI (`@google/gemini-cli`) was removed from the dependency list,
+license manifest, and dispatcher in v0.5.0 (following its removal from the
+DuDuClaw platform in v1.75.0; the Gemini API provider is unaffected). Every
+bundled CLI is a runtime in platform v1.88.0's runtime catalog
 (`crates/duduclaw-core/src/runtime_catalog.rs` in the platform repo). The
 catalog also lists Kiro CLI, which the image does not bundle (see
 [Not installed](#not-installed)).
-
-The platform deprecated its Gemini CLI runtime in v1.67.0 and removed it in
-v1.75.0. OS v0.4.0 still embeds platform 1.73.4 and bundles `gemini`; the
-Gemini API provider is not affected. This image does not include the platform
-v1.75.0 Codex remote-login fix or its account-removal UI, or any later platform
-behaviour, such as the v1.78.0 outgoing checks on CLI built-in tools. Those
-features need a separately built and verified OS image, not a platform release
-alone.
 
 This guide covers where that payload comes from, how to refresh it, where
 credentials are stored, and what the image deliberately does *not* carry.
@@ -37,23 +26,23 @@ For the product-side view of multi-runtime task delegation, see
 
 ## What is installed
 
-| Command | Package | Version (2026-09-05 bundle) | Source | Licence |
+| Command | Package | Pinned / resolved version (`20261222` bundle) | Source | Licence |
 |---------|---------|---------|--------|---------|
 | `claude` | `@anthropic-ai/claude-code` | 2.1.261 | npm | Proprietary (Anthropic Commercial ToS) |
 | `codex` | `@openai/codex` | 0.153.4 | npm | Apache-2.0 |
-| `gemini` | `@google/gemini-cli` | 0.58.0 | npm | Apache-2.0 |
 | `qwen` | `@qwen-code/qwen-code` | 0.23.0 | npm | Apache-2.0 (by the LICENSE file in the package; its npm metadata publishes no `license` field) |
 | `kimi` | `@moonshot-ai/kimi-code` | 0.41.0 | npm | MIT |
 | `copilot` | `@github/copilot` | 1.0.83 | npm | Proprietary (GitHub Copilot terms) |
-| `grok` | Grok Build | 1.0.13 | `x.ai/cli` | Proprietary (xAI ToS) |
-| `agent` / `cursor-agent` | Cursor agent | build 2026.09.02-c22c1a3 | `downloads.cursor.com` | Proprietary (Anysphere ToS) |
+| `grok` | Grok Build | resolved from `x.ai/cli/stable` at bundle build time | `x.ai/cli` | Proprietary (xAI ToS) |
+| `agent` / `cursor-agent` | Cursor agent | resolved from `cursor.com/install` at bundle build time | `downloads.cursor.com` | Proprietary (Anysphere ToS) |
 | `opencode` | OpenCode | 1.18.29 | GitHub releases | MIT |
 | `vibe` | `mistral-vibe` | 2.25.0 | PyPI | Apache-2.0 |
-| `llama-server`, `llama-cli` | llama.cpp | recipe `llama-cpp_0.4.0.bb` | GitHub, built from source | MIT |
+| `llama-server`, `llama-cli` | llama.cpp | recipe `llama-cpp_0.4.0.bb` (`GGML_VULKAN=ON`) | GitHub, built from source | MIT |
 
-The versions are read from the bundle's own `MANIFEST.txt` (Grok resolves
-its stable channel and Cursor its current build at generation time, so
-neither has a pin in the generator).
+Exact resolved versions and SHA-256 checksums for every component are
+recorded in `/opt/duduclaw/runtimes/MANIFEST.txt` on the running image
+(Grok resolves its stable channel and Cursor its current build at
+generation time, so neither has a static version pin in the generator).
 
 Everything except llama.cpp lives under `/opt/duduclaw/runtimes/`, and every
 `/usr/bin` name above is a symlink to one dispatcher,
@@ -67,9 +56,13 @@ component, plus a `skipped:` line for anything that is not there.
 
 ### Not installed
 
+**Gemini CLI (`gemini`).** Removed from the DuDuClaw platform in v1.75.0
+and dropped from the OS runtime bundle starting in v0.5.0 (bundle
+`20261222`). Earlier releases (v0.2.0–v0.4.0) shipped it in bundle
+`20260905`. The Gemini API provider is unaffected.
+
 **Antigravity (`agy`).** Never bundled in any image, and removed from the
-platform in v1.77.1. A later OS image that embeds that platform refuses an
-employee still set to it. Choose another runtime.
+platform in v1.77.1. Choose another runtime.
 
 **Kiro CLI.** Not in the image, and there is deliberately no `/usr/bin/
 kiro-cli` stub: `duduclaw` decides "installed" by whether the binary
@@ -95,7 +88,7 @@ and belongs on the durable partition, so the dashboard downloads one into
 Every one of these CLIs resolves its credential directory from `$HOME`:
 
 ```
-~/.claude/.credentials.json   ~/.codex/auth.json     ~/.gemini/oauth_creds.json
+~/.claude/.credentials.json   ~/.codex/auth.json
 ~/.qwen/                      ~/.kimi/               ~/.copilot/
 ~/.grok/auth.json             ~/.local/share/opencode/
 ~/.local/share/cursor-agent/  ~/.config/mistral/
@@ -112,7 +105,7 @@ The directory is mode **0700, owner `duduclaw`** (uid 1000, the account the
 gateway runs as since v0.4.0; before that it was owner root). Ownership is
 set at boot by `systemd-tmpfiles` from `duduclaw-home.conf`
 (`duduclaw-home-owner.service`), and `duduclaw-firstboot-provision.sh` uses
-the same file. It holds ten vendors' live API tokens;
+the same file. It holds nine vendors' live API tokens;
 `duduclaw-kiosk`, the only other real local account, must not be able to
 read them.
 
@@ -123,7 +116,8 @@ running `claude` in a root login shell gets `HOME=/data/duduclaw` too,
 rather than scattering tokens into `/root`. Since v0.4.0 the dispatcher
 then re-executes the CLI as `duduclaw` through `setpriv --no-new-privs`, so
 hooks and MCP servers the CLI starts never run as root. (SSH is off by
-default, and no account can log in over it yet.)
+default; since v0.5.0 maintenance-mode SSH logs in only as the restricted
+`duduclaw-maint` account using a per-window public key.)
 
 ### Subscription logins vs API keys
 
@@ -278,7 +272,7 @@ content. Root-A and root-B must stay identical (the update writes a
 slot-A-sized payload into slot B with no resize step), so one constant
 governs both.
 
-Rough costs, measured on the 2026-09-05 generation run:
+Rough baseline costs, measured on the initial 2026-09-05 six-npm-CLI generation run (the `20261222` bundle drops `@google/gemini-cli`, leaving five npm CLIs):
 
 | Item | Unpacked |
 |------|----------|

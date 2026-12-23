@@ -25,6 +25,7 @@
 #               owner does not inherit the previous owner's login records),
 #               and /data/system/maint-ssh (duduclaw-sysd's persistent window
 #               state, journal cursor and pending audit records)
+#            3d. empty /data/system/spawnd (employee registry and allocations)
 #            4. remove /data/system/machine-id, so the next boot gets a new
 #               machine identity, as it did when machine-id still lived in
 #               the gateway home (moved out on 2026-10-15)
@@ -227,6 +228,7 @@ else
     log "clear_network=0: keeping saved networks in /data/system/iwd"
 fi
 wipe_contents /data/system/windows-vm || failed=1
+wipe_contents /data/system/spawnd || failed=1
 remove_tree /data/system/legacy || failed=1
 remove_tree /data/maintenance-ssh || failed=1
 remove_tree /data/system/dropbear || failed=1

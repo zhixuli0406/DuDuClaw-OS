@@ -134,9 +134,10 @@
 #     the `chown -R` firstboot used to run. See its own unit file.
 [Unit]
 Description=DuDuClaw gateway
-After=duduclaw-sysd.service duduclaw-home-owner.service duduclaw-podman.socket
+After=duduclaw-sysd.service duduclaw-home-owner.service duduclaw-podman.socket duduclaw-spawnd.socket
 Wants=duduclaw-sysd.service
 Requires=duduclaw-home-owner.service
+RequiresMountsFor=/run/duduclaw/work
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -147,6 +148,7 @@ User=duduclaw
 Group=duduclaw
 SupplementaryGroups=duduclaw-ipc duduclaw-kiosk
 Environment=DUDUCLAW_APPLIANCE=1
+Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 Environment=DUDUCLAW_BIND=0.0.0.0
 Environment=XDG_RUNTIME_DIR=/run/duduclaw-gateway
 Environment=TMPDIR=/data/duduclaw/tmp
@@ -242,7 +244,14 @@ NoNewPrivileges=yes
 ProtectHome=read-only
 PrivateTmp=yes
 ProtectSystem=full
-ReadWritePaths=-/data -/run/duduclaw-gateway
+ReadWritePaths=-/data -/run/duduclaw-gateway /run/duduclaw/work
+# Device targets remain read-only through their sysfs class symlinks.
+ReadOnlyPaths=/proc/meminfo /proc/stat /proc/loadavg /sys/class /sys/devices
+ReadOnlyPaths=-/etc/vulkan/icd.d -/usr/share/vulkan/icd.d
+# Keep the delegated root free of processes. sysd admits this exact subgroup
+# only after authenticating the peer as the unit MainPID.
+Delegate=cpu memory pids
+DelegateSubgroup=gateway
 RestrictNamespaces=yes
 # No capabilities at all (2026-10-15, after the first real-image run): the
 # gateway binds 18789 (unprivileged), talks to sysd, comp and podman over

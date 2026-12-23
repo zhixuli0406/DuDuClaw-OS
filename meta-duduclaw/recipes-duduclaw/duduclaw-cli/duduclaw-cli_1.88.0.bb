@@ -124,7 +124,7 @@ CARGO_BUILD_FLAGS:append = " -j 1"
 CFLAGS:append = " -ffile-prefix-map=${WORKDIR}=${TARGET_DBGSRC_DIR}"
 CXXFLAGS:append = " -ffile-prefix-map=${WORKDIR}=${TARGET_DBGSRC_DIR}"
 
-SRC_URI += "file://duduclaw-gateway.service"
+SRC_URI += "file://duduclaw-gateway.service file://run-duduclaw-work.mount"
 SRC_URI += "file://duduclaw-home-profile.sh"
 SRC_URI += " \
     file://duduclaw-home-owner.service \
@@ -174,7 +174,7 @@ GROUPADD_PARAM:${PN} = "--system --gid 1000 duduclaw; --system duduclaw-ipc"
 USERADD_PARAM:${PN} = "--system --uid 1000 --gid duduclaw --home-dir /data/duduclaw --no-create-home --shell /sbin/nologin --groups duduclaw-ipc,duduclaw-kiosk duduclaw"
 GROUPMEMS_PARAM:${PN} = "-a duduclaw-kiosk -g duduclaw-ipc"
 USERADD_DEPENDS = "duduclaw-shell"
-RDEPENDS:${PN} += "duduclaw-shell"
+RDEPENDS:${PN} += "duduclaw-shell ca-certificates"
 # setpriv: the supported way for root (an operator shell, firstboot) to run
 # something as the gateway account; runuser is not built without PAM.
 RDEPENDS:${PN} += "util-linux-setpriv"
@@ -187,6 +187,7 @@ do_install:append() {
     # UNPACKDIR, not WORKDIR -- see duduclaw-sysd's recipe for the exact
     # error this fixes (hit it for real there first).
     install -m 0644 ${UNPACKDIR}/duduclaw-gateway.service ${D}${systemd_system_unitdir}/duduclaw-gateway.service
+    install -m 0644 ${UNPACKDIR}/run-duduclaw-work.mount ${D}${systemd_system_unitdir}/
     # Interactive-shell DUDUCLAW_HOME — see the file's own header for the
     # live-fire divergence (root CLI writing /root/.duduclaw while the
     # launcher reads /data/duduclaw) this closes.
@@ -216,6 +217,7 @@ SYSTEMD_SERVICE:${PN} = "duduclaw-gateway.service duduclaw-home-owner.service"
 SYSTEMD_AUTO_ENABLE:${PN} = "enable"
 
 FILES:${PN} += " \
+    ${systemd_system_unitdir}/run-duduclaw-work.mount \
     ${systemd_system_unitdir}/duduclaw-gateway.service \
     ${systemd_system_unitdir}/duduclaw-home-owner.service \
     ${datadir}/duduclaw/tmpfiles.d/duduclaw-home.conf \

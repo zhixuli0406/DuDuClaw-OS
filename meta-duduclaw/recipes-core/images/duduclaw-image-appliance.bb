@@ -342,3 +342,7 @@ IMAGE_INSTALL:append = " gitleaks git"
 
 IMAGE_INSTALL:append = " duduclaw-maint"
 require recipes-core/images/duduclaw-shipping-qa.inc
+
+# Activate the local launch broker on demand. OS updates use sysupdate, so
+# duduclaw-updated stays optional and has its own disabled service default.
+IMAGE_INSTALL:append = " duduclaw-spawnd"

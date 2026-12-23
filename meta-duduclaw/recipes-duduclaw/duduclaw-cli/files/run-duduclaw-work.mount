@@ -1,0 +1,10 @@
+[Unit]
+Description=DuDuClaw bounded Node Mesh work area
+
+[Mount]
+What=tmpfs
+Where=/run/duduclaw/work
+Type=tmpfs
+# Missing mount ancestors are created root-owned and traverse-only.
+DirectoryMode=0711
+Options=uid=1000,gid=1000,mode=0700,size=25%,nodev,nosuid,noexec

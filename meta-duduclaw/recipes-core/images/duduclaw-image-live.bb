@@ -163,7 +163,8 @@ LABELS_LIVE = "boot"
 # and the ISO/hddimg outputs) actually regenerated it. Anyone iterating on
 # LABELS_LIVE/ROOT_LIVE/INITRD_LIVE/APPEND/etc. on this recipe must force
 # do_bootimg the same way — bitbake will not detect the change on its own.
-APPEND = "console=${KERNEL_CONSOLE}"
+# Mirror kernel output to the display and keep serial as the last console.
+APPEND = "console=tty0 console=${KERNEL_CONSOLE}"
 
 # No `inherit uki`, no IMAGE_CLASSES:append = " uki", no WKS_FILE — this
 # image never goes through wic or the signed-UKI chain. Its kernel+initrd

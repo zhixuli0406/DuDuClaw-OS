@@ -81,7 +81,8 @@ WKS_FILE = "duduclaw-ab-bootdisk.wks.in"
 # on that variable for why a fixed constant, not a build-time readback of
 # wic's usual random UUID, is what makes this work at all (do_uki runs
 # before do_image_wic).
-UKI_CMDLINE = "rootwait root=PARTUUID=${DUDUCLAW_AB_ROOTA_PARTUUID} console=${KERNEL_CONSOLE}"
+# Mirror kernel output to the display and keep serial as the last console.
+UKI_CMDLINE = "rootwait root=PARTUUID=${DUDUCLAW_AB_ROOTA_PARTUUID} console=tty0 console=${KERNEL_CONSOLE}"
 
 # T4 (2026-09-02 修正案): the slot-B twin of UKI_CMDLINE immediately above --
 # same cmdline shape, only the baked PARTUUID differs
@@ -96,7 +97,7 @@ UKI_CMDLINE = "rootwait root=PARTUUID=${DUDUCLAW_AB_ROOTA_PARTUUID} console=${KE
 # IMAGE_EFI_BOOT_FILES (this variant is a release artifact for a FUTURE
 # update into root-B, never bootable on THIS build's own disk, where root-B
 # is still the empty `_empty` reserved slot).
-UKI_SLOTB_CMDLINE = "rootwait root=PARTUUID=${DUDUCLAW_AB_ROOTB_PARTUUID} console=${KERNEL_CONSOLE}"
+UKI_SLOTB_CMDLINE = "rootwait root=PARTUUID=${DUDUCLAW_AB_ROOTB_PARTUUID} console=tty0 console=${KERNEL_CONSOLE}"
 
 # See duduclaw-ab-partflags.bbclass's own comment for what these control and
 # why the inherited defaults (calibrated for duduclaw-image.bb's ~1.2G

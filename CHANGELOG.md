@@ -7,22 +7,19 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 
 ## [Unreleased]
 
+## [0.6.0] - 待發布
+
 ### Added
 - 發版腳本支援依序疊加 kas 設定。Secure Boot 與 dm-verity 發版可檢查暫存金鑰、EFI 簽章、ESP、GPT 與 roothash，並收錄 Live ISO 和 slot B OTA 所需產物。
 
+### Changed
+- 本機 llama.cpp 使用 Vulkan，支援 Intel ANV 與 AMD RADV。出貨服務使用 render 群組，硬體不支援時可使用 CPU 推論。
+- generic x86-64 保留 systemd 網路介面命名策略，開機訊息優先顯示於本機畫面並保留序列埠。補齊 N305 與 8845HS 的 HDMI／DP 音訊，以及 N305 搭配 Intel BE200 時所需的 Wi-Fi 7 核心模組。
+
 ### Fixed
 - Live 安裝器依 GPT 中的分割區名稱或 UUID 寫入初始設定，四分割區與六分割區映像都能定位 `/data`。首次開機經 dm-verity 開機時會沿裝置依賴找到整顆磁碟，再執行擴容。
-- 維護 SSH 在開機時將 `/run` 設為 root 擁有、權限 `0755`，讓 Dropbear 接受維護時段的暫存公鑰。
-- A/B 手動回滾只將具版號的系統槽 UKI 視為回滾目標。最低版本檢查涵蓋 ESP 上所有大小寫的 `.efi` 項目，僅豁免名稱及中繼資料均符合規格的獨立救援 UKI，讓 v0.4.0 安裝碟可以切回上一槽。
-- 首次開機會建立私有的 `/data/duduclaw/agents` 目錄，避免尚未建立代理時 `duduclaw doctor` 回報目錄缺失。
-- 維護 SSH 處理 Dropbear 強制指令傳入的空原始指令，讓無附帶指令的登入正常顯示選單。出貨 QA 同時檢查預埋金鑰、帳號權限、服務啟用與掛載選項。
-- A/B 更新以 GPT 分割區名稱 `ESP` 與 `duduclaw-data` 掛載 `/boot`、`/data`，可沿用 v0.4.0 安裝碟上的分割區。
-- 出貨映像的 Gateway 固定監聽 `18789`，與 nftables 和桌面程式一致。
-- 出貨映像補齊平台 v1.88.0 維護 SSH 的非 root 帳號、受限選單與就緒標記。映像建置會檢查 A/B 掛載、Gateway 連接埠與維護 SSH 必備檔案。
-- Yocto 建置 `duduclaw-cli` 時保留二進位檔的符號，交由 Yocto 在打包時分離除錯符號，避免觸發 `already-stripped` QA 錯誤。
-- 補齊 Yocto 的 `duduclaw-spawnd` 快照中，`duduclaw-run` 以相對路徑載入的 Linux 系統呼叫模組。同步時會檢查快照內的 Rust 模組路徑。
 
-## [0.5.0] - 待發布
+## [0.5.0] - 2026-12-23
 
 ### Added
 - **維護模式 SSH 登入**：管理員從儀表板為每次維護時段提供公鑰。Dropbear 僅允許 `duduclaw-maint` 使用該公鑰進入受限選單，禁止 root、密碼登入及連接埠轉送。關閉維護時段即撤銷暫存金鑰並結束連線，工廠重置會清除持久化主機金鑰與維護紀錄。
@@ -56,6 +53,15 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 - **官網的吉祥物與裝飾動畫**：緋紅摺紙貓（hero inline SVG、CTA 背景貓、QR 中央的貓）、3D 貓（`assets/js/cat3d/`、`assets/data/cat-panels.json`、`assets/vendor/ogl.mjs`）、走路貓（`assets/js/catwalk/`、`assets/js/hero-cat.js`）、驗收頁 `website/lab/`、hero 的 WebGL 色塊（`assets/js/hero-shader.js`）、影子工作區的粒子凍結示範（`assets/js/freeze-demo.js`）、捲動進度條、磁吸按鈕與截圖傾斜效果，以及 `assets/brand/` 的舊 logo 與 favicon（`duduclaw-cat.svg`、`duduclaw-mark-circle.svg`、`duduclaw-tile.svg`、`favicon.svg`、`mark-{16,32,64,512}.png`、`cat-512.png`）和文件站的 `src/assets/duduclaw-mark-circle.svg`。C1 規範不留吉祥物動畫，也不用漸層與光暈。`scripts/build-site.sh` 移除刪 `lab/` 的步驟。
 
 ### Fixed
+- 維護 SSH 在開機時將 `/run` 設為 root 擁有、權限 `0755`，讓 Dropbear 接受維護時段的暫存公鑰。
+- A/B 手動回滾只將具版號的系統槽 UKI 視為回滾目標。最低版本檢查涵蓋 ESP 上所有大小寫的 `.efi` 項目，僅豁免名稱及中繼資料均符合規格的獨立救援 UKI，讓 v0.4.0 安裝碟可以切回上一槽。
+- 首次開機會建立私有的 `/data/duduclaw/agents` 目錄，避免尚未建立代理時 `duduclaw doctor` 回報目錄缺失。
+- 維護 SSH 處理 Dropbear 強制指令傳入的空原始指令，讓無附帶指令的登入正常顯示選單。出貨 QA 同時檢查預埋金鑰、帳號權限、服務啟用與掛載選項。
+- A/B 更新以 GPT 分割區名稱 `ESP` 與 `duduclaw-data` 掛載 `/boot`、`/data`，可沿用 v0.4.0 安裝碟上的分割區。
+- 出貨映像的 Gateway 固定監聽 `18789`，與 nftables 和桌面程式一致。
+- 出貨映像補齊平台 v1.88.0 維護 SSH 的非 root 帳號、受限選單與就緒標記。映像建置會檢查 A/B 掛載、Gateway 連接埠與維護 SSH 必備檔案。
+- Yocto 建置 `duduclaw-cli` 時保留二進位檔的符號，交由 Yocto 在打包時分離除錯符號，避免觸發 `already-stripped` QA 錯誤。
+- 補齊 Yocto 的 `duduclaw-spawnd` 快照中，`duduclaw-run` 以相對路徑載入的 Linux 系統呼叫模組。同步時會檢查快照內的 Rust 模組路徑。
 - **A/B 回滾驗收**：T6 可辨識帶 `-y1-bringup` 等版本尾碼的 UKI，並確認本次回滾新增了計數耗盡的開機項目。
 - **下載頁的升級說明寫錯版本**：狀態卡寫「從 v0.4.0 經 A/B 更新升上來…還沒驗證」，實際未驗證的是從 v0.3.0 升到 v0.4.0（首頁與 v0.4.0 的 CHANGELOG 都這樣寫），改正。
 

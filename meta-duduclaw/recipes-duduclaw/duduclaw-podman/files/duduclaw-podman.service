@@ -94,7 +94,7 @@
 Description=Rootless Podman API for the DuDuClaw gateway (uid 1000)
 Requires=duduclaw-podman.socket duduclaw-home-owner.service
 Wants=nftables.service
-After=duduclaw-podman.socket duduclaw-home-owner.service duduclaw-factory-reset.service nftables.service
+After=duduclaw-podman.socket duduclaw-home-owner.service duduclaw-factory-reset.service nftables.service duduclaw-spawnd.socket
 
 [Service]
 Type=exec
@@ -122,7 +122,7 @@ ReadWritePaths=-/data/system/containers/duduclaw /run/duduclaw-gateway /data/dud
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_SYS_ADMIN
 RestrictSUIDSGID=yes
 ProtectKernelModules=yes
-InaccessiblePaths=-/run/systemd/private -/run/dbus/system_bus_socket -/run/duduclaw -/run/duduclaw-kiosk
+InaccessiblePaths=-/run/systemd/private -/run/dbus/system_bus_socket -/run/duduclaw -/run/duduclaw-kiosk -/run/duduclaw-spawnd
 # systemd's varlink endpoints and udev's control socket (root IPC this unit
 # never uses). InaccessiblePaths= takes no globs, so they are listed; "-"
 # makes a name this systemd version does not create harmless. Left

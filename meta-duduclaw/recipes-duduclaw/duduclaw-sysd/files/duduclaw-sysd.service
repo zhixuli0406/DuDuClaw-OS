@@ -54,8 +54,8 @@ StartLimitBurst=5
 [Service]
 Type=simple
 User=root
-RuntimeDirectory=duduclaw
-RuntimeDirectoryMode=0700
+# The daemon creates the socket parent. The independent work mount under
+# that parent must survive sysd restarts.
 ExecStart=/usr/bin/duduclaw-sysd --allowed-uid 1000
 Restart=on-failure
 RestartSec=5

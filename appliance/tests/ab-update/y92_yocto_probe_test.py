@@ -16,6 +16,11 @@ class NewlyExhaustedUkiTests(unittest.TestCase):
         name = "duduclaw-os_1.62.1+0-1.efi"
         self.assertEqual(newly_exhausted_ukis("", name), {name})
 
+    def test_accepts_ga_without_suffix(self):
+        before = "duduclaw-os_1.88.0-y1-bringup.efi"
+        name = "duduclaw-os_1.89.0+0-3.efi"
+        self.assertEqual(newly_exhausted_ukis(before, f"{before}\n{name}"), {name})
+
     def test_ignores_existing_exhausted_entry(self):
         listing = "duduclaw-os_1.88.0-y1-bringup+0-3.efi"
         self.assertEqual(newly_exhausted_ukis(listing, listing), set())

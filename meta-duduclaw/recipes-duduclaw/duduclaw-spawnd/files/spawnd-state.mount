@@ -1,0 +1,15 @@
+[Unit]
+Description=Persistent DuDuClaw launch broker state
+# This on-demand bind waits for tmpfiles, which runs after local-fs.target.
+DefaultDependencies=no
+Requires=systemd-tmpfiles-setup.service
+After=systemd-tmpfiles-setup.service duduclaw-factory-reset.service
+RequiresMountsFor=/data
+Before=umount.target
+Conflicts=umount.target
+
+[Mount]
+What=/data/system/spawnd
+Where=/var/lib/duduclaw-spawnd
+Type=none
+Options=bind,nosuid,nodev,noexec

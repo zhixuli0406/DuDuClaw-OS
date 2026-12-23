@@ -53,10 +53,11 @@ const START_LINKS_JSON = path.join(SITE_ROOT, 'src', 'start-links.json');
  */
 const START_SLUGS = [
   'os/readme',
-  'guides/hardware-requirements',
-  'features/50-duduclaw-os-appliance',
-  'features/52-desktop-edition',
+  'os/guides/hardware-requirements',
+  'os/guides/ai-runtimes',
   'os/guides/app-compat',
+  'features/51-os-keyboard-shortcuts',
+  'features/53-local-models',
 ];
 
 /** Concatenation-friendly form of the site's base path; see ../base.mjs. */
@@ -67,6 +68,46 @@ const SECTIONS = ['features', 'guides', 'architecture', 'spec', 'api'];
 
 /** Platform pages inside SECTIONS that stay off this public site. */
 const EXCLUDED_PLATFORM_IDS = new Set(['guides/white-label']);
+
+/**
+ * Platform-repo pages whose OS version statements lag behind DuDuClaw OS v0.6.0
+ * (e.g. still citing v0.4.0 / 1.73.4 / Secure Boot disabled). Prepend a
+ * localized caution banner directing readers to the authoritative OS-repo docs.
+ */
+const STALE_OS_PLATFORM_IDS = new Set([
+  'guides/hardware-requirements',
+  'guides/appliance-build',
+  'features/05-security-defense',
+  'features/50-duduclaw-os-appliance',
+  'features/52-desktop-edition',
+]);
+
+function staleOsPlatformNotice(locale) {
+  const readmeUrl = urlFor('os/readme', locale);
+  const hwUrl = urlFor('os/guides/hardware-requirements', locale);
+  if (locale === 'en') {
+    return [
+      ':::caution[OS release note]',
+      `This page is synced from the DuDuClaw platform repository and still describes older OS v0.4.0 (platform 1.73.4) details. For current DuDuClaw OS **v0.6.0** (platform **1.88.0**) facts — including Secure Boot + dm-verity on WIC images, nine bundled AI CLIs, desktop-only maintenance SSH (\`duduclaw-maint\`), and Vulkan \`llama.cpp\` — refer to the [DuDuClaw OS README](${readmeUrl}) and [Hardware Requirements Guide](${hwUrl}).`,
+      ':::',
+      '',
+    ].join('\n');
+  }
+  if (locale === 'ja') {
+    return [
+      ':::caution[OS バージョンに関する注意]',
+      `このページは DuDuClaw プラットフォームリポジトリから同期されており、一部の記述は旧版の OS v0.4.0（プラットフォーム 1.73.4）時点のままです。現行の DuDuClaw OS **v0.6.0**（プラットフォーム **1.88.0**、WIC の Secure Boot＋dm-verity 有効化、9 種の AI CLI、デスクトップ版メンテナンス SSH 等）の最新仕様は [DuDuClaw OS README](${readmeUrl}) と [ハードウェア要件ガイド](${hwUrl}) を参照してください。`,
+      ':::',
+      '',
+    ].join('\n');
+  }
+  return [
+    ':::caution[OS 版本資訊提示]',
+    `此頁同步自 DuDuClaw 平台文件庫，部分 OS 敘述仍停留在較早的 v0.4.0（內嵌平台 1.73.4）時期。現行 DuDuClaw OS **v0.6.0**（內嵌平台 **1.88.0**、WIC 已啟用 Secure Boot 與 dm-verity、九套 AI CLI、桌面版維護 SSH \`duduclaw-maint\` 與 Vulkan \`llama.cpp\`）請以 [DuDuClaw OS README](${readmeUrl}) 與 [硬體需求指南](${hwUrl}) 為準。`,
+    ':::',
+    '',
+  ].join('\n');
+}
 
 /** Source subdirectory -> site locale. */
 const LOCALE_DIRS = { 'zh-TW': 'root', 'ja-JP': 'ja' };
@@ -566,9 +607,13 @@ function main() {
     if (description) fm.push(`description: ${JSON.stringify(description)}`);
     fm.push('---', '');
 
-    const notice = p.enOnly ? EN_ONLY_NOTICE : '';
+    const notices = [];
+    if (p.enOnly) notices.push(EN_ONLY_NOTICE);
+    if (p.origin === 'platform' && STALE_OS_PLATFORM_IDS.has(p.id)) {
+      notices.push(staleOsPlatformNotice(p.locale));
+    }
     fs.mkdirSync(path.dirname(outFile), { recursive: true });
-    fs.writeFileSync(outFile, `${fm.join('\n')}${notice}${transformed.replace(/^\n+/, '')}\n`);
+    fs.writeFileSync(outFile, `${fm.join('\n')}${notices.join('\n')}${transformed.replace(/^\n+/, '')}\n`);
 
     stats.pages[p.locale] += 1;
     stats.bySource[p.origin] += 1;

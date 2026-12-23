@@ -1,0 +1,148 @@
+---
+/**
+ * Extends Starlight's default Footer so every /docs/** page retains native
+ * pagination and carries Dudu Technology Ltd.'s Plan B parent-brand
+ * endorsement, AI Systems & Security positioning, legal links, and Apache-2.0
+ * notice in zh-TW / en / ja.
+ */
+import Default from '@astrojs/starlight/components/Footer.astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const rest = Astro.url.pathname.startsWith(base) ? Astro.url.pathname.slice(base.length) : '';
+const locale = rest.startsWith('en/') ? 'en' : rest.startsWith('ja/') ? 'ja' : 'zh-TW';
+
+const copy = {
+  'zh-TW': {
+    company: 'Dudu Technology Ltd. · 嘟嘟數位科技有限公司 · 統編 94139082',
+    line: 'AI Systems & Security 產品線 · DuDuClaw 專用值班機與核心隔離基座',
+    copyright: '© 2026 嘟嘟數位科技有限公司',
+    license: 'DuDuClaw OS 以 Apache License 2.0 釋出',
+    trademark: 'Linux® 是 Linus Torvalds 的註冊商標',
+    duduclaw: 'DuDuClaw 平台',
+    vettalon: 'Vettalon',
+    privacy: '隱私權政策',
+    terms: '服務條款',
+    corporate: '公司網站',
+  },
+  en: {
+    company: 'Dudu Technology Ltd. · 嘟嘟數位科技有限公司 · Tax ID 94139082',
+    line: 'AI Systems & Security · Dedicated Appliance & Core Isolation Foundation for DuDuClaw',
+    copyright: '© 2026 Dudu Technology Ltd.',
+    license: 'DuDuClaw OS is released under Apache License 2.0',
+    trademark: 'Linux® is the registered trademark of Linus Torvalds',
+    duduclaw: 'DuDuClaw',
+    vettalon: 'Vettalon',
+    privacy: 'Privacy Policy',
+    terms: 'Terms of Service',
+    corporate: 'Company Website',
+  },
+  ja: {
+    company: 'Dudu Technology Ltd. · 嘟嘟數位科技有限公司 · 統編 94139082',
+    line: 'AI Systems & Security 製品ライン · DuDuClaw 専用アプライアンス＆コア分離基盤',
+    copyright: '© 2026 Dudu Technology Ltd.',
+    license: 'DuDuClaw OS は Apache License 2.0 で公開されています',
+    trademark: 'Linux® は Linus Torvalds の登録商標です',
+    duduclaw: 'DuDuClaw プラットフォーム',
+    vettalon: 'Vettalon',
+    privacy: 'プライバシーポリシー',
+    terms: '利用規約',
+    corporate: '企業サイト',
+  },
+};
+
+const c = copy[locale];
+---
+
+<Default><slot /></Default>
+
+<div class="ddc-footer" role="contentinfo" aria-label="Dudu Technology Ltd.">
+  <div class="ddc-footer-brand">
+    <svg
+      class="ddc-company-mark"
+      role="img"
+      aria-label="Dudu Technology Ltd."
+      focusable="false"
+      viewBox="-2.5 15.0 1236.0 1236.0"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <g fill="currentColor" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)">
+        <path
+          d="M2138 11555 c-188 -52 -333 -218 -358 -411 -7 -53 -10 -947 -8 -2734 3 -2448 4 -2657 20 -2685 22 -41 56 -71 100 -90 78 -32 36 -50 708 302 179 93 406 212 505 263 99 51 255 133 347 182 92 48 170 88 173 88 3 0 47 23 98 52 99 56 138 88 431 358 306 283 327 300 351 300 57 0 60 -7 260 -655 149 -483 197 -631 208 -638 7 -4 215 -113 462 -241 248 -128 506 -262 575 -298 69 -36 240 -125 380 -198 140 -73 339 -177 442 -231 102 -55 189 -99 192 -99 3 0 101 -51 218 -113 574 -306 612 -321 736 -286 58 16 150 104 172 164 19 51 28 3378 10 3556 -31 311 -188 573 -445 745 -58 39 -879 455 -2265 1149 -1196 598 -2364 1183 -2595 1300 -300 151 -437 215 -479 223 -75 15 -177 14 -238 -3z"
+        ></path>
+        <path
+          d="M8556 7552 c-2 -4 -5 -713 -5 -1575 -1 -1088 -5 -1584 -12 -1620 -61 -289 -351 -495 -646 -458 -131 16 -79 -8 -1223 586 -151 78 -414 215 -585 303 -911 470 -1229 634 -1315 679 -582 305 -610 316 -775 316 -249 1 -452 -148 -528 -388 l-22 -70 0 -1250 c0 -1397 -4 -1310 71 -1493 89 -216 223 -354 479 -490 308 -164 611 -328 1255 -679 151 -82 316 -171 365 -198 50 -26 113 -60 140 -75 28 -15 140 -76 250 -135 110 -59 229 -125 265 -145 36 -21 106 -59 155 -85 50 -26 128 -69 175 -95 47 -26 162 -90 255 -140 94 -51 218 -119 277 -151 236 -130 348 -123 616 37 321 191 734 437 1062 634 190 114 406 243 480 287 74 43 279 165 455 270 1323 788 1256 747 1326 815 116 115 199 259 241 418 l23 85 0 1325 c0 1425 1 1383 -52 1555 -51 165 -140 310 -273 448 -119 125 -211 182 -602 375 -189 93 -682 339 -1095 545 -414 207 -755 373 -757 369z"
+        ></path>
+      </g>
+    </svg>
+    <div class="ddc-footer-text">
+      <p class="ddc-footer-company">{c.company}</p>
+      <p class="ddc-footer-line">{c.line}</p>
+    </div>
+  </div>
+  <p class="ddc-footer-legal">
+    <span>{c.copyright}</span>
+    <span>{c.license}</span>
+    <span>{c.trademark}</span>
+    <a href="https://duduclaw.dudustudio.monster/" rel="noopener">{c.duduclaw}</a>
+    <a href="https://vettalon.dudustudio.monster/" rel="noopener">{c.vettalon}</a>
+    <a href="https://www.dudustudio.monster/privacy.html" rel="noopener">{c.privacy}</a>
+    <a href="https://www.dudustudio.monster/terms.html" rel="noopener">{c.terms}</a>
+    <a href="https://www.dudustudio.monster/" rel="noopener">{c.corporate}</a>
+  </p>
+</div>
+
+<style>
+  .ddc-footer {
+    margin-top: 2.5rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--sl-color-hairline);
+    color: var(--sl-color-gray-3);
+    font-size: var(--sl-text-xs);
+    line-height: 1.6;
+  }
+
+  .ddc-footer-brand {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .ddc-company-mark {
+    width: 24px;
+    height: 24px;
+    flex: none;
+    color: var(--sl-color-white);
+  }
+
+  .ddc-footer-text p {
+    margin: 0;
+  }
+
+  .ddc-footer-company {
+    color: var(--sl-color-white);
+    font-weight: 600;
+  }
+
+  .ddc-footer-line {
+    color: var(--sl-color-gray-3);
+  }
+
+  .ddc-footer-legal {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 1rem;
+    margin: 0;
+    color: var(--sl-color-gray-3);
+  }
+
+  .ddc-footer-legal a {
+    color: var(--sl-color-gray-3);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+
+  .ddc-footer-legal a:hover {
+    color: var(--sl-color-text-accent);
+  }
+</style>

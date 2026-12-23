@@ -147,13 +147,13 @@ Windows のライセンスキーを本体に同梱したり、代理購入した
 
 **v0.4.0 以降の DuDuClaw OS のコンテナエンジン(実験的)**:v0.3.0 までの
 デスクトップ版は、この仮想マシンを root で動く Docker 上で実行していまし
-た。v0.4.0 からは Docker をやめ、gateway 自身のアカウント(uid 1000)で動
+た。v0.4.0 以降（現行の v0.6.0 を含む）は Docker をやめ、gateway 自身のアカウント(uid 1000)で動
 く rootless Podman を使います。デバイス上の `docker` は Podman の互換コマ
 ンドで、`docker compose` は `podman-compose` が担います。dockur/windows コ
-ンテナを rootless Podman 上で起動した人はまだいません(v0.4.0 の検証は
-KVM のない QEMU 上で行われ、この仮想マシンには KVM が必要です。実機でも未
-検証です)。v0.4.0 では Windows 仮想マシンを実験的機能として扱ってくださ
-い。root シェルで入力した `podman`/`docker` は gateway の
+ンテナを rootless Podman 上で起動した実機検証はまだありません(v0.6.0 ま
+での検証は KVM のない QEMU 上で行われており、この仮想マシンには実機の
+KVM が必要で、v1.0.0 GA 向け実機受入項目です)。現時点では Windows 仮想マ
+シンを実験的機能として扱ってください。root シェルで入力した `podman`/`docker` は gateway の
 Podman に接続します(シェルが `CONTAINER_HOST` を設定するため)。そこで取得
 したイメージは gateway が使うものと同じです。
 

@@ -1,9 +1,9 @@
 ---
 title: DuDuClaw OS Docs
-description: Public documentation for DuDuClaw OS and the DuDuClaw platform — install, desktop, AI runtimes, architecture and specifications.
+description: Public documentation for DuDuClaw OS — the dedicated appliance and core isolation foundation for DuDuClaw under Dudu Technology Ltd.'s AI Systems & Security line.
 template: splash
 hero:
-  tagline: A Linux where AI coworkers are native residents. Start here to install it, set it up, and understand what runs underneath.
+  tagline: The dedicated Linux appliance and core isolation foundation for DuDuClaw, built under Dudu Technology Ltd.'s AI Systems & Security line. Start here to install, configure, and inspect the trust chain.
   image:
     light: ../../../assets/duduclaw-os-mark.svg
     dark: ../../../assets/duduclaw-os-mark-reverse.svg
@@ -17,7 +17,7 @@ hero:
       icon: right-arrow
       variant: primary
     - text: Hardware requirements
-      link: guides/hardware-requirements/
+      link: os/guides/hardware-requirements/
       variant: minimal
 ---
 
@@ -35,14 +35,14 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
     description="Download an image, verify it with minisign, write it to a USB stick, boot."
   />
   <LinkCard
-    title="Desktop edition"
-    href={base + 'features/52-desktop-edition/'}
-    description="What the desktop looks like, how the agent works on its shadow workspace and freezes the moment a human touches the keyboard or mouse, lock screen and first-run setup."
+    title="Desktop environment"
+    href={base + 'os/readme/#desktop'}
+    description="In-house Wayland compositor and shell, shadow workspace co-driving, nine bundled AI CLIs, and offline Flatpak."
   />
   <LinkCard
     title="Hardware requirements"
-    href={base + 'guides/hardware-requirements/'}
-    description="The x86-64-v3 / UEFI / SSD hard floor, recommended mini PCs, and the known driver gaps."
+    href={base + 'os/guides/hardware-requirements/'}
+    description="x86-64-v3 / UEFI / SSD hard floor, Live ISO vs installed WIC Secure Boot boundary, and target mini-PCs."
   />
   <LinkCard
     title="App compatibility"
@@ -80,9 +80,9 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
 
 <CardGrid>
   <LinkCard
-    title="Features"
-    href={base + 'features/50-duduclaw-os-appliance/'}
-    description="Every capability from the user's side, starting with the appliance; goal loop, memory, channels and the evolution engine live in this section."
+    title="OS project & trust chain"
+    href={base + 'os/readme/#trust'}
+    description="DuDuClaw OS v0.6.0 image layout, Secure Boot + dm-verity trust chain, rootless privileges, and upgrade boundaries."
   />
   <LinkCard
     title="Guides"
@@ -108,4 +108,4 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
 
 ---
 
-<p class="back-to-site"><a href={home}>&#8592; Back to the DuDuClaw OS site</a> · <a href="https://duduclaw.dudustudio.monster/">DuDuClaw platform site</a> · <a href="https://github.com/zhixuli0406/DuDuClaw-OS">GitHub</a></p>
+<p class="back-to-site"><a href={home}>&#8592; Back to the DuDuClaw OS site</a> · <a href="https://duduclaw.dudustudio.monster/" rel="noopener">DuDuClaw</a> · <a href="https://vettalon.dudustudio.monster/" rel="noopener">Vettalon</a> · <a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener">GitHub</a></p>

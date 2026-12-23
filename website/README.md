@@ -8,7 +8,7 @@
 ```
 website/
 ├── index.html              首頁
-├── download.html           v0.4.0 下載頁（六個資產、驗簽、燒錄）
+├── download.html           v0.6.0 下載頁（六個主要資產、驗簽、燒錄）
 ├── favicon.svg             C1 貓 mark（深色瀏覽器介面下 ink 層轉米白）
 ├── favicon.ico             Codex 的 duduclaw-os app-icon.ico
 ├── apple-touch-icon.png    180×180，由 duduclaw-os avatar-1024.png 縮出
@@ -86,7 +86,7 @@ ink 層填 `var(--logo-ink)`（淺色海軍藍、深色米白），琥珀層固�
 QEMU 版整碟映像的首次開機（示範帳號「Demo」、不設定任何 AI 授權、套用 Express 板模；深色那張
 是在精靈的外觀步驟選暗色後重開一次拍的）。畫面用 QMP `screendump` 取得，滑鼠與鍵盤用 QMP
 `input-send-event`／`send-key` 送；重拍前先用 Release 上的 `.sha256` 與 `.minisig` 核對映像。
-v0.3.0（2026-10-14 發布）與 v0.4.0（2026-10-16 發布）都還沒重拍，首頁、圖集上方標籤與 alt 文字照實標成 v0.2.0 的畫面。
+v0.3.0（2026-10-14）、v0.4.0（2026-10-16）、v0.5.0 與 v0.6.0（2026-12-23）都還沒重拍，首頁、圖集上方標籤與 alt 文字照實標成 v0.2.0 的畫面（將於 v1.0.0 GA 前重拍）。
 
 **待辦：重拍。** 這 24 個檔案（加上 hero 用的 3 個 `launcher-mobile`）是 v0.2.0 的畫面，桌面上還是舊的緋紅貓與舊 logo。
 OS 殼層換成 C1 之後要用新的發布映像照上面的 QMP 程序重拍，三種格式與手機裁切一起重出，再把頁面上的 v0.2.0 標示改掉。
@@ -177,7 +177,7 @@ grep -rn "v0\.2\.0" website/   # 換成上一版的版本號
 `download.html` 的 QR code 編的是預設推薦資產（桌面版安裝器 ISO、真機目標）的直連網址，換版一定要重產。
 格式：version 11、錯誤修正 H、segno 自動選 mask，`qr-dots` 只畫一般模組（跳過三個定位圖案、六個對齊圖案與
 中間 `[28,40]×[28,40]` 的 logo 區，座標含 4 格 quiet zone），每個點寫成 `M<x> <y>h0`／`m<dx> <dy>h0`。
-用 segno 1.6.6 照這個規則重產 v0.2.0 的網址，結果與原本的 path 逐位元組相同，v0.3.0 就是照同一規則產的。v0.4.0 換版時先用同一支腳本重產 v0.3.0 的網址，確認與頁面上的 path 逐位元組相同（9979 個字元），再產 v0.4.0。
+用 segno 1.6.6 照這個規則重產 v0.2.0 的網址，結果與原本的 path 逐位元組相同，v0.3.0、v0.4.0 與 v0.6.0 都是照同一規則產的。v0.6.0 換版時先用同一支腳本重產 v0.4.0 的網址，確認與頁面上的 path 逐位元組相同（9967 個字元），再產 v0.6.0（`duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso`）。
 
 中間的 logo 區放 C1 貓 mark（白色圓角方塊上的 `#mark-os`，ink 固定海軍藍），QR 本體固定白底海軍藍點，不跟主題反轉。
 `.qr-frame` 維持 200px 寬、10px 內距：2026-10-16 實測 8px 內距在 1x 螢幕上 jsQR 解不出來，10px 在 1x 與 2x、淺色與深色都解得出 v0.3.0 的 ISO 網址。換成 v0.4.0 後（2026-10-16）以 headless Chrome 截整頁、jsQR 1.4.0 解碼，1x／2x、淺色／深色四張都解出 v0.4.0 的 ISO 網址。
@@ -191,15 +191,15 @@ grep -rn "v0\.2\.0" website/   # 換成上一版的版本號
 
 - 視覺在 2026-10-16 換成 C1（見「品牌與視覺」）；資訊路徑與文案沿用，參考網站只用於資訊結構。
 - 移除「第一」與一般 Linux 的概括比較，將重複技術說明合併為核心能力；深入細節導向文件。
-- 工具名稱列依 `docs/guides/ai-runtimes.md` 與 `duduclaw-ai-runtimes.bb` 的打包內容（v0.2.0、v0.3.0 與 v0.4.0 是同一份 2026-09-05 的包），
+- 工具名稱列依 `docs/guides/ai-runtimes.md` 與 `duduclaw-ai-runtimes.bb` 的打包內容（v0.5.0／v0.6.0 為 `20261222` 的九套 CLI 工具包，已移除 Gemini CLI），
   展示 Claude Code、Codex、Grok Build 與 Qwen Code；使用純文字、不稱合作夥伴或供應商背書，
   並提醒需自行授權，以及映像版本與現今服務狀態可能不同。
 - 六張圖集仍是 v0.2.0 在 QEMU 的實拍；交辦／接手圖示明確標為示意，沒有宣稱模型已完成任務。
 - FAQ 使用原生 `details`，鍵盤與關閉 JS 都能展開；關閉 JS 時六個桌面分頁全部顯示，
   手機導覽改為可水平捲動的連結列。
 - 資料界線區分本機 OS 資料與雲端模型傳送，不承諾所有資料都不出機。
-- OS 採 Apache-2.0；DuDuClaw 企業導入、培訓與支援導向總經銷未來企業股份有限公司，
-  不將企業平台服務解讀為 OS GA、硬體相容認證或支援承諾。
+- 原廠研發為嘟嘟數位科技有限公司（Dudu Technology Ltd.，統編 94139082），OS 採 Apache-2.0；DuDuClaw 企業導入、採購、培訓與商業支援由總經銷未來企業股份有限公司提供，
+  兩者權責在 FAQ 與 `llms-full.txt` 明確區隔，Header／Hero／CTA／產品卡均不放經銷商連結，亦不將企業平台服務解讀為 OS GA、硬體相容認證或支援承諾。
 - 版本、資產 URL、minisign 公鑰與 `site.js` 的 `RELEASE` 均沿用現有發布資料。
 
 ## 內容原則
@@ -209,7 +209,7 @@ grep -rn "v0\.2\.0" website/   # 換成上一版的版本號
 - 主要按鈕海軍藍底米白字（深色主題反過來），次要按鈕 1px 外框；琥珀 `#CC8B2D` 不拿來當內文顏色
 - 不寫「enterprise-grade」「production-ready」「最好」「第一」這類沒有根據的說法
 - 產品事實以 OS repo 的 `README.md`、`CHANGELOG.md` 與 GitHub Release 為準
-- pre-GA 現況（QEMU 驗證、真機未開機、Secure Boot 需關閉）在兩頁都要看得到，照實寫
+- pre-GA 現況（QEMU OVMF 驗證、真機未覆核、TPM2-LUKS 留待 v1.0.0 GA）在兩頁都要看得到，照實寫
 
 ## 正式站：Cloud Run 與子網域
 

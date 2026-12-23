@@ -9,46 +9,46 @@
    attributes on the asset cards in download.html.
    --------------------------------------------------------------- */
 var RELEASE = {
-  version: 'v0.4.0',
-  date: '2026-10-16',
-  platform: '1.73.4',
+  version: 'v0.6.0',
+  date: '2026-12-23',
+  platform: '1.88.0',
   kernel: 'Linux 6.18',
   yocto: 'Yocto Project 6.0 "wrynose"',
-  stage: 'pre-GA bring-up',
-  previous: 'v0.3.0',
+  stage: 'pre-GA preview',
+  previous: 'v0.5.0',
   repo: 'https://github.com/zhixuli0406/DuDuClaw-OS',
-  downloadBase: 'https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.4.0/',
+  downloadBase: 'https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/',
   minisignKey: 'RWQyI00ugZ/+WVisQ2ZnKeTqFs8Ze8h2X11FO9Z8le0YubFMXYTwQD7n',
   assets: [
     {
-      file: 'duduclaw-os-duduclaw-genericx86-64-v0.4.0.wic.zst',
-      bytes: 1708406777, size: '1.59 GiB',
-      edition: 'desktop', form: 'wic', machine: 'generic'
-    },
-    {
-      file: 'duduclaw-os-duduclaw-qemux86-64-v0.4.0.wic.zst',
-      bytes: 1704709687, size: '1.59 GiB',
-      edition: 'desktop', form: 'wic', machine: 'qemu'
-    },
-    {
-      file: 'duduclaw-os-installer-desktop-duduclaw-genericx86-64-v0.4.0.iso',
-      bytes: 1987051520, size: '1.85 GiB',
+      file: 'duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso',
+      bytes: 2083520512, size: '1.94 GiB',
       edition: 'desktop', form: 'iso', machine: 'generic'
     },
     {
-      file: 'duduclaw-os-installer-desktop-duduclaw-qemux86-64-v0.4.0.iso',
-      bytes: 1976954880, size: '1.84 GiB',
+      file: 'duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso',
+      bytes: 2072322048, size: '1.93 GiB',
       edition: 'desktop', form: 'iso', machine: 'qemu'
     },
     {
-      file: 'duduclaw-os-installer-duduclaw-genericx86-64-v0.4.0.iso',
-      bytes: 501219328, size: '478 MiB',
+      file: 'duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst',
+      bytes: 1804053696, size: '1.68 GiB',
+      edition: 'desktop', form: 'wic', machine: 'generic'
+    },
+    {
+      file: 'duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst',
+      bytes: 1799762763, size: '1.68 GiB',
+      edition: 'desktop', form: 'wic', machine: 'qemu'
+    },
+    {
+      file: 'duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso',
+      bytes: 569376768, size: '543 MiB',
       edition: 'base', form: 'iso', machine: 'generic'
     },
     {
-      file: 'duduclaw-os-installer-duduclaw-qemux86-64-v0.4.0.iso',
-      bytes: 491083776, size: '468 MiB',
-      edition: 'base', form: 'iso', machine: 'qemu'
+      file: 'duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst',
+      bytes: 289843922, size: '276 MiB',
+      edition: 'base', form: 'wic', machine: 'generic'
     }
   ]
 };

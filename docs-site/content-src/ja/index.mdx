@@ -1,9 +1,9 @@
 ---
 title: DuDuClaw OS ドキュメント
-description: DuDuClaw OS と DuDuClaw プラットフォームの公開ドキュメント。インストール、デスクトップ、AI ランタイム、アーキテクチャ、仕様。
+description: Dudu Technology Ltd. の AI Systems & Security 製品ラインにおける DuDuClaw 専用アプライアンス＆コア分離基盤（DuDuClaw OS）の公開ドキュメント。
 template: splash
 hero:
-  tagline: AI の同僚がネイティブに住む Linux。インストール、設定、そして内部の仕組みはここから。
+  tagline: Dudu Technology Ltd.（嘟嘟數位科技有限公司）AI Systems & Security 製品ラインにおける、DuDuClaw 専用アプライアンスおよびコア分離基盤。インストール、設定、信頼チェーンの仕組みはここから。
   image:
     light: ../../../assets/duduclaw-os-mark.svg
     dark: ../../../assets/duduclaw-os-mark-reverse.svg
@@ -17,7 +17,7 @@ hero:
       icon: right-arrow
       variant: primary
     - text: ハードウェア要件
-      link: guides/hardware-requirements/
+      link: os/guides/hardware-requirements/
       variant: minimal
 ---
 
@@ -35,14 +35,14 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
     description="イメージをダウンロードし、minisign で検証して USB に書き込み、起動する。"
   />
   <LinkCard
-    title="デスクトップ版"
-    href={base + 'features/52-desktop-edition/'}
-    description="デスクトップの見た目、エージェントがシャドウワークスペースで作業する仕組みと、人がキーボードやマウスに触れた瞬間に止まる仕組み、ロック画面と初回セットアップ。"
+    title="デスクトップ環境"
+    href={base + 'os/readme/#desktop'}
+    description="独自 Wayland コンポジタ＆シェル、シャドウワークスペース協働、9 種の AI CLI、オフライン Flatpak。"
   />
   <LinkCard
     title="ハードウェア要件"
-    href={base + 'guides/hardware-requirements/'}
-    description="x86-64-v3 / UEFI / SSD の必須条件、推奨ミニ PC、既知のドライバの穴。"
+    href={base + 'os/guides/hardware-requirements/'}
+    description="x86-64-v3 / UEFI / SSD の必須条件、Live ISO とインストール後 WIC の Secure Boot 境界、推奨ミニ PC。"
   />
   <LinkCard
     title="アプリ互換レイヤ"
@@ -80,9 +80,9 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
 
 <CardGrid>
   <LinkCard
-    title="機能"
-    href={base + 'features/50-duduclaw-os-appliance/'}
-    description="ユーザー視点で見た各機能。アプライアンスから始まり、ゴールループ、メモリ、チャネル、進化エンジンもこのセクションにあります。"
+    title="OS プロジェクトと信頼チェーン"
+    href={base + 'os/readme/#trust'}
+    description="DuDuClaw OS v0.6.0 のイメージ構成、Secure Boot＋dm-verity 信頼チェーン、rootless 権限モデル。"
   />
   <LinkCard
     title="ガイド"
@@ -108,4 +108,4 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
 
 ---
 
-<p class="back-to-site"><a href={home}>&#8592; DuDuClaw OS の公式サイトへ</a> · <a href="https://duduclaw.dudustudio.monster/">DuDuClaw プラットフォーム</a> · <a href="https://github.com/zhixuli0406/DuDuClaw-OS">GitHub</a></p>
+<p class="back-to-site"><a href={home}>&#8592; DuDuClaw OS の公式サイトへ</a> · <a href="https://duduclaw.dudustudio.monster/" rel="noopener">DuDuClaw プラットフォーム</a> · <a href="https://vettalon.dudustudio.monster/" rel="noopener">Vettalon</a> · <a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener">GitHub</a></p>

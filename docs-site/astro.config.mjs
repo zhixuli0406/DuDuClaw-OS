@@ -49,7 +49,7 @@ export default defineConfig({
         ja: 'DuDuClaw OS ドキュメント',
       },
       description:
-        'DuDuClaw OS 與 DuDuClaw 平台的公開文件：安裝、桌面、AI runtime、架構與規格。',
+        '嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Systems & Security 產品線下，DuDuClaw 專用值班機與核心隔離基座（DuDuClaw OS）與 DuDuClaw 平台的公開文件。',
       // C1 mark: navy ink on light, cream ink on dark (the amber layer never
       // changes). The site title next to it carries the "DuDuClaw OS" text.
       logo: {
@@ -60,11 +60,13 @@ export default defineConfig({
       favicon: '/favicon.svg',
       customCss: ['./src/styles/custom.css'],
       // No "edit this page" link: the docs live on our own domain. The header
-      // carries two text links (main site, DuDuClaw platform site) and a
-      // GitHub icon button for the OS repository, rendered by the SiteLink
-      // component below.
+      // carries text links (main site, DuDuClaw platform, Vettalon) and a
+      // GitHub icon button for the OS repository via SiteLink.astro; Footer.astro
+      // appends the trilingual parent-brand endorsement, legal links, and
+      // Apache-2.0 notice under Starlight's pagination.
       components: {
         SocialIcons: './src/components/SiteLink.astro',
+        Footer: './src/components/Footer.astro',
       },
       head: [
         {

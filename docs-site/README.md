@@ -13,8 +13,9 @@ exceptions: a link to a GitHub **Releases** page, which is where release
 artifacts genuinely live; a link to the repository's **Security Advisories**
 page, which is the private vulnerability-report channel `SECURITY.md` names;
 and the header, which (like the main site's header)
-links to the OS repository and to the DuDuClaw platform site
-<https://duduclaw.dudustudio.monster/>.
+links to the OS repository, the DuDuClaw platform site
+<https://duduclaw.dudustudio.monster/>, and Vettalon
+<https://vettalon.dudustudio.monster/>.
 
 ## Run it
 
@@ -195,11 +196,15 @@ the same pair as the splash hero image. `public/favicon.svg`,
 `public/favicon.ico` and `public/apple-touch-icon.png` are copies of the main
 site's files.
 
-The only chrome customisation beyond CSS is `src/components/SiteLink.astro`,
-which replaces Starlight's social-icon slot with two text links, 「回到官網」
-back to the main site and the DuDuClaw platform site (hidden below 50rem, where
-the header has no room), plus a GitHub icon button for the OS repository that
-uses the same monoline mark and 40px button as the main site's header.
+Chrome customisations beyond CSS are `src/components/SiteLink.astro`
+(which replaces Starlight's social-icon slot with 「回到官網」 back to the main
+site, DuDuClaw, Vettalon — remaining visible and wrapping cleanly inside
+Starlight's mobile menu footer below 50rem — plus the OS repository GitHub
+icon button) and
+`src/components/Footer.astro` (which preserves Starlight's pagination and
+renders the trilingual Dudu Technology Ltd. parent-brand endorsement, AI
+Systems & Security positioning, legal links, and Apache-2.0 notice on every
+`/docs/**` page).
 
 Search is Pagefind, Starlight's built-in static index — no third-party search
 service, no runtime dependency.

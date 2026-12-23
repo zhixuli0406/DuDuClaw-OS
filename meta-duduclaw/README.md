@@ -55,7 +55,7 @@ meta-duduclaw/
 │                                            #   compat-runners, steam-devices, ai-runtimes, llama-server,
 │                                            #   podman (rootless engine for the gateway, desktop edition)
 ├── recipes-containers/container-host-config/ # bbappend: overlay storage + rootless containers.conf drop-in
-├── recipes-ai/llama-cpp/                    # llama.cpp v0.4.0 — llama-server / llama-cli (CPU build)
+├── recipes-ai/llama-cpp/                    # llama.cpp v0.4.0 — llama-server / llama-cli (Vulkan + CPU fallback)
 ├── recipes-kernel/linux/                    # linux-yocto 6.18 bbappend + per-machine config fragments
 ├── recipes-graphics/mesa/                   # Mesa version pin (LLVM codegen fix for the GUI stack)
 ├── recipes-multimedia/pipewire/             # PipeWire / WirePlumber audio backend wiring
@@ -217,7 +217,8 @@ The output includes the WIC, the matching live ISO for the stock release
 recipe, and slot B UKI, verity tree and roothash inputs for OTA tooling.
 Each payload has a 2 GiB per-asset limit and its own checksum and
 signature. Run `sign` on the offline minisign key host after
-`package --no-sign`. TPM2-LUKS activation is deferred to v0.6.1.
+`package --no-sign`. TPM2-LUKS activation is deferred from v0.6.0 and
+targeted for v1.0.0 GA.
 
 ### Host prerequisites
 
@@ -347,12 +348,21 @@ embedded platform snapshot to v1.63.0; v0.3.0 (2026-10-13, published
 2026-10-14) resynced it to v1.73.1 with `duduclaw-shell` 1.65.3 and was the
 first release built on the GCP Linux builder; v0.4.0 (2026-10-16) resynced
 it to v1.73.4 and moved the gateway to the unprivileged `duduclaw` account
-with rootless Podman (a one-way upgrade: no rollback below v0.4.0). Every
-release publishes, per machine, all three artifact forms (the whole-disk
-image, the base-edition installer ISO, and the desktop-edition installer
-ISO), each signed. For v0.4.0, as for v0.3.0, the QEMU machine's
-whole-disk image reached the login prompt and its two installer ISOs
-reached the live environment's automatic login under headless QEMU; the
-installer wizard was not run. The real-hardware machine
-(`duduclaw-genericx86-64`) was built but not booted — it has not yet been
-booted on real hardware.
+with rootless Podman (a one-way upgrade: rollback floor
+`1.73.4-y1-bringup`); v0.5.0 (2026-12-23) resynced the embedded platform to
+v1.88.0, dropped Gemini CLI from the desktop runtime bundle (retaining nine
+vendor CLIs), and shipped per-window maintenance SSH (`duduclaw-maint`);
+**v0.6.0** (2026-12-23) enabled self-signed Secure Boot and SHA-256
+dm-verity across the six-partition GPT layout, switched `llama.cpp` to
+Vulkan (`GGML_VULKAN=ON`, Intel ANV / AMD RADV with verified CPU fallback),
+and enabled `pni-names` / `console=tty0` ordering plus N305/8845HS audio
+and Intel BE200 Wi-Fi 7 modules on `duduclaw-genericx86-64`.
+
+For v0.6.0, `duduclaw-qemux86-64` booted under QEMU OVMF with Secure Boot
+and dm-verity active to the login prompt (rootfs mounted read-only as
+`dm-0`), and `llama-server` CPU inference passed under QEMU without a GPU.
+All three v0.6.0 release groups (`qemux86-64` live-desktop/appliance,
+`genericx86-64` live-desktop/appliance, `genericx86-64` minimal live)
+passed static trust-chain verification and byte-for-byte ISO-embedded WIC
+checks. Real-hardware acceptance on `duduclaw-genericx86-64` (Intel N305 /
+AMD Ryzen 7 8845HS) and TPM2-LUKS activation remain tracked for **v1.0.0 GA**.

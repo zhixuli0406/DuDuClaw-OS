@@ -53,7 +53,7 @@
 #                                                    automatically by this
 #                                                    script or by
 #                                                    scripts/release.sh.
-#   ./scripts/release-os.sh smoke v<version> [--machine <name>] [--image <recipe>] [--timeout <secs>]
+#   ./scripts/release-os.sh smoke v<version> [--machine <name>] [--image <recipe>] [--timeout <secs>] [--ovmf-secboot]
 #                                                    REAL: headless QEMU
 #                                                    boot of an
 #                                                    ALREADY-BUILT image,
@@ -71,7 +71,7 @@
 #                                                    to a login prompt, NOT
 #                                                    a full shell/kiosk
 #                                                    regression pass.
-#   ./scripts/release-os.sh package v<version> [--machine <name>] [--image <recipe>] [--dry-run] [--skip-smoke-test] [--no-sign]
+#   ./scripts/release-os.sh package v<version> [--machine <name>] [--image <recipe>] [--dry-run] [--skip-smoke-test] [--no-sign] [--live-image <recipe>] [--ovmf-secboot]
 #                                                    collect the deploy
 #                                                    artifact from an
 #                                                    ALREADY-BUILT image,
@@ -96,10 +96,8 @@
 #                                                    against the pinned
 #                                                    pubkey
 #   ./scripts/release-os.sh publish v<version> [--machine <name>] [--dry-run]
-#                                                    upload the four files
-#                                                    'package' staged (.wic.zst
-#                                                    + .sha256 + .minisig +
-#                                                    manifest.json) to a GitHub
+#                                                    upload the manifest and
+#                                                    signed payloads to a GitHub
 #                                                    Release tagged v<version>
 #                                                    on zhixuli0406/DuDuClaw-OS.
 #                                                    Fail-closed: re-verifies
@@ -212,23 +210,143 @@ OS_KAS_OVERLAY="${DUDUCLAW_OS_KAS_OVERLAY-meta-duduclaw/kas/serial1.yml}"
 # helper so 'build' and deploy-dir discovery can never drift onto different
 # configs again (the exact failure mode of the 2026-09-09 incident above).
 kas_cfg_chain() {
-    local machine="$1" base
+    local machine="$1" base overlay
+    local -a overlays
     base="$(kas_config_for_machine "$machine")"
-    if [[ -z "$base" ]]; then
-        echo ""
-        return 0
-    fi
-    if [[ -z "$OS_KAS_OVERLAY" ]]; then
+    if [[ -z "$base" || -z "$OS_KAS_OVERLAY" ]]; then
         echo "$base"
         return 0
     fi
-    if [[ ! -f "$OS_KAS_OVERLAY" ]]; then
-        echo "Error: DUDUCLAW_OS_KAS_OVERLAY='$OS_KAS_OVERLAY' does not" >&2
-        echo "       exist. Set it to an existing kas overlay file, or to" >&2
-        echo "       an empty string to disable overlay chaining." >&2
+    if [[ "$OS_KAS_OVERLAY" == :* || "$OS_KAS_OVERLAY" == *: || "$OS_KAS_OVERLAY" == *::* ]]; then
+        echo "Error: DUDUCLAW_OS_KAS_OVERLAY contains an empty entry." >&2
         return 1
     fi
-    echo "${base}:${OS_KAS_OVERLAY}"
+    if [[ "$OS_KAS_OVERLAY" == *$'\n'* ]]; then
+        echo "Error: DUDUCLAW_OS_KAS_OVERLAY must be a single line." >&2
+        return 1
+    fi
+    IFS=: read -r -a overlays <<< "$OS_KAS_OVERLAY"
+    for overlay in "${overlays[@]}"; do
+        if [[ ! -f "$overlay" ]]; then
+            echo "Error: kas overlay does not exist: $overlay" >&2
+            return 1
+        fi
+    done
+    printf '%s:%s\n' "$base" "$OS_KAS_OVERLAY"
+}
+
+# Pass arguments through Docker unchanged, including spaces in kas paths.
+builder_exec() {
+    docker exec -u 1000 -w /workspace "$BUILDER_CONTAINER" "$@"
+}
+
+image_metadata() {
+    local image="$2"
+    if [[ ! "$image" =~ ^[a-z0-9][a-z0-9+_.-]*$ ]]; then
+        echo "Error: invalid Yocto image recipe: $image" >&2
+        return 1
+    fi
+    builder_exec bash -o pipefail -c '
+        kas shell "$1" -c "bitbake -e $2" |
+            grep -E "^(export )?(DEPLOY_DIR_IMAGE|IMAGE_LINK_NAME|DISTRO_VERSION|DUDUCLAW_SB_ENABLE|DUDUCLAW_VERITY_ENABLE|DUDUCLAW_TPM_ENABLE|UKI_SB_KEY|UKI_SB_CERT|DUDUCLAW_SB_ENROLL_KEYDIR|BB_NUMBER_THREADS|PARALLEL_MAKE)="
+    ' _ "$1" "$image"
+}
+
+metadata_value() {
+    sed -nE "s/^(export )?$2=\"(.*)\"$/\2/p" <<< "$1"
+}
+
+trust_chain_requested() {
+    [[ "$(metadata_value "$1" DUDUCLAW_SB_ENABLE)" == 1 ||
+       "$(metadata_value "$1" DUDUCLAW_VERITY_ENABLE)" == 1 ||
+       "$(metadata_value "$1" DUDUCLAW_TPM_ENABLE)" == 1 ||
+       -n "$(metadata_value "$1" UKI_SB_KEY)$(metadata_value "$1" UKI_SB_CERT)$(metadata_value "$1" DUDUCLAW_SB_ENROLL_KEYDIR)" ]]
+}
+
+require_option_a_config() {
+    if [[ "$(metadata_value "$1" DUDUCLAW_TPM_ENABLE)" == 1 ]]; then
+        echo "Error: TPM2-LUKS is deferred to v0.6.1 for the release trust chain." >&2
+        return 1
+    fi
+    if [[ "$(metadata_value "$1" DUDUCLAW_SB_ENABLE)" != 1 ||
+          "$(metadata_value "$1" DUDUCLAW_VERITY_ENABLE)" != 1 ||
+          "$(metadata_value "$1" UKI_SB_KEY)" != /workspace/sb-keys/db.key ||
+          "$(metadata_value "$1" UKI_SB_CERT)" != /workspace/sb-keys/db.crt ||
+          "$(metadata_value "$1" DUDUCLAW_SB_ENROLL_KEYDIR)" != /workspace/sb-keys ]]; then
+        echo "Error: release trust-chain builds require the Secure Boot + verity Option A settings." >&2
+        return 1
+    fi
+}
+
+check_option_a_keydir() {
+    docker exec -i -u 1000 "$BUILDER_CONTAINER" bash -s -- /workspace/sb-keys <<'KEYCHECK'
+set -euo pipefail
+dir="$1"
+if [[ ! -d "$dir" || -L "$dir" || "$(stat -f -c %T -- "$dir")" != tmpfs ]]; then
+    echo "Error: $dir must be backed by a short-lived tmpfs." >&2
+    exit 1
+fi
+if [[ ! "$(stat -c %a -- "$dir")" =~ ^[57]00$ ]]; then
+    echo "Error: Secure Boot tmpfs directory permissions must be 0500 or 0700." >&2
+    exit 1
+fi
+shopt -s dotglob nullglob
+for path in "$dir"/*; do
+    case "${path##*/}" in
+        db.key|db.crt|PK.auth|KEK.auth|db.auth) ;;
+        *) echo "Error: Secure Boot key directory contains an unexpected entry." >&2; exit 1 ;;
+    esac
+done
+for file in db.key db.crt PK.auth KEK.auth db.auth; do
+    path="$dir/$file"
+    if [[ -L "$path" || ! -f "$path" || ! -r "$path" || ! -s "$path" ||
+          "$(stat -f -c %T -- "$path")" != tmpfs ]]; then
+        echo "Error: required Secure Boot file is missing or invalid on tmpfs: $file" >&2
+        exit 1
+    fi
+    mode="$(stat -c %a -- "$path")"
+    if [[ "$file" == db.key ]]; then
+        if [[ ! "$mode" =~ ^[46]00$ ]]; then
+            echo "Error: db.key permissions must be 0400 or 0600." >&2
+            exit 1
+        fi
+    elif [[ ! "$mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 022) != 0 )); then
+        echo "Error: $file must not be writable by group or other users." >&2
+        exit 1
+    fi
+done
+KEYCHECK
+}
+
+check_release_jobs() {
+    local threads make_jobs
+    threads="$(metadata_value "$1" BB_NUMBER_THREADS)"
+    make_jobs="$(metadata_value "$1" PARALLEL_MAKE)"
+    if [[ ! "$threads" =~ ^[1-4]$ || ! "$make_jobs" =~ ^-j[[:space:]]*[1-4]$ ]]; then
+        echo "Error: release builds require BB_NUMBER_THREADS and PARALLEL_MAKE capped at four jobs." >&2
+        return 1
+    fi
+}
+
+verify_trust_chain() {
+    builder_exec python3 scripts/verify-os-trust-chain.py "$1" "$2" "$3"
+}
+
+live_payload_image() {
+    case "$1" in
+        duduclaw-image-live) echo duduclaw-image-ab ;;
+        duduclaw-image-live-desktop) echo duduclaw-image-appliance ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_iso_payload() {
+    builder_exec bash -o pipefail -c '
+        bsdtar -xOf "$1" duduclaw-install.wic.zst | zstd -dc --memory=1GB | cmp - "$2"
+    ' _ "$1" "$2" || {
+        echo "Error: $1 does not embed the selected WIC: $2" >&2
+        return 1
+    }
 }
 
 # The Y10-2 image-convergence shipping target (commercial/docs/
@@ -530,14 +648,12 @@ run_plan() {
     echo ""
     echo "2. Build (real command — or just run './scripts/release-os.sh"
     echo "   build v$version --machine $machine --image $image'):"
-    echo "   docker exec -u 1000 $BUILDER_CONTAINER bash -c \\"
-    echo "     \"cd /workspace && KAS_TARGET=$image kas build $kas_cfg\""
+    printf '   docker exec -u 1000 -w /workspace %q env KAS_TARGET=%q kas build %q\n' \
+        "$BUILDER_CONTAINER" "$image" "$kas_cfg"
     echo ""
-    echo "3. Discover the real deploy dir (never hardcoded/guessed — bitbake"
-    echo "   computes it from MACHINE/DISTRO, and it can change):"
-    echo "   docker exec -u 1000 $BUILDER_CONTAINER bash -c \\"
-    echo "     \"cd /workspace && kas shell $kas_cfg -c \\\""
-    echo "      'bitbake -e duduclaw-image | grep ^DEPLOY_DIR_IMAGE='\\\"\""
+    echo "3. Read deploy metadata and verify the image when Option A is enabled:"
+    printf '   docker exec -u 1000 -w /workspace %q kas shell %q -c %q\n' \
+        "$BUILDER_CONTAINER" "$kas_cfg" "bitbake -e $image | grep ^DEPLOY_DIR_IMAGE="
     echo ""
     echo "4. Smoke-test gate (or let 'package' run it automatically):"
     echo "   ./scripts/release-os.sh smoke v$version --machine $machine --image $image"
@@ -568,10 +684,10 @@ run_build() {
         echo "[DRY RUN] Would:"
         echo "  1. Check builder container '$BUILDER_CONTAINER' is running AND"
         echo "     idle (no in-flight kas/bitbake process — DESIGN §3.5)."
-        echo "  2. docker exec -u 1000 $BUILDER_CONTAINER bash -c \\"
-        echo "       \"cd /workspace && KAS_TARGET=$image kas build $kas_cfg\""
-        echo "  3. On success, resolve + print DEPLOY_DIR_IMAGE for the next"
-        echo "     'smoke'/'package' step."
+        echo "  2. Read effective BitBake metadata. Require complete tmpfs keys for Option A."
+        printf '  3. docker exec -u 1000 -w /workspace %q env KAS_TARGET=%q kas build %q\n' \
+            "$BUILDER_CONTAINER" "$image" "$kas_cfg"
+        echo "  4. Verify the deployed trust-chain artifacts for an Option A build."
         echo ""
         echo "No docker/network calls were made."
         return 0
@@ -594,30 +710,47 @@ run_build() {
         return 1
     fi
 
-    echo ""
+    local metadata deploy_dir version_full image_link payload iso payload_metadata
+    local next_image="$image"
+    if payload="$(live_payload_image "$image")"; then
+        next_image="$payload"
+    fi
+    metadata="$(image_metadata "$kas_cfg" "$image")" || return 1
+    check_release_jobs "$metadata" || return 1
+    if trust_chain_requested "$metadata"; then
+        require_option_a_config "$metadata" && check_option_a_keydir || return 1
+    fi
+
     echo "Starting real build inside $BUILDER_CONTAINER (KAS_TARGET=$image)..."
-    echo "  (warm sstate: minutes; cold cache: hours — see meta-duduclaw/README.md)"
-    if ! docker exec -u 1000 "$BUILDER_CONTAINER" bash -c \
-        "cd /workspace && KAS_TARGET=$image kas build $kas_cfg"; then
+    if ! builder_exec env "KAS_TARGET=$image" kas build "$kas_cfg"; then
         echo "Error: kas build failed for target '$image' / $machine." >&2
         return 1
     fi
-
-    echo ""
-    echo "Build succeeded. Resolving DEPLOY_DIR_IMAGE..."
-    local deploy_dir
-    deploy_dir="$(docker exec -u 1000 "$BUILDER_CONTAINER" bash -c \
-        "cd /workspace && kas shell $kas_cfg -c 'bitbake -e duduclaw-image | grep ^DEPLOY_DIR_IMAGE='" \
-        2>/dev/null | sed -E 's/^DEPLOY_DIR_IMAGE="(.*)"$/\1/')"
-    if [[ -z "$deploy_dir" ]]; then
-        echo "Warning: build succeeded but DEPLOY_DIR_IMAGE could not be resolved." >&2
-    else
-        echo "  DEPLOY_DIR_IMAGE = $deploy_dir"
+    deploy_dir="$(metadata_value "$metadata" DEPLOY_DIR_IMAGE)"
+    version_full="$(metadata_value "$metadata" DISTRO_VERSION)"
+    image_link="$(metadata_value "$metadata" IMAGE_LINK_NAME)"
+    if [[ -z "$deploy_dir" || -z "$image_link" ]]; then
+        echo "Error: could not resolve the built image's deploy path." >&2
+        return 1
+    fi
+    echo "  DEPLOY_DIR_IMAGE = $deploy_dir"
+    if trust_chain_requested "$metadata"; then
+        if [[ -n "$payload" ]]; then
+            iso="$deploy_dir/$image_link.iso"
+            payload_metadata="$(image_metadata "$kas_cfg" "$payload")" || return 1
+            deploy_dir="$(metadata_value "$payload_metadata" DEPLOY_DIR_IMAGE)"
+            image_link="$(metadata_value "$payload_metadata" IMAGE_LINK_NAME)"
+            version_full="$(metadata_value "$payload_metadata" DISTRO_VERSION)"
+        fi
+        verify_trust_chain "$deploy_dir/$image_link.wic" "$deploy_dir" "$version_full" || return 1
+        if [[ -n "${iso:-}" ]]; then
+            verify_iso_payload "$iso" "$deploy_dir/$image_link.wic" || return 1
+        fi
     fi
     echo ""
-    echo "Next: ./scripts/release-os.sh smoke v$version --machine $machine --image $image"
+    echo "Next: ./scripts/release-os.sh smoke v$version --machine $machine --image $next_image"
     echo "  (or skip straight to package, which runs the same gate automatically)"
-    echo "      ./scripts/release-os.sh package v$version --machine $machine --image $image"
+    echo "      ./scripts/release-os.sh package v$version --machine $machine --image $next_image"
 }
 
 # --- smoke: REAL headless QEMU boot, gate on a serial login prompt ---------
@@ -658,7 +791,7 @@ run_build() {
 SMOKE_LOGIN_RE='(^| )login:'
 SMOKE_DIED_RE='runqemu - ERROR|- ERROR +- (Shell returned non-zero exit status|Command ".*" failed( with error -?[0-9]+|:))'
 run_smoke_test() {
-    local machine="$1" image="$2" timeout_s="${3:-300}" kas_cfg
+    local machine="$1" image="$2" timeout_s="${3:-300}" firmware="${4:-ovmf}" kas_cfg
     if ! kas_cfg="$(kas_cfg_chain "$machine")"; then
         return 1
     fi
@@ -666,6 +799,14 @@ run_smoke_test() {
         echo "Error: unknown machine '$machine' (known: ${DEFAULT_MACHINES[*]})" >&2
         return 1
     fi
+
+    if [[ "$firmware" == ovmf.secboot && "$machine" != duduclaw-qemux86-64 ]]; then
+        echo "Error: --ovmf-secboot requires duduclaw-qemux86-64." >&2
+        return 1
+    fi
+    local metadata
+    metadata="$(image_metadata "$kas_cfg" "$image")" || return 1
+    check_release_jobs "$metadata" || return 1
 
     local poll_interval=5 elapsed=0
     local log_path="/workspace/.release-os-smoke-$$-$(date +%s).log"
@@ -692,8 +833,7 @@ run_smoke_test() {
 
     echo "  Ensuring OVMF firmware is built (sstate-cached, idempotent, separate"
     echo "  host tool per meta-duduclaw/README.md \"Usage\")..."
-    if ! docker exec -u 1000 "$BUILDER_CONTAINER" bash -c \
-        "cd /workspace && kas shell $kas_cfg -c 'bitbake ovmf'" >/dev/null 2>&1; then
+    if ! builder_exec kas shell "$kas_cfg" -c "bitbake ovmf" >/dev/null 2>&1; then
         echo "Error: 'bitbake ovmf' failed — cannot smoke-test without UEFI firmware." >&2
         return 1
     fi
@@ -710,15 +850,25 @@ run_smoke_test() {
     # duduclaw-os.yml also lists the recipe in RM_WORK_EXCLUDE so the sysroot
     # stays put once populated.
     echo "  Ensuring qemu-helper-native's sysroot is populated (rm_work removes it)..."
-    if ! docker exec -u 1000 "$BUILDER_CONTAINER" bash -c \
-        "cd /workspace && kas shell $kas_cfg -c 'bitbake -C addto_recipe_sysroot qemu-helper-native'" >/dev/null 2>&1; then
+    if ! builder_exec kas shell "$kas_cfg" -c "bitbake -C addto_recipe_sysroot qemu-helper-native" >/dev/null 2>&1; then
         echo "Error: 'bitbake -C addto_recipe_sysroot qemu-helper-native' failed — runqemu cannot start." >&2
         return 1
     fi
 
-    echo "  Launching runqemu (detached, serial console -> $log_path inside container)..."
-    docker exec -u 1000 -d "$BUILDER_CONTAINER" bash -c \
-        "cd /workspace && kas shell $kas_cfg -c 'runqemu $image nographic serial wic ovmf slirp' > $log_path 2>&1"
+    if [[ "$firmware" == ovmf.secboot ]]; then
+        local deploy_dir
+        deploy_dir="$(metadata_value "$metadata" DEPLOY_DIR_IMAGE)"
+        if ! builder_exec test -s "$deploy_dir/ovmf.secboot.qcow2" ||
+           ! builder_exec test -s "$deploy_dir/OvmfPkKek1.pem"; then
+            echo "Error: OVMF Secure Boot firmware is missing; build with sb-signing.yml." >&2
+            return 1
+        fi
+    fi
+
+    echo "  Launching runqemu ($firmware, serial console -> $log_path inside container)..."
+    docker exec -u 1000 -w /workspace -d "$BUILDER_CONTAINER" bash -c '
+        exec kas shell "$1" -c "runqemu $2 nographic serial wic $3 slirp snapshot" > "$4" 2>&1
+    ' _ "$kas_cfg" "$image" "$firmware" "$log_path" || return 1
 
     local seen_login=false died=false
     while (( elapsed < timeout_s )); do
@@ -784,8 +934,9 @@ run_smoke_test() {
 #     "machine": "<duduclaw-qemux86-64|duduclaw-genericx86-64>",
 #     "image": "<bitbake recipe name>",     e.g. "duduclaw-image-appliance"
 #     "generated_at": "<ISO-8601 UTC>",
-#     "artifact": {"name","size","sha256"}, the ONE signed artifact
-#                                            (duduclaw-os-<machine>-v<version>.wic.zst)
+#     "artifact": {"name","size","sha256"}, the primary WIC payload
+#     "additional_artifacts": [...]          optional ISO and OTA payloads
+#                                            with the same fields
 #     "signed_with": "<pubkey file basename>",
 #     "rpm_feed": {"note","file_count","total_bytes"}
 #                                            AUXILIARY ONLY — the RPM feed
@@ -815,9 +966,9 @@ run_smoke_test() {
 # OTA delta payload, not a bootable whole-disk image) — DESIGN §3.4
 # deliberately does not unify the two; both are documented on their own
 # terms so a future consumer doesn't have to reverse-engineer either.
-run_package() {
+run_package() (
     local version="$1" machine="$2" image="$3" dry_run="$4" skip_smoke="$5" no_sign="${6:-false}"
-    local kas_cfg out_dir artifact_base artifact_wic
+    local kas_cfg out_dir artifact_base artifact_wic live_image="${7:-}" firmware="${8:-ovmf}"
     if ! kas_cfg="$(kas_cfg_chain "$machine")"; then
         return 1
     fi
@@ -828,6 +979,10 @@ run_package() {
     out_dir="artifacts/os/v${version}/${machine}"
     artifact_base="duduclaw-os-${machine}-v${version}"
     artifact_wic="${artifact_base}.wic.zst"
+    if [[ -n "$live_image" && "$(live_payload_image "$live_image")" != "$image" ]]; then
+        echo "Error: --live-image must embed the selected --image." >&2
+        return 1
+    fi
 
     echo "Packaging DuDuClaw OS artifacts: v$version / $machine / $image"
     echo "  Output directory: $out_dir"
@@ -853,11 +1008,14 @@ run_package() {
         echo "     (avoids docker-cp'ing the full sparse .wic — its apparent"
         echo "     size can be far larger than its real content) as:"
         echo "       $out_dir/$artifact_wic"
-        echo "     exact flags: zstd -${OS_ZSTD_LEVEL} --long=${OS_ZSTD_LONG} -T0 -f -o ..."
+        echo "     exact flags: zstd -${OS_ZSTD_LEVEL} --long=${OS_ZSTD_LONG} -T4 -f -o ..."
         echo "     then refuse (exit before signing) if the result is >="
         echo "     $GH_ASSET_MAX_BYTES bytes (GitHub's per-asset limit) unless"
         echo "     DUDUCLAW_OS_ALLOW_OVERSIZE=1 is set."
-        echo "  4. shasum -a 256 -> $out_dir/$artifact_wic.sha256"
+        echo "  4. If trust-chain metadata enables Option A, verify GPT, ESP, signatures and verity."
+        echo "     For stock release images, require the matching built ISO and confirm its WIC."
+        echo "     Stage ISO/verity/slot-B inputs with the same 2 GiB guard and signing flow."
+        echo "     shasum -a 256 -> $out_dir/$artifact_wic.sha256"
         echo "  5. minisign -S -s $OS_SIGN_KEY -m $out_dir/$artifact_wic"
         echo "     -> $out_dir/$artifact_wic.minisig"
         echo "  6. minisign -V self-verify against the pinned OS_RELEASE_PUBKEY"
@@ -902,19 +1060,17 @@ run_package() {
     fi
 
     echo ""
-    echo "Resolving DEPLOY_DIR_IMAGE inside $BUILDER_CONTAINER..."
-    local deploy_dir
-    deploy_dir="$(docker exec -u 1000 "$BUILDER_CONTAINER" bash -c \
-        "cd /workspace && kas shell $kas_cfg -c 'bitbake -e duduclaw-image | grep ^DEPLOY_DIR_IMAGE='" \
-        2>/dev/null | sed -E 's/^DEPLOY_DIR_IMAGE="(.*)"$/\1/')"
-    if [[ -z "$deploy_dir" ]]; then
-        echo "Error: could not resolve DEPLOY_DIR_IMAGE — has 'release-os.sh" >&2
-        echo "       build' actually completed for '$image' / $machine yet?" >&2
+    echo "Resolving deploy metadata inside $BUILDER_CONTAINER..."
+    local metadata deploy_dir image_link version_full
+    metadata="$(image_metadata "$kas_cfg" "$image")" || return 1
+    deploy_dir="$(metadata_value "$metadata" DEPLOY_DIR_IMAGE)"
+    image_link="$(metadata_value "$metadata" IMAGE_LINK_NAME)"
+    version_full="$(metadata_value "$metadata" DISTRO_VERSION)"
+    if [[ -z "$deploy_dir" || -z "$image_link" || -z "$version_full" ]]; then
+        echo "Error: could not resolve deploy metadata for $image." >&2
         return 1
     fi
-    echo "  DEPLOY_DIR_IMAGE = $deploy_dir"
-
-    local wic_symlink="$deploy_dir/${image}-${machine}.rootfs.wic"
+    local wic_symlink="$deploy_dir/$image_link.wic"
     local wic_real
     wic_real="$(docker exec -u 1000 "$BUILDER_CONTAINER" readlink -f "$wic_symlink" 2>/dev/null || true)"
     if [[ -z "$wic_real" ]] || ! docker exec -u 1000 "$BUILDER_CONTAINER" test -f "$wic_real" 2>/dev/null; then
@@ -926,9 +1082,42 @@ run_package() {
     fi
     echo "  Resolved wic: $wic_real"
 
+    local -a extra_sources=() extra_names=()
+    if trust_chain_requested "$metadata"; then
+        require_option_a_config "$metadata" || return 1
+        verify_trust_chain "$wic_real" "$deploy_dir" "$version_full" || return 1
+        if [[ "$machine" == duduclaw-qemux86-64 ]]; then
+            firmware=ovmf.secboot
+        fi
+        local suffix
+        for suffix in slot-b.efi verity-x86-64.raw verity-x86-64.roothash; do
+            extra_sources+=("$deploy_dir/duduclaw-os_${version_full}.$suffix")
+            extra_names+=("$artifact_base.$suffix")
+        done
+        if [[ -z "$live_image" ]]; then
+            case "$image" in
+                duduclaw-image-ab) live_image=duduclaw-image-live ;;
+                duduclaw-image-appliance) live_image=duduclaw-image-live-desktop ;;
+            esac
+        fi
+    fi
+    if [[ -n "$live_image" ]]; then
+        local live_metadata iso
+        live_metadata="$(image_metadata "$kas_cfg" "$live_image")" || return 1
+        iso="$(metadata_value "$live_metadata" DEPLOY_DIR_IMAGE)/$(metadata_value "$live_metadata" IMAGE_LINK_NAME).iso"
+        check_builder_asset_size "$iso" || return 1
+        verify_iso_payload "$iso" "$wic_real" || return 1
+        extra_sources+=("$iso")
+        extra_names+=("$artifact_base.${live_image#duduclaw-image-}.iso")
+    fi
+    local index
+    for ((index=0; index<${#extra_sources[@]}; index++)); do
+        check_builder_asset_size "${extra_sources[index]}" || return 1
+    done
+
     if ! $skip_smoke; then
         echo ""
-        if ! run_smoke_test "$machine" "$image"; then
+        if ! run_smoke_test "$machine" "$image" 300 "$firmware"; then
             echo "Error: smoke-test gate failed — refusing to sign an image that" >&2
             echo "       did not prove it can boot to a login prompt." >&2
             return 1
@@ -941,61 +1130,24 @@ run_package() {
     fi
 
     mkdir -p "$out_dir"
-    echo ""
-    echo "Compressing (inside $BUILDER_CONTAINER, writing straight to the"
-    echo "bind-mounted $out_dir — no docker-cp of the uncompressed sparse .wic)..."
-    echo "  zstd flags: -${OS_ZSTD_LEVEL} --long=${OS_ZSTD_LONG} -T0 (override via" \
-         "DUDUCLAW_OS_ZSTD_LEVEL / DUDUCLAW_OS_ZSTD_LONG)"
-    if ! docker exec -u 1000 "$BUILDER_CONTAINER" bash -c \
-        "command -v zstd >/dev/null 2>&1 || { echo 'zstd not found in $BUILDER_CONTAINER' >&2; exit 1; }; \
-         mkdir -p '/workspace/$out_dir' && \
-         zstd -${OS_ZSTD_LEVEL} --long=${OS_ZSTD_LONG} -T0 -f -o '/workspace/$out_dir/$artifact_wic' '$wic_real'"; then
-        echo "Error: zstd compression failed inside $BUILDER_CONTAINER." >&2
-        return 1
-    fi
-    if [[ ! -s "$out_dir/$artifact_wic" ]]; then
-        echo "Error: expected compressed artifact not found on host at" >&2
-        echo "       $out_dir/$artifact_wic" >&2
-        return 1
-    fi
+    local stage
+    stage="$(mktemp -d "$out_dir/.package.XXXXXX")"
+    trap 'rm -r -- "$stage" </dev/null' EXIT
+    echo "Compressing WIC inside $BUILDER_CONTAINER..."
+    builder_exec zstd "-${OS_ZSTD_LEVEL}" "--long=${OS_ZSTD_LONG}" -T4 -f \
+        -o "/workspace/$stage/$artifact_wic" "$wic_real" || return 1
+    for ((index=0; index<${#extra_sources[@]}; index++)); do
+        builder_exec cp -- "${extra_sources[index]}" "/workspace/$stage/${extra_names[index]}" || return 1
+    done
 
-    # Size guard (2026-09-09 incident): fail fast at package time, BEFORE
-    # signing, instead of letting an oversized artifact reach 'publish' and
-    # die on a GitHub 422. DUDUCLAW_OS_ALLOW_OVERSIZE=1 overrides (warn +
-    # continue) for cases the operator has already decided how to handle.
-    local wic_bytes
-    wic_bytes="$(stat -f%z "$out_dir/$artifact_wic" 2>/dev/null || stat -c%s "$out_dir/$artifact_wic" 2>/dev/null)"
-    if [[ -n "$wic_bytes" ]] && (( wic_bytes >= GH_ASSET_MAX_BYTES )); then
-        if [[ "${DUDUCLAW_OS_ALLOW_OVERSIZE:-0}" == "1" ]]; then
-            echo "" >&2
-            echo "WARNING: $artifact_wic is $wic_bytes bytes, >= GitHub's" >&2
-            echo "         $GH_ASSET_MAX_BYTES-byte (2 GiB) per-asset limit." >&2
-            echo "         DUDUCLAW_OS_ALLOW_OVERSIZE=1 set — signing anyway." >&2
-            echo "         'publish' will refuse this file unless the same" >&2
-            echo "         override is set there too." >&2
-        else
-            echo "" >&2
-            echo "Error: $artifact_wic is $wic_bytes bytes, >= GitHub's" >&2
-            echo "       $GH_ASSET_MAX_BYTES-byte (2 GiB) per-release-asset limit —" >&2
-            echo "       'gh release upload'/'create' would fail with HTTP 422." >&2
-            echo "       Ways out:" >&2
-            echo "         1. Raise compression (e.g. DUDUCLAW_OS_ZSTD_LEVEL=22," >&2
-            echo "            or a larger DUDUCLAW_OS_ZSTD_LONG window)." >&2
-            echo "         2. Split the artifact into multiple release assets." >&2
-            echo "         3. Host it outside GitHub Releases (object storage,"  >&2
-            echo "            a CDN, ...) and link to it from the release notes." >&2
-            echo "       Set DUDUCLAW_OS_ALLOW_OVERSIZE=1 to sign anyway (not" >&2
-            echo "       recommended for a real release)." >&2
-            return 1
+    local payload
+    for payload in "$artifact_wic" ${extra_names[@]+"${extra_names[@]}"}; do
+        check_asset_size "$stage/$payload" || return 1
+        ( cd "$stage" && shasum -a 256 "$payload" > "$payload.sha256" ) || return 1
+        if ! $no_sign; then
+            sign_artifact "$stage/$payload" "DuDuClaw OS v$version ($machine, $image)" || return 1
         fi
-    fi
-
-    ( cd "$out_dir" && shasum -a 256 "$artifact_wic" > "$artifact_wic.sha256" )
-    if ! $no_sign; then
-        if ! sign_artifact "$out_dir/$artifact_wic" "DuDuClaw OS v$version ($machine, $image)"; then
-            return 1
-        fi
-    fi
+    done
 
     # RPM feed: auxiliary metadata only this round (see run_package()'s own
     # header comment + DESIGN §5 item 2). Sibling of deploy/images/, NOT
@@ -1009,14 +1161,10 @@ run_package() {
     rpm_size="$(docker exec -u 1000 "$BUILDER_CONTAINER" bash -c "du -sb '$rpm_dir' 2>/dev/null | cut -f1" 2>/dev/null | tr -d ' ')"
     echo "  RPM feed ($rpm_dir): ${rpm_count:-0} files, ${rpm_size:-0} bytes (auxiliary, not shipped as a signed artifact this round)"
 
-    local artifact_sha version_full platform_v
-    artifact_sha="$(shasum -a 256 "$out_dir/$artifact_wic" | awk '{print $1}')"
+    local artifact_sha platform_v
+    artifact_sha="$(shasum -a 256 "$stage/$artifact_wic" | awk '{print $1}')"
     platform_v="$(grep -m1 -E "^DUDUCLAW_PLATFORM_VERSION = \"$SEMVER\"" "$PLATFORM_VERSION_INC" 2>/dev/null | sed -E "s/.*\"($SEMVER)\".*/\1/")"
-    version_full="$(grep -m1 '^DISTRO_VERSION = ' "$DISTRO_CONF" 2>/dev/null \
-        | sed -E 's/^DISTRO_VERSION = "(.*)"$/\1/' \
-        | sed "s/\${DUDUCLAW_PLATFORM_VERSION}/${platform_v}/")"
-
-    python3 - "$out_dir" "$artifact_base" "$version" "$version_full" "$machine" "$image" "$artifact_wic" "$artifact_sha" "${rpm_count:-0}" "${rpm_size:-0}" "$OS_SIGN_KEY" "${platform_v:-}" "$OS_ZSTD_LONG" <<'PYEOF'
+    python3 - "$stage" "$artifact_base" "$version" "$version_full" "$machine" "$image" "$artifact_wic" "$artifact_sha" "${rpm_count:-0}" "${rpm_size:-0}" "$OS_SIGN_KEY" "${platform_v:-}" "$OS_ZSTD_LONG" ${extra_names[@]+"${extra_names[@]}"} <<'PYEOF'
 import json, sys, datetime, pathlib
 out_dir, artifact_base, version, version_full, machine, image, artifact_wic, artifact_sha, rpm_count, rpm_size, sign_key, platform_version, zstd_long = sys.argv[1:14]
 wic_path = pathlib.Path(out_dir, artifact_wic)
@@ -1045,32 +1193,56 @@ manifest = {
         "total_bytes": int(rpm_size) if rpm_size.isdigit() else None,
     },
 }
+if sys.argv[14:]:
+    manifest["additional_artifacts"] = [
+        {"name": name, "size": pathlib.Path(out_dir, name).stat().st_size,
+         "sha256": pathlib.Path(out_dir, f"{name}.sha256").read_text().split()[0]}
+        for name in sys.argv[14:]
+    ]
 pathlib.Path(out_dir, f"{artifact_base}.manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PYEOF
-    echo ""
+    # Commit the manifest last so readers never see it describe an incomplete set.
+    for payload in "$artifact_wic" ${extra_names[@]+"${extra_names[@]}"}; do
+        mv -f -- "$stage/$payload" "$stage/$payload.sha256" "$out_dir/" || return 1
+        if $no_sign; then
+            rm -f -- "$out_dir/$payload.minisig" || return 1
+        else
+            mv -f -- "$stage/$payload.minisig" "$out_dir/" || return 1
+        fi
+    done
+    mv -f -- "$stage/$artifact_base.manifest.json" "$out_dir/" || return 1
+    echo "Packaged: $out_dir"
+    printf '  %s\n' "$artifact_wic" ${extra_names[@]+"${extra_names[@]}"}
     if $no_sign; then
-        echo "Packaged (NOT signed, --no-sign): $out_dir"
-        echo "  $artifact_wic"
-        echo "  $artifact_wic.sha256"
-        echo "  $artifact_base.manifest.json"
-        echo ""
-        echo "Next: copy $out_dir to the host that holds $OS_SIGN_KEY (same"
-        echo "  relative path under the repo), then run there:"
-        echo "      ./scripts/release-os.sh sign v$version --machine $machine"
-        return 0
+        echo "Copy the staged set to the key host and run 'release-os.sh sign v$version --machine $machine'."
     fi
-    echo "Packaged + signed: $out_dir"
-    echo "  $artifact_wic"
-    echo "  $artifact_wic.sha256"
-    echo "  $artifact_wic.minisig"
-    echo "  $artifact_base.manifest.json"
-    echo ""
-    echo "Decompress with: zstd -d --long=${OS_ZSTD_LONG} $artifact_wic"
-    echo "  (the decompressor must pass the same --long=${OS_ZSTD_LONG}, or a"
-    echo "   big enough --memory=, that it was compressed with)"
-    echo ""
-    echo "Next: ./scripts/release-os.sh publish v$version --machine $machine"
-    echo "  (uploads the four files above to a GitHub Release on $OS_GH_REPO)"
+)
+
+check_builder_asset_size() {
+    local bytes
+    bytes="$(builder_exec stat -Lc %s -- "$1")" || return 1
+    check_asset_bytes "$1" "$bytes"
+}
+
+check_asset_size() {
+    local bytes
+    bytes="$(stat -f%z "$1" 2>/dev/null || stat -c%s -- "$1" 2>/dev/null)" || return 1
+    check_asset_bytes "$1" "$bytes"
+}
+
+check_asset_bytes() {
+    local file="$1" bytes="$2"
+    if [[ ! "$bytes" =~ ^[0-9]+$ || "$bytes" == 0 ]]; then
+        echo "Error: empty or unreadable release asset: $file" >&2
+        return 1
+    fi
+    if (( bytes >= GH_ASSET_MAX_BYTES )); then
+        if [[ "${DUDUCLAW_OS_ALLOW_OVERSIZE:-0}" != 1 ]]; then
+            echo "Error: $file is $bytes bytes, at or above the 2 GiB per-asset limit." >&2
+            return 1
+        fi
+        echo "Warning: $file exceeds the 2 GiB limit; DUDUCLAW_OS_ALLOW_OVERSIZE=1." >&2
+    fi
 }
 
 # sign_artifact <file> <trusted comment> — minisign -S with the OS key, then
@@ -1089,31 +1261,60 @@ sign_artifact() {
     fi
 }
 
-# --- sign: sign a set staged by 'package --no-sign' on another host ---------
-# Added 2026-10-13 for the GCP builder (wiki/impl/gcp-builder-2026-10.md):
-# the OS key never leaves the maintainer's Mac, so the builder packages with
-# --no-sign and the set is copied back into artifacts/os/v<version>/<machine>/
-# here. Fails closed: the artifact must match its own .sha256 AND the sha256
-# and size recorded in its manifest.json (both written on the builder) before
-# anything is signed; the trusted comment is the same one 'package' writes,
-# with the image name taken from the manifest.
+# Emit a validated image name followed by the staged payload basenames.
+# The shape check also keeps the manifest from selecting arbitrary paths.
+manifest_payloads() {
+    python3 - "$@" <<'PYEOF'
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+manifest, base, version, machine, verify = sys.argv[1:]
+path = pathlib.Path(manifest)
+try:
+    data = json.loads(path.read_text())
+    image = data["image"]
+    if data["version"] != version or data["machine"] != machine:
+        raise ValueError("release version or machine mismatch")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9+_.-]*", image):
+        raise ValueError("invalid image recipe")
+
+    wic = f"{base}.wic.zst"
+    allowed = {f"{base}.{suffix}" for suffix in (
+        "live.iso", "live-desktop.iso", "slot-b.efi", "verity-x86-64.raw", "verity-x86-64.roothash"
+    )}
+    entries = [data["artifact"], *data.get("additional_artifacts", [])]
+    names = [entry["name"] for entry in entries]
+    if names[0] != wic or not set(names[1:]) <= allowed or len(names) != len(set(names)):
+        raise ValueError("unexpected or duplicate artifact name")
+    if verify == "true":
+        for entry in entries:
+            name = entry["name"]
+            payload = path.parent / name
+            checksum = path.parent / f"{name}.sha256"
+            if payload.stat().st_size != entry["size"]:
+                raise ValueError(f"{name}: size mismatch")
+            with payload.open("rb") as contents:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: contents.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            actual = digest.hexdigest()
+            if actual != entry["sha256"] or checksum.read_text().split() != [actual, name]:
+                raise ValueError(f"{name}: SHA-256 mismatch")
+except (OSError, ValueError, TypeError, KeyError) as error:
+    sys.exit(f"Error: invalid release manifest or artifacts: {error}")
+print(image, *names, sep="\n")
+PYEOF
+}
+
+# Sign the same staged set when the build host used package --no-sign.
 run_sign() {
-    local version="$1" machine="$2"
-    local out_dir artifact_base artifact_wic manifest image
+    local version="$1" machine="$2" out_dir artifact_base payload_list image payload
     out_dir="artifacts/os/v${version}/${machine}"
     artifact_base="duduclaw-os-${machine}-v${version}"
-    artifact_wic="${artifact_base}.wic.zst"
-    manifest="$out_dir/$artifact_base.manifest.json"
 
-    echo "Signing DuDuClaw OS artifact: v$version / $machine"
-    echo "  Local artifact dir: $out_dir"
-    local f
-    for f in "$out_dir/$artifact_wic" "$out_dir/$artifact_wic.sha256" "$manifest"; do
-        if [[ ! -s "$f" ]]; then
-            echo "Error: missing/empty: $f (copy the 'package --no-sign' output here first)" >&2
-            return 1
-        fi
-    done
     if [[ ! -f "$OS_SIGN_KEY" ]]; then
         echo "Error: OS signing key not found at $OS_SIGN_KEY" >&2
         return 1
@@ -1122,45 +1323,17 @@ run_sign() {
         echo "Error: minisign not found in PATH." >&2
         return 1
     fi
-    if ! ( cd "$out_dir" && shasum -a 256 -c "$artifact_wic.sha256" >/dev/null 2>&1 ); then
-        echo "Error: $artifact_wic does not match its .sha256 — refusing to sign." >&2
-        return 1
-    fi
-    local check
-    check="$(python3 - "$manifest" "$out_dir/$artifact_wic" "$version" "$machine" <<'PYEOF'
-import hashlib, json, os, sys
-manifest, wic, version, machine = sys.argv[1:5]
-m = json.load(open(manifest))
-problems = []
-if m.get("version") != version: problems.append(f"version {m.get('version')!r} != {version!r}")
-if m.get("machine") != machine: problems.append(f"machine {m.get('machine')!r} != {machine!r}")
-art = m.get("artifact") or {}
-if art.get("name") != os.path.basename(wic): problems.append(f"artifact.name {art.get('name')!r}")
-if art.get("size") != os.path.getsize(wic): problems.append(f"artifact.size {art.get('size')} != {os.path.getsize(wic)}")
-h = hashlib.sha256()
-with open(wic, "rb") as fh:
-    for chunk in iter(lambda: fh.read(1 << 20), b""):
-        h.update(chunk)
-if art.get("sha256") != h.hexdigest(): problems.append("artifact.sha256 mismatch")
-if not m.get("image"): problems.append("no image name")
-print(("FAIL " + "; ".join(problems)) if problems else ("OK " + m["image"]))
-PYEOF
-)"
-    if [[ "$check" != OK\ * ]]; then
-        echo "Error: manifest check failed: ${check#FAIL }" >&2
-        return 1
-    fi
-    image="${check#OK }"
-    local wic_bytes
-    wic_bytes="$(stat -f%z "$out_dir/$artifact_wic" 2>/dev/null || stat -c%s "$out_dir/$artifact_wic" 2>/dev/null)"
-    if [[ -n "$wic_bytes" ]] && (( wic_bytes >= GH_ASSET_MAX_BYTES )) && [[ "${DUDUCLAW_OS_ALLOW_OVERSIZE:-0}" != "1" ]]; then
-        echo "Error: $artifact_wic is $wic_bytes bytes, >= GitHub's 2 GiB per-asset limit." >&2
-        return 1
-    fi
-    if ! sign_artifact "$out_dir/$artifact_wic" "DuDuClaw OS v$version ($machine, $image)"; then
-        return 1
-    fi
-    echo "Signed: $out_dir/$artifact_wic.minisig"
+    payload_list="$(manifest_payloads "$out_dir/$artifact_base.manifest.json" "$artifact_base" \
+        "$version" "$machine" true)" || return 1
+    image="${payload_list%%$'\n'*}"
+    payload_list="${payload_list#*$'\n'}"
+    while IFS= read -r payload; do
+        check_asset_size "$out_dir/$payload" || return 1
+    done <<< "$payload_list"
+    while IFS= read -r payload; do
+        sign_artifact "$out_dir/$payload" "DuDuClaw OS v$version ($machine, $image)" || return 1
+        echo "Signed: $out_dir/$payload.minisig"
+    done <<< "$payload_list"
     echo "Next: ./scripts/release-os.sh publish v$version --machine $machine"
 }
 
@@ -1182,14 +1355,13 @@ run_publish() {
     echo "Publishing DuDuClaw OS release: $tag / $machine -> $OS_GH_REPO"
     echo "  Local artifact dir: $out_dir"
 
-    # The exact four files 'package' produced. All must exist and be
-    # non-empty — never publish a partial set.
-    local files=(
-        "$out_dir/$artifact_wic"
-        "$out_dir/$artifact_wic.sha256"
-        "$out_dir/$artifact_wic.minisig"
-        "$out_dir/$artifact_base.manifest.json"
-    )
+    local manifest="$out_dir/$artifact_base.manifest.json" payload_list payload
+    local files=("$manifest")
+    payload_list="$(manifest_payloads "$manifest" "$artifact_base" "$version" "$machine" false)" || return 1
+    payload_list="${payload_list#*$'\n'}"
+    while IFS= read -r payload; do
+        files+=("$out_dir/$payload" "$out_dir/$payload.sha256" "$out_dir/$payload.minisig")
+    done <<< "$payload_list"
     local f missing=false
     for f in "${files[@]}"; do
         if [[ ! -s "$f" ]]; then
@@ -1205,8 +1377,8 @@ run_publish() {
     if $dry_run; then
         echo ""
         echo "[DRY RUN] Would:"
-        echo "  1. minisign -V self-verify $artifact_wic against the pinned"
-        echo "     OS_RELEASE_PUBKEY, and shasum -c the sidecar .sha256"
+        echo "  1. Verify every payload against the pinned OS_RELEASE_PUBKEY"
+        echo "     and check its manifest digest and .sha256 sidecar"
         echo "     (fail-closed — never publish an unverifiable set)."
         echo "  2. gh release create/edit $tag --repo $OS_GH_REPO and upload:"
         for f in "${files[@]}"; do echo "       $(basename "$f")"; done
@@ -1224,50 +1396,16 @@ run_publish() {
         return 1
     fi
 
-    # Size guard (2026-09-09 incident), re-checked here in case an artifact
-    # was hand-copied into place rather than produced by this run's own
-    # 'package' (which already checks this before it signs) — refuse
-    # locally with a clear message instead of letting 'gh release
-    # create/upload' fail with an HTTP 422 partway through the upload.
-    local f_bytes
     for f in "${files[@]}"; do
-        f_bytes="$(stat -f%z "$f" 2>/dev/null || stat -c%s "$f" 2>/dev/null)"
-        if [[ -n "$f_bytes" ]] && (( f_bytes >= GH_ASSET_MAX_BYTES )); then
-            if [[ "${DUDUCLAW_OS_ALLOW_OVERSIZE:-0}" == "1" ]]; then
-                echo "" >&2
-                echo "WARNING: $f is $f_bytes bytes, >= GitHub's" >&2
-                echo "         $GH_ASSET_MAX_BYTES-byte (2 GiB) per-asset limit." >&2
-                echo "         DUDUCLAW_OS_ALLOW_OVERSIZE=1 set — uploading anyway" >&2
-                echo "         (GitHub itself may still reject it with HTTP 422)." >&2
-            else
-                echo "" >&2
-                echo "Error: $f is $f_bytes bytes, >= GitHub's" >&2
-                echo "       $GH_ASSET_MAX_BYTES-byte (2 GiB) per-release-asset limit —" >&2
-                echo "       'gh release upload'/'create' would fail with HTTP 422." >&2
-                echo "       Ways out:" >&2
-                echo "         1. Re-run 'package' with a higher" >&2
-                echo "            DUDUCLAW_OS_ZSTD_LEVEL (and/or a larger" >&2
-                echo "            DUDUCLAW_OS_ZSTD_LONG window)." >&2
-                echo "         2. Split the artifact into multiple release assets." >&2
-                echo "         3. Host it outside GitHub Releases (object storage," >&2
-                echo "            a CDN, ...) and link to it from the release notes." >&2
-                echo "       Set DUDUCLAW_OS_ALLOW_OVERSIZE=1 to upload anyway (not" >&2
-                echo "       recommended for a real release)." >&2
-                return 1
-            fi
-        fi
+        check_asset_size "$f" || return 1
     done
-
-    if ! minisign -V -m "$out_dir/$artifact_wic" -P "$OS_RELEASE_PUBKEY" >/dev/null; then
-        echo "Error: self-verification against OS_RELEASE_PUBKEY failed — refusing" >&2
-        echo "       to publish an artifact that cannot verify itself." >&2
-        return 1
-    fi
-    if ! ( cd "$out_dir" && shasum -a 256 -c "$artifact_wic.sha256" >/dev/null 2>&1 ); then
-        echo "Error: $artifact_wic.sha256 does not match the artifact — refusing" >&2
-        echo "       to publish a set whose own checksum disagrees." >&2
-        return 1
-    fi
+    manifest_payloads "$manifest" "$artifact_base" "$version" "$machine" true >/dev/null || return 1
+    while IFS= read -r payload; do
+        if ! minisign -V -m "$out_dir/$payload" -P "$OS_RELEASE_PUBKEY" >/dev/null; then
+            echo "Error: signature verification failed for $payload." >&2
+            return 1
+        fi
+    done <<< "$payload_list"
 
     # Honesty gate: a PRIVATE repo's release assets are NOT publicly
     # downloadable. Warn (don't block) — flipping repo visibility is the
@@ -1367,12 +1505,14 @@ case "$1" in
         MACHINE="${DEFAULT_MACHINES[0]}"
         IMAGE="$DEFAULT_IMAGE"
         TIMEOUT=300
+        FIRMWARE=ovmf
         if [[ $# -gt 0 && "$1" != --* ]]; then VERSION="$1"; shift; fi
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --machine) shift; MACHINE="${1:-}" ;;
                 --image) shift; IMAGE="${1:-}" ;;
                 --timeout) shift; TIMEOUT="${1:-}" ;;
+                --ovmf-secboot) FIRMWARE=ovmf.secboot ;;
                 *) echo "Error: unknown option '$1'" >&2; exit 1 ;;
             esac
             shift
@@ -1388,7 +1528,7 @@ case "$1" in
             echo "Error: builder container '$BUILDER_CONTAINER' is not running." >&2
             exit 1
         fi
-        run_smoke_test "$MACHINE" "$IMAGE" "$TIMEOUT"
+        run_smoke_test "$MACHINE" "$IMAGE" "$TIMEOUT" "$FIRMWARE"
         exit $?
         ;;
     package)
@@ -1399,6 +1539,8 @@ case "$1" in
         DRY_RUN=false
         SKIP_SMOKE=false
         NO_SIGN=false
+        LIVE_IMAGE=""
+        FIRMWARE=ovmf
         if [[ $# -gt 0 && "$1" != --* ]]; then VERSION="$1"; shift; fi
         while [[ $# -gt 0 ]]; do
             case "$1" in
@@ -1407,12 +1549,14 @@ case "$1" in
                 --dry-run) DRY_RUN=true ;;
                 --skip-smoke-test) SKIP_SMOKE=true ;;
                 --no-sign) NO_SIGN=true ;;
+                --live-image) shift; LIVE_IMAGE="${1:?missing live image recipe}" ;;
+                --ovmf-secboot) FIRMWARE=ovmf.secboot ;;
                 *) echo "Error: unknown option '$1'" >&2; exit 1 ;;
             esac
             shift
         done
         if [[ -z "$VERSION" ]]; then VERSION="$(read_os_version)" || exit 1; fi
-        run_package "${VERSION#v}" "$MACHINE" "$IMAGE" "$DRY_RUN" "$SKIP_SMOKE" "$NO_SIGN"
+        run_package "${VERSION#v}" "$MACHINE" "$IMAGE" "$DRY_RUN" "$SKIP_SMOKE" "$NO_SIGN" "$LIVE_IMAGE" "$FIRMWARE"
         exit $?
         ;;
     sign)

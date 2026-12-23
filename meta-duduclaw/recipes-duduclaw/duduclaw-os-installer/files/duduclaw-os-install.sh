@@ -54,8 +54,7 @@
 # hand-formatting JSON in `sh`, especially a password that might contain a
 # `"` or `\`, is exactly the "format drift" risk the design doc's §8.2
 # calls out). See §7 below for the injection step itself. Target paths on
-# the target disk's /data partition (wks layout: ESP=1/root-a=2/root-b=3/
-# data=4):
+# the target disk's /data partition (located by GPT label or UUID):
 #   $DUDUCLAW_INSTALL_OOBE_STATE_FILE      -> duduclaw-kiosk/shell/oobe_state.json
 #   $DUDUCLAW_INSTALL_PENDING_ACCOUNT_FILE -> duduclaw/pending-account.json
 #   $DUDUCLAW_INSTALL_PENDING_NETWORK_FILE -> duduclaw/pending-network.json
@@ -311,29 +310,35 @@ sync
 #    machine with no way to log in, which is strictly worse than an
 #    installer that stops and says so.
 # ---------------------------------------------------------------------------
+find_data_partition() {
+    # Probe only children of this disk, including when the live media or
+    # another installed disk exposes the same factory GPT UUID.
+    nodes="$(lsblk -lnpo NAME,TYPE "$1")" || return 1
+    matches="$(
+        printf '%s\n' "$nodes" | while read -r node type; do
+            [ "$type" = part ] || continue
+            tags="$(blkid -p -o export "$node" 2>/dev/null)" || continue
+            if printf '%s\n' "$tags" | grep -Eq '^PART_ENTRY_(NAME=duduclaw-data|UUID=dedec1a0-0000-4000-8000-00000000000f)$'; then
+                printf '%s\n' "$node"
+            fi
+        done
+    )"
+    case "$matches" in
+        ''|*'
+'*) return 1 ;;
+    esac
+    printf '%s\n' "$matches"
+}
+
 if [ -n "${DUDUCLAW_INSTALL_OOBE_STATE_FILE:-}" ] || [ -n "${DUDUCLAW_INSTALL_PENDING_ACCOUNT_FILE:-}" ] || [ -n "${DUDUCLAW_INSTALL_PENDING_NETWORK_FILE:-}" ]; then
     log "寫入初始設定至目標系統..."
 
-    # /data is partition 4 of the wks layout regardless of disk naming
-    # scheme — but the PARTITION NODE name differs: a plain "vda"/"sda"
-    # style disk suffixes the partition number directly ("vda4"), while an
-    # "nvme0n1"/"mmcblk0" style disk (whose own name already ends in a
-    # digit) needs a "p" separator ("nvme0n1p4") so the partition number
-    # can't be misread as part of the disk name.
-    case "$TARGET_DEV" in
-        *[0-9]) DATA_PART="${TARGET_DEV}p4" ;;
-        *) DATA_PART="${TARGET_DEV}4" ;;
-    esac
-
-    # The partition node may take a moment to appear after `partprobe`
-    # above — poll rather than assume it is already there. Busybox `sleep`
-    # only accepts whole seconds (no `sleep 0.5`), so this is a coarse
-    # ~10-try/~10s ceiling, not a tight poll.
+    # The kernel may expose the partition nodes after partprobe returns.
     tries=0
-    while [ ! -b "$DATA_PART" ]; do
+    until DATA_PART="$(find_data_partition "$TARGET_DEV")" && [ -b "$DATA_PART" ]; do
         tries=$((tries + 1))
         if [ "$tries" -ge 10 ]; then
-            fail "等待 ${DATA_PART} 裝置節點出現逾時（partprobe 後應立即可見；安裝映像已完整寫入，可重試安裝以再次注入初始設定）"
+            fail "等待 ${TARGET_DEV} 上唯一的 duduclaw-data 分割區逾時（映像已寫入，可重試安裝）"
         fi
         sleep 1
     done

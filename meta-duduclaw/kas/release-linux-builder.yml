@@ -12,15 +12,14 @@
 # Docker Desktop VM) and SPDX off. Only the second is needed here. The SPDX
 # block is copied verbatim from serial1.yml; keep the two in step.
 #
-# Thread counts: the base config's `?=` 4/-j4 is conservative for 16 vCPU.
-# duduclaw-cli's recipe pins its own cargo `-j 1`, so the gateway megacrate
-# still compiles one rustc at a time whatever these say.
+# Pin the release job limit to four, matching the base config's defaults.
+# The CLI recipe applies its own single-job limit for Cargo.
 header:
   version: 14
 local_conf_header:
   release-linux-builder: |
-    BB_NUMBER_THREADS = "8"
-    PARALLEL_MAKE = "-j 8"
+    BB_NUMBER_THREADS = "4"
+    PARALLEL_MAKE = "-j 4"
   # Same as serial1.yml's spdx-off: SPDX/SBOM output is optional metadata,
   # not part of the image or the trust chain, and its deploy/spdx documents
   # go missing after release-time pruning ("Could not find a static SPDX

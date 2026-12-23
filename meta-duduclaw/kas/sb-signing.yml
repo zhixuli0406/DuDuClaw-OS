@@ -36,25 +36,12 @@
 # --- Key material precondition (NOT produced by this file) ---------------
 #
 # meta-duduclaw/scripts/sb-keygen.sh (a separate ticket's own deliverable)
-# produces the directory this overlay points at, with this exact contract:
-#
-#   sb-keys/
-#     PK.key   PK.crt   PK.auth
-#     KEK.key  KEK.crt  KEK.auth
-#     db.key   db.crt   db.auth
-#     GUID.txt
-#
-# Run it BEFORE `kas build` with this overlay -- UKI_SB_KEY/UKI_SB_CERT
-# below point at db.key/db.crt (the leaf signing key that actually signs
-# the UKI + the systemd-boot binary; PK/KEK never sign anything themselves
-# in this design, they only ever get ENROLLED as trust anchors), and
-# DUDUCLAW_SB_ENROLL_KEYDIR points at the directory holding all three
-# *.auth files together. If sb-keys/ does not exist yet, every consumer of
-# these three variables degrades gracefully and loudly (see
-# classes/duduclaw-secure-boot.bbclass's own do_deploy_duduclaw_sb_keys:
-# bbwarn + skip on a missing directory, bbfatal on a PARTIAL one) rather
-# than silently shipping a broken or half-signed image.
-#
+# prepares the offline keys and authenticates the enrollment payloads.
+# For a release build, mount a short-lived tmpfs at /workspace/sb-keys
+# with only db.key, db.crt, PK.auth, KEK.auth, and db.auth. Keep the PK,
+# KEK, and backup private keys offline. Missing enrollment assets fail
+# the build.
+
 # --- Why /workspace/sb-keys, an absolute path outside any layer ----------
 #
 # Deliberately NOT `file://` SRC_URI-fetched into a recipe WORKDIR: this is
@@ -78,6 +65,7 @@ local_conf_header:
     # signing identity across the whole chain, matching uki.bbclass's own
     # documented requirement ("systemd-boot also need to be signed with
     # the same key").
+    DUDUCLAW_SB_ENABLE = "1"
     UKI_SB_KEY = "/workspace/sb-keys/db.key"
     UKI_SB_CERT = "/workspace/sb-keys/db.crt"
 
@@ -125,4 +113,5 @@ local_conf_header:
     # (runqemu) that want the SB-enabled firmware select it explicitly via
     # QB_* / runqemu's own -- ovmf.secboot invocation, out of scope for this
     # overlay, which only makes the firmware variant buildable at all.
+    PARALLEL_MAKE:pn-ovmf = "-j ${BB_NUMBER_THREADS}"
     PACKAGECONFIG:append:pn-ovmf = " secureboot"

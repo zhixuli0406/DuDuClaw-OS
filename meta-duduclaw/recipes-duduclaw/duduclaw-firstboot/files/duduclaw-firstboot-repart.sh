@@ -59,20 +59,28 @@ if [[ -z "$ROOT_SOURCE" ]]; then
     exit 0
 fi
 
-ROOT_DISK="$(lsblk -no PKNAME "$ROOT_SOURCE" 2>/dev/null | head -n1)"
+# Inverse lsblk recursively follows all parents of dm-verity. The data
+# and hash partitions must lead to a single whole disk before resizing.
+ROOT_DISK="$(lsblk -srnpo NAME,TYPE "$ROOT_SOURCE" 2>/dev/null |
+    awk '$2 == "disk" {print $1}' | sort -u)" || ROOT_DISK=""
+case "$ROOT_DISK" in
+    /dev/*$'\n'*) ROOT_DISK="" ;;
+    /dev/*) ;;
+    *) ROOT_DISK="" ;;
+esac
 if [[ -z "$ROOT_DISK" ]]; then
     echo "duduclaw-firstboot-repart: could not resolve the parent disk of $ROOT_SOURCE, skipping" >&2
     touch "$STAMP" 2>/dev/null || true
     exit 0
 fi
 
-echo "duduclaw-firstboot-repart: re-applying /usr/lib/repart.d against /dev/${ROOT_DISK}"
+echo "duduclaw-firstboot-repart: re-applying /usr/lib/repart.d against ${ROOT_DISK}"
 # Best-effort: growing /data on real hardware is a nice-to-have, NOT a
 # reason to fail the boot. --dry-run=no makes repart actually resize (its
 # default is a no-op dry run). On the golden/QEMU exact-size image there is
 # nothing to grow, so a failure/no-op here is expected and must not drop
 # the machine to emergency.
-if ! systemd-repart --dry-run=no --definitions=/usr/lib/repart.d "/dev/${ROOT_DISK}"; then
+if ! systemd-repart --dry-run=no --definitions=/usr/lib/repart.d "${ROOT_DISK}"; then
     echo "duduclaw-firstboot-repart: systemd-repart did not complete; /data left at its" \
          "current size (image is fully usable)." >&2
 fi

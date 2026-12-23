@@ -1,6 +1,6 @@
 SUMMARY = "DuDuClaw OS: systemd unit for the local llama.cpp model server"
 DESCRIPTION = "${SUMMARY}. WP-F of the platform repo's docs/todo/TODO-ai-runtimes-2026-09.md \
-(§1 決策 3A). Ships duduclaw-llama-server.service, which runs \
+(section 1, decision 3A). Ships duduclaw-llama-server.service, which runs \
 /usr/bin/llama-server (recipes-ai/llama-cpp/) against whatever GGUF the \
 gateway's inference.local.* RPCs put in /data/duduclaw/models, configured \
 through /data/duduclaw/llama-server.env. \
@@ -57,6 +57,8 @@ FILES:${PN} += "${systemd_system_unitdir}/duduclaw-llama-server.service ${libexe
 RDEPENDS:${PN} = "llama-cpp"
 # bash: the wrapper; duduclaw-cli: the `duduclaw` account it runs as.
 RDEPENDS:${PN} += "bash duduclaw-cli"
+# udev creates the render group. The loader discovers the Mesa ICDs at runtime.
+RDEPENDS:${PN} += "udev vulkan-loader mesa-vulkan-drivers"
 
 # NOT `inherit allarch`, even though the only shipped file is a text unit:
 # an allarch package that RDEPENDS on a MACHINE_ARCH one (llama-cpp, which

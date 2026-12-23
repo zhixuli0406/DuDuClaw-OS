@@ -64,4 +64,8 @@ for a in "${extra[@]}"; do
     esac
 done
 
+# llama.cpp defaults to -ngl auto and selects supported hardware GPUs.
+# Preserve explicit layer arguments from existing gateway configurations.
+# An empty GGML_VK_VISIBLE_DEVICES in the service environment hides all
+# Vulkan devices, even when LLAMA_EXTRA_ARGS requests GPU layers.
 exec /usr/bin/llama-server -m "$LLAMA_MODEL" -c "$LLAMA_CTX" --port "$LLAMA_PORT" --host 127.0.0.1 "${extra[@]}"

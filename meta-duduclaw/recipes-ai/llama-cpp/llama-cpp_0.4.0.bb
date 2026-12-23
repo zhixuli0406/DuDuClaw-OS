@@ -1,6 +1,6 @@
 SUMMARY = "llama.cpp -- llama-server / llama-cli, local GGUF inference for the appliance"
 DESCRIPTION = "${SUMMARY}. WP-F of the platform repo's docs/todo/TODO-ai-runtimes-2026-09.md \
-(§1 決策 3A: '映像內建 llama.cpp llama-server（MIT、Vulkan）；模型權重不進映像'). \
+(section 1, decision 3A: bundle llama-server with Vulkan and download weights at runtime). \
 The image ships the engine; GGUF weights are downloaded at runtime by the \
 dashboard/OOBE into /data/duduclaw/models and served by \
 duduclaw-llama-server.service (recipes-duduclaw/duduclaw-llama-server/). \
@@ -40,50 +40,19 @@ inherit cmake pkgconfig
 # deployment would use, and openssl is already on this image.
 DEPENDS = "openssl"
 
-# --- Vulkan: PACKAGECONFIG, defaulted OFF for this build, deliberately ----
-#
-# The design decision (TODO §1 決策 3A) is Vulkan, and every knob it needs
-# is wired below. It is NOT enabled in this round's default build, and the
-# reason is a cross-compilation fact, not a preference:
-#
-# ggml/src/ggml-vulkan/CMakeLists.txt builds `vulkan-shaders-gen` as a HOST
-# tool through ExternalProject_Add and then RUNS it during do_compile to
-# generate the SPIR-V for several thousand shader variants. When
-# CMAKE_CROSSCOMPILING is true (always, here: this layer's builder is
-# aarch64 and MACHINE is x86-64) it auto-detects a host compiler and
-# synthesises its own toolchain file -- reaching outside the recipe's
-# sysroot for a compiler bitbake did not provide, which is exactly the kind
-# of build-host leak do_package_qa's buildpaths check exists to catch, and
-# the kind of thing that builds on one machine and not the next.
-# GGML_VULKAN_SHADERS_GEN_TOOLCHAIN is the documented override for that,
-# and PACKAGECONFIG[vulkan] below passes it -- but making it correct needs
-# a generated toolchain file pointing at OE's own -native toolchain plus a
-# verified run, and the honest state today is that this has NOT been built
-# and booted. On top of that, the SPIR-V generation itself is thousands of
-# glslc invocations on a 4-core aarch64 builder.
-#
-# What ships instead this round: a CPU build with the distro's own
-# x86-64-v3 tune (AVX2/FMA/BMI2 -- see conf/machine/duduclaw-genericx86-64
-# .conf's DEFAULTTUNE), which is the level llama.cpp's own CPU backend gets
-# most of its throughput from anyway on this class of machine (N305 /
-# 8845HS integrated graphics, where the Vulkan win over an AVX2 CPU path is
-# real but not order-of-magnitude). This is a stated gap, tracked in
-# docs/guides/ai-runtimes.md, not a silent substitution: anyone reading
-# "Vulkan" in the design doc must be able to find out from this file that
-# the shipped binary does not have it.
-#
-# To turn it on: PACKAGECONFIG:append = " vulkan" (plus the toolchain-file
-# work above), then verify with `llama-server --list-devices` on real
-# hardware -- a Vulkan build that silently falls back to CPU at runtime
-# looks identical to this one from the outside, which is precisely why it
-# needs a live check rather than a green bitbake.
-PACKAGECONFIG ??= ""
-PACKAGECONFIG[vulkan] = "-DGGML_VULKAN=ON -DVulkan_GLSLC_EXECUTABLE=${STAGING_BINDIR_NATIVE}/glslc,-DGGML_VULKAN=OFF,shaderc-native vulkan-headers vulkan-loader"
+# Build the shader generator for the OE build host, separate from the
+# target Vulkan backend. The generator invokes the native glslc.
+PACKAGECONFIG ??= "vulkan"
+PACKAGECONFIG[vulkan] = "-DGGML_VULKAN=ON -DVulkan_GLSLC_EXECUTABLE=${STAGING_BINDIR_NATIVE}/glslc -DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=${B}/host-toolchain.cmake,-DGGML_VULKAN=OFF,shaderc-native spirv-headers vulkan-headers vulkan-loader"
+
+LLAMA_PRIVATE_LIBDIR = "${libdir}/duduclaw-llama"
+OECMAKE_RPATH = "${LLAMA_PRIVATE_LIBDIR}"
 
 EXTRA_OECMAKE = " \
     -DGGML_NATIVE=OFF \
     -DGGML_BACKEND_DL=OFF \
-    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_SHARED_LIBS=ON \
+    -DCMAKE_INSTALL_LIBDIR:PATH=${LLAMA_PRIVATE_LIBDIR} \
     -DLLAMA_BUILD_SERVER=ON \
     -DLLAMA_BUILD_TOOLS=ON \
     -DLLAMA_BUILD_EXAMPLES=OFF \
@@ -102,16 +71,55 @@ EXTRA_OECMAKE = " \
 # DEFAULTTUNE = "x86-64-v3" and documents why, and duduclaw-qemux86-64
 # already used that tune).
 #
-# -DBUILD_SHARED_LIBS=OFF: static-links libllama/libggml* into the two
-# binaries. The alternative ships unversioned libllama.so/libggml*.so into
-# ${libdir}, which trips OE's dev-so QA (an unversioned .so belongs in
-# -dev) and would need either a QA skip or a hand-written PACKAGES split,
-# for no benefit -- nothing else on this image links llama.
-#
-# -DGGML_BACKEND_DL=OFF: keep the backend compiled in rather than dlopen'd
-# from a .so at runtime. Same reasoning as above plus one more: a dlopen'd
-# backend that fails to load degrades silently to CPU, and this image has
-# no operator watching a log.
+# Both executables use private shared libraries, so the embedded SPIR-V
+# shaders are shipped once. Link the backends directly (GGML_BACKEND_DL=OFF)
+# and keep the CPU backend available in the same installation.
+do_configure:prepend() {
+    if ${@bb.utils.contains('PACKAGECONFIG', 'vulkan', 'true', 'false', d)}; then
+        # OE separates ccache from the compiler. Preserve any trailing
+        # arguments from the original build compiler commands.
+        set -- ${BUILD_CC}
+        if [ -n "${OECMAKE_NATIVE_C_COMPILER_LAUNCHER}" ]; then
+            shift
+        fi
+        shift
+        host_cc_args="$*"
+        set -- ${BUILD_CXX}
+        if [ -n "${OECMAKE_NATIVE_CXX_COMPILER_LAUNCHER}" ]; then
+            shift
+        fi
+        shift
+        host_cxx_args="$*"
+
+        # Leave CMAKE_SYSTEM_NAME unset so this subproject is native.
+        # Clear inherited target flags before CMake probes the toolchain.
+        cat > "${B}/host-toolchain.cmake" <<EOF
+unset(ENV{CFLAGS})
+unset(ENV{CXXFLAGS})
+unset(ENV{CPPFLAGS})
+unset(ENV{LDFLAGS})
+unset(ENV{PKG_CONFIG_PATH})
+unset(ENV{PKG_CONFIG_LIBDIR})
+unset(ENV{PKG_CONFIG_SYSROOT_DIR})
+set(CMAKE_C_COMPILER "${OECMAKE_NATIVE_C_COMPILER}")
+set(CMAKE_CXX_COMPILER "${OECMAKE_NATIVE_CXX_COMPILER}")
+set(CMAKE_C_COMPILER_LAUNCHER "${OECMAKE_NATIVE_C_COMPILER_LAUNCHER}")
+set(CMAKE_CXX_COMPILER_LAUNCHER "${OECMAKE_NATIVE_CXX_COMPILER_LAUNCHER}")
+set(CMAKE_AR "${OECMAKE_NATIVE_AR}" CACHE FILEPATH "")
+set(CMAKE_RANLIB "${OECMAKE_NATIVE_RANLIB}" CACHE FILEPATH "")
+set(CMAKE_NM "${OECMAKE_NATIVE_NM}" CACHE FILEPATH "")
+set(CMAKE_C_FLAGS "$host_cc_args ${BUILD_CFLAGS} -ffile-prefix-map=${WORKDIR}=${TARGET_DBGSRC_DIR}" CACHE STRING "")
+set(CMAKE_CXX_FLAGS "$host_cxx_args ${BUILD_CXXFLAGS} -ffile-prefix-map=${WORKDIR}=${TARGET_DBGSRC_DIR}" CACHE STRING "")
+set(CMAKE_EXE_LINKER_FLAGS "${BUILD_LDFLAGS}" CACHE STRING "")
+set(CMAKE_SHARED_LINKER_FLAGS "${BUILD_LDFLAGS}" CACHE STRING "")
+set(CMAKE_MODULE_LINKER_FLAGS "${BUILD_LDFLAGS}" CACHE STRING "")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
+EOF
+    fi
+}
 
 do_install:append() {
     # Upstream's install step lays down every tool it built
@@ -119,23 +127,31 @@ do_install:append() {
     # llama-gguf-split, ...). This image needs exactly two: llama-server
     # (what duduclaw-llama-server.service runs) and llama-cli (the manual
     # smoke test a human uses over serial to prove a model loads at all).
-    # The rest are model-authoring tools that belong on a workstation, and
-    # each one costs multiple MB of statically linked ggml in an 8192 MiB
-    # root slot. Removed here rather than switched off at configure time
-    # because LLAMA_BUILD_TOOLS is all-or-nothing.
-    for f in ${D}${bindir}/*; do
-        case "$(basename $f)" in
+    # Drop the remaining tools at install time to keep the root slot small.
+    for f in "${D}${bindir}"/*; do
+        case "$(basename "$f")" in
             llama-server|llama-cli) ;;
             *) rm -rf "$f" ;;
         esac
     done
-    # Static build: nothing under ${libdir} is loaded at runtime, and the
-    # headers/cmake package files are for building AGAINST llama, which
-    # this appliance never does.
-    rm -rf ${D}${libdir} ${D}${includedir}
+    # Keep the two runtime implementations and versioned SONAME links.
+    # Drop libraries for the discarded tools and development-only files.
+    rm -rf "${D}${includedir}" "${D}${LLAMA_PRIVATE_LIBDIR}/cmake" "${D}${LLAMA_PRIVATE_LIBDIR}/pkgconfig"
+    for f in "${D}${LLAMA_PRIVATE_LIBDIR}"/*.so; do
+        case "$(basename "$f")" in
+            libllama-cli-impl.so|libllama-server-impl.so) ;;
+            libllama-*-impl.so) rm "$f" ;;
+            *)
+                if [ -L "$f" ]; then
+                    rm "$f"
+                fi
+                ;;
+        esac
+    done
 }
 
-FILES:${PN} = "${bindir}/llama-server ${bindir}/llama-cli"
+FILES:${PN} = "${bindir}/llama-server ${bindir}/llama-cli ${LLAMA_PRIVATE_LIBDIR}/*.so*"
+PRIVATE_LIBS:${PN} = "libggml*.so* libllama*.so* libmtmd.so*"
 
 # Only meaningful on the x86-64 machines this layer defines -- the tune
 # argument above is x86-specific and the binaries are large. ANCHORED

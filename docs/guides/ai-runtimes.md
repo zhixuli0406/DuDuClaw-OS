@@ -90,18 +90,6 @@ whole disk.
 and belongs on the durable partition, so the dashboard downloads one into
 `/data/duduclaw/models` on request.
 
-**Vulkan acceleration in llama.cpp.** The shipped `llama-server` is a CPU
-build against the distro's x86-64-v3 tune (AVX2/FMA/BMI2). The design calls
-for `-DGGML_VULKAN=ON`; the recipe wires it as `PACKAGECONFIG[vulkan]` but
-leaves it off, because ggml builds and *runs* `vulkan-shaders-gen` as a
-host tool during compilation and its cross-compilation path reaches for a
-build-host compiler that bitbake did not provide. Turning it on needs a
-`GGML_VULKAN_SHADERS_GEN_TOOLCHAIN` file pointing at OE's own native
-toolchain plus a real on-hardware check — `llama-server --list-devices`,
-because a Vulkan build that silently falls back to CPU looks identical from
-the outside. Full reasoning is in the recipe header,
-`meta-duduclaw/recipes-ai/llama-cpp/llama-cpp_0.4.0.bb`.
-
 ## Where credentials live
 
 Every one of these CLIs resolves its credential directory from `$HOME`:
@@ -189,6 +177,39 @@ as uid 1000 and accepts only the four `LLAMA_*` keys shown above:
 `LLAMA_MODEL` must be under `/data/duduclaw/models`, and `LLAMA_EXTRA_ARGS`
 may not contain `--host` or `--port`.
 
+### Vulkan acceleration and CPU fallback
+
+The v0.6.0 recipe enables Vulkan by default. On supported Intel and AMD
+integrated GPUs, llama.cpp uses its default `-ngl auto` to choose how many
+model layers to offload. Existing `LLAMA_EXTRA_ARGS` settings can still
+override the layer count. The service gets the supplementary `render`
+group and access to DRM devices through systemd. Mesa stores its shader
+cache in the service-owned `/run/duduclaw-llama-server` directory for the
+lifetime of the service.
+
+With no usable hardware GPU, inference uses the x86-64-v3 CPU backend.
+Automatic device selection skips Mesa's lavapipe software Vulkan device.
+To force CPU inference when troubleshooting a driver or GPU memory issue,
+run `systemctl edit duduclaw-llama-server` from a root shell and add the
+following drop-in.
+
+```ini
+[Service]
+Environment=GGML_VK_VISIBLE_DEVICES=
+```
+
+Restart the service after saving. The empty value gives llama.cpp an empty
+Vulkan device list. Remove that line from the drop-in, reload systemd, and
+restart the service to restore automatic GPU selection. This variable is
+read from the service environment. The gateway's `llama-server.env`
+continues to accept only the four documented `LLAMA_*` keys.
+
+Use `llama-server --list-devices` in a shell with render node access to
+list available hardware. After loading a model through the service, check
+`journalctl -u duduclaw-llama-server -b` for the selected backend and the
+number of layers offloaded. The `/v1/models` response confirms the server
+is up. Use the service log to verify which device runs the model.
+
 ## Fine-tuning
 
 There is no on-device training path, and the image does not pretend
@@ -266,7 +287,13 @@ Rough costs, measured on the 2026-09-05 generation run:
 | `cursor-agent/` (after pruning the two SEA blobs) | 252 MB |
 | `python/` (mistral-vibe, 97 packages) | 159 MB |
 | `nodejs` + `nodejs-npm` | ~90 MB |
-| `llama-cpp` (two statically linked binaries) | tens of MB |
+| `llama-cpp` (CPU-only build from the September measurement) | tens of MB |
 
 Anything added to `duduclaw-image-runtimes.inc` from here needs a measured
 before/after against that ceiling.
+
+The v0.6.0 Vulkan recipe installs private shared libraries under the
+system library directory's `duduclaw-llama/` subdirectory. The server
+and CLI use one copy of the compiled SPIR-V shaders. Measure the new
+package and root filesystem after the Vulkan build, and verify the
+compressed release assets against the 2 GiB limit.

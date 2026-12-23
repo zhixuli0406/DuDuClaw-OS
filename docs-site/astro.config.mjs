@@ -34,6 +34,7 @@ const site = process.env.SITE_URL || 'https://example.invalid';
  * build their hrefs from `import.meta.env.BASE_URL`.
  */
 const base = docsBase();
+const siteRootPrefix = base.replace(/\/docs$/, '') === '/' ? '' : base.replace(/\/docs$/, '');
 
 /** Sidebar group labels, root locale first, translations alongside. */
 const t = (zh, en, ja) => ({ label: zh, translations: { en, ja } });
@@ -90,6 +91,19 @@ export default defineConfig({
           attrs: {
             rel: 'stylesheet',
             href: 'https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;600;700&display=swap',
+          },
+        },
+        {
+          tag: 'script',
+          attrs: {
+            async: true,
+            src: 'https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js',
+          },
+        },
+        {
+          tag: 'script',
+          attrs: {
+            src: `${siteRootPrefix}/plausible-init.js`,
           },
         },
       ],

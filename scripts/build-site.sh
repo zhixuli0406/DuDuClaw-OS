@@ -63,8 +63,9 @@ echo "==> assembling $SITE_OUT"
 rm -rf "$SITE_OUT"
 mkdir -p "$SITE_OUT"
 
-# 1. the marketing site, verbatim (website/ is never modified)
+# 1. the marketing site, verbatim (website/ is never modified); omit repo-only README.md
 cp -R "$REPO_ROOT/website/." "$SITE_OUT/"
+rm -f "$SITE_OUT/README.md"
 
 # 2. the docs build under /docs/
 mkdir -p "$SITE_OUT/docs"

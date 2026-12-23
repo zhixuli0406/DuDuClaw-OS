@@ -1,7 +1,7 @@
 # DuDuClaw OS 官方網站
 
 這是 DuDuClaw OS 的官方網站原始檔：兩頁靜態網站（首頁與下載頁），純 HTML／CSS／vanilla JS，
-沒有框架、沒有建置步驟。除了 Google Fonts 的 Nunito Sans 之外不載入任何外部資源。
+沒有框架、沒有建置步驟。外部資源僅載入 Google Fonts 的 Nunito Sans 與 Plausible 隱私友善分析腳本（無 Cookie）。
 
 ## 目錄結構
 
@@ -9,6 +9,7 @@
 website/
 ├── index.html              首頁
 ├── download.html           v0.6.0 下載頁（六個主要資產、驗簽、燒錄）
+├── plausible-init.js       Plausible 分析初始化同源腳本（搭配 pa-em1GzaJ2tKQDemmm0Ac5j.js）
 ├── favicon.svg             C1 貓 mark（深色瀏覽器介面下 ink 層轉米白）
 ├── favicon.ico             Codex 的 duduclaw-os app-icon.ico
 ├── apple-touch-icon.png    180×180，由 duduclaw-os avatar-1024.png 縮出
@@ -93,10 +94,10 @@ OS 殼層換成 C1 之後要用新的發布映像照上面的 QMP 程序重拍�
 手機版裁切固定取 1280×800 原圖的 `(320, 130)–(960, 800)`。WebP 用 `cwebp -q 82 -m 6`，
 AVIF 用 `avifenc -q 60 -s 4`。
 
-## 互動
+## 互動與腳本
 
-只有 `assets/js/site.js` 一支腳本：主題切換、手機導覽、桌面圖集分頁、複製按鈕、捲動進場、
-下載頁篩選，以及捲動後在導覽列下緣加一條細線。關掉 JavaScript 時頁面內容與下載連結完全不受影響。
+介面互動由 `assets/js/site.js` 負責：主題切換、手機導覽、桌面圖集分頁、複製按鈕、捲動進場、
+下載頁篩選，以及捲動後在導覽列下緣加一條細線。另載入同源初始化腳本 `plausible-init.js` 與外部 Plausible 單站腳本（`https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js`）進行無 Cookie 流量統計。關掉 JavaScript 時頁面內容與下載連結完全不受影響。
 動態只有進場的 200ms 淡入位移與連結卡圖示的 150ms 位移，`prefers-reduced-motion: reduce` 時全部關閉。
 
 ## 本機預覽
@@ -213,11 +214,11 @@ grep -rn "v0\.2\.0" website/   # 換成上一版的版本號
 
 ## 正式站：Cloud Run 與子網域
 
-正式站掛在 GCP 專案 `louis-460302`（region `asia-east1`）的 Cloud Run 服務 `duduclaw-os-site`，
+正式站掛在 GCP 專案 `<GCP_PROJECT_ID>`（region `asia-east1`）的 Cloud Run 服務 `duduclaw-os-site`，
 以 nginx 靜態服務整個 `_site/`（首頁、下載頁、`/docs/` 文件站），網域 **https://os.duduclaw.dudustudio.monster**。
 
 ```bash
-scripts/deploy-cloudrun.sh              # 建置 _site/ 並以 deployer SA 部署（Cloud Build，約 3–5 分鐘）
+scripts/deploy-cloudrun.sh              # 建置 _site/ 並以 <DEPLOY_SA> 部署（Cloud Build，約 3–5 分鐘）
 SKIP_BUILD=1 scripts/deploy-cloudrun.sh # 沿用現有 _site/
 ```
 
@@ -225,7 +226,7 @@ SKIP_BUILD=1 scripts/deploy-cloudrun.sh # 沿用現有 _site/
   `deploy/cloudrun/_site/` 是部署時的暫存副本，已 gitignore。
 - 文件站的絕對網址由 `SITE_URL` 決定（deploy 腳本預設帶正式網域）；`og:image` 已寫成正式網域的絕對網址。
 - **一次性設定（已完成 2026-09-09）**：Cloud Run domain mapping `os.duduclaw.dudustudio.monster → duduclaw-os-site`
-  必須用「已驗證網域」的帳號建立（deployer SA 沒有驗證網域，所以這一步是用擁有者帳號做的）；
-  Cloud DNS zone `dudustudio` 的 CNAME `os.duduclaw → ghs.googlehosted.com.` 由 SA 建立。
+  必須用「已驗證網域」的帳號建立（`<DEPLOY_SA>` 沒有驗證網域，所以這一步是用擁有者帳號做的）；
+  Cloud DNS zone 的 CNAME `os.duduclaw → ghs.googlehosted.com.` 由 `<DEPLOY_SA>` 建立。
   之後每次部署只需要跑腳本，mapping 與 DNS 不必再動。憑證由 Google 自動簽發，首次約需 15 分鐘到 1 小時。
 - GitHub Pages 的 workflow（`.github/workflows/pages.yml`）仍保留作為備援發布路徑；兩者建置同一份 `_site/`。

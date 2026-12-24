@@ -12,6 +12,12 @@ assert_equal() {
     [[ "$1" == "$2" ]] || fail "expected '$2', got '$1'"
 }
 
+boot_native=meta-duduclaw/recipes-core/systemd/systemd-boot-native_%.bbappend
+grep -Fxq 'inherit python3native' "$boot_native" ||
+    fail "systemd-boot-native must include Python in its native sysroot"
+grep -Fxq 'addtask install after do_prepare_recipe_sysroot' "$boot_native" ||
+    fail "systemd-boot-native must prepare its recipe sysroot before do_install"
+
 cat > "$tmp/bin/docker" <<'MOCK'
 #!/bin/sh
 echo 'Docker must not run during plan or dry-run' >&2

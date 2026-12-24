@@ -7,6 +7,19 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 
 ## [Unreleased]
 
+## [1.0.0] - 待發布
+
+### Added
+- **Node Mesh OS 原語**。桌面 appliance 啟用 `duduclaw-spawnd.socket` 並保留 daemon 狀態。Gateway 取得受限的 cgroup 委派、權限 0700 的 `/run/duduclaw/work` tmpfs，以及對 Mesh peer 的 Outbound WSS 規則。
+
+### Changed
+- **平台快照同步到 v1.89.0**（`00aff05cda9a`）。CLI、sysd 與維護工具採用同一上游標籤，並重建內嵌儀表板。sysd 納入 gateway cgroup 精確白名單與 T6 救援 UKI 回滾修正。
+- **GA 版本線**。OS 發布版號為 `1.0.0`，映像與 UKI 使用平台版號 `1.89.0`。A/B 回滾保留既有下限 `1.73.4-y1-bringup`。
+- **官網與文件站採用方案 B 品牌架構**。以 DuDuClaw 為產品家族，呈現 DuDuClaw OS 的產品定位與下載入口。
+
+### Security
+- **TPM2-LUKS**。符合工廠預備條件的 `/data` 使用 LUKS2，解鎖綁定 PCR 7 與 Signed PCR 11。A/B UKI 共用 PCR 政策公鑰，各槽簽署自己的 PCR 11 量測。既有 ext4 的升級保留原資料格式。
+
 ## [0.6.0] - 待發布
 
 ### Added

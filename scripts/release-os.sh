@@ -544,7 +544,7 @@ run_os_audit() {
         distro_expr="$(echo "$distro_line" | sed -E 's/^DISTRO_VERSION = "(.*)"$/\1/')"
         if [[ "$distro_expr" == "\${DUDUCLAW_PLATFORM_VERSION}"* && -n "$platform_v" ]]; then
             distro_v="$platform_v${distro_expr#'${DUDUCLAW_PLATFORM_VERSION}'}"
-            echo "  DISTRO_VERSION (full, incl. milestone suffix): $distro_v"
+            echo "  DISTRO_VERSION (image and UKI): $distro_v"
         else
             echo "  DISTRO_VERSION: ${distro_expr:-?} (cannot resolve embedded platform version)"
             echo "    NOTE: the include or the distro expression needs attention."
@@ -942,11 +942,11 @@ run_smoke_test() {
 #                                            independent of the embedded
 #                                            platform version since the
 #                                            2026-09 split
-#     "platform_version": "<embedded CLI>", e.g. "1.88.0" — the vendored
+#     "platform_version": "<embedded CLI>", e.g. "1.89.0" — the vendored
 #                                            DuDuClaw gateway/CLI snapshot's
 #                                            version (duduclaw-platform-
 #                                            version.inc); provenance only
-#     "distro_version_full": "<DISTRO_VERSION>", numeric + milestone suffix,
+#     "distro_version_full": "<DISTRO_VERSION>", including any suffix,
 #                                            read from duduclaw-os.conf —
 #                                            the ground truth for "what did
 #                                            the image actually report at

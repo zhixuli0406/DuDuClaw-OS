@@ -1,0 +1,1 @@
+import{t as e}from"./system-store-DqZzn_43.js";function t(){return e(e=>e.status?.task_entries===!0)}function n(e,t=!1){return t===!0||![`/tasks`,`/goals`,`/assign`,`/my-tasks`].includes(e)}function r(e,t=!1){return t===!0?e:`nav.newChat`}export{n,t as r,r as t};

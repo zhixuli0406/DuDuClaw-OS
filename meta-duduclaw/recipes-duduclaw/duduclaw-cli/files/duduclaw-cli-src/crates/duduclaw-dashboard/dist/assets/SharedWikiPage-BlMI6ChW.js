@@ -1,1 +1,0 @@
-export{t as SharedWikiPage}from"./SharedWikiPage-BHXkbGO5.js";

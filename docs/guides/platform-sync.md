@@ -20,6 +20,12 @@ crate 依賴它們），快照同樣放在各自 recipe 的 `files/`，但來源
 
 OS 自己的 release 版本（repo 根目錄 `VERSION`，0.x 直到 GA）不在此腳本的範圍，
 兩條線是解耦的：平台版本決定映像裡跑什麼，`VERSION` 決定 GitHub Release 的 tag 與產物檔名。
+從 OS v1.0.0 起，映像內部版號直接使用平台版號，例如 `1.89.0`。A/B 版本排序須高於
+`1.88.0-y1-bringup`，歷史回滾下限仍是 `1.73.4-y1-bringup`。
+
+`duduclaw-spawnd` 與 `duduclaw-updated` 的獨立 Yocto recipe 由釘選版本的
+`scripts/sync-protected-daemons.py` 管理。平台同步會更新 CLI 快照內的 workspace 依賴。
+獨立 daemon recipe 的 PV 與來源更新須一併核對其 Cargo.lock 和 systemd 服務檔。
 
 ## 用法
 

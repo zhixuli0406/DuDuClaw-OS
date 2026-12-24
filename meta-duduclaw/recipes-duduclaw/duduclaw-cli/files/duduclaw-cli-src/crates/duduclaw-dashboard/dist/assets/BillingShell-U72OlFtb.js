@@ -1,1 +1,0 @@
-import{l as e}from"./useIntl-DgMd_Wvw.js";import{d as t,i as n}from"./chunk-Z7SQORRT-DsnPr4J8.js";import{t as r}from"./BillingPage-vUpec0_z.js";var i=e();function a(){let[e]=t();return e.get(`tab`)===`accounts`?(0,i.jsx)(n,{to:`/app/system/accounts`,replace:!0}):(0,i.jsx)(r,{})}export{a as BillingShell};

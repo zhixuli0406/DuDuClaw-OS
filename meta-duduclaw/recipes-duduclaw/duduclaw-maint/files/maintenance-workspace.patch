@@ -12,11 +12,11 @@ Upstream-Status: Inappropriate [Yocto snapshot composition]
      "crates/duduclaw-api-worker",
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2249,4 +2249,15 @@
+@@ -2258,4 +2258,15 @@
 
  [[package]]
 +name = "duduclaw-maint-tools"
-+version = "1.88.0"
++version = "1.89.0"
 +dependencies = [
 + "chrono",
 + "duduclaw-core",
@@ -27,4 +27,4 @@ Upstream-Status: Inappropriate [Yocto snapshot composition]
 +
 +[[package]]
  name = "duduclaw-mcp-boundary"
- version = "1.88.0"
+ version = "1.89.0"

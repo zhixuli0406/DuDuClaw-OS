@@ -17,6 +17,11 @@ def recipe_file(recipe, name):
 
 
 class NodeMeshTests(unittest.TestCase):
+    def recipe(self, name):
+        recipes = sorted((RECIPES / name).glob(f"{name}_[0-9]*.bb"))
+        self.assertEqual(len(recipes), 1, f"Expected one versioned recipe for {name}: {recipes}")
+        return recipes[0].read_text()
+
     def test_mesh_rules_are_outbound_only(self):
         firewall = recipe_file("duduclaw-firewall", "nftables.conf")
         lines = [line.strip() for line in firewall.splitlines() if not line.lstrip().startswith("#")]
@@ -61,7 +66,7 @@ class NodeMeshTests(unittest.TestCase):
             "-/etc/vulkan/icd.d", "-/usr/share/vulkan/icd.d",
         }.issubset(" ".join(read_only_paths).split()))
         self.assertIn("\nEnvironment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n", gateway)
-        cli = (RECIPES / "duduclaw-cli/duduclaw-cli_1.88.0.bb").read_text()
+        cli = self.recipe("duduclaw-cli")
         self.assertIn('RDEPENDS:${PN} += "duduclaw-shell ca-certificates"', cli)
         self.assertIn("${systemd_system_unitdir}/run-duduclaw-work.mount", cli)
 
@@ -118,11 +123,11 @@ class NodeMeshTests(unittest.TestCase):
         installs = re.findall(r'^IMAGE_INSTALL[^\n=]*=\s*"([^"]*)"', image, re.M)
         self.assertNotIn("duduclaw-updated", " ".join(installs).split())
         defaults = (RECIPES / "duduclaw-protected-daemon.inc").read_text()
-        updater = (RECIPES / "duduclaw-updated/duduclaw-updated_1.88.0.bb").read_text()
+        updater = self.recipe("duduclaw-updated")
         self.assertIn('SYSTEMD_AUTO_ENABLE:${PN} = "disable"', defaults)
         self.assertIn("require recipes-duduclaw/duduclaw-protected-daemon.inc", updater)
         self.assertNotIn('SYSTEMD_AUTO_ENABLE:${PN} = "enable"', updater)
-        spawnd = (RECIPES / "duduclaw-spawnd/duduclaw-spawnd_1.88.0.bb").read_text()
+        spawnd = self.recipe("duduclaw-spawnd")
         self.assertIn('SYSTEMD_SERVICE:${PN} = "duduclaw-spawnd.socket"', spawnd)
         self.assertIn('SYSTEMD_AUTO_ENABLE:${PN} = "enable"', spawnd)
         socket = recipe_file("duduclaw-spawnd", "duduclaw-spawnd-src/scripts/linux-protected/"

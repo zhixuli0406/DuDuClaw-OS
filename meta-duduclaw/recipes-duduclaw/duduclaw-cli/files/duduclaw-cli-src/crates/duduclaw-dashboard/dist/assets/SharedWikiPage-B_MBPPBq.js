@@ -1,0 +1,1 @@
+export{t as SharedWikiPage}from"./SharedWikiPage-DogWQExN.js";

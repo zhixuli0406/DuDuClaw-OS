@@ -4,6 +4,8 @@ SRC_URI:append = "${@' file://ukify-allow-unextended-pcr-phase.patch' if d.getVa
 
 inherit python3native
 
+addtask install after do_prepare_recipe_sysroot
+
 do_install:append() {
     if [ "${DUDUCLAW_TPM_ENABLE}" = 1 ]; then
         ${PYTHON} - "${D}${bindir}/ukify" <<'PYTHON_EOF'

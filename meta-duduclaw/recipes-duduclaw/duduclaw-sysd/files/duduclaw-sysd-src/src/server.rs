@@ -528,17 +528,47 @@ mod tests {
     }
 
     #[test]
-    fn pidfd_fdinfo_and_cgroup_checks_fail_closed() {
+    fn pidfd_fdinfo_checks_fail_closed() {
         assert_eq!(fdinfo_pid("pos:\t0\nflags:\t02000002\nmnt_id:\t15\nino:\t1066\nPid:\t4242\nNSpid:\t4242\n"), Some(4242));
         assert_eq!(fdinfo_pid("Pid:\t-1\n"), None, "reaped process");
         assert_eq!(fdinfo_pid("Pid:\t0\n"), None);
         assert_eq!(fdinfo_pid("pos:\t0\n"), None);
-        assert!(cgroup_is_unit("0::/system.slice/duduclaw-gateway.service\n", "duduclaw-gateway.service"));
-        assert!(!cgroup_is_unit("0::/system.slice/duduclaw-gateway.service/child\n", "duduclaw-gateway.service"));
-        assert!(!cgroup_is_unit("0::/user.slice/user-1000.slice/session-2.scope\n", "duduclaw-gateway.service"));
-        assert!(!cgroup_is_unit("0::/system.slice/evil-duduclaw-gateway.service\n", "duduclaw-gateway.service"));
-        assert!(!cgroup_is_unit("1:name=systemd:/system.slice/duduclaw-gateway.service\n", "duduclaw-gateway.service"));
-        assert!(!cgroup_is_unit("", "duduclaw-gateway.service"));
+    }
+
+    #[test]
+    fn gateway_cgroup_accepts_only_configured_paths() {
+        let unit = "duduclaw-gateway.service";
+        for entry in [
+            "0::/system.slice/duduclaw-gateway.service\n",
+            "0::/system.slice/duduclaw-gateway.service/gateway\n",
+        ] {
+            assert!(cgroup_is_unit(entry, unit), "{entry:?}");
+        }
+        for entry in [
+            "0::/system.slice/duduclaw-gateway.service/gateway/child\n",
+            "0::/system.slice/duduclaw-gateway.service/other\n",
+            "0::/system.slice/duduclaw-gateway.service/child\n",
+            "0::/user.slice/duduclaw-gateway.service/gateway\n",
+            "0::/user.slice/duduclaw-gateway.service\n",
+            "0::/user.slice/user-1000.slice/session-2.scope\n",
+            "0::/system.slice/other.service\n",
+            "0::/system.slice/evil-duduclaw-gateway.service\n",
+            "1:name=systemd:/system.slice/duduclaw-gateway.service\n",
+            "1:name=systemd:/system.slice/duduclaw-gateway.service/gateway\n",
+            "",
+        ] {
+            assert!(!cgroup_is_unit(entry, unit), "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn other_units_require_an_exact_final_cgroup_component() {
+        let unit = "other.service";
+        assert!(cgroup_is_unit("0::/system.slice/other.service\n", unit));
+        assert!(cgroup_is_unit("0::/user.slice/other.service\n", unit));
+        assert!(!cgroup_is_unit("0::/system.slice/other.service/gateway\n", unit));
+        assert!(!cgroup_is_unit("0::/system.slice/not-other.service\n", unit));
+        assert!(!cgroup_is_unit("1:name=systemd:/system.slice/other.service\n", unit));
     }
 
     #[test]

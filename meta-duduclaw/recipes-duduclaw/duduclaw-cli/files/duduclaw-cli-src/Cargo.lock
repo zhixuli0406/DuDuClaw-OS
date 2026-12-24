@@ -69,9 +69,9 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "ammonia"
-version = "4.1.9"
+version = "4.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "935c841d86ee68ba89a983ea6e4255436f769ab1e2b701574653baf4b30739ce"
+checksum = "efe74b508f7cb60033ac83660972f3260f69dee77fb3bd6d61e251ceb3b531f6"
 dependencies = [
  "cssparser 0.37.0",
  "html5ever 0.39.0",
@@ -1440,6 +1440,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "708b509edf7889e53d7efb0ffadd994cc6c2345ccb62f55cfd6b0682165e4fa6"
 dependencies = [
  "dbus",
+ "openssl",
  "zeroize",
 ]
 
@@ -1662,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-agent"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1689,7 +1690,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-api-worker"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "libc",
  "reqwest",
@@ -1701,7 +1702,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-auth"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1727,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-cli"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1812,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-cli-runtime"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-core",
  "parking_lot",
@@ -1824,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-container"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "bollard",
@@ -1839,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-core"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1879,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-dashboard"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "axum",
  "flate2",
@@ -1890,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-db"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "base64 0.22.1",
  "duduclaw-core",
@@ -1909,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-egress"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-isolation",
  "libc",
@@ -1921,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-execution"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-isolation",
  "duduclaw-run",
@@ -1939,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-fork"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1960,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-gateway"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "aes",
  "ammonia",
@@ -2009,6 +2010,7 @@ dependencies = [
  "duduclaw-spawnd",
  "duduclaw-sysd",
  "duduclaw-updated",
+ "ece",
  "ed25519-dalek",
  "flate2",
  "fs2",
@@ -2016,6 +2018,10 @@ dependencies = [
  "hex",
  "hmac",
  "hostname",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
  "image",
  "jieba-rs",
  "jsonwebtoken",
@@ -2024,6 +2030,7 @@ dependencies = [
  "mdns-sd",
  "minisign-verify",
  "nix 0.29.0",
+ "openssl",
  "openssl-sys",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2048,6 +2055,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "toml",
@@ -2063,6 +2071,7 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "webpki-roots 1.0.10",
  "windows-sys 0.59.0",
  "zbus",
  "zeroize",
@@ -2071,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-identity"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2088,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-import"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-core",
  "duduclaw-isolation",
@@ -2105,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-inference"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2144,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-isolation"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "libc",
  "serde",
@@ -2154,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-isolation-storage"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-isolation",
  "nix 0.29.0",
@@ -2166,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-knowledge"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "calamine",
  "chrono",
@@ -2202,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-license"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2227,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-llm"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2249,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-mcp-boundary"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-execution",
  "duduclaw-isolation",
@@ -2270,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-memory"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2302,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-migration"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -2322,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-odoo"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2343,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-onnx"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-core",
  "flate2",
@@ -2363,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-os"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-core",
  "notify-debouncer-mini",
@@ -2377,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-parse-worker"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "calamine",
  "chrono",
@@ -2405,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-redaction"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2439,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-relay"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2462,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-run"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-isolation",
  "landlock",
@@ -2476,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-sandbox"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-core",
  "landlock",
@@ -2488,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-security"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2516,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-spawnd"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "duduclaw-core",
  "duduclaw-execution",
@@ -2541,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-sysd"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2562,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-tui"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2598,7 +2607,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-updated"
-version = "1.88.0"
+version = "1.89.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2634,6 +2643,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a8bfa975b1aec2145850fcaa1c6fe269a16578c44705a532ae3edc92b8881c7"
 dependencies = [
  "cipher",
+]
+
+[[package]]
+name = "ece"
+version = "2.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2467bac73e5a36d75e16cab0fa8d40676f075db6afde7d78b35f033e1f66e37"
+dependencies = [
+ "base64 0.22.1",
+ "byteorder",
+ "hex",
+ "hkdf",
+ "lazy_static",
+ "once_cell",
+ "openssl",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3953,6 +3979,7 @@ dependencies = [
  "byteorder",
  "dbus-secret-service",
  "log",
+ "openssl",
  "security-framework 2.11.1",
  "security-framework 3.7.0",
  "windows-sys 0.60.2",
@@ -4047,9 +4074,8 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 [[package]]
 name = "libdbus-sys"
 version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "328c4789d42200f1eeec05bd86c9c13c7f091d2ba9a6ea35acdf51f31bc0f043"
 dependencies = [
+ "cc",
  "pkg-config",
 ]
 

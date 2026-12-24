@@ -129,15 +129,13 @@ fn main() {
 
     def test_distro_metadata(self):
         platform = assignment(DISTRO / "include/duduclaw-platform-version.inc", "DUDUCLAW_PLATFORM_VERSION")
-        version = assignment(DISTRO / "duduclaw-os.conf", "DISTRO_VERSION").replace(
-            "${DUDUCLAW_PLATFORM_VERSION}", platform
-        )
+        distro = DISTRO / "duduclaw-os.conf"
+        self.assertEqual(assignment(distro, "DISTRO_VERSION"), "${DUDUCLAW_PLATFORM_VERSION}")
+        self.assertEqual(assignment(distro, "DISTRO_CODENAME"), "ga")
         floor = assignment(DISTRO / "include/duduclaw-rollback-floor.inc", "DUDUCLAW_MIN_ROLLBACK_VERSION")
         self.assertEqual(floor, FLOOR)
-        # Allow the existing release while waiting for the platform tag.
-        if version != RUNNING:
-            self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
-            self.assertEqual(set(self.compare(version, RUNNING).values()), {1})
+        self.assertRegex(platform, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertEqual(set(self.compare(platform, RUNNING).values()), {1})
 
 
 if __name__ == "__main__":

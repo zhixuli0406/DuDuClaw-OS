@@ -10,11 +10,6 @@
 #
 # Bump it by editing that line (bare semver, optional leading 'v'). The
 # internal Yocto DISTRO_VERSION (A/B GPT part names / UKI filenames / update-
-# ledger ProtectVersion) is deliberately NOT driven from here — aligning it is
-# a follow-up that needs a full image bake to re-verify the A/B chain, see
-# wiki/pm/repo-split-runbook-2026-09.md §5.
-#
-# 0.x on purpose: the OS is still in bring-up (internal DISTRO_VERSION carries
-# the "-y1-bringup" milestone) — 0.y.z signals pre-GA. Cross 1.0.0 only when
-# the bring-up line is declared shippable-GA.
-0.6.0
+# ledger ProtectVersion) follows the platform version. Validate that line
+# against the previous image version before shipping an A/B update.
+1.0.0

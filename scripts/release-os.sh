@@ -1669,7 +1669,30 @@ if snapshot_path.exists():
     entries = existing.get("recipes")
     if not isinstance(entries, list) or not entries:
         sys.exit(f"Error: existing copyleft snapshot has empty recipes list: {snapshot_path}")
+    copyleft_re_existing = re.compile(r"(?:^|[^A-Za-z0-9])L?GPL(?:-[0-9]|[^A-Za-z0-9]|$)")
+    manifest_recipes_existing = set()
+    blk = {}
+    for raw in lic_path.read_text(encoding="utf-8", errors="replace").splitlines() + [""]:
+        ln = raw.strip()
+        if not ln:
+            if blk:
+                if blk.get("PACKAGE NAME") and blk.get("RECIPE NAME") and blk.get("PACKAGE VERSION") and copyleft_re_existing.search(blk.get("LICENSE", "")):
+                    manifest_recipes_existing.add((blk["RECIPE NAME"], blk["PACKAGE VERSION"]))
+                blk = {}
+            continue
+        if ": " in ln:
+            k, v = ln.split(": ", 1)
+            blk[k.strip()] = v.strip()
+    if not manifest_recipes_existing:
+        sys.exit(f"Error: same-batch license.manifest contains no GPL/LGPL recipes: {lic_path}")
+
+    complete_required_existing = {"duduclaw-shell", "duduclaw-ai-runtimes"}
+    corresponding_only_existing = {"duduclaw-ai-runtimes"}
+    patched_re_existing = re.compile(r"^.+-patched\.tar\.(?:xz|gz|bz2|zst)$")
+    corresponding_re_existing = re.compile(r"^.+-corresponding-source\.tar\.(?:xz|gz|bz2|zst)$")
     src_root = src_dir.resolve()
+    seen_existing_recipes = set()
+    existing_recipe_files = {}
     for entry in entries:
         rel = entry.get("rel_path", "")
         fpath = (src_dir / rel).resolve()
@@ -1682,6 +1705,32 @@ if snapshot_path.exists():
         f_sha, f_sz = sha256_and_size(fpath)
         if f_sz != entry.get("size") or f_sha != entry.get("sha256"):
             sys.exit(f"Error: existing snapshot archive digest mismatch for {rel}")
+        rname_e = entry.get("recipe_name")
+        ver_e = entry.get("package_version")
+        if rname_e and ver_e:
+            seen_existing_recipes.add((rname_e, ver_e))
+            existing_recipe_files.setdefault(rname_e, set()).add(pathlib.Path(rel).name)
+    missing_existing = manifest_recipes_existing - seen_existing_recipes
+    if missing_existing:
+        sys.exit(
+            f"Error: existing copyleft snapshot {snapshot_path} is missing {len(missing_existing)} GPL/LGPL "
+            f"recipe(s) required by license.manifest: {sorted(missing_existing)[:5]}"
+        )
+    for req_recipe in sorted(complete_required_existing):
+        if any(r == req_recipe for r, _ in manifest_recipes_existing):
+            fnames = existing_recipe_files.get(req_recipe, set())
+            if req_recipe in corresponding_only_existing:
+                if not fnames or not all(corresponding_re_existing.fullmatch(f) for f in fnames):
+                    sys.exit(
+                        f"Error: existing copyleft snapshot {snapshot_path} for '{req_recipe}' must contain "
+                        f"only *-corresponding-source.tar.* (never prebuilt binary *-patched.tar.*)"
+                    )
+            elif not (any(patched_re_existing.fullmatch(f) for f in fnames)
+                      and any(corresponding_re_existing.fullmatch(f) for f in fnames)):
+                sys.exit(
+                    f"Error: existing copyleft snapshot {snapshot_path} for '{req_recipe}' must include "
+                    f"both *-patched.tar.* and *-corresponding-source.tar.*"
+                )
     print(f"SNAPSHOT={snapshot_path}")
     print(f"IMAGE_SHA256={image_sha256}")
     print(f"RECIPE_COUNT={existing.get('recipe_count', 0)}")
@@ -1766,13 +1815,31 @@ GCC_SHARED_RECIPES = {
     "libgcc", "libgcc-initial", "gcc-runtime", "libgfortran",
     "libgomp", "gcc-sanitizers", "libitm", "gcc",
 }
+COMPLETE_SOURCE_REQUIRED_RECIPES = {
+    "duduclaw-shell",
+    "duduclaw-ai-runtimes",
+}
+CORRESPONDING_SOURCE_ONLY_RECIPES = {
+    "duduclaw-ai-runtimes",
+}
 
-def select_archiver_tarballs(pf_dir, allow_gcc_shared_exception=False):
+def select_archiver_tarballs(pf_dir, recipe_name, allow_gcc_shared_exception=False):
     pf_name = pf_dir.name
     patched_re = re.compile(rf"^{re.escape(pf_name)}-patched\.tar\.(?:xz|gz|bz2|zst)$")
+    corresponding_re = re.compile(rf"^{re.escape(pf_name)}-corresponding-source\.tar\.(?:xz|gz|bz2|zst)$")
     top_files = [p for p in sorted(pf_dir.iterdir()) if p.is_file() and p.stat().st_size > 0]
+    if recipe_name in CORRESPONDING_SOURCE_ONLY_RECIPES:
+        corresponding = [p for p in top_files if corresponding_re.fullmatch(p.name)]
+        if not corresponding:
+            return [], "missing-corresponding-source"
+        return corresponding, "corresponding-source"
     patched = [p for p in top_files if patched_re.fullmatch(p.name)]
     if patched:
+        if recipe_name in COMPLETE_SOURCE_REQUIRED_RECIPES:
+            corresponding = [p for p in top_files if corresponding_re.fullmatch(p.name)]
+            if not corresponding:
+                return [], "missing-corresponding-source"
+            return patched + corresponding, "patched-with-corresponding-source"
         return patched, "patched"
     if allow_gcc_shared_exception and pf_name.startswith("gcc-source-"):
         shared_re = re.compile(rf"^{re.escape(pf_name)}\.tar\.(?:xz|gz|bz2|zst)$")
@@ -1816,8 +1883,13 @@ def resolve_recipe_source(recipe_name, pkg_version, pkg_names):
                 f"deploy/sources PR mismatch for {recipe_name} ({pkg_version}): "
                 f"found '{chosen_dir.relative_to(src_dir).as_posix()}', expected '{exact_pf}'"
             )
-        tarballs, mode = select_archiver_tarballs(chosen_dir, allow_gcc_shared_exception=False)
+        tarballs, mode = select_archiver_tarballs(chosen_dir, recipe_name, allow_gcc_shared_exception=False)
         if not tarballs:
+            if mode == "missing-corresponding-source":
+                return None, [], None, None, (
+                    f"missing required -corresponding-source.tar.* archive in {chosen_dir.relative_to(src_dir).as_posix()} "
+                    f"for multi-source GPL recipe '{recipe_name}' (must include sibling crates and Cargo/git vendor sources)"
+                )
             return None, [], None, None, (
                 f"missing required -patched.tar.* archive in {chosen_dir.relative_to(src_dir).as_posix()} "
                 f"(ARCHIVER_MODE[src]='patched'; fallback to -original is forbidden)"
@@ -1843,7 +1915,7 @@ def resolve_recipe_source(recipe_name, pkg_version, pkg_names):
                     f"gcc-source PR mismatch for {recipe_name} ({pkg_version}): "
                     f"found '{chosen_dir.relative_to(src_dir).as_posix()}', expected PR '{pr}'"
                 )
-            tarballs, mode = select_archiver_tarballs(chosen_dir, allow_gcc_shared_exception=True)
+            tarballs, mode = select_archiver_tarballs(chosen_dir, recipe_name, allow_gcc_shared_exception=True)
             if not tarballs:
                 return None, [], None, None, (
                     f"missing archiver source tarball in {chosen_dir.relative_to(src_dir).as_posix()}"
@@ -2017,11 +2089,37 @@ entries = snap.get("recipes")
 if not isinstance(entries, list) or not entries:
     sys.exit(f"Error: existing copyleft snapshot has empty recipes list: {snapshot_path}")
 
+copyleft_re = re.compile(r"(?:^|[^A-Za-z0-9])L?GPL(?:-[0-9]|[^A-Za-z0-9]|$)")
+manifest_recipes = set()
+block = {}
+for raw in lic_path.read_text(encoding="utf-8", errors="replace").splitlines() + [""]:
+    line = raw.strip()
+    if not line:
+        if block:
+            lic = block.get("LICENSE", "")
+            pkg = block.get("PACKAGE NAME", "")
+            rname = block.get("RECIPE NAME", "")
+            ver = block.get("PACKAGE VERSION", "")
+            if pkg and rname and ver and copyleft_re.search(lic):
+                manifest_recipes.add((rname, ver))
+            block = {}
+        continue
+    if ": " in line:
+        k, v = line.split(": ", 1)
+        block[k.strip()] = v.strip()
+if not manifest_recipes:
+    sys.exit(f"Error: verified license.manifest contains no GPL/LGPL recipes: {lic_path}")
+
+COMPLETE_SOURCE_REQUIRED_RECIPES = {"duduclaw-shell", "duduclaw-ai-runtimes"}
+CORRESPONDING_SOURCE_ONLY_RECIPES = {"duduclaw-ai-runtimes"}
 pr_token_re = re.compile(r"^r[0-9]+(?:\.[0-9]+)?$")
 sha256_re = re.compile(r"^[0-9a-f]{64}$")
+patched_name_re = re.compile(r"^.+-patched\.tar\.(?:xz|gz|bz2|zst)$")
+corresponding_name_re = re.compile(r"^.+-corresponding-source\.tar\.(?:xz|gz|bz2|zst)$")
 src_root = src_dir.resolve()
 seen_recipes = set()
 seen_rels = set()
+recipe_files = {}
 checked_digests = {}
 for entry in entries:
     if not isinstance(entry, dict):
@@ -2029,12 +2127,14 @@ for entry in entries:
     rname = entry.get("recipe_name")
     ver = entry.get("package_version")
     pr = entry.get("pr")
+    mode = entry.get("mode")
     rel = entry.get("rel_path")
     expected_size = entry.get("size")
     expected_sha = entry.get("sha256")
     if (not isinstance(rname, str) or not rname
             or not isinstance(ver, str) or not ver
             or not isinstance(pr, str) or not pr_token_re.fullmatch(pr)
+            or mode not in {"patched", "patched-with-corresponding-source", "corresponding-source", "gcc-source-shared-unpatched-exception"}
             or not isinstance(rel, str) or not rel or rel.startswith("/")
             or not isinstance(expected_size, int) or expected_size <= 0
             or not isinstance(expected_sha, str) or not sha256_re.fullmatch(expected_sha)):
@@ -2053,6 +2153,30 @@ for entry in entries:
         checked_digests[rel] = (actual_sha, actual_size)
     seen_recipes.add((rname, ver))
     seen_rels.add(rel)
+    recipe_files.setdefault(rname, set()).add(pathlib.Path(rel).name)
+
+missing_from_snap = manifest_recipes - seen_recipes
+if missing_from_snap:
+    sys.exit(
+        f"Error: existing copyleft snapshot {snapshot_path} is missing {len(missing_from_snap)} GPL/LGPL "
+        f"recipe(s) required by license.manifest: {sorted(missing_from_snap)[:5]}"
+    )
+
+for req_recipe in sorted(COMPLETE_SOURCE_REQUIRED_RECIPES):
+    if any(r == req_recipe for r, _ in manifest_recipes):
+        fnames = recipe_files.get(req_recipe, set())
+        if req_recipe in CORRESPONDING_SOURCE_ONLY_RECIPES:
+            if not fnames or not all(corresponding_name_re.fullmatch(f) for f in fnames):
+                sys.exit(
+                    f"Error: existing copyleft snapshot {snapshot_path} for '{req_recipe}' must contain "
+                    f"only *-corresponding-source.tar.* (never prebuilt binary *-patched.tar.*)"
+                )
+        elif not (any(patched_name_re.fullmatch(f) for f in fnames)
+                  and any(corresponding_name_re.fullmatch(f) for f in fnames)):
+            sys.exit(
+                f"Error: existing copyleft snapshot {snapshot_path} for '{req_recipe}' must include "
+                f"both *-patched.tar.* and *-corresponding-source.tar.*"
+            )
 
 if snap.get("recipe_count") != len(seen_recipes) or snap.get("file_count") != len(seen_rels):
     sys.exit(f"Error: existing copyleft snapshot summary counts disagree with entries in {snapshot_path}")
@@ -2108,10 +2232,13 @@ def sha256_and_size(path):
             size += len(chunk)
     return h.hexdigest(), size
 
+COMPLETE_SOURCE_REQUIRED_RECIPES = {"duduclaw-shell", "duduclaw-ai-runtimes"}
+CORRESPONDING_SOURCE_ONLY_RECIPES = {"duduclaw-ai-runtimes"}
 copyleft_re = re.compile(r"(?:^|[^A-Za-z0-9])L?GPL(?:-[0-9]|[^A-Za-z0-9]|$)")
 pr_token_re = re.compile(r"^r[0-9]+(?:\.[0-9]+)?$")
 sha256_re = re.compile(r"^[0-9a-f]{64}$")
 patched_name_re = re.compile(r"^.+-patched\.tar\.(?:xz|gz|bz2|zst)$")
+corresponding_name_re = re.compile(r"^.+-corresponding-source\.tar\.(?:xz|gz|bz2|zst)$")
 gcc_shared_name_re = re.compile(r"^gcc-source-.+\.tar\.(?:xz|gz|bz2|zst)$")
 original_name_re = re.compile(r"-original\.tar\.")
 src_root = src_dir.resolve()
@@ -2195,6 +2322,7 @@ for idx in range(0, len(triplet_args), 3):
 
     snap_recipes = set()
     snap_rels = set()
+    snap_recipe_files = {}
     for entry in entries:
         if not isinstance(entry, dict):
             sys.exit(f"Error: malformed recipe entry in snapshot {snapshot_path}")
@@ -2210,7 +2338,7 @@ for idx in range(0, len(triplet_args), 3):
         if (not isinstance(rname, str) or not rname
                 or not isinstance(ver, str) or not ver
                 or not isinstance(pr, str) or not pr_token_re.fullmatch(pr)
-                or mode not in {"patched", "gcc-source-shared-unpatched-exception"}
+                or mode not in {"patched", "patched-with-corresponding-source", "corresponding-source", "gcc-source-shared-unpatched-exception"}
                 or not isinstance(source_dir_rel, str) or not source_dir_rel
                 or not isinstance(rel, str) or not rel or rel.startswith("/")
                 or not isinstance(expected_size, int) or expected_size <= 0
@@ -2222,6 +2350,15 @@ for idx in range(0, len(triplet_args), 3):
             sys.exit(f"Error: forbidden -original source archive in snapshot {snapshot_path}: {rel}")
         if mode == "patched" and not patched_name_re.fullmatch(fname):
             sys.exit(f"Error: snapshot patched entry does not match *-patched.tar.*: {rel}")
+        if mode == "corresponding-source" and not corresponding_name_re.fullmatch(fname):
+            sys.exit(f"Error: snapshot corresponding-source entry does not match *-corresponding-source.tar.*: {rel}")
+        if mode == "patched-with-corresponding-source" and not (
+            patched_name_re.fullmatch(fname) or corresponding_name_re.fullmatch(fname)
+        ):
+            sys.exit(
+                f"Error: snapshot complete-source entry does not match *-patched.tar.* or "
+                f"*-corresponding-source.tar.*: {rel}"
+            )
         if mode == "gcc-source-shared-unpatched-exception" and not gcc_shared_name_re.fullmatch(fname):
             sys.exit(f"Error: snapshot gcc-source exception entry has invalid filename: {rel}")
 
@@ -2252,8 +2389,25 @@ for idx in range(0, len(triplet_args), 3):
 
         snap_recipes.add((rname, ver))
         snap_rels.add(rel)
+        snap_recipe_files.setdefault(rname, set()).add(fname)
         all_recipe_keys.add((rname, ver))
         inventory_entries.append((rname, ver, pr, mode, source_dir_rel, rel))
+
+    for req_recipe in sorted(COMPLETE_SOURCE_REQUIRED_RECIPES):
+        if any(r == req_recipe for r, _ in manifest_recipes):
+            fnames = snap_recipe_files.get(req_recipe, set())
+            if req_recipe in CORRESPONDING_SOURCE_ONLY_RECIPES:
+                if not fnames or not all(corresponding_name_re.fullmatch(f) for f in fnames):
+                    sys.exit(
+                        f"Error: copyleft snapshot {snapshot_path} for '{req_recipe}' must contain "
+                        f"only *-corresponding-source.tar.* (never prebuilt binary *-patched.tar.*)"
+                    )
+            elif not (any(patched_name_re.fullmatch(f) for f in fnames)
+                      and any(corresponding_name_re.fullmatch(f) for f in fnames)):
+                sys.exit(
+                    f"Error: copyleft snapshot {snapshot_path} for '{req_recipe}' is missing "
+                    f"required *-corresponding-source.tar.* alongside *-patched.tar.*"
+                )
 
     missing_from_snap = manifest_recipes - snap_recipes
     if missing_from_snap:

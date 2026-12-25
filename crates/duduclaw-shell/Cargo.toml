@@ -2,6 +2,7 @@
 name = "duduclaw-shell"
 version = "1.65.3"
 edition = "2021"
+license = "GPL-3.0-or-later"
 publish = false
 
 # Detach from the parent DuDuClaw workspace — same reasoning as

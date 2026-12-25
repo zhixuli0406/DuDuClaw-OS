@@ -43,8 +43,8 @@ for the full convergence design and commercial/docs/TODO-agent-first-os-2026-08.
 Y14-A entry for this recipe's own build/QEMU verification record. \
 require duduclaw-image-ab.bb (A/B GPT layout + systemd-sysupdate chain) \
 + duduclaw-image-data.inc (duduclaw-firstboot /data provisioning) \
-+ duduclaw-image-flatpak.inc (flatpak/bubblewrap/ostree/Steam/Chromium \
-offline-repo carriage chain)."
++ duduclaw-image-flatpak.inc (flatpak/bubblewrap/ostree online Flathub \
+carriage chain)."
 LICENSE = "Apache-2.0"
 
 require recipes-core/images/duduclaw-image-ab.bb
@@ -58,14 +58,10 @@ require recipes-core/images/duduclaw-image-flatpak.inc
 # the same payload.
 require recipes-core/images/duduclaw-image-compat.inc
 
-# WP-F (2026-09-05, the platform repo's docs/todo/TODO-ai-runtimes-2026-09.md §3 WP-F): the AI
-# runtime payload -- nodejs/npm, the ten bundled vendor coding CLIs
-# under /opt/duduclaw/runtimes, and llama.cpp's local model server. Required
-# HERE and not from duduclaw-image-desktop.inc on purpose: desktop.inc is
-# shared with duduclaw-image-live.bb, and the installer ISO has no use for
-# 2 GB of coding agents. See that .inc's own header for the full root-slot
-# budget this payload consumes -- it is the reason
-# DUDUCLAW_AB_SLOT_SIZE_MB moves to 8192 below.
+# AI runtime payload: nodejs/npm, the five bundled open-source coding CLIs
+# under /opt/duduclaw/runtimes (commercial CLIs install online via
+# Dashboard/CLI), and llama.cpp's local model server. Required here and not
+# from duduclaw-image-desktop.inc so the live installer ISO stays lean.
 require recipes-core/images/duduclaw-image-runtimes.inc
 
 # VER-RO rollout gate PROMOTED to the shipping image (2026-09-04,
@@ -207,14 +203,9 @@ IMAGE_FEATURES:remove = "${@'' if d.getVar('DUDUCLAW_IMAGE_TEST_LOGIN') == '1' e
 # NOT done in this ticket (QEMU-only verification per this ticket's own
 # scope), tracked as a follow-up in TODO-agent-first-os-2026-08.md.
 #
-# ROUND 3 (WP-F, 2026-09-05, docs/todo/TODO-ai-runtimes-2026-09.md §1 決策 2
-# "全部"): 7168 -> 8192 MiB. This round adds the whole AI-runtime payload to
-# the same slot -- nodejs+npm, duduclaw-ai-runtimes (ten bundled vendor coding
-# CLIs under /opt/duduclaw/runtimes), llama.cpp's llama-server/llama-cli --
-# via recipes-core/images/duduclaw-image-runtimes.inc, which this recipe
-# `require`s below. Round 2's own margin arithmetic no longer holds with
-# that payload on top of the 5924 MiB it measured, so the slot grows by the
-# next power-of-two step rather than by a hand-fitted number.
+# ROUND 3 (WP-F, 2026-09-05): 7168 -> 8192 MiB for the AI runtime payload
+# (now trimmed to five open-source CLIs under /opt/duduclaw/runtimes plus
+# nodejs/npm and llama.cpp; offline Flatpak repo removed under H-03 Option A).
 #
 # THE CEILING THAT USED TO CAP THIS AT 7168 IS BEING RAISED IN THE SAME
 # WAVE, NOT IGNORED: round 2 chose 7168 specifically to stay under

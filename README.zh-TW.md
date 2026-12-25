@@ -23,7 +23,7 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 > - **`v1.0.0` GA 候選版（已完成隔離 `swtpm` 驗收，正進行發版前法務與資安收斂）**：新增 **TPM2-LUKS `/data` 磁碟加密（PCR 7 + Signed PCR 11）**、**Node Mesh OS 原語**（`duduclaw-spawnd.socket`、受限 gateway cgroup 委派、`0700` `/run/duduclaw/work` tmpfs、Outbound WSS）、GA 版本線 `1.89.0`，並規劃於正式發版隨附映像內 `/usr/share/licenses`、SPDX SBOM 與 `WRITTEN-OFFER.txt`；待正式公開發布後切換下載。
 > - **待實體機覆核清單**：**Intel N305／AMD Ryzen 7 8845HS** 實機 UEFI／NVMe 開機與安裝、實體 dTPM／fTPM 註冊與解鎖及 **iGPU Vulkan 卸載與效能**皆尚未於實體硬體驗證。
 
-**`v1.0.0` GA 候選版變更重點（正進行發版前法務與資安收斂）**：內嵌平台同步至 **v1.89.0**（`00aff05cda9a`）並進入 GA 版本線（`VERSION = 1.0.0`、`DISTRO_VERSION = 1.89.0` 移除 `-y1-bringup` 尾碼，保留回滾下限 `1.73.4-y1-bringup`）；**TPM2-LUKS** 對符合工廠預備條件的 `/data` 使用 LUKS2 加密並綁定 **PCR 7 + Signed PCR 11**（已完成隔離 `swtpm` 驗收；A/B UKI 共用 PCR 政策公鑰、各槽簽署自身 PCR 11 量測，既有 ext4 升級維持原資料格式）；**Node Mesh OS 原語**在桌面 appliance 啟用 `duduclaw-spawnd.socket` 與持久化狀態、提供 gateway 受限 cgroup 委派、`0700` `/run/duduclaw/work` tmpfs、Outbound WSS 規則，以及 `duduclaw-sysd` gateway cgroup 精確白名單與 T6 救援 UKI 回滾修正；官網與三語文件站對齊方案 B 品牌架構並改採本機自託管 Nunito Sans（OFL-1.1，零 Google Fonts CDN 外連）。已於現行公開版 **v0.6.0** 出貨（QEMU OVMF 驗證）：桌面版保留**九套廠商 CLI**（`20261222` 工具包，已移除 Gemini CLI）；**維護模式 SSH**（`duduclaw-maint`，UID/GID 4800）**僅限桌面版** `duduclaw-image-appliance`（精簡基礎版 `duduclaw-image-ab` 不含該套件）；**UEFI Secure Boot＋dm-verity** 啟用於目標碟 WIC 映像（Live 安裝器 ISO 本身仍為 `boot.conf` 載入未簽 `bzImage`、不含自動註冊的安裝環境）；**`llama.cpp`** 啟用 Vulkan（Intel ANV／AMD RADV）並於 QEMU 驗證 CPU 備援；generic x86-64 保留 `pni-names`、`console=tty0` 順序，含 N305／8845HS HDMI／DP 音訊與 Intel BE200 Wi-Fi 7 模組。自 v0.4.0 起升級為**單向**（不可退回 `1.73.4-y1-bringup` 以下）；四分割區舊機（v0.4.0／v0.5.0）須重裝進入六分割區 verity 佈局，六分割區 v0.6.0 為後續 v1.0.0 GA 的 A/B 升級基線。完整清單見 [CHANGELOG](CHANGELOG.md)。
+**`v1.0.0` GA 候選版變更重點（正進行發版前法務與資安收斂）**：內嵌平台同步至 **v1.89.0**（`00aff05cda9a`）並進入 GA 版本線（`VERSION = 1.0.0`、`DISTRO_VERSION = 1.89.0` 移除 `-y1-bringup` 尾碼，保留回滾下限 `1.73.4-y1-bringup`）；**TPM2-LUKS** 對符合工廠預備條件的 `/data` 使用 LUKS2 加密並綁定 **PCR 7 + Signed PCR 11**（已完成隔離 `swtpm` 驗收；A/B UKI 共用 PCR 政策公鑰、各槽簽署自身 PCR 11 量測，既有 ext4 升級維持原資料格式）；**Node Mesh OS 原語**在桌面 appliance 啟用 `duduclaw-spawnd.socket` 與持久化狀態、提供 gateway 受限 cgroup 委派、`0700` `/run/duduclaw/work` tmpfs、Outbound WSS 規則，以及 `duduclaw-sysd` gateway cgroup 精確白名單與 T6 救援 UKI 回滾修正；**v1.0.0 法務合規收斂**將 `duduclaw-shell`／`duduclaw-native-gui` 組合二進位宣告為 `GPL-3.0-or-later`，將映像預打包 AI 工具包精簡為**五套開源 CLI**（`20261225` 工具包並完整收集傳遞相依授權，商業 CLI 改走 Dashboard／CLI 線上安裝），並移除 3.5 GB 離線 Flatpak 倉庫全面改走線上 Flathub；官網與三語文件站對齊方案 B 品牌架構並改採本機自託管 Nunito Sans（OFL-1.1，零 Google Fonts CDN 外連）。已於現行公開版 **v0.6.0** 出貨（QEMU OVMF 驗證）：**維護模式 SSH**（`duduclaw-maint`，UID/GID 4800）**僅限桌面版** `duduclaw-image-appliance`（精簡基礎版 `duduclaw-image-ab` 不含該套件）；**UEFI Secure Boot＋dm-verity** 啟用於目標碟 WIC 映像（Live 安裝器 ISO 本身仍為 `boot.conf` 載入未簽 `bzImage`、不含自動註冊的安裝環境）；**`llama.cpp`** 啟用 Vulkan（Intel ANV／AMD RADV）並於 QEMU 驗證 CPU 備援；generic x86-64 保留 `pni-names`、`console=tty0` 順序，含 N305／8845HS HDMI／DP 音訊與 Intel BE200 Wi-Fi 7 模組。自 v0.4.0 起升級為**單向**（不可退回 `1.73.4-y1-bringup` 以下）；四分割區舊機（v0.4.0／v0.5.0）須重裝進入六分割區 verity 佈局，六分割區 v0.6.0 為後續 v1.0.0 GA 的 A/B 升級基線。完整清單見 [CHANGELOG](CHANGELOG.md)。
 
 維護模式 SSH 設定細節請見[公鑰登錄與登入說明](SECURITY.md#maintenance-ssh)。
 
@@ -52,9 +52,9 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 | 防竄改 | 自行設定 | 唯讀 root＋dm-verity SHA-256 逐塊驗證（WIC 映像已啟用，QEMU OVMF 驗證以唯讀 `dm-0` 掛載） |
 | 開機信任 | 多半直接關掉 Secure Boot | 自簽 UEFI Secure Boot（`PK`/`KEK`/`db`）、每槽 PE 簽章 UKI、WIC 首次開機自動 enroll（Live 安裝器 ISO 本身仍為未簽 `bzImage`、無自動註冊） |
 | 磁碟金鑰 | 手動 LUKS | TPM2-LUKS `/data` 磁碟加密，解鎖綁定 PCR 7 + Signed PCR 11（`v1.0.0` GA 候選已完成隔離 `swtpm` 驗收；現行公開版 `v0.6.0` 尚未啟用；既有 ext4 升級保留原格式；實機 dTPM／fTPM 待覆核） |
-| 桌面與應用 | 逐一安裝 | 自家 compositor/shell、Flatpak 離線倉庫（Chromium、LibreOffice 從 Launcher 一鍵安裝，不需網路）、注音輸入法 |
+| 桌面與應用 | 逐一安裝 | 自家 compositor/shell、線上 Flathub 整合（`v1.0.0` GA 透過 Launcher 依需求安裝 Chromium／LibreOffice／Steam）、注音輸入法 |
 | 人與 AI 共用一台機器 | 各開各的視窗，互不知情 | 桌面殼內建交辦列（Cmd+K）；agent 的 GUI 工作預設在影子工作區跑，不碰你的視窗與游標；你一動鍵盤滑鼠，正在你桌面上操作的 agent 立刻凍結 |
-| AI 工具鏈 | 一家一家 `npm install -g`，換機重來 | 九套廠商 CLI 直接在映像裡：`claude`／`codex`／`qwen`／`kimi`／`copilot`／`grok`／`agent`・`cursor-agent`（Cursor）／`opencode`／`vibe`（v0.5.0 起移除 Gemini CLI），開機即可用，憑證存在 `/data`，更新不會被洗掉 |
+| AI 工具鏈 | 一家一家 `npm install -g`，換機重來 | `v1.0.0` GA 預打包五套開源 CLI（`codex`／`qwen`／`kimi`／`opencode`／`vibe`），商業 CLI（`claude`／`copilot`／`grok`／`cursor`／`kiro-cli`）透過 Dashboard／CLI 線上安裝，憑證存在 `/data`，更新不會被洗掉 |
 | 離線推理 | 自己編 llama.cpp、自己寫 service | 內建啟用 Vulkan（Intel ANV／AMD RADV）並具 x86-64-v3 CPU 備援的 llama.cpp `llama-server`；模型從後台一鍵下載到 `/data/duduclaw/models`，斷網也能交辦 |
 
 <a id="whats-inside"></a>
@@ -67,7 +67,7 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 
 | 產物 | 內容 | 用途 |
 |---|---|---|
-| `duduclaw-os-<machine>-v<ver>.wic.zst` | **桌面版** `duduclaw-image-appliance`：現行公開版 **v0.6.0** 具備六分割區 A/B＋UEFI Secure Boot PE 簽章 UKI＋dm-verity＋桌面殼＋Flatpak 離線倉庫（Chromium／LibreOffice）＋注音 IME＋app 相容層＋九套 AI CLI＋Vulkan `llama.cpp`＋唯讀 root＋防火牆＋桌面版專屬維護 SSH（`duduclaw-maint`）；**TPM2-LUKS（PCR 7 + Signed PCR 11）** 與 **Node Mesh OS 原語**已合入 `main` 並通過隔離 `swtpm` 驗收，將於 **v1.0.0 GA** 正式發版提供 | 整碟燒錄（`qemux86-64` 與 `genericx86-64`） |
+| `duduclaw-os-<machine>-v<ver>.wic.zst` | **桌面版** `duduclaw-image-appliance`：現行公開版 **v0.6.0** 具備六分割區 A/B＋UEFI Secure Boot PE 簽章 UKI＋dm-verity＋桌面殼＋注音 IME＋app 相容層＋Vulkan `llama.cpp`＋唯讀 root＋防火牆＋桌面版專屬維護 SSH（`duduclaw-maint`）；**v1.0.0 GA** 新增 **TPM2-LUKS（PCR 7 + Signed PCR 11）**、**Node Mesh OS 原語**、五套開源 AI CLI（商業 CLI 改走線上安裝）與線上 Flathub 安裝 | 整碟燒錄（`qemux86-64` 與 `genericx86-64`） |
 | `duduclaw-os-<machine>-v<ver>.live-desktop.iso` | `duduclaw-image-live-desktop`：未簽 squashfs Live 安裝環境（`boot.conf` 載入未簽 `bzImage`，不含自動註冊），將已簽章之**桌面版**內嵌 WIC（`duduclaw-image-appliance`）寫入目標 SSD | 燒成 USB 開機安裝（`qemux86-64` 與 `genericx86-64`） |
 | `duduclaw-os-duduclaw-genericx86-64-v<ver>.live.iso` 與 `.live.wic.zst` | **基礎版（精簡 Live）** `duduclaw-image-live`／`duduclaw-image-ab`：現行公開版 **v0.6.0** 寫入目標碟的 WIC 具備六分割區 A/B＋UEFI Secure Boot PE 簽章 UKI＋dm-verity（**TPM2-LUKS PCR 7 + Signed PCR 11** 已合入 `main` 並通過隔離 `swtpm` 驗收，將於 **v1.0.0 GA** 正式發版提供），含桌面殼、gateway 與預設拒絕防火牆（SSH 預設關閉），不含應用層、app 相容層、AI CLI、`llama.cpp` 與桌面版專屬 `duduclaw-maint` | USB 安裝器 ISO（未簽 Live 環境）或整碟 WIC（`genericx86-64`） |
 
@@ -81,8 +81,8 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 - **首次設定精靈**：語言、帳號、主題、Wi-Fi 在第一次開機的圖形精靈裡完成；安裝器 ISO 同樣是圖形精靈（選碟、確認、寫入進度、重開）。
 - **輸入與音訊**：fcitx5 注音輸入法、PipeWire／WirePlumber 音訊、XWayland 跑 X11 程式。
 - **人機共用，不影響日常使用**：agent 有自己的輸入 seat；GUI 任務預設在 headless 影子工作區執行（可開子母畫面旁觀），不碰你的視窗、焦點與游標；人輸入永遠優先，compositor 層強制凍結正在你桌面上操作的 agent（QEMU 實測 3–4 ms）；Super+Enter 交還、Super+Esc 急停；共駕能力預設關閉、後果性動作先審批、登入與付款一律交人。完整說明見文件站的 [桌面版](https://os.duduclaw.dudustudio.monster/docs/features/52-desktop-edition/)。
-- **AI 工具鏈內建**（桌面版）：九套廠商 coding CLI 打包在 `/opt/duduclaw/runtimes`（工具包標記 `20261222`），`/usr/bin` 提供十個 symlink（`claude`、`codex`、`qwen`、`kimi`、`copilot`、`grok`、`agent`、`cursor-agent`、`opencode`、`vibe`）；憑證統一寫在 `/data/duduclaw`（0700），系統更新不會清掉。Gemini CLI 已於 v0.5.0 自映像移除（平台已於 v1.75.0 移除）；Antigravity（`agy`）從未打包進映像，平台已於 v1.77.1 移除。本機推理由啟用 Vulkan（Intel ANV／AMD RADV，並具已驗證之 x86-64-v3 CPU 備援）的 llama.cpp `llama-server` 負責，權重不進映像、由後台下載到 `/data/duduclaw/models`。哪些沒內建、為什麼、怎麼重新產生這包，見 [AI runtimes 指南](docs/guides/ai-runtimes.md)。
-- **應用程式**（桌面版）：映像內建 Flatpak 離線倉庫，Chromium、LibreOffice 在 Launcher 按「安裝」即從本機倉庫裝好，不需網路；其他 app 走 Flathub。app 相容層以 `compat.d` 宣告：Bottles 跑 Windows 桌面程式、KVM 虛擬機＋RDP 跑完整 Windows、Waydroid 跑 Android（不含 GApps，需自行設定）；macOS 程式不做本機執行。範圍與明確不承諾的項目見 [app 相容層指南](docs/guides/app-compat.md)（文件站：<https://os.duduclaw.dudustudio.monster/docs/os/guides/app-compat/>）。
+- **AI 工具鏈內建**（桌面版，`v1.0.0` GA）：五套開源 coding CLI 打包在 `/opt/duduclaw/runtimes`（工具包標記 `20261225`，完整上游與傳遞相依授權存於 `/opt/duduclaw/runtimes/LICENSES/`），`/usr/bin` 提供五個 symlink（`codex`、`qwen`、`kimi`、`opencode`、`vibe`）；商業專有 CLI（`claude`、`copilot`、`grok`、`cursor-agent`、`kiro-cli`）不隨映像預打包亦不留 `/usr/bin` stub，改由使用者依各廠商條款透過 Dashboard／CLI 線上安裝至 `/data/duduclaw`；憑證統一寫在 `/data/duduclaw`（0700），系統更新不會清掉。本機推理由啟用 Vulkan（Intel ANV／AMD RADV，並具已驗證之 x86-64-v3 CPU 備援）的 llama.cpp `llama-server` 負責，權重不進映像、由後台下載到 `/data/duduclaw/models`。完整清單與重新產生方式見 [AI runtimes 指南](docs/guides/ai-runtimes.md)。
+- **應用程式**（桌面版，`v1.0.0` GA）：映像預先配置 `/data/flatpak` 與線上 Flathub 遠端（`flathub`），Chromium、LibreOffice、Steam 等應用程式由 Launcher 依需求線上安裝（不預打包離線 Flatpak 倉庫）。app 相容層以 `compat.d` 宣告：Bottles 跑 Windows 桌面程式、KVM 虛擬機＋RDP 跑完整 Windows、Waydroid 跑 Android（不含 GApps，需自行設定）；macOS 程式不做本機執行。範圍與明確不承諾的項目見 [app 相容層指南](docs/guides/app-compat.md)（文件站：<https://os.duduclaw.dudustudio.monster/docs/os/guides/app-compat/>）。
 
 安裝器 ISO（`installer` 變體）寫進磁碟的基礎版 `duduclaw-image-ab` 有同一個桌面殼與 gateway，只是沒有應用層；管理後台由 gateway 提供，有沒有接螢幕都能從區網瀏覽器操作。沒接螢幕時桌面本身的行為（會不會自動退回純無頭）還沒在真機上定義，屬 bring-up 待辦。
 
@@ -97,7 +97,7 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 - **A/B 原子更新＋rootless 權限模型＋桌面版專屬維護 SSH（＋v1.0.0 GA 納入 Node Mesh OS 原語）**：六分割區 A/B 更新由 `duduclaw-sysd` 驗證簽章，回滾下限 `1.73.4-y1-bringup`（v0.4.0 起單向升級），gateway 以非特權 `duduclaw`（uid 1000）搭配 rootless Podman 執行；兩版皆具備預設拒絕防火牆且 SSH 預設關閉；桌面版（`duduclaw-image-appliance`）專屬維護模式受限 SSH（`duduclaw-maint`，精簡基礎版 `duduclaw-image-ab` 不含該套件）。Node Mesh OS 原語（桌面版 `duduclaw-spawnd.socket`、受限 gateway cgroup 委派、`0700` `/run/duduclaw/work` tmpfs、Outbound WSS 規則，以及 `duduclaw-sysd` gateway cgroup 精確白名單與 T6 救援 UKI 回滾修正）已合入 `main` 並通過隔離 `swtpm` 驗收，將於 **v1.0.0 GA** 正式發版提供。
 - **發布產物簽章**（**已啟用**）：每份映像與 OTA 檔案皆附獨立 `.sha256` 與 minisign `.minisig`，`.manifest.json` 附 `.minisig` 且其雜湊統一收錄於已簽章之 `SHA256SUMS`（`SHA256SUMS.minisig`）；公鑰釘在 `scripts/release-os.sh`，上傳前 fail-closed 重驗。漏洞回報方式見 [SECURITY.md](SECURITY.md)。
 
-- **預設外連端點揭露**：DuDuClaw OS 預設外連端點包含 **GitHub Releases**（映像與 A/B 更新）、**Flathub 線上安裝**（離線 Chromium／LibreOffice 以外之選用應用程式），以及**商業授權模式下之控制平面**；**開源模式不強制外連**（斷網與本機 `llama.cpp` 推論均可獨立運作；雲端 AI CLI 僅於使用者自行設定並呼叫時連線至對應廠商 API）。
+- **預設外連端點揭露**：DuDuClaw OS 預設外連端點包含 **GitHub Releases**（映像與 A/B 更新）、**Flathub 線上安裝**（依需求安裝 Flatpak 應用程式），以及**商業授權模式下之控制平面**；**開源模式不強制外連**（斷網與本機 `llama.cpp` 推論均可獨立運作；雲端 AI CLI 僅於使用者自行設定並呼叫時連線至對應廠商 API）。
 
 `scripts/release-os.sh` 支援以 `DUDUCLAW_OS_KAS_OVERLAY` 依序冒號串接多個 overlay（例如 `meta-duduclaw/kas/release-linux-builder.yml:meta-duduclaw/kas/sb-signing.yml:meta-duduclaw/kas/tpm-luks.yml`）；記憶體受限的本機建置仍預設 `kas/serial1.yml`。
 
@@ -193,4 +193,6 @@ smoke 判斷「到了登入畫面」與「QEMU／kas 已經放棄」用的 log �
 
 **DuDuClaw-OS 建置層（`meta-duduclaw`）與自研元件**採 **Apache License 2.0** 授權（見 [LICENSE](LICENSE)），與 DuDuClaw 平台相同。
 
-**完整可開機映像**內含 **Linux 核心、systemd、BusyBox** 等第三方開源套件，分別適用各自之 **GPL／LGPL／MIT／BSD／OFL** 授權。現行公開版 `v0.6.0` 尚未隨附合規套件，規劃於 **v1.0.0 GA 正式發版**時隨附映像內 `/usr/share/licenses`、**SPDX SBOM** 與 **`WRITTEN-OFFER.txt`**。（官網與文件站之 Nunito Sans 字型採本機自託管 SIL OFL-1.1，附獨立 `OFL.txt` 且零 Google Fonts CDN 外連。）
+編譯後之 **`duduclaw-shell`／`duduclaw-native-gui` 桌面殼二進位**因透過 `gpui` 靜態連結 GPL-3.0-or-later crates（`ztracing`、`zlog`、`ztracing_macro`），故依 **GNU General Public License v3.0 or later（`GPL-3.0-or-later`）** 散布（詳見 [NOTICE](NOTICE) 與 [WRITTEN-OFFER.txt](WRITTEN-OFFER.txt)）。
+
+**完整可開機映像**內含 **Linux 核心、systemd、BusyBox** 等第三方開源套件，分別適用各自之 **GPL／LGPL／MIT／BSD／OFL** 授權。現行公開版 `v0.6.0` 尚未隨附合規套件，規劃於 **v1.0.0 GA 正式發版**時隨附映像內 `/usr/share/licenses`、**SPDX SBOM**、**`NOTICE`** 與 **`WRITTEN-OFFER.txt`**。（官網與文件站之 Nunito Sans 字型採本機自託管 SIL OFL-1.1，附獨立 `OFL.txt` 且零 Google Fonts CDN 外連。）

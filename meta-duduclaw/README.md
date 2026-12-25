@@ -51,9 +51,9 @@ meta-duduclaw/
 │                                            #   + refresh-src.sh each; plus OS glue recipes: ab-update,
 │                                            #   firstboot, data-binds, data-open, persist-seed, firewall,
 │                                            #   journald, secaudit-scan, rescue, os-installer, live-tweaks,
-│                                            #   flatpak-offline-repo, flatpak-setup, flatpak-kiosk-verify, polkit-flatpak,
+│                                            #   flatpak-setup, flatpak-kiosk-verify, polkit-flatpak,
 │                                            #   compat-runners, steam-devices, ai-runtimes, llama-server,
-│                                            #   podman (rootless engine for the gateway, desktop edition)
+│                                            #   legal-notices, podman (rootless engine for the gateway, desktop edition)
 ├── recipes-containers/container-host-config/ # bbappend: overlay storage + rootless containers.conf drop-in
 ├── recipes-ai/llama-cpp/                    # llama.cpp v0.4.0 — llama-server / llama-cli (Vulkan + CPU fallback)
 ├── recipes-kernel/linux/                    # linux-yocto 6.18 bbappend + per-machine config fragments
@@ -79,7 +79,7 @@ meta-duduclaw/
 
 | Recipe | What it is | Role |
 |---|---|---|
-| `duduclaw-image-appliance` | **Desktop edition**: A/B update chain + the desktop stack + Flatpak-preloaded Chromium / LibreOffice / Steam + app compatibility layer + rootless Podman (no setuid binaries besides `newuidmap`/`newgidmap`) + read-only root + firewall + login hardening | **Shipping image** — the `.wic.zst` in each release, and the payload of `duduclaw-image-live-desktop` |
+| `duduclaw-image-appliance` | **Desktop edition**: A/B update chain + the desktop stack + online Flathub carriage (Chromium / LibreOffice / Steam installed on demand) + five bundled open-source AI CLIs + app compatibility layer + rootless Podman (no setuid binaries besides `newuidmap`/`newgidmap`) + read-only root + firewall + login hardening | **Shipping image** — the `.wic.zst` in each release, and the payload of `duduclaw-image-live-desktop` |
 | `duduclaw-image-appliance-test` | Same payload, root serial autologin | QEMU test variant, never shipped |
 | `duduclaw-image-ab` | **Base image**: A/B GPT layout + update chain on top of `duduclaw-image` (which already carries the desktop stack — comp/shell, IME, audio, XWayland — and the gateway); firewall included since 2026-10-15; no app layer, no container engine, no read-only root | Payload of the `duduclaw-image-live` ISO since v0.1.0; a bring-up artifact |
 | `duduclaw-image-live` (+ `-live-initramfs`) | squashfs live environment with the graphical installer; writes the image named by `DUDUCLAW_INSTALL_PAYLOAD_IMAGE` (default `duduclaw-image-ab`) to the target disk | The base-edition installer `.iso`, shipped with every release since v0.1.0 |

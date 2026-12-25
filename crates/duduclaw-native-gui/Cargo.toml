@@ -2,6 +2,7 @@
 name = "duduclaw-native-gui"
 version = "1.65.1"
 edition = "2021"
+license = "GPL-3.0-or-later"
 publish = false
 
 # Detach from the parent DuDuClaw workspace. gpui pulls the entire

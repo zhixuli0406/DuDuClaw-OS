@@ -1,52 +1,23 @@
 #!/bin/sh
-# DuDuClaw OS — one dispatcher behind every /usr/bin AI-runtime name.
+# DuDuClaw OS -- single dispatcher behind the five bundled open-source AI CLI
+# names under /usr/bin.
 #
-# /usr/bin/claude, /usr/bin/codex, /usr/bin/qwen,
-# /usr/bin/kimi, /usr/bin/copilot, /usr/bin/grok, /usr/bin/agent,
-# /usr/bin/cursor-agent, /usr/bin/opencode and /usr/bin/vibe are all
-# symlinks to this file. It dispatches on $0's basename. ONE script instead
-# of ten near-identical ones because the environment every runtime needs
-# (NODE_PATH / PATH / PYTHONPATH pointing into /opt/duduclaw/runtimes) is
-# the same three lines in each -- ten copies would be ten places for
-# that to drift.
+# /usr/bin/codex, /usr/bin/qwen, /usr/bin/kimi, /usr/bin/opencode, and
+# /usr/bin/vibe are symlinks to this file. It dispatches on $0's basename and
+# configures NODE_PATH / PATH / PYTHONPATH for /opt/duduclaw/runtimes.
 #
-# Kiro CLI has NO entry and no /usr/bin name on purpose: it is not in the
-# bundle (1 GB, see MANIFEST.txt's `skipped:` line), and duduclaw's runtime
-# detection is file-existence based, so a stub here would make the
-# dashboard/OOBE report Kiro as installed. The platform's runtime catalog
-# shows its vendor install command (and Kiro's own ToS caveat about
-# third-party harnesses); that installer lands in $HOME/.local/bin, which
-# the gateway probes.
-#
-# WHY WRAPPERS AT ALL, rather than symlinking /usr/bin/claude straight at
-# node_modules/.bin/claude:
-#   * NODE_PATH. The npm tree under /opt/duduclaw/runtimes is not on any
-#     default resolution path. Several of these CLIs `require()` optional
-#     peers at runtime (platform packages, keytar, sharp) and resolve them
-#     relative to process.cwd() or the entry file's realpath -- a bare
-#     symlink from /usr/bin resolves its realpath into the bundle and mostly
-#     works, but "mostly" is not a contract, and NODE_PATH makes it one.
-#   * PATH. Every one of these agents shells out (rg, git, the sibling
-#     runtimes). Putting /opt/duduclaw/runtimes/bin ahead of the inherited
-#     PATH is what makes `grok` reachable from inside `claude`'s bash tool.
-#   * Honest failure. A component that is not in this image's bundle (see
-#     MANIFEST.txt's `skipped:` lines) must say so and say what to do about
-#     it -- not die with 127/ENOENT.
-#
-# `duduclaw`'s own runtime detection (crates/duduclaw-core, which_cli)
-# searches /usr/bin among other places, so these symlinks are what makes
-# `duduclaw` see the bundled runtimes at all.
+# Commercial/proprietary CLIs (Claude Code, GitHub Copilot, Grok Build,
+# Cursor agent, and Kiro CLI) are NOT bundled and deliberately have NO
+# /usr/bin entry or stub here: duduclaw's runtime detection is file-existence
+# based, so a stub would falsely report them as installed in the dashboard
+# and OOBE. Users install them online into /data/duduclaw via Dashboard/CLI.
 set -eu
 
 RT=/opt/duduclaw/runtimes
 SELF="$(basename "$0")"
 
-# Everything below writes credentials into $HOME. The gateway gets
-# HOME=/data/duduclaw from its 20-home.conf drop-in (duduclaw-firstboot);
-# an interactive shell does NOT, so a human running `claude` over SSH as
-# root would otherwise scatter tokens into /root -- on a read-only root.
-# Default it here so both paths land in the same durable place, without
-# overriding a HOME that was set deliberately.
+# Default HOME to /data/duduclaw when invoked from a root shell whose HOME is
+# unset or /root (read-only rootfs), without overriding an explicit HOME.
 if [ "${HOME:-}" = "" ] || [ "${HOME}" = "/root" ]; then
     if [ -d /data/duduclaw ]; then
         HOME=/data/duduclaw
@@ -54,19 +25,9 @@ if [ "${HOME:-}" = "" ] || [ "${HOME}" = "/root" ]; then
     fi
 fi
 
-# Rootless gateway (2026-10-15): /data/duduclaw belongs to uid 1000, the
-# uid every AI employee runs as. A vendor CLI started as root with that
-# HOME would load settings, hooks and plugins uid 1000 can write (Claude
-# Code's settings.json hooks run shell commands), i.e. root code execution
-# for anyone who controls the gateway's uid. So a root caller is re-executed
-# as the gateway account; credentials still land in the same home. Root
-# with its own HOME (not /data/duduclaw) is left alone.
-# --no-new-privs; and without a terminal on stdin the CLI also runs in a
-# new session (setsid -w, util-linux) so nothing it starts holds the root
-# shell's tty. Interactive TUIs (claude, codex...) need the terminal and
-# keep it; there the kernel's TIOCSTI restriction (CONFIG_LEGACY_TIOCSTI=n,
-# dev.tty.legacy_tiocsti=0) is what stops hooks or MCP servers typing into
-# the root shell.
+# Rootless gateway (2026-10-15): /data/duduclaw belongs to uid 1000
+# (duduclaw). Re-execute root callers as the gateway account before reading
+# config/hooks under that HOME.
 if [ "$(id -u)" = 0 ] && [ "${HOME:-}" = /data/duduclaw ] && [ -z "${DUDUCLAW_RUNTIME_EXEC_DROPPED:-}" ]; then
     DUDUCLAW_RUNTIME_EXEC_DROPPED=1
     export DUDUCLAW_RUNTIME_EXEC_DROPPED
@@ -81,29 +42,17 @@ export NODE_PATH
 PATH="$RT/bin:$PATH"
 export PATH
 
-# Print the "this one is not in the image" message. Kept in one place so
-# every skipped component reads the same and none of them can quietly
-# become a silent failure. Exits 127 (command not found) so scripts and
-# `duduclaw`'s own detection treat it as absent rather than as a crash.
 absent() {
     name="$1"
     hint="$2"
     cat >&2 <<EOF
-${name}: not bundled in this DuDuClaw OS image.
+${name}: not present in /opt/duduclaw/runtimes.
 
 ${hint}
-
-（此 runtime 未內建於映像；請依上方指令自行安裝到 /data/duduclaw，
-  該分割區在系統更新時不會被覆寫。）
 EOF
     exit 127
 }
 
-# node_modules/.bin/<entry> — the entry is either a native ELF (claude) or
-# a JS file with a `#!/usr/bin/env node` shebang (the other five). Exec it
-# directly and both work: PATH above already contains /usr/bin, where
-# meta-oe's nodejs_22.23.2 installs `node`, so the shebang resolves. The
-# node fallback covers an entry that ships without a shebang.
 run_node_cli() {
     entry="$RT/node_modules/.bin/$1"
     shift
@@ -124,31 +73,11 @@ run_bin() {
 }
 
 case "$SELF" in
-    claude)   run_node_cli claude "$@" ;;
     codex)    run_node_cli codex "$@" ;;
     qwen)     run_node_cli qwen "$@" ;;
     kimi)     run_node_cli kimi "$@" ;;
-    copilot)  run_node_cli copilot "$@" ;;
-
-    grok)     run_bin grok "$@" ;;
     opencode) run_bin opencode "$@" ;;
 
-    # `agent` is Cursor's own preferred command name (its installer symlinks
-    # cursor-agent to `agent`). Both names land here; both reach the same
-    # launcher, which is a bash script that execs its OWN bundled node
-    # v24.5.0 against index.js -- deliberately not the image's node 22.
-    agent|cursor-agent)
-        target="$RT/cursor-agent/cursor-agent"
-        [ -x "$target" ] || absent "$SELF" \
-            "  curl https://cursor.com/install -fsS | bash   # installs into \$HOME/.local"
-        exec "$target" "$@"
-        ;;
-
-    # mistral-vibe is a `pip install --target` tree, not a venv: no
-    # pyvenv.cfg, no interpreter of its own, nothing path-dependent. It needs
-    # exactly one thing -- PYTHONPATH -- and the image's own /usr/bin/python3
-    # (oe-core python3 3.14.5, the interpreter the wheels in that tree were
-    # resolved for).
     vibe)
         entry="$RT/python/bin/vibe"
         if [ ! -e "$entry" ]; then

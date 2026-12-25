@@ -42,7 +42,7 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
   <LinkCard
     title="ハードウェア要件"
     href={base + 'os/guides/hardware-requirements/'}
-    description="x86-64-v3 / UEFI / SSD の必須条件、Live ISO とインストール後 WIC の Secure Boot 境界、推奨ミニ PC。"
+    description="x86-64-v3 / UEFI / SSD の必須条件、Live ISO とインストール後 WIC の Secure Boot・TPM2-LUKS 境界、実機検証待ち項目。"
   />
   <LinkCard
     title="アプリ互換レイヤ"
@@ -82,7 +82,7 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
   <LinkCard
     title="OS プロジェクトと信頼チェーン"
     href={base + 'os/readme/#trust'}
-    description="DuDuClaw OS v0.6.0 のイメージ構成、Secure Boot＋dm-verity 信頼チェーン、rootless 権限モデル。"
+    description="公開版 v0.6.0（Secure Boot＋dm-verity）および v1.0.0 GA 候補（TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）の信頼チェーンとアップグレード境界。"
   />
   <LinkCard
     title="ガイド"

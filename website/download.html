@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>下載 DuDuClaw OS v0.6.0</title>
-<meta name="description" content="DuDuClaw OS v0.6.0 下載：桌面版與基礎版（精簡 Live）、Live 安裝器 ISO 與整碟 WIC 映像、真實 x86-64 硬體與 QEMU 目標，共六個主要映像資產；寫入目標碟的 WIC 映像已啟用 Secure Boot 與 dm-verity（Live 安裝器 ISO 本身為未簽安裝環境）；二進位／映像檔附獨立 .sha256 與 .minisig，.manifest.json 附 .minisig 且雜湊收錄於已簽章之 SHA256SUMS。">
+<title>下載 DuDuClaw OS v0.6.0（v1.0.0 GA 候選收斂中）</title>
+<meta name="description" content="DuDuClaw OS 最新公開版 v0.6.0 下載：桌面版與基礎版（精簡 Live）、Live 安裝器 ISO（未簽安裝環境）與整碟 WIC 映像（UEFI Secure Boot PE 簽章＋dm-verity）、真實 x86-64 硬體與 QEMU 目標，共六個主要映像資產（均附 .sha256 與 .minisig）；維護 SSH（duduclaw-maint）僅限桌面版；v1.0.0 GA 候選版（平台 1.89.0、TPM2-LUKS、Node Mesh）已完成隔離 swtpm 驗收，法務與資安收斂中。">
 <meta name="robots" content="index, follow">
 <link rel="canonical" href="https://os.duduclaw.dudustudio.monster/download.html">
 <link rel="alternate" hreflang="zh-TW" href="https://os.duduclaw.dudustudio.monster/download.html">
@@ -16,7 +16,7 @@
   "@type": "BreadcrumbList",
   "itemListElement": [
     { "@type": "ListItem", "position": 1, "name": "DuDuClaw OS", "item": "https://os.duduclaw.dudustudio.monster/" },
-    { "@type": "ListItem", "position": 2, "name": "下載 v0.6.0", "item": "https://os.duduclaw.dudustudio.monster/download.html" }
+    { "@type": "ListItem", "position": 2, "name": "下載 v0.6.0（最新公開版）", "item": "https://os.duduclaw.dudustudio.monster/download.html" }
   ]
 }
 </script>
@@ -24,14 +24,14 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="DuDuClaw OS">
 <meta property="og:locale" content="zh_TW">
-<meta property="og:title" content="下載 DuDuClaw OS v0.6.0">
+<meta property="og:title" content="下載 DuDuClaw OS v0.6.0（v1.0.0 GA 候選收斂中）">
 <meta property="og:description" content="六個主要映像資產、SHA-256 與 minisign 簽章、燒錄步驟與硬體條件都在同一頁。">
 <meta property="og:image" content="https://os.duduclaw.dudustudio.monster/assets/brand/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="DuDuClaw OS：嘟嘟數位科技有限公司 AI Systems &amp; Security 產品線下，DuDuClaw 專用值班機與核心隔離基座">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="下載 DuDuClaw OS v0.6.0">
+<meta name="twitter:title" content="下載 DuDuClaw OS v0.6.0（v1.0.0 GA 候選收斂中）">
 <meta name="twitter:description" content="六個主要映像資產、SHA-256 與 minisign 簽章、燒錄步驟與硬體條件都在同一頁。">
 <meta name="twitter:image" content="https://os.duduclaw.dudustudio.monster/assets/brand/og.png">
 <meta name="twitter:image:alt" content="DuDuClaw OS：嘟嘟數位科技有限公司 AI Systems &amp; Security 產品線下，DuDuClaw 專用值班機與核心隔離基座">
@@ -43,9 +43,6 @@
 <meta name="theme-color" content="#F5F4F0" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0B1E33" media="(prefers-color-scheme: dark)">
 
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="assets/css/site.css">
 <script>
 /* Applies the stored theme before first paint and marks JS as available. */
@@ -167,11 +164,10 @@
   <div class="wrap">
     <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/tag/v0.6.0" rel="noopener">
       <span class="dot" aria-hidden="true"></span>
-      <strong>v0.6.0</strong>
+      <strong>最新公開版 v0.6.0</strong>
       <span>2026-12-23</span>
       <span>內嵌平台 1.88.0</span>
-      <span>Linux 6.18</span>
-      <span>pre-GA 預覽版</span>
+      <span>v1.0.0 GA 候選（平台 1.89.0）法務與資安收斂中</span>
       <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow"></use></svg>
     </a>
   </div>
@@ -183,14 +179,15 @@
     <div class="wrap">
       <div class="page-head-inner bar">
       <h1>下載 DuDuClaw OS v0.6.0</h1>
-      <p>先依試用目的選桌面版或基礎版（精簡 Live），再選 QEMU／真機目標與安裝形式。每份二進位／映像檔皆附獨立 <code>.sha256</code> 與 <code>.minisig</code>，<code>.manifest.json</code> 附 <code>.minisig</code> 且其雜湊收錄於已簽章之 <code>SHA256SUMS</code>；寫入前請驗證並備份目標硬碟。</p>
+      <p>目前公開且經校驗之最新發布版為 <strong>v0.6.0</strong>（2026-12-23，內嵌平台 1.88.0，六分割區 A/B 基線）；<strong>v1.0.0 GA 候選版</strong>（內嵌平台 1.89.0、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）已完成隔離 <code>swtpm</code> 驗收，正進行發版前法務與資安收斂，正式發版後將切換本頁下載。每份二進位／映像檔皆附獨立 <code>.sha256</code> 與 <code>.minisig</code>，寫入前請驗證並備份目標硬碟。</p>
       <div class="badge-row">
-        <span class="pill">2026-12-23 發布</span>
+        <span class="pill">最新公開版 v0.6.0（2026-12-23）</span>
         <span class="pill">內嵌平台 1.88.0</span>
+        <span class="pill">v1.0.0 GA 候選（平台 1.89.0）收斂中</span>
         <span class="pill">Linux 6.18</span>
         <span class="pill">Yocto Project 6.0 「wrynose」</span>
         <span class="pill">Secure Boot + dm-verity</span>
-        <span class="pill">Apache-2.0</span>
+        <span class="pill">建置層與自研元件 Apache-2.0</span>
       </div>
       </div>
     </div>
@@ -201,12 +198,14 @@
       <div class="notice bar">
         <h2>下載前先知道這幾件事</h2>
         <ul>
-          <li><strong>v0.6.0 是 pre-GA 預覽版</strong>，<code>v1.0.0</code> 是第一個 GA 里程碑（規劃補齊 TPM2-LUKS 磁碟加密與實機 G7 驗收）。拿來當生產環境的唯一一台機器並不合適。</li>
-          <li><strong>已於 QEMU OVMF 驗證 Secure Boot 與 dm-verity 開機</strong>，尚未完成真實 x86-64 硬體覆核。<code>duduclaw-qemux86-64</code> 桌面映像已於 QEMU OVMF 開機至登入提示（根檔案系統以唯讀 <code>dm-0</code> 掛載）並驗證 <code>llama-server</code> CPU 推論；三組出貨產物均已檢查六分割區 GPT、ESP 註冊資料、EFI 簽章、dm-verity roothash 與 Live ISO 內嵌 WIC 逐位元組相符。<code>duduclaw-genericx86-64</code>（Intel N305／AMD Ryzen 7 8845HS）尚待實機覆核。</li>
-          <li><strong>六分割區佈局與單向升級</strong>：v0.4.0 起 gateway 以一般帳號 <code>duduclaw</code> 執行，裝置開過 v0.4.0 以上映像即不能退回 v0.3.0 或更早版本。v0.6.0 起採用含 verity 的六分割區 GPT，既有四分割區舊機（v0.4.0／v0.5.0）須以安裝器重裝；六分割區 v0.6.0 為後續 v1.0.0 GA 的 A/B 升級基線。</li>
-          <li><strong>維護模式 SSH 預設關閉（僅桌面版含 <code>duduclaw-maint</code>）</strong>：兩版預設皆關閉 SSH；v0.5.0 起桌面版（<code>duduclaw-image-appliance</code>）出貨 <code>duduclaw-maint</code> 受限維護帳號，管理員從後台為每次維護時段匯入暫存公鑰後開放 22 埠，禁止 root、密碼登入與連接埠轉送，關閉時段即撤銷公鑰並結束連線。精簡基礎版（<code>duduclaw-image-ab</code>）不含 <code>duduclaw-maint</code> 維護套件。</li>
-          <li><strong>Live ISO（未簽安裝環境）與安裝後系統（WIC，Secure Boot＋dm-verity）分開計入信任鏈</strong>：Live 安裝器 ISO（<code>.live-desktop.iso</code>／<code>.live.iso</code>）本身以 <code>boot.conf</code> 載入未簽 <code>bzImage</code> 且不含自動註冊，從 USB 開機跑安裝精靈前請於韌體關閉 Secure Boot；寫入目標 SSD 的內嵌 WIC 與獨立 <code>.wic.zst</code> 才包含 PE 簽章 UKI、dm-verity 與 ESP <code>PK/KEK/db</code> 註冊檔，安裝完成切回硬碟首開時可在 Setup Mode 自動註冊金鑰（若不註冊亦可維持關閉 Secure Boot）。TPM2-LUKS 留待 v1.0.0 GA。</li>
+          <li><strong>現行公開下載為 v0.6.0（pre-GA 預覽版，內嵌平台 <code>1.88.0</code>）</strong>：下方六個直連資產皆指向已上線、可驗簽之 <code>v0.6.0</code> GitHub Release（零 404）。<code>duduclaw-qemux86-64</code> 已於 QEMU OVMF 啟用 Secure Boot 與 dm-verity 開機至登入提示（唯讀 <code>dm-0</code> 根檔案系統）並驗證無 GPU 下 <code>llama-server</code> CPU 推論；三組產物皆通過六分割區 GPT、ESP 註冊資料、EFI 簽章、dm-verity roothash 靜態查核與 Live ISO 內嵌 WIC 逐位元組比對。<em>（v0.6.0 尚未啟用 TPM2-LUKS。）</em></li>
+          <li><strong>v1.0.0 GA 候選版（內嵌平台 <code>1.89.0</code>、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）正進行發版前法務與資安收斂</strong>：已完成隔離 <code>swtpm</code> 驗收（導入無 <code>-y1-bringup</code> 之 GA 版本線 <code>1.89.0</code>、工廠預備 <code>/data</code> LUKS2 綁定 PCR 7 + Signed PCR 11、既有 ext4 升級保留格式，以及桌面版 Node Mesh 原語），待法務與資安收斂並正式發版後，本頁下載連結、精確位元組數與 QR Code 將統一切換至 <code>v1.0.0</code>。</li>
+          <li><strong>Live ISO（未簽安裝環境）與落盤目標碟 WIC 信任鏈嚴格分界</strong>：Live 安裝器 ISO（<code>.live-desktop.iso</code>／<code>.live.iso</code>）本身以 <code>boot.conf</code> 載入<strong>未簽章 <code>bzImage</code></strong> 且<strong>無自動註冊</strong>，從 USB 開機跑安裝精靈前請先於韌體關閉 Secure Boot；寫入目標 SSD 的內嵌 WIC 與獨立 <code>.wic.zst</code> 才包含 <strong>UEFI Secure Boot PE 簽章 UKI</strong>、<strong>SHA-256 dm-verity</strong>（六分割區 GPT）與 ESP <code>PK/KEK/db</code> 註冊檔（<code>v1.0.0 GA</code> 正式版再加入 TPM2-LUKS PCR 7 + Signed PCR 11）。</li>
+          <li><strong>待實體機覆核清單（誠實標註）</strong>：v0.6.0 QEMU OVMF 驗收與 v1.0.0 GA 候選隔離 <code>swtpm</code> 驗收皆屬虛擬化／靜態環境；<strong>Intel N305 與 AMD Ryzen 7 8845HS 實機開機與安裝、實體 dTPM／fTPM 註冊與解鎖、iGPU Vulkan（Intel ANV／AMD RADV）實際卸載與效能、HDMI／DP 音訊、Intel BE200 Wi-Fi 7、無螢幕開機、KVM／Windows 虛擬機、雙螢幕 DRM 與多輪重啟網卡穩定性皆列於待實體機覆核清單</strong>。</li>
+          <li><strong>六分割區佈局與單向升級</strong>：v0.4.0 起 gateway 以一般帳號 <code>duduclaw</code> 執行，裝置開過 v0.4.0 以上映像即不能退回 <code>1.73.4-y1-bringup</code> 以下版本。四分割區舊機（v0.4.0／v0.5.0）須以安裝器重裝進入六分割區佈局；六分割區 v0.6.0 為後續 v1.0.0 GA 的 A/B 升級基線。</li>
+          <li><strong>維護模式 SSH 預設關閉（僅限桌面版 <code>duduclaw-image-appliance</code>）</strong>：兩版預設皆關閉 SSH；桌面版出貨 <code>duduclaw-maint</code> 受限維護帳號（管理員從後台為每次維護時段匯入暫存公鑰後開放 22 埠，禁止 root、密碼登入與連接埠轉送，關閉時段即撤銷公鑰並結束連線）。精簡基礎版（<code>duduclaw-image-ab</code>）不含 <code>duduclaw-maint</code> 維護套件。</li>
           <li><strong>目標機需要 UEFI</strong>、支援 AVX2 的 x86-64 CPU 與一顆 SSD。arm64 機器（Apple Silicon、樹莓派）不能用。</li>
+          <li><strong>授權邊界與預設外連端點</strong>：DuDuClaw-OS 建置層（<code>meta-duduclaw</code>）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL／LGPL／MIT／BSD／OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 <code>/usr/share/licenses</code>、SPDX SBOM 與 <code>WRITTEN-OFFER.txt</code>）。OS 預設外連端點為 GitHub Releases、Flathub 線上安裝及商業授權模式下之控制平面，<strong>開源模式不強制外連</strong>。</li>
         </ul>
       </div>
     </div>
@@ -225,14 +224,14 @@
         </article>
         <article class="card">
           <h3>只要精簡 gateway 值班機</h3>
-          <p>選基礎版（精簡 Live，檔名含 <code>.live.</code>）。同樣的六分割區 A/B、Secure Boot、dm-verity 與桌面殼加 gateway，防火牆與桌面版相同、SSH 預設關閉；不含應用層、九套 AI CLI、llama.cpp 與桌面版專屬的 <code>duduclaw-maint</code> 維護套件。</p>
+          <p>選基礎版（精簡 Live，檔名含 <code>.live.</code>）。同樣的六分割區 A/B、UEFI Secure Boot、dm-verity 與桌面殼加 gateway，防火牆與桌面版相同、SSH 預設關閉；不含應用層、九套 AI CLI、llama.cpp 與桌面版專屬的 <code>duduclaw-maint</code> 維護套件。</p>
         </article>
         <article class="card">
           <h3>想直接寫進整顆碟</h3>
           <p>選整碟映像（<code>.wic.zst</code>）。解壓之後以 <code>dd</code> 或 <code>bmaptool</code> 寫進目標硬碟，跳過安裝精靈。</p>
         </article>
       </div>
-      <p style="margin-top:20px;color:var(--muted)">機器維度也要選對：<code>duduclaw-qemux86-64</code> 是 QEMU 測試目標，v0.6.0 桌面映像已於 QEMU OVMF 驗證 Secure Boot 與 dm-verity 開機；<code>duduclaw-genericx86-64</code> 是真實硬體目標，在 QEMU 上開不起來，本版已完成建置、靜態信任鏈查核與封裝，實機開機尚待覆核。</p>
+      <p style="margin-top:20px;color:var(--muted)">機器維度也要選對：<code>duduclaw-qemux86-64</code> 是 QEMU 測試目標，v0.6.0 桌面映像已於 QEMU OVMF 驗證 Secure Boot 與 dm-verity 開機；<code>duduclaw-genericx86-64</code> 是真實硬體目標（Intel N305／AMD Ryzen 7 8845HS），在 QEMU 上開不起來，實機開機與 iGPU Vulkan 效能列於待實體機覆核清單。</p>
     </div>
   </section>
 
@@ -241,8 +240,8 @@
     <div class="wrap">
       <div class="section-head">
         <span class="eyebrow">資產</span>
-        <h2>依版本與機器目標下載</h2>
-        <p>下面六列全部是直連 GitHub Release 的主要映像網址（每份皆低於 2 GiB）。用篩選器縮小範圍，或者直接往下捲看完整清單。</p>
+        <h2>下載現行公開版 v0.6.0 資產</h2>
+        <p>下面六列全部直連已公開且經校驗之 <code>v0.6.0</code> GitHub Release 主要映像網址（每份皆低於 2 GiB，零 404）。待 <code>v1.0.0 GA</code> 完成法務與資安收斂正式發版後，本區塊將切換至 <code>v1.0.0</code>。</p>
       </div>
 
       <p class="dl-notice">
@@ -284,8 +283,8 @@
           <div class="asset-meta">
             <div class="badge-row">
               <span class="pill pill-accent">桌面版</span>
-              <span class="pill">安裝器 ISO</span>
-              <span class="pill pill-warn">真機目標，靜態驗證通過、實機待覆核</span>
+              <span class="pill">安裝器 ISO（未簽 Live 環境）</span>
+              <span class="pill pill-warn">真機目標，靜態驗證通過、列於待實體機覆核清單</span>
             </div>
             <p class="asset-name">duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso</p>
             <p class="asset-sub">
@@ -311,7 +310,7 @@
           <div class="asset-meta">
             <div class="badge-row">
               <span class="pill pill-accent">桌面版</span>
-              <span class="pill">安裝器 ISO</span>
+              <span class="pill">安裝器 ISO（未簽 Live 環境）</span>
               <span class="pill pill-ok">內嵌 WIC 逐位元組核對通過</span>
             </div>
             <p class="asset-name">duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso</p>
@@ -338,8 +337,8 @@
           <div class="asset-meta">
             <div class="badge-row">
               <span class="pill pill-accent">桌面版</span>
-              <span class="pill">整碟映像</span>
-              <span class="pill pill-warn">真機目標，靜態信任鏈通過、實機待覆核</span>
+              <span class="pill">整碟映像 WIC（Secure Boot＋dm-verity）</span>
+              <span class="pill pill-warn">真機目標，靜態信任鏈通過、列於待實體機覆核清單</span>
             </div>
             <p class="asset-name">duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst</p>
             <p class="asset-sub">
@@ -365,7 +364,7 @@
           <div class="asset-meta">
             <div class="badge-row">
               <span class="pill pill-accent">桌面版</span>
-              <span class="pill">整碟映像</span>
+              <span class="pill">整碟映像 WIC（Secure Boot＋dm-verity）</span>
               <span class="pill pill-ok">QEMU OVMF 開機驗證通過</span>
             </div>
             <p class="asset-name">duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst</p>
@@ -391,9 +390,9 @@
         <article class="asset" data-edition="base" data-form="iso" data-machine="generic">
           <div class="asset-meta">
             <div class="badge-row">
-              <span class="pill">基礎版（精簡 Live）</span>
-              <span class="pill">安裝器 ISO</span>
-              <span class="pill pill-warn">真機目標，靜態驗證通過、實機待覆核</span>
+              <span class="pill">基礎版（精簡 Live，不含 duduclaw-maint）</span>
+              <span class="pill">安裝器 ISO（未簽 Live 環境）</span>
+              <span class="pill pill-warn">真機目標，靜態驗證通過、列於待實體機覆核清單</span>
             </div>
             <p class="asset-name">duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso</p>
             <p class="asset-sub">
@@ -418,9 +417,9 @@
         <article class="asset" data-edition="base" data-form="wic" data-machine="generic">
           <div class="asset-meta">
             <div class="badge-row">
-              <span class="pill">基礎版（精簡 Live）</span>
-              <span class="pill">整碟映像</span>
-              <span class="pill pill-warn">真機目標，靜態信任鏈通過、實機待覆核</span>
+              <span class="pill">基礎版（精簡 Live，不含 duduclaw-maint）</span>
+              <span class="pill">整碟映像 WIC（Secure Boot＋dm-verity）</span>
+              <span class="pill pill-warn">真機目標，靜態信任鏈通過、列於待實體機覆核清單</span>
             </div>
             <p class="asset-name">duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst</p>
             <p class="asset-sub">
@@ -460,7 +459,7 @@
         </div>
         <div class="qr-body">
           <h3 id="qr-title">用手機帶走下載連結</h3>
-          <p>這張碼是預設推薦資產的直連網址：桌面版安裝器 ISO、真實 x86-64 硬體目標。手機掃了可以先存起來，再到要燒錄隨身碟的那台電腦上打開；映像檔 1.94 GiB，不建議直接下載到手機。</p>
+          <p>這張 QR Code 編碼的是目前公開版 v0.6.0 預設推薦資產之直連網址：桌面版安裝器 ISO、真實 x86-64 硬體目標（1.94 GiB）。手機掃描存檔後再於電腦開啟下載；待 v1.0.0 GA 正式發版後將以 <code>segno 1.6.6</code> 重生切換。</p>
           <p class="qr-file">duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso</p>
           <button class="btn btn-ghost btn-sm needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso">
             <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
@@ -469,7 +468,7 @@
         </div>
       </section>
 
-      <p class="empty-note" id="asset-empty" hidden>目前的篩選沒有對應的資產。v0.6.0 的基礎版（精簡 Live）僅提供真實 x86-64 硬體目標（無 QEMU 基礎版映像）。</p>
+      <p class="empty-note" id="asset-empty" hidden>目前的篩選沒有對應的資產。基礎版（精簡 Live）僅提供真實 x86-64 硬體目標（無 QEMU 基礎版映像）。</p>
 
       <p style="margin-top:20px;color:var(--muted);font-size:14.5px">三組目標另附 A/B OTA 所需的 <code>.slot-b.efi</code>、<code>.verity-x86-64.raw</code>、<code>.verity-x86-64.roothash</code>、<code>.manifest.json</code> 與總表 <code>SHA256SUMS</code>／<code>SHA256SUMS.minisig</code>，全部資產列在 <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/tag/v0.6.0" rel="noopener">v0.6.0 Release 頁</a>。</p>
     </div>
@@ -490,7 +489,7 @@
           <svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg>
           minisign 公鑰
         </h3>
-        <p style="color:var(--muted);margin:8px 0 14px">所有 v0.6.0 資產與 <code>SHA256SUMS</code> 共用同一把公鑰，v0.1.0 到 v0.5.0 也是這一把。</p>
+        <p style="color:var(--muted);margin:8px 0 14px">現行公開版 v0.6.0（與 v0.1.0 至 v0.5.0）以及規劃發行的 v1.0.0 GA 資產與 <code>SHA256SUMS</code> 共用同一把公鑰。</p>
         <div class="code key-block">
           <button class="copy-btn" type="button" data-copy="minisign-key">
             <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
@@ -566,7 +565,7 @@ dd if=duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic \
 
       <ol class="steps-list" style="margin-top:24px">
         <li><strong>zstd 視窗參數</strong>：映像用 <code>--long=27</code> 壓縮（各 <code>.manifest.json</code> 亦有 <code>decompress_hint</code>），解壓指令為 <code>zstd -d --long=27</code>。</li>
-        <li><strong>目標機開機設定</strong>：韌體切到 UEFI 開機。若使用 <strong>Live 安裝器 ISO</strong>，ISO 本身的 <code>boot.conf</code> 載入未簽 <code>bzImage</code> 且不含自動註冊，開機跑安裝精靈前請先於韌體關閉 Secure Boot；安裝器寫入目標硬碟的<strong>內嵌 WIC</strong>（以及直接燒錄的 <code>.wic.zst</code>）包含 PE 簽章 UKI、dm-verity 與 ESP <code>PK/KEK/db</code> 註冊檔，改從目標硬碟首開時可於 Setup Mode 自動註冊自簽金鑰（若不註冊亦可維持關閉 Secure Boot）。</li>
+        <li><strong>目標機開機設定</strong>：韌體切到 UEFI 開機。若使用 <strong>Live 安裝器 ISO</strong>，ISO 本身的 <code>boot.conf</code> 載入未簽 <code>bzImage</code> 且不含自動註冊，開機跑安裝精靈前請先於韌體關閉 Secure Boot；安裝器寫入目標硬碟的<strong>內嵌 WIC</strong>（以及直接燒錄的 <code>.wic.zst</code>）包含 UEFI Secure Boot PE 簽章 UKI、dm-verity 與 ESP <code>PK/KEK/db</code> 註冊檔（<code>v1.0.0 GA</code> 正式版再加入 TPM2-LUKS PCR 7 + Signed PCR 11），改從目標硬碟首開時可於 Setup Mode 自動註冊自簽金鑰（若不註冊亦可維持關閉 Secure Boot）。</li>
         <li><strong>安裝流程</strong>：ISO 開機後是圖形安裝精靈，選碟、確認、看寫入進度、重開。第一次開機接著跑首次設定精靈。</li>
       </ol>
     </div>
@@ -588,7 +587,7 @@ dd if=duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic \
         <article class="card">
           <span class="card-icon"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-power"></use></svg></span>
           <h3>UEFI 開機</h3>
-          <p>Live 安裝器 ISO 為未簽 <code>bzImage</code>，開 USB 安裝時須先關閉 Secure Boot；寫入目標碟的 WIC 映像含 PE 簽章 UKI 與 <code>PK/KEK/db</code>，可於 Setup Mode 首開自動註冊或維持關閉。</p>
+          <p>Live 安裝器 ISO 為未簽 <code>bzImage</code>（無自動註冊），開 USB 安裝時須先關閉 Secure Boot；寫入目標碟的 WIC 映像含 PE 簽章 UKI 與 <code>PK/KEK/db</code>（v1.0.0 GA 候選另含 TPM2-LUKS PCR 7 + Signed PCR 11），可於 Setup Mode 首開自動註冊或維持關閉。</p>
         </article>
         <article class="card">
           <span class="card-icon"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-disk"></use></svg></span>
@@ -611,7 +610,7 @@ dd if=duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic \
       <div class="grid grid-2">
         <article class="card">
           <h3>要回舊版</h3>
-          <p style="margin:8px 0 16px">v0.5.0（2026-12-23 發布，內嵌平台 1.88.0）與更早的版本仍然留在 Releases，驗簽方式與釘選公鑰相同。開過 v0.4.0 以上映像的裝置不能經 A/B 更新退回 v0.3.0 或更早版本；四分割區舊機進入六分割區 v0.6.0 須重新安裝。</p>
+          <p style="margin:8px 0 16px">v0.5.0（2026-12-23 發布，內嵌平台 1.88.0）與更早的版本仍然留在 Releases，驗簽方式與釘選公鑰相同。開過 v0.4.0 以上映像的裝置不能經 A/B 更新退回 <code>1.73.4-y1-bringup</code> 以下版本；四分割區舊機進入六分割區 v0.6.0 佈局須重新安裝。</p>
           <a class="btn btn-ghost" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/tag/v0.5.0" rel="noopener">
             v0.5.0 Release
             <svg class="icon icon-sm" aria-hidden="true"><use href="#i-external"></use></svg>
@@ -632,7 +631,7 @@ dd if=duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic \
   <section class="cta" aria-labelledby="download-next-title">
     <div class="wrap cta-inner">
       <h2 id="download-next-title">下載後，從驗簽與入門指南開始</h2>
-      <p>請先備份、確認目標碟與 pre-GA 驗證範圍。遇到問題時附上版本與機器目標，方便追蹤。</p>
+      <p>請先備份、確認目標碟、Live ISO／WIC 信任鏈邊界與待實體機覆核清單。遇到問題時附上版本與機器目標，方便追蹤。</p>
       <div class="hero-cta"><a class="btn btn-primary" href="docs/os/readme/">閱讀入門文件</a><a class="btn btn-ghost" href="https://github.com/zhixuli0406/DuDuClaw-OS/issues" rel="noopener">回報試用問題</a></div>
     </div>
   </section>
@@ -685,7 +684,8 @@ dd if=duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic \
     </div>
     <p class="footer-legal">
       <span>© 2026 嘟嘟數位科技有限公司</span>
-      <span>DuDuClaw OS 以 Apache License 2.0 釋出</span>
+      <span>DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 <code>/usr/share/licenses</code>、SPDX SBOM 與 <code>WRITTEN-OFFER.txt</code>；站點字型 Nunito Sans 採自託管 <a href="assets/fonts/OFL.txt">OFL-1.1</a>）</span>
+      <span>OS 預設外連端點：GitHub Releases、Flathub 線上安裝、商業授權模式下之控制平面（開源模式不強制外連）</span>
       <span>Linux® 是 Linus Torvalds 的註冊商標</span>
       <a href="https://www.dudustudio.monster/privacy.html" rel="noopener">隱私權政策</a>
       <a href="https://www.dudustudio.monster/terms.html" rel="noopener">服務條款</a>

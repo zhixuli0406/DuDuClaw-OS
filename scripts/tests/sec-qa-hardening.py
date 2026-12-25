@@ -1360,7 +1360,27 @@ class TestH05PlaintextAntiDowngradeLock(unittest.TestCase):
             self.assertEqual(st_fail["mode"], "error")
             self.assertEqual(st_fail["detail"], "anti-downgrade-seal-failed")
             self.assertEqual(crypt_ops.read_text().splitlines(), ["attach", "detach"])
-            self.assertIn("-C o 0x01400001", nvread_log.read_text())
+            self.assertIn("-C o 0x018DC001", nvread_log.read_text())
+
+            # Verify default TPM_SEAL_NV_INDEX in both scripts falls in TCG Owner-defined NV range
+            # (0x01800000..0x01BFFFFF) and duduclaw-data-open.bb explicitly RDEPENDS on tpm2-tools.
+            nv_defaults = {}
+            for name in ("duduclaw-data-open.sh", "duduclaw-data-open-generator"):
+                src = (DATA_OPEN_DIR / name).read_text()
+                m = re.search(r'^TPM_SEAL_NV_INDEX="\$\{DUDUCLAW_TPM_SEAL_NV_INDEX:-(0x[0-9A-Fa-f]+)\}"', src, re.M)
+                self.assertIsNotNone(m, f"missing default TPM_SEAL_NV_INDEX in {name}")
+                nv_val = int(m.group(1), 16)
+                self.assertGreaterEqual(nv_val, 0x01800000, f"{name} NV index below TCG Owner NV range: {m.group(1)}")
+                self.assertLessEqual(nv_val, 0x01BFFFFF, f"{name} NV index above TCG Owner NV range: {m.group(1)}")
+                nv_defaults[name] = m.group(1)
+            self.assertEqual(nv_defaults["duduclaw-data-open.sh"], "0x018DC001")
+            self.assertEqual(nv_defaults["duduclaw-data-open-generator"], "0x018DC001")
+            bb_data_open = (RECIPES / "duduclaw-data-open" / "duduclaw-data-open.bb").read_text()
+            self.assertRegex(
+                bb_data_open,
+                re.compile(r'^RDEPENDS:\$\{PN\}\s*\+=\s*"[^"]*\btpm2-tools\b', re.M),
+                "missing tpm2-tools RDEPENDS",
+            )
 
             # Case 2: NV seal write + owner-hierarchy read-back succeeds -> reports luks-unlocked ok.
             crypt_ops.unlink()

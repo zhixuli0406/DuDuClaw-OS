@@ -93,4 +93,4 @@ FILES:${PN} += " \
     ${systemd_system_unitdir}/duduclaw-data-status.service \
 "
 
-RDEPENDS:${PN} += "bash coreutils findutils systemd systemd-crypt systemd-extra-utils util-linux-blkid util-linux-findmnt util-linux-lsblk e2fsprogs-mke2fs e2fsprogs-tune2fs"
+RDEPENDS:${PN} += "bash coreutils findutils systemd systemd-crypt systemd-extra-utils tpm2-tools util-linux-blkid util-linux-findmnt util-linux-lsblk e2fsprogs-mke2fs e2fsprogs-tune2fs"

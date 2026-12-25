@@ -11,7 +11,8 @@ PUBLIC_KEY=/run/systemd/tpm2-pcr-public-key.pem
 SIGNATURE=/run/systemd/tpm2-pcr-signature.json
 HANDOFF=/run/duduclaw-data-handoff
 STATUS_FILE=/run/duduclaw-tpm-status.json
-TPM_SEAL_NV_INDEX="${DUDUCLAW_TPM_SEAL_NV_INDEX:-0x01400001}"
+# TCG TPM 2.0 Owner-defined NV handle range: 0x01800000-0x01BFFFFF.
+TPM_SEAL_NV_INDEX="${DUDUCLAW_TPM_SEAL_NV_INDEX:-0x018DC001}"
 TPM_SEAL_TOKEN="duduclaw-luks2-sealed"
 EFI_SEAL_VAR="${DUDUCLAW_EFI_SEAL_VAR:-/sys/firmware/efi/efivars/DuDuClawLuksSealed-d0d0c1a0-7f01-4a5b-9c2d-e1f000000001}"
 RECOVERY_KEY_DIR="${DUDUCLAW_RECOVERY_KEY_DIR:-/data/system}"

@@ -18,6 +18,92 @@ grep -Fxq 'inherit python3native' "$boot_native" ||
 grep -Fxq 'addtask install after do_prepare_recipe_sysroot' "$boot_native" ||
     fail "systemd-boot-native must prepare its recipe sysroot before do_install"
 
+check_ovmf_tpm_bbappend() {
+    python3 -B - "$1" <<'PYOVMF'
+import sys
+from pathlib import Path
+
+expected = 'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"'
+path = Path(sys.argv[1])
+if not path.is_file():
+    sys.exit(f"missing {path}")
+
+raw_lines = path.read_text(encoding="utf-8").splitlines()
+active_lines = []
+for line in raw_lines:
+    if line.rstrip().endswith("\\"):
+        sys.exit(f"line continuation is not allowed in {path}: {line!r}")
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    active_lines.append(line)
+
+if active_lines != [expected]:
+    sys.exit(f"expected single exact assignment {expected!r}, got {active_lines!r}")
+PYOVMF
+}
+
+ovmf_bbappend=meta-duduclaw/recipes-core/ovmf/ovmf_git.bbappend
+check_ovmf_tpm_bbappend "$ovmf_bbappend" ||
+    fail "ovmf_git.bbappend must contain only the exact PACKAGECONFIG[tpm] assignment"
+
+# Negative fixtures: reject disabled-field matches, extra PACKAGECONFIG fields,
+# backslash continuations, extra assignments, overwrites, clears, overrides,
+# comment-only definitions, weak defaults, and legacy TPM_ENABLE.
+ovmf_fixture="$tmp/ovmf-fixture.bbappend"
+require_ovmf_rejection() {
+    local label="$1"
+    if check_ovmf_tpm_bbappend "$ovmf_fixture" 2>"$tmp/out"; then
+        fail "ovmf_git.bbappend gate accepted invalid case: $label"
+    fi
+}
+printf 'PACKAGECONFIG[tpm] = ",-D TPM2_ENABLE=TRUE,,"\n' > "$ovmf_fixture"
+require_ovmf_rejection "flag only in disable field"
+printf 'PACKAGECONFIG[tpm] = "-D OTHER=TRUE,-D TPM2_ENABLE=TRUE,,"\n' > "$ovmf_fixture"
+require_ovmf_rejection "flag in disable field with other enable flag"
+printf 'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,,,,"'"\n" > "$ovmf_fixture"
+require_ovmf_rejection "7-field PACKAGECONFIG"
+printf '%s\n%s\n' \
+    'PACKAGECONFIG[tpm] = "\' \
+    '-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"' > "$ovmf_fixture"
+require_ovmf_rejection "backslash line continuation in assignment"
+printf '%s\n%s\n' \
+    '# comment \' \
+    'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"' > "$ovmf_fixture"
+require_ovmf_rejection "backslash continuation on comment line"
+printf '%s\n%s\n' \
+    'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,," \' \
+    '# trailing comment' > "$ovmf_fixture"
+require_ovmf_rejection "trailing backslash continuation"
+printf '%s\n%s\n' \
+    'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"' \
+    'PACKAGECONFIG[tpm] = "-D OTHER=TRUE,-D OTHER=FALSE,,"' > "$ovmf_fixture"
+require_ovmf_rejection "subsequent overwrite"
+printf '%s\n%s\n' \
+    'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"' \
+    'PACKAGECONFIG[tpm] = ""' > "$ovmf_fixture"
+require_ovmf_rejection "subsequent clear"
+printf '%s\n%s\n' \
+    'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"' \
+    'PACKAGECONFIG:remove = "tpm"' > "$ovmf_fixture"
+require_ovmf_rejection "extra PACKAGECONFIG:remove assignment"
+printf '%s\n%s\n' \
+    'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"' \
+    'PACKAGECONFIG[tpm]:remove = "-D TPM2_ENABLE=TRUE"' > "$ovmf_fixture"
+require_ovmf_rejection "subsequent :remove override"
+printf '%s\n%s\n' \
+    'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"' \
+    'unset PACKAGECONFIG[tpm]' > "$ovmf_fixture"
+require_ovmf_rejection "subsequent unset"
+printf '# PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"\n' > "$ovmf_fixture"
+require_ovmf_rejection "commented-out assignment"
+printf 'PACKAGECONFIG[tpm] ?= "-D TPM2_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"\n' > "$ovmf_fixture"
+require_ovmf_rejection "weak default assignment"
+printf 'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE -D TPM_ENABLE=TRUE,-D TPM2_ENABLE=FALSE,,"\n' > "$ovmf_fixture"
+require_ovmf_rejection "obsolete TPM_ENABLE flag"
+printf 'PACKAGECONFIG[tpm] = "-D TPM2_ENABLE=TRUE -D TPM2_ENABLE=FALSE,-D TPM2_ENABLE=FALSE,,"\n' > "$ovmf_fixture"
+require_ovmf_rejection "enable field overridden to FALSE"
+
 cat > "$tmp/bin/docker" <<'MOCK'
 #!/bin/sh
 echo 'Docker must not run during plan or dry-run' >&2

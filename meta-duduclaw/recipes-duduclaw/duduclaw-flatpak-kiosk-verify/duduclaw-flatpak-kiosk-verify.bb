@@ -13,9 +13,9 @@ launching Steam and checking it reaches its login screen (map judgment ⑥). \
 Run manually with `systemctl start <unit>` and read \
 /var/log/<unit-basename>/<unit-basename>.result afterwards; every check is \
 tagged PASS/FAIL/SKIP on its own line, no silent partial success."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 # Needs the actual flatpak/dbus/polkit runtime present to do anything
 # useful, and the polkit rule so the install step it runs does not need an

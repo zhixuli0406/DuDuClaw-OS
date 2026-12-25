@@ -29,8 +29,8 @@ DESCRIPTION = "${SUMMARY} — mounts the live boot medium (CD/ISO9660 or USB) \
 via udev-extraconf automount, loop-mounts the squashfs rootfs.img found on \
 it, and switch_roots into the live environment. Independent of, and never \
 shared with, the production A/B boot initramfs."
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COREBASE}/meta/COPYING.MIT;md5=3da9cfbcb788c80a0384361b4de20420"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 PACKAGE_INSTALL = "\
     initramfs-live-boot \

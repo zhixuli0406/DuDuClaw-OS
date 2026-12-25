@@ -16,9 +16,9 @@ recipes-duduclaw/duduclaw-firstboot/files/*.service for the boot-ordering \
 argument and each script's own header for the line-by-line port rationale \
 and the two deliberate divergences from the Debian line (root not yet \
 read-only; no unprivileged 'duduclaw' service account on this line yet)."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 SRC_URI = " \
     file://duduclaw-firstboot-provision.sh \

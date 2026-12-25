@@ -56,7 +56,7 @@ docker volume create duduclaw-shell-cargo-git >/dev/null
 docker volume create duduclaw-shell-target >/dev/null
 
 docker run --rm \
-  -v /Users/lizhixu/Project/DuDuClaw:/work \
+  -v <PATH_TO_DUDUCLAW>:/work \
   -v duduclaw-shell-cargo:/usr/local/cargo/registry \
   -v duduclaw-shell-cargo-git:/usr/local/cargo/git \
   -v duduclaw-shell-target:/target \
@@ -203,7 +203,7 @@ distinct, non-conflated results rather than a single dressed-up pass.
 
 ```bash
 docker run --rm \
-  -v /Users/lizhixu/Project/DuDuClaw:/work \
+  -v <PATH_TO_DUDUCLAW>:/work \
   -v duduclaw-shell-cargo:/usr/local/cargo/registry \
   -v duduclaw-shell-cargo-git:/usr/local/cargo/git \
   -v duduclaw-shell-target:/target \
@@ -528,7 +528,7 @@ NetworkManager instance, not just compile-checked:
 
 ```bash
 docker run --rm --privileged \
-  -v /Users/lizhixu/Project/DuDuClaw:/work \
+  -v <PATH_TO_DUDUCLAW>:/work \
   -v duduclaw-shell-cargo:/usr/local/cargo/registry \
   -v duduclaw-shell-cargo-git:/usr/local/cargo/git \
   -v duduclaw-shell-target:/target \

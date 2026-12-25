@@ -12,7 +12,7 @@ of the five duduclaw-* Rust binaries have a working Yocto recipe so far \
 (see each recipe's own header comment and the bring-up notes under wiki/impl/ \
 for per-binary status -- this image recipe only lists what actually \
 builds, never speculative IMAGE_INSTALL entries for unfinished recipes)."
-LICENSE = "MIT"
+LICENSE = "Apache-2.0"
 
 require recipes-core/images/duduclaw-image-minimal.bb
 

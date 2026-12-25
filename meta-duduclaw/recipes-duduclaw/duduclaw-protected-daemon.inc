@@ -1,6 +1,6 @@
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
 LICENSE = "Apache-2.0"
-LIC_FILES_CHKSUM = "file://LICENSE;md5=87e8e4a396af46e141a08fbc9f1b0455"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=661a8281a2824261a4f61e91bc3ebd35"
 
 inherit cargo cargo-update-recipe-crates features_check systemd
 REQUIRED_DISTRO_FEATURES = "systemd"

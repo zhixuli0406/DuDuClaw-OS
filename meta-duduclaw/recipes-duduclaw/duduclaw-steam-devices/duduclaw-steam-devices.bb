@@ -9,9 +9,9 @@ files/99-duduclaw-steam-devices.rules for the full one-hand-verified \
 reasoning (upstream ValveSoftware/steam-devices content, Batocera \
 cross-check, and why GROUP=\"input\" is used instead of upstream's \
 TAG+=\"uaccess\" alone on this no-logind kiosk OS)."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 SRC_URI = "file://99-duduclaw-steam-devices.rules"
 

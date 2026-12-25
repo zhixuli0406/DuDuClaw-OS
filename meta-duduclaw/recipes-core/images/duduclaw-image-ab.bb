@@ -22,7 +22,7 @@ an actual `bitbake duduclaw-image-ab` build or QEMU boot in this session -- \
 see the Y8-1 handoff notes for exactly what layer of verification was \
 reached and why (disk pressure on the shared builder, see the ticket's own \
 environment constraints)."
-LICENSE = "MIT"
+LICENSE = "Apache-2.0"
 
 require recipes-core/images/duduclaw-image.bb
 

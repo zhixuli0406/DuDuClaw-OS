@@ -48,7 +48,7 @@ DESCRIPTION = "${SUMMARY}. See commercial/docs/TODO-agent-first-os-2026-08.md \
 Y9-1 entry and files/wic/duduclaw-data-bootdisk.wks.in / \
 classes/duduclaw-data-partflags.bbclass / recipes-duduclaw/duduclaw-firstboot/ \
 for the pieces this recipe wires together."
-LICENSE = "MIT"
+LICENSE = "Apache-2.0"
 
 require recipes-core/images/duduclaw-image.bb
 

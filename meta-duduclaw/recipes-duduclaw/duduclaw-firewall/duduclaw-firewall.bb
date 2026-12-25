@@ -14,9 +14,9 @@ same wave). Mirrors this layer's own established config-only recipe shape \
 (duduclaw-network-config.bb / duduclaw-polkit-flatpak.bb: SRC_URI = \
 file://<config>, S = \${UNPACKDIR}, plain do_install, RDEPENDS on the \
 runtime package that actually reads the file)."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 SRC_URI = "file://nftables.conf \
            file://nftables.service"

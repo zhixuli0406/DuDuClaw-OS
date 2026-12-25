@@ -46,13 +46,85 @@ GATEWAY_USER=duduclaw
 HOME_TMPFILES=/usr/share/duduclaw/tmpfiles.d/duduclaw-home.conf
 KIOSK_TMPFILES=/usr/share/duduclaw/tmpfiles.d/duduclaw-kiosk-home.conf
 
-# Retire the factory marker before provisioning a plain volume. A TPM
-# added on a later boot must not make this filesystem eligible for reset.
+# Clean up any temporary files left behind if first-boot provisioning is
+# interrupted. Sensitive temporary files (device key / FSS verify key) are
+# securely shredded or overwritten before unlinking; gateway-home paths are
+# operated on as the gateway user without following symlinks.
+ROOT_PLAIN_TMPS=()
+GATEWAY_PLAIN_TMPS=()
+GATEWAY_SENSITIVE_TMPS=()
+
+secure_wipe_gateway_tmp() {
+    local target="$1"
+    id -u "$GATEWAY_USER" >/dev/null 2>&1 || return 0
+    setpriv --reuid="$GATEWAY_USER" --regid="$GATEWAY_USER" --clear-groups --no-new-privs -- \
+        sh -c '
+            f="$1"
+            [ -L "$f" ] && exit 0
+            [ -f "$f" ] || exit 0
+            if command -v shred >/dev/null 2>&1; then
+                shred -u -z -n 3 -- "$f" 2>/dev/null && exit 0
+            fi
+            size=$(stat -c %s -- "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || echo 0)
+            case "$size" in
+                ""|*[!0-9]*) size=0 ;;
+            esac
+            if [ "$size" -gt 0 ]; then
+                dd if=/dev/urandom of="$f" bs=1 count="$size" conv=notrunc 2>/dev/null || true
+                dd if=/dev/zero of="$f" bs=1 count="$size" conv=notrunc 2>/dev/null || true
+                sync || true
+            fi
+            rm -f -- "$f"
+        ' sh "$target" 2>/dev/null || true
+}
+
+cleanup_provision_temps() {
+    local f
+    for f in "${GATEWAY_SENSITIVE_TMPS[@]}"; do
+        [[ -n "$f" ]] || continue
+        secure_wipe_gateway_tmp "$f"
+    done
+    for f in "${GATEWAY_PLAIN_TMPS[@]}"; do
+        [[ -n "$f" ]] || continue
+        id -u "$GATEWAY_USER" >/dev/null 2>&1 || continue
+        setpriv --reuid="$GATEWAY_USER" --regid="$GATEWAY_USER" --clear-groups --no-new-privs -- \
+            sh -c '[ ! -L "$1" ] && [ -f "$1" ] && rm -f -- "$1" || true' sh "$f" 2>/dev/null || true
+    done
+    for f in "${ROOT_PLAIN_TMPS[@]}"; do
+        [[ -n "$f" && ! -L "$f" && -f "$f" ]] && rm -f -- "$f" 2>/dev/null || true
+    done
+}
+trap cleanup_provision_temps EXIT
+trap 'exit 1' HUP INT TERM
+
+# Proactively clean any residual temp files left behind by a hard power loss
+# during a previous first-boot provisioning attempt before writing new files.
+for stale_root_tmp in "$SYSTEM_STATE_DIR/tpm-hardware-boundary.json.tmp" /boot/loader/loader.conf.tmp; do
+    [[ ! -L "$stale_root_tmp" && -f "$stale_root_tmp" ]] && rm -f -- "$stale_root_tmp" || true
+done
+if id -u "$GATEWAY_USER" >/dev/null 2>&1; then
+    for stale_gw_secret in "$SYSTEM_DIR/device.key.tmp" "$DUDUCLAW_HOME/journal-verify.key.tmp"; do
+        secure_wipe_gateway_tmp "$stale_gw_secret"
+    done
+    setpriv --reuid="$GATEWAY_USER" --regid="$GATEWAY_USER" --clear-groups --no-new-privs -- \
+        sh -c '[ ! -L "$1" ] && [ -f "$1" ] && rm -f -- "$1" || true' sh "$DUDUCLAW_HOME/config.toml.tmp" 2>/dev/null || true
+fi
+
+# Distinguish no-TPM hardware from encrypted and factory volumes. Keep a
+# clear hardware-boundary label and state marker so a device that originally
+# booted without a TPM can be identified and migrated if a TPM is enabled
+# later, without opening a plaintext downgrade path on TPM-sealed devices.
 data_source="$(findmnt -n -o SOURCE --mountpoint /data)"
 data_probe="$(blkid -p -o export "$data_source")"
 data_label="$(sed -n 's/^LABEL=//p' <<< "$data_probe")"
 if [[ "$data_label" == duduclaw-new ]]; then
-    e2label "$data_source" duduclaw-data
+    e2label "$data_source" duduclaw-plain
+    mkdir -p "$SYSTEM_STATE_DIR"
+    ROOT_PLAIN_TMPS+=("$SYSTEM_STATE_DIR/tpm-hardware-boundary.json.tmp")
+    printf '{"tpm_present_at_firstboot":false,"mode":"plain-fail-open","eligible_for_tpm_migration":true}\n' \
+        > "$SYSTEM_STATE_DIR/tpm-hardware-boundary.json.tmp"
+    chmod 0644 "$SYSTEM_STATE_DIR/tpm-hardware-boundary.json.tmp"
+    mv -f -- "$SYSTEM_STATE_DIR/tpm-hardware-boundary.json.tmp" "$SYSTEM_STATE_DIR/tpm-hardware-boundary.json"
     sync
 fi
 
@@ -141,8 +213,9 @@ fi
 # expected to be robust on any busybox/coreutils combination this image
 # family ships, not merely patched to work around today's specific build.
 if ! as_gateway test -s "$SYSTEM_DIR/device.key"; then
+    GATEWAY_SENSITIVE_TMPS+=("$SYSTEM_DIR/device.key.tmp")
     dd if=/dev/urandom bs=32 count=1 2>/dev/null | sha256sum | cut -d' ' -f1 \
-        | as_gateway sh -c 'umask 077 && cat > "$1" && chmod 600 "$1"' sh "$SYSTEM_DIR/device.key"
+        | as_gateway sh -c 'umask 077 && cat > "$1.tmp" && chmod 600 "$1.tmp" && mv -f "$1.tmp" "$1"' sh "$SYSTEM_DIR/device.key"
 fi
 
 # --- journald FSS (Forward Secure Sealing) key generation ---------------
@@ -199,6 +272,7 @@ FSS_VERIFY_KEY="$DUDUCLAW_HOME/journal-verify.key"
 if ! as_gateway test -s "$FSS_VERIFY_KEY"; then
     fss_key="$(journalctl --setup-keys 2>/dev/null || true)"
     if [[ -n "$fss_key" ]]; then
+        GATEWAY_SENSITIVE_TMPS+=("$FSS_VERIFY_KEY.tmp")
         printf '%s\n' "$fss_key" \
             | as_gateway sh -c 'umask 077 && cat > "$1.tmp" && mv -f "$1.tmp" "$1"' sh "$FSS_VERIFY_KEY"
     else
@@ -283,6 +357,7 @@ systemd-tmpfiles --create "$KIOSK_TMPFILES"
 # edited it through the dashboard is never clobbered.
 CONFIG_PATH="$DUDUCLAW_HOME/config.toml"
 if ! as_gateway test -f "$CONFIG_PATH"; then
+    GATEWAY_PLAIN_TMPS+=("$CONFIG_PATH.tmp")
     as_gateway sh -c 'cat > "$1.tmp" && mv -f "$1.tmp" "$1"' sh "$CONFIG_PATH" <<'EOF'
 # DuDuClaw configuration (auto-created by the OS first-boot provisioning
 # service). Finish setup in the dashboard -- no need to edit this by hand.
@@ -366,6 +441,7 @@ fi
 # verify alongside the next real QEMU/hardware boot of this script.
 ESP_LOADER_CONF=/boot/loader/loader.conf
 if [[ -f "$ESP_LOADER_CONF" ]] && grep -q '^secure-boot-enroll force$' "$ESP_LOADER_CONF"; then
+    ROOT_PLAIN_TMPS+=("${ESP_LOADER_CONF}.tmp")
     sed 's/^secure-boot-enroll force$/secure-boot-enroll off/' "$ESP_LOADER_CONF" > "${ESP_LOADER_CONF}.tmp"
     mv "${ESP_LOADER_CONF}.tmp" "$ESP_LOADER_CONF"
 fi

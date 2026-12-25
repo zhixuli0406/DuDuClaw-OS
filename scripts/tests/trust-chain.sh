@@ -603,6 +603,7 @@ pcr_der = real_check_output(
 fingerprint = hashlib.sha256(pcr_der).hexdigest()
 pcr_signature = {"sha256": [{"pcrs": [11], "pkfp": fingerprint, "pol": "a" * 64, "sig": "QUJD"}]}
 pcr_missing_from = None
+rescue_leaked_section = None
 pcr_seen = set()
 
 
@@ -617,11 +618,16 @@ def mock_run(*args):
             contents = b"fixture PE"
         args[-1].write_bytes(contents)
     elif args[0] == "objcopy":
-        if args[2].startswith(".pcrpkey="):
+        if args[2].startswith(".pcrpkey=") and len(args) > 5 and isinstance(args[4], str) and args[4].startswith(".pcrsig="):
             pcr_seen.add(args[-2].name)
             if args[-2].name != pcr_missing_from:
                 Path(args[2].split("=", 1)[1]).write_bytes(pcr_public + b"\0")
                 Path(args[4].split("=", 1)[1]).write_text(json.dumps(pcr_signature))
+            return
+        if args[2].startswith((".pcrsig=", ".pcrpkey=")):
+            section, out_path = args[2].split("=", 1)
+            if args[-2].name == "rescue.efi" and rescue_leaked_section == section:
+                Path(out_path).write_bytes(b"leaked-pcr-section")
             return
         part = 3 if args[-2].name.endswith(".slot-b.efi") else 1
         root_uuid, hash_uuid = parts[part]["uuid"], parts[part + 1]["uuid"]
@@ -654,8 +660,11 @@ def expect_failure(message, tpm=False):
 
 verify()
 verify(tpm=True)
-assert pcr_seen == {"slot-a.efi", "rescue.efi", f"{prefix}.slot-b.efi"}
-pcr_missing_from = "rescue.efi"
+assert pcr_seen == {"slot-a.efi", f"{prefix}.slot-b.efi"}
+rescue_leaked_section = ".pcrsig"
+expect_failure("rescue UKI must not embed .pcrsig", tpm=True)
+rescue_leaked_section = None
+pcr_missing_from = "slot-a.efi"
 expect_failure("missing PCR sections", tpm=True)
 pcr_missing_from = None
 pcr_signature["sha256"][0]["pcrs"] = [7]

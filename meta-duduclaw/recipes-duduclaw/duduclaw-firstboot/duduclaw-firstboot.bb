@@ -35,18 +35,24 @@ SRC_URI = " \
     file://duduclaw-kiosk-home.conf \
     file://duduclaw-factory-reset.sh \
     file://duduclaw-factory-reset.service \
+    file://duduclaw-factory-reset-resume.service \
 "
 
-inherit systemd allarch
+inherit systemd allarch duduclaw-ab-partflags
 
 do_install() {
+    printf '%s\n' "${DUDUCLAW_AB_DATA_PARTUUID}" |
+        grep -Eq '^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$' ||
+        bbfatal "DUDUCLAW_AB_DATA_PARTUUID must be a GPT UUID."
     install -d ${D}${sbindir}
     install -m 0755 ${UNPACKDIR}/duduclaw-firstboot-provision.sh ${D}${sbindir}/duduclaw-firstboot-provision.sh
     install -m 0755 ${UNPACKDIR}/duduclaw-firstboot-repart.sh ${D}${sbindir}/duduclaw-firstboot-repart.sh
     # Factory reset, root side (2026-10-15): runs at boot when duduclaw-sysd
-    # left /data/system/factory-reset.pending. See the script's header for
-    # the marker contract.
+    # left /data/system/factory-reset.pending, or resumes an interrupted LUKS2
+    # erasure when /boot/duduclaw-factory-reset.in-progress is present.
     install -m 0755 ${UNPACKDIR}/duduclaw-factory-reset.sh ${D}${sbindir}/duduclaw-factory-reset.sh
+    sed -i "s|@DUDUCLAW_AB_DATA_PARTUUID@|${DUDUCLAW_AB_DATA_PARTUUID}|" \
+        ${D}${sbindir}/duduclaw-factory-reset.sh
     # Kiosk home ownership, applied by the provision script instead of the
     # `chown -R` it used to run (private path, see the file's header).
     install -d ${D}${datadir}/duduclaw/tmpfiles.d
@@ -60,6 +66,7 @@ do_install() {
     # the platform side refers to it by that path. systemd_system_unitdir is
     # /usr/lib/systemd/system on this distro (usrmerge).
     install -m 0644 ${UNPACKDIR}/duduclaw-factory-reset.service ${D}${systemd_system_unitdir}/duduclaw-factory-reset.service
+    install -m 0644 ${UNPACKDIR}/duduclaw-factory-reset-resume.service ${D}${systemd_system_unitdir}/duduclaw-factory-reset-resume.service
 
     # duduclaw-gateway.service.d/ drop-in -- see 10-data.conf's own header
     # for why this is a drop-in and not an edit to duduclaw-cli's unit, and
@@ -98,7 +105,7 @@ do_install() {
 # rescue-target Wants=) -- SYSTEMD_SERVICE/AUTO_ENABLE is the right
 # mechanism here, matching duduclaw-cli/duduclaw-shell/duduclaw-sysd's own
 # convention.
-SYSTEMD_SERVICE:${PN} = "duduclaw-firstboot-repart.service duduclaw-firstboot-provision.service duduclaw-data-migrate.service duduclaw-factory-reset.service"
+SYSTEMD_SERVICE:${PN} = "duduclaw-firstboot-repart.service duduclaw-firstboot-provision.service duduclaw-data-migrate.service duduclaw-factory-reset.service duduclaw-factory-reset-resume.service"
 SYSTEMD_AUTO_ENABLE:${PN} = "enable"
 
 FILES:${PN} += " \
@@ -108,6 +115,7 @@ FILES:${PN} += " \
     ${systemd_system_unitdir}/duduclaw-firstboot-provision.service \
     ${systemd_system_unitdir}/duduclaw-data-migrate.service \
     ${systemd_system_unitdir}/duduclaw-factory-reset.service \
+    ${systemd_system_unitdir}/duduclaw-factory-reset-resume.service \
     ${sbindir}/duduclaw-factory-reset.sh \
     ${datadir}/duduclaw/tmpfiles.d/duduclaw-kiosk-home.conf \
     ${systemd_system_unitdir}/duduclaw-gateway.service.d/10-data.conf \
@@ -146,7 +154,7 @@ FILES:${PN} += " \
 # image this recipe targets, not listed explicitly per this layer's
 # existing convention (see duduclaw-rescue.bb, which does not list
 # coreutils either).
-RDEPENDS:${PN} += "bash util-linux-blkid util-linux-findmnt util-linux-lsblk e2fsprogs-tune2fs systemd"
+RDEPENDS:${PN} += "bash coreutils cryptsetup util-linux-blkid util-linux-findmnt util-linux-lsblk util-linux-wipefs e2fsprogs-mke2fs e2fsprogs-tune2fs systemd"
 # 2026-10-15 (rootless gateway): the provision script refuses to run
 # without the `duduclaw` account and uses duduclaw-cli's private tmpfiles
 # file (duduclaw-cli), writes into the gateway home through setpriv

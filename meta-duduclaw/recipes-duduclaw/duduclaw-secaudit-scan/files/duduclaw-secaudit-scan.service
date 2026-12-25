@@ -13,7 +13,7 @@
 [Unit]
 Description=DuDuClaw OS scheduled quick secaudit self-scan
 ConditionPathExists=/data/duduclaw
-After=duduclaw-home-owner.service
+After=duduclaw-home-owner.service duduclaw-spawnd.socket
 
 [Service]
 Type=oneshot
@@ -27,6 +27,7 @@ Type=oneshot
 User=duduclaw
 Group=duduclaw
 NoNewPrivileges=yes
+InaccessiblePaths=-/run/duduclaw-spawnd
 Environment=DUDUCLAW_HOME=/data/duduclaw
 Environment=HOME=/data/duduclaw
 ExecStart=/usr/sbin/duduclaw-secaudit-scan.sh

@@ -6,6 +6,99 @@ use duduclaw_isolation::{ids::{SPAWND_SOCKET, EGRESS_CONTROL_SOCKET}, ipc::{self
 const MAX_RIGHTS: usize = MAX_INPUT_FDS + 2;
 // Linux SCM_MAX_FD is 253. Receive all of them before rejecting excess descriptors.
 const KERNEL_MAX_RIGHTS: usize = 253;
+pub const GATEWAY_SERVICE_UNIT: &str = "duduclaw-gateway.service";
+
+/// Parse the `Pid:` field from `/proc/self/fdinfo/<pidfd>`.
+/// Returns `None` when the process has exited (`Pid: -1`) or the entry is malformed.
+pub fn fdinfo_pid(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+}
+
+/// Verify a peer's cgroup v2 membership against the exact gateway unit paths,
+/// aligned with duduclaw-sysd's gateway cgroup whitelist.
+pub fn cgroup_is_gateway_unit(text: &str) -> bool {
+    let Some(path) = text.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return false;
+    };
+    matches!(
+        path.trim(),
+        "/system.slice/duduclaw-gateway.service"
+            | "/system.slice/duduclaw-gateway.service/gateway"
+    )
+}
+
+fn gateway_main_pid() -> Option<u32> {
+    use std::time::Duration;
+    use zbus::{blocking::{connection::Builder, Proxy}, zvariant::OwnedObjectPath};
+    let connection = Builder::system().ok()?
+        .method_timeout(Duration::from_secs(2))
+        .build().ok()?;
+    let manager = Proxy::new(
+        &connection,
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+    ).ok()?;
+    let path: OwnedObjectPath = manager.call("GetUnit", &(GATEWAY_SERVICE_UNIT,)).ok()?;
+    let service = Proxy::new(
+        &connection,
+        "org.freedesktop.systemd1",
+        path.as_str(),
+        "org.freedesktop.systemd1.Service",
+    ).ok()?;
+    let pid: u32 = service.get_property("MainPID").ok()?;
+    (pid > 0).then_some(pid)
+}
+
+fn peer_pidfd(fd: &OwnedFd) -> io::Result<OwnedFd> {
+    let mut raw: libc::c_int = -1;
+    let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `raw` and `len` are valid out-pointers matching the advertised size.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&mut raw as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || raw < 0 || len as usize != mem::size_of::<libc::c_int>() {
+        return Err(denied());
+    }
+    // SAFETY: The kernel returned a fresh owned pidfd descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn verify_gateway_peer_process(fd: &OwnedFd, expected_pid: i32) -> io::Result<()> {
+    let expected_pid = u32::try_from(expected_pid).ok().filter(|p| *p > 0).ok_or_else(denied)?;
+    let pidfd = peer_pidfd(fd)?;
+    let read_pid = |pfd: &OwnedFd| -> Option<u32> {
+        fs::read_to_string(format!("/proc/self/fdinfo/{}", pfd.as_raw_fd()))
+            .ok()
+            .as_deref()
+            .and_then(fdinfo_pid)
+    };
+    let pid = read_pid(&pidfd).ok_or_else(denied)?;
+    if pid != expected_pid {
+        return Err(denied());
+    }
+    if gateway_main_pid() != Some(pid) {
+        return Err(denied());
+    }
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|_| denied())?;
+    if !cgroup_is_gateway_unit(&cgroup) {
+        return Err(denied());
+    }
+    if read_pid(&pidfd) != Some(pid) {
+        return Err(denied());
+    }
+    Ok(())
+}
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid isolation transport") }
 fn denied() -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, "isolation peer denied") }
@@ -90,8 +183,10 @@ impl Seqpacket {
     }
 
     pub fn authenticate(&self, uid: u32, gid: u32) -> io::Result<()> {
-        if self.peer_ids()? != (uid, gid) { return Err(denied()); }
-        Ok(())
+        if uid == 0 || gid == 0 { return Err(denied()); }
+        let peer = socket::getsockopt(&self.fd, sockopt::PeerCredentials)?;
+        if (peer.uid(), peer.gid()) != (uid, gid) { return Err(denied()); }
+        verify_gateway_peer_process(&self.fd, peer.pid())
     }
 
     pub fn recv(&self) -> io::Result<Packet> {
@@ -364,12 +459,26 @@ mod tests {
         assert_eq!(nix::unistd::read(reader.as_raw_fd(), &mut [0u8; 1]).unwrap(), 0);
     }
     #[test]
-    fn seqpacket_authentication_does_not_accept_wrong_uid_or_gid() {
+    fn seqpacket_authentication_rejects_unverified_same_uid_and_wrong_ids() {
         let (a, _) = Seqpacket::pair().unwrap();
         let (uid, gid) = a.peer_ids().unwrap();
-        assert!(a.authenticate(uid, gid).is_ok());
+        // Same-UID caller outside duduclaw-gateway.service must fail closed.
+        assert!(a.authenticate(uid, gid).is_err());
         assert!(a.authenticate(uid.wrapping_add(1), gid).is_err());
         assert!(a.authenticate(uid, gid.wrapping_add(1)).is_err());
+        assert!(a.authenticate(0, 0).is_err());
+    }
+    #[test]
+    fn gateway_cgroup_and_fdinfo_parsers_fail_closed() {
+        assert!(cgroup_is_gateway_unit("0::/system.slice/duduclaw-gateway.service\n"));
+        assert!(cgroup_is_gateway_unit("0::/system.slice/duduclaw-gateway.service/gateway\n"));
+        assert!(!cgroup_is_gateway_unit("0::/system.slice/duduclaw-gateway.service/gateway/child\n"));
+        assert!(!cgroup_is_gateway_unit("0::/system.slice/duduclaw-llama-server.service\n"));
+        assert!(!cgroup_is_gateway_unit("0::/system.slice/duduclaw-podman.service\n"));
+        assert!(!cgroup_is_gateway_unit("1:name=systemd:/system.slice/duduclaw-gateway.service\n"));
+        assert_eq!(fdinfo_pid("pos:\t0\nPid:\t4242\n"), Some(4242));
+        assert_eq!(fdinfo_pid("Pid:\t-1\n"), None);
+        assert_eq!(fdinfo_pid("Pid:\t0\n"), None);
     }
     #[test]
     fn seqpacket_rejects_stream_socket() {

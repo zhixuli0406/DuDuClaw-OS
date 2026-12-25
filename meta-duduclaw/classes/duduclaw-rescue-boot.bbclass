@@ -42,7 +42,7 @@ UKI_RESCUE_FILENAME ?= "duduclaw-os-rescue.efi"
 # reasoning, including why this sidesteps the /etc-vs-/run unit-search-path
 # precedence problem a mask-then-conditionally-unmask generator design
 # would have hit).
-UKI_RESCUE_CMDLINE ?= "${UKI_CMDLINE} systemd.unit=duduclaw-rescue.target"
+UKI_RESCUE_CMDLINE ?= "${UKI_CMDLINE} systemd.unit=duduclaw-rescue.target duduclaw.rescue=1"
 
 # Distinguishable os-release PRETTY_NAME so a person who reveals the
 # (hidden-by-default — see DUDUCLAW_LOADER_CONF_SRC below) systemd-boot
@@ -73,6 +73,9 @@ python do_uki_rescue() {
     import bb.process
 
     ukify_cmd = d.getVar('UKIFY_CMD')
+    for forbidden in ('--pcr-private-key', '--pcr-public-key', '--phases'):
+        if forbidden in ukify_cmd:
+            bb.fatal(f"ERROR: rescue UKI must not receive production PCR signing argument {forbidden}")
     deploy_dir_image = d.getVar('DEPLOY_DIR_IMAGE')
 
     target_arch = d.getVar('EFI_ARCH')

@@ -6,6 +6,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda
 SRC_URI = " \
     file://duduclaw-data-open-generator \
     file://duduclaw-data-open.sh \
+    file://duduclaw-recovery-key \
     file://30-data-tpm.conf \
     file://duduclaw-data-status.service \
 "
@@ -44,6 +45,7 @@ do_install() {
 
     install -d ${D}${sbindir}
     install -m 0755 ${UNPACKDIR}/duduclaw-data-open.sh ${D}${sbindir}/duduclaw-data-open.sh
+    install -m 0755 ${UNPACKDIR}/duduclaw-recovery-key ${D}${sbindir}/duduclaw-recovery-key
 
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/duduclaw-data-status.service \
@@ -87,6 +89,7 @@ FILES:${PN} += " \
     ${nonarch_libdir}/duduclaw/repart-tpm.d/30-data-tpm.conf \
     ${nonarch_libdir}/systemd/system-generators/duduclaw-data-open-generator \
     ${sbindir}/duduclaw-data-open.sh \
+    ${sbindir}/duduclaw-recovery-key \
     ${systemd_system_unitdir}/duduclaw-data-status.service \
 "
 

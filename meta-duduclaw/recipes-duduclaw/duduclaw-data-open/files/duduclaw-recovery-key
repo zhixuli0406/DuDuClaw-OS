@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Administrative CLI for inspecting and acknowledging offline backup of the
+# LUKS2 recovery key stored at /data/system/recovery-key.pending.
+#
+# Usage:
+#   duduclaw-recovery-key --status  Print JSON recovery key lifecycle status.
+#   duduclaw-recovery-key --show    Display the pending recovery key without destroying it.
+#   duduclaw-recovery-key --ack     Record backup acknowledgement and securely shred the key.
+set -euo pipefail
+umask 077
+
+DATA_OPEN_SCRIPT="${DUDUCLAW_DATA_OPEN_SCRIPT:-/usr/sbin/duduclaw-data-open.sh}"
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: duduclaw-recovery-key [--status | --show | --ack]
+  --status  Show JSON lifecycle status of the pending recovery key.
+  --show    Display the pending recovery key for offline backup (non-destructive).
+  --ack     Confirm offline backup and securely shred /data/system/recovery-key.pending.
+EOF
+}
+
+if (( $# != 1 )); then
+    usage
+    exit 1
+fi
+
+case "$1" in
+    --status)
+        exec bash "$DATA_OPEN_SCRIPT" recovery-key-status
+        ;;
+    --show)
+        exec bash "$DATA_OPEN_SCRIPT" consume-recovery-key
+        ;;
+    --ack)
+        exec bash "$DATA_OPEN_SCRIPT" consume-recovery-key --confirm-backed-up
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        echo "duduclaw-recovery-key: unknown option: $1" >&2
+        usage
+        exit 1
+        ;;
+esac

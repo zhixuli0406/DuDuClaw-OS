@@ -88,5 +88,6 @@ Boot keys (PK/KEK/db), re-signing Unified Kernel Images (UKIs) and dm-verity
 root hashes, and re-binding TPM2 PCR policies to boot modified GPLv3 software
 are documented in:
 
+  /usr/share/licenses/duduclaw-os/secure-boot-installation-info.md (in-image)
   docs/compliance/secure-boot-installation-info.md
   https://github.com/zhixuli0406/DuDuClaw-OS/blob/main/docs/compliance/secure-boot-installation-info.md

@@ -202,6 +202,7 @@
       <div class="section-head">
         <h2 id="privacy-thirdparty-title">第三方下載與母公司總原則</h2>
         <p>當你點擊下載映像檔或查閱原始碼時，瀏覽器會連線至 GitHub（<code>github.com</code>），該連線依 GitHub 隱私權條款處理。若你於 FAQ 點擊前往授權商業總經銷未來企業股份有限公司（<code>www.futurecorp.tw</code>），則適用該公司之隱私與商業條款。</p>
+        <p style="margin-top:12px">就 DuDuClaw OS 作業系統本體而言，預設外連端點包含 GitHub Releases（<code>github.com</code>，映像下載與 A/B 系統更新）、Flathub（<code>flathub.org</code>，桌面應用程式依需求線上安裝），以及商業授權模式下之官方控制平面（<code>api.duduclaw.dudustudio.monster</code>）；<strong>開源模式不強制外連</strong>（斷網與本機 <code>llama.cpp</code> 推論皆可獨立運作，雲端 AI CLI 僅於使用者主動設定並呼叫時連線至對應廠商 API）。</p>
         <p style="margin-top:12px">關於嘟嘟數位科技有限公司（Dudu Technology Ltd.，統編 94139082）之完整個資保護原則、權利行使與聯絡窗口，請參閱<a href="https://www.dudustudio.monster/privacy.html" rel="noopener" data-utm-skip="true">母站總隱私權政策</a>與<a href="https://www.dudustudio.monster/terms.html" rel="noopener" data-utm-skip="true">服務條款</a>。</p>
       </div>
     </div>
@@ -217,8 +218,8 @@
     </div>
     <p class="footer-legal">
       <span>© 2026 嘟嘟數位科技有限公司</span>
-      <span>DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 <code>/usr/share/licenses</code>、SPDX SBOM 與 <code>WRITTEN-OFFER.txt</code>；站點字型 Uncut Sans 採自託管 <a href="assets/fonts/UncutSans-LICENSE.txt">OFL-1.1</a>）</span>
-      <span>OS 預設外連端點：GitHub Releases、Flathub 線上安裝、商業授權模式下之控制平面（開源模式不強制外連）</span>
+      <span>DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；<code>duduclaw-shell</code> 編譯產物依 <code>GPL-3.0-or-later</code> 散布；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 <code>/usr/share/licenses</code>、SPDX SBOM 與 <code>WRITTEN-OFFER.txt</code>；站點字型 Uncut Sans 採自託管 <a href="assets/fonts/UncutSans-LICENSE.txt">OFL-1.1</a>）</span>
+      <span>OS 預設外連端點：GitHub Releases、Flathub 線上安裝、商業授權模式下之控制平面（<code>api.duduclaw.dudustudio.monster</code>；開源模式不強制外連）</span>
       <span>Linux® 是 Linus Torvalds 的註冊商標</span>
       <a href="privacy.html" aria-current="page">隱私權政策</a>
       <a href="https://www.dudustudio.monster/terms.html" rel="noopener" data-utm-skip="true">服務條款</a>

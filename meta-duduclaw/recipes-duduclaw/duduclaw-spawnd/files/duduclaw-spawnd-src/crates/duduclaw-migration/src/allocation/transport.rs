@@ -27,10 +27,150 @@ fn address()->libc::sockaddr_un{
     let mut addr:libc::sockaddr_un=unsafe{std::mem::zeroed()};addr.sun_family=libc::AF_UNIX as _;
     for (dst,src) in addr.sun_path.iter_mut().zip(SOCKET.bytes()){*dst=src as _;}addr
 }
-fn peer(fd:&OwnedFd)->Result<(u32,u32),Error>{
-    let mut cred:libc::ucred=unsafe{std::mem::zeroed()};let mut len=std::mem::size_of_val(&cred) as libc::socklen_t;
-    if unsafe{libc::getsockopt(fd.as_raw_fd(),libc::SOL_SOCKET,libc::SO_PEERCRED,(&mut cred as *mut libc::ucred).cast(),&mut len)}!=0 || len as usize!=std::mem::size_of_val(&cred){return invalid()}
-    Ok((cred.uid,cred.gid))
+const GATEWAY_SERVICE_UNIT: &str = "duduclaw-gateway.service";
+const SYSTEMCTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const SYSTEMCTL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+pub fn fdinfo_pid(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+}
+
+pub fn cgroup_is_gateway_unit(text: &str) -> bool {
+    let Some(path) = text.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return false;
+    };
+    matches!(
+        path.trim(),
+        "/system.slice/duduclaw-gateway.service"
+            | "/system.slice/duduclaw-gateway.service/gateway"
+    )
+}
+
+pub fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                child.stdout.take()?.take(256).read_to_string(&mut stdout).ok()?;
+                return Some(stdout);
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(SYSTEMCTL_POLL_INTERVAL.min(deadline - now));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn gateway_main_pid() -> Option<u32> {
+    let stdout = run_command_stdout_with_timeout(
+        "systemctl",
+        &["show", "-p", "MainPID", "--value", "--", GATEWAY_SERVICE_UNIT],
+        SYSTEMCTL_TIMEOUT,
+    )?;
+    stdout.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
+fn peer_cred(fd: &OwnedFd) -> Result<(u32, u32, i32), Error> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    } != 0
+        || len as usize != std::mem::size_of_val(&cred)
+    {
+        return invalid();
+    }
+    Ok((cred.uid, cred.gid, cred.pid))
+}
+
+fn peer(fd: &OwnedFd) -> Result<(u32, u32), Error> {
+    let (uid, gid, _) = peer_cred(fd)?;
+    Ok((uid, gid))
+}
+
+fn verify_gateway_peer(fd: &OwnedFd, gateway: (u32, u32)) -> Result<(), Error> {
+    if gateway.0 == 0 || gateway.1 == 0 {
+        return invalid();
+    }
+    let (uid, gid, cred_pid) = peer_cred(fd)?;
+    if (uid, gid) != gateway {
+        return invalid();
+    }
+    let expected_pid = u32::try_from(cred_pid).ok().filter(|p| *p > 0).ok_or(Error::Authentication)?;
+    let mut raw: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&mut raw as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || raw < 0 || len as usize != std::mem::size_of::<libc::c_int>() {
+        return invalid();
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let read_pid = |pfd: &OwnedFd| -> Option<u32> {
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pfd.as_raw_fd()))
+            .ok()
+            .as_deref()
+            .and_then(fdinfo_pid)
+    };
+    let pid = read_pid(&pidfd).ok_or(Error::Authentication)?;
+    if pid != expected_pid || gateway_main_pid() != Some(pid) {
+        return invalid();
+    }
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|_| Error::Authentication)?;
+    if !cgroup_is_gateway_unit(&cgroup) {
+        return invalid();
+    }
+    if read_pid(&pidfd) != Some(pid) {
+        return invalid();
+    }
+    Ok(())
 }
 pub fn send<T:Serialize>(fd:&OwnedFd,value:&T)->Result<(),Error>{
     let bytes=serde_json::to_vec(value)?;if bytes.len()>MAX_BYTES{return Err(Error::Limit)}
@@ -91,5 +231,5 @@ pub fn bind(gateway_gid:u32)->Result<OwnedFd,Error>{
 pub fn accept(listener:&OwnedFd,gateway:(u32,u32))->Result<OwnedFd,Error>{
     let raw=unsafe{libc::accept4(listener.as_raw_fd(),std::ptr::null_mut(),std::ptr::null_mut(),libc::SOCK_CLOEXEC)};
     if raw<0{return Err(Error::Unavailable)}let fd=unsafe{OwnedFd::from_raw_fd(raw)};timeout(&fd)?;
-    if gateway.0==0 || gateway.1==0 || peer(&fd)?!=gateway{return invalid()}Ok(fd)
+    verify_gateway_peer(&fd,gateway)?;Ok(fd)
 }

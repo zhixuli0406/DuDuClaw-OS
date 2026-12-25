@@ -29,13 +29,25 @@ class NodeMeshTests(unittest.TestCase):
         inbound = re.search(r"chain input \{(.*?)^\}", config, re.M | re.S)[1]
         output = re.search(r"chain output \{(.*?)^\}", config, re.M | re.S)[1]
         self.assertIn("policy drop;", inbound)
-        self.assertIn("policy accept;", output)
+        self.assertIn("policy drop;", output)
+        self.assertNotIn("policy accept;", output)
         self.assertNotRegex(output, r"@node_mesh_control_ports[^\n]*\bcounter\b")
+        self.assertIn(
+            'ip saddr @maintenance_src4 tcp dport $DASHBOARD_PORT accept comment "DuDuClaw dashboard (LAN IPv4)"',
+            inbound,
+        )
+        self.assertIn(
+            'ip6 saddr @admin_src6 tcp dport $DASHBOARD_PORT accept comment "DuDuClaw dashboard (LAN IPv6)"',
+            inbound,
+        )
+        self.assertRegex(config, r"set admin_src6 \{[^}]+fc00::/7, fe80::/10")
+        self.assertNotRegex(inbound, r"^tcp dport \$DASHBOARD_PORT\b", re.M)
         self.assertEqual(
             re.findall(r"\b(?:tcp|udp) dport .*", inbound),
             [
                 'udp dport 5353 accept comment "mDNS — Avahi duduclaw.local discovery"',
-                'tcp dport $DASHBOARD_PORT accept comment "DuDuClaw dashboard (LAN)"',
+                'tcp dport $DASHBOARD_PORT accept comment "DuDuClaw dashboard (LAN IPv4)"',
+                'tcp dport $DASHBOARD_PORT accept comment "DuDuClaw dashboard (LAN IPv6)"',
                 "tcp dport @maintenance_tcp_ports accept",
                 "tcp dport @maintenance_tcp_ports accept",
                 "tcp dport @maintenance_tcp_ports reject with tcp reset",
@@ -43,7 +55,7 @@ class NodeMeshTests(unittest.TestCase):
         )
         self.assertIn("elements = { 443 }", config)
         for family, addresses in {
-            ("ip", 4): "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10",
+            ("ip", 4): "100.64.0.0/10",
             ("ip6", 6): "fe80::/10, fd7a:115c:a1e0::/48",
         }.items():
             protocol, version = family
@@ -53,6 +65,13 @@ class NodeMeshTests(unittest.TestCase):
                 "tcp dport @node_mesh_control_ports accept",
                 output,
             )
+            self.assertIn(
+                f"meta skuid 1000 {protocol} daddr @private_nets{version} reject",
+                output,
+            )
+        peers4_block = re.search(r"set node_mesh_peers4 \{([^}]+)\}", config)[1]
+        for forbidden in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"):
+            self.assertNotIn(forbidden, peers4_block)
 
     def test_probe_work_mount_and_delegation(self):
         gateway = recipe_file("duduclaw-cli", "duduclaw-gateway.service")

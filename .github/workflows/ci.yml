@@ -27,6 +27,8 @@ jobs:
         run: python3 scripts/tests/version-order.py
       - name: Node Mesh configuration
         run: python3 scripts/tests/node-mesh.py
+      - name: Security and QA hardening regression tests
+        run: python3 scripts/tests/sec-qa-hardening.py
       - name: Legal compliance (H-01/H-02/H-03)
         run: python3 scripts/tests/legal-h01-h03.py
       - name: Yocto rollback probe unit tests

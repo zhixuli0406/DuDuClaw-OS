@@ -105,6 +105,19 @@ def verify_pcr_sections(uki, scratch, expected_public):
                 for entry in entries), f"{uki.name}: missing signed PCR 11 policy")
 
 
+def verify_no_pcr_sections(uki, scratch):
+    for section, filename in ((".pcrsig", "rescue-pcr-signature.json"),
+                              (".pcrpkey", "rescue-pcr-public.pem")):
+        out = scratch / filename
+        out.unlink(missing_ok=True)
+        try:
+            run("objcopy", "--dump-section", f"{section}={out}", uki, scratch / "objcopy.efi")
+        except subprocess.CalledProcessError:
+            pass
+        require(not out.exists() or out.stat().st_size == 0,
+                f"{uki.name}: rescue UKI must not embed {section} PCR auto-unlock policy")
+
+
 def verify(wic, deploy, version, tpm=False):
     run("sfdisk", "--verify", wic)
     table = json.loads(subprocess.check_output(("sfdisk", "--json", wic)))["partitiontable"]
@@ -180,10 +193,13 @@ def verify(wic, deploy, version, tpm=False):
             pcr_public = (keys / "pcr-public.pem").read_bytes()
             require(re.fullmatch(rb"-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+-----END PUBLIC KEY-----\n",
                                  pcr_public), "invalid staged PCR public key PEM")
-        for uki, index in ((slot_a, 1), (rescue, 1), (slot_b, 3)):
+        for uki, index, is_rescue in ((slot_a, 1, False), (rescue, 1, True), (slot_b, 3, False)):
             run("sbverify", "--cert", cert, uki)
             if tpm:
-                verify_pcr_sections(uki, scratch, pcr_public)
+                if is_rescue:
+                    verify_no_pcr_sections(uki, scratch)
+                else:
+                    verify_pcr_sections(uki, scratch, pcr_public)
             cmdline = scratch / f"{uki.stem}.cmdline"
             # Give objcopy a separate output so the verified PE stays untouched.
             run("objcopy", "--dump-section", f".cmdline={cmdline}", uki, scratch / "objcopy.efi")

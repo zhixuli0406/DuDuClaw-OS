@@ -16,11 +16,6 @@ appliance/.yocto-cache/
 # --- Secure Boot / signing key material — NEVER commit ---
 /sb-keys/
 
-# --- Flatpak offline repo tarball (regenerate with gen-flatpak-offline-repo.sh) ---
-# Only this path is ignored; other vendored *.tar.zst recipe sources (e.g.
-# recipes-security/gitleaks/files/) ARE tracked, so no blanket *.tar.zst.
-meta-duduclaw/recipes-duduclaw/duduclaw-flatpak-offline-repo/files/*.tar.zst
-
 # --- misc ---
 .DS_Store
 
@@ -34,9 +29,9 @@ meta-duduclaw/recipes-duduclaw/duduclaw-flatpak-offline-repo/files/*.tar.zst
 /research/
 
 # --- AI runtime bundle tarball (regenerate with gen-ai-runtimes-bundle.sh) ---
-# ~600 MB of third-party vendor binaries; reproducible from the generator
-# plus the versions pinned in its MANIFEST.txt, so it stays out of git for
-# the same reason the flatpak offline repo does.
+# Prebuilt third-party open-source runtime bundle; reproducible from the
+# generator plus the versions pinned in its MANIFEST.txt, so it stays out of
+# git history.
 meta-duduclaw/recipes-duduclaw/duduclaw-ai-runtimes/files/*.tar.zst
 meta-duduclaw/recipes-duduclaw/duduclaw-ai-runtimes/files/*.tar.zst.sha256
 

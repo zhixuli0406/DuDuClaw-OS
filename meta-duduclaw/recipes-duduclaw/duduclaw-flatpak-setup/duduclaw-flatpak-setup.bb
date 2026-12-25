@@ -1,12 +1,8 @@
-SUMMARY = "DuDuClaw OS: register the /data Flatpak installation and its remotes"
+SUMMARY = "DuDuClaw OS: register the /data Flatpak installation and online Flathub remote"
 DESCRIPTION = "${SUMMARY}. Ships /etc/flatpak/installations.d/10-duduclaw-data.conf \
 (the named 'data' installation at /data/flatpak the desktop shell and the \
-polkit rule are scoped to) and a boot-time oneshot that creates the tree, \
-registers the shipped offline repo as 'flathub-offline' and Flathub as \
-'flathub'. 2026-09-05 QEMU walkthrough finding: without this the Yocto \
-appliance had NO 'data' installation and NO remotes at all, so every app \
-install from the Launcher failed silently and the 3.4 GB offline repo \
-under /opt was dead weight. Ported from the frozen mkosi line."
+polkit rule are scoped to) and a boot-time oneshot that creates the tree and \
+registers the online Flathub remote ('flathub') so users install apps on demand."
 HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"

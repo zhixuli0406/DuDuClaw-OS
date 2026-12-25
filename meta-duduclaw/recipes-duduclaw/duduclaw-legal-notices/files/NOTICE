@@ -11,13 +11,25 @@ of the License at http://www.apache.org/licenses/LICENSE-2.0.
 Third-Party Notices and Attribution
 -----------------------------------
 
-1. Wayland Compositor (`duduclaw-comp`)
+1. Desktop Shell (`duduclaw-shell` and `duduclaw-native-gui`) — GPL-3.0-or-later
+   First-party DuDuClaw source code in `crates/duduclaw-shell` and
+   `crates/duduclaw-native-gui` is compatible with GPL-3.0. Because the
+   compiled `duduclaw-shell` binary statically links upstream `gpui` crates
+   from Zed Industries (`ztracing`, `zlog`, and `ztracing_macro`, licensed
+   under GPL-3.0-or-later), the combined `duduclaw-shell` /
+   `duduclaw-native-gui` binary is distributed under the GNU General Public
+   License, Version 3.0 or later (GPL-3.0-or-later).
+   - Full license text: `/usr/share/common-licenses/generic_GPL-3.0-or-later`
+   - Corresponding source offer: `WRITTEN-OFFER.txt` and
+     https://github.com/zhixuli0406/DuDuClaw-OS
+
+2. Wayland Compositor (`duduclaw-comp`)
    Portions of `duduclaw-comp` are adapted from the Smithay `smallvil`
    reference compositor (MIT License):
    Copyright (c) 2017 Victor Berger and Victoria Brekenfeld
    (Full text: LICENSE-Smithay-MIT.txt)
 
-2. Bundled Fonts (SIL Open Font License 1.1)
+3. Bundled Fonts (SIL Open Font License 1.1)
    - Inter:
      Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
      (Full text: OFL-Inter.txt)
@@ -31,13 +43,46 @@ Third-Party Notices and Attribution
    the `duduclaw-cli` embedded web dashboard under the SIL Open Font License,
    Version 1.1 (OFL-1.1).
 
-3. Operating System Distribution Components
+4. Bundled Open-Source AI Coding CLIs (`duduclaw-ai-runtimes`)
+   Desktop edition images pre-bundle only five open-source AI coding CLIs
+   under `/opt/duduclaw/runtimes/`:
+   - `@openai/codex` (Apache-2.0)
+   - `@qwen-code/qwen-code` (Apache-2.0, per package LICENSE file)
+   - `@moonshot-ai/kimi-code` (MIT)
+   - `opencode` (MIT, github.com/anomalyco/opencode)
+   - `mistral-vibe` (Apache-2.0)
+   Full upstream, embedded-vendor (such as `vendor/ripgrep/COPYING`), and
+   transitive npm/PyPI LICENSE and NOTICE files are installed inside the
+   image at `/opt/duduclaw/runtimes/LICENSES/` (indexed in
+   `/opt/duduclaw/runtimes/LICENSES/THIRD-PARTY-INDEX.txt`). Weak-copyleft
+   transitive dependencies — including `@img/sharp-libvips-linux-x64` 1.3.2
+   (`(MPL-1.1 OR LGPL-2.1-only)` & `LGPL-2.1-or-later` & `LGPL-3.0-or-later`,
+   pulled via `@qwen-code/qwen-code` -> `sharp` 0.35.3, statically linking
+   `libvips` 8.18.3 + `libvips-cpp-soversion.patch`, `glib` 2.89.1 +
+   `glib-without-gregex.patch`, `libexif` 0.6.26, `libheif` 1.23.1, `cairo`
+   1.18.4 (`MPL-1.1 OR LGPL-2.1-only`), `fribidi` 1.0.16, `pango` 1.58.0,
+   and `librsvg` 2.62.90; full license texts at
+   `/usr/share/common-licenses/generic_MPL-1.1`,
+   `/usr/share/common-licenses/generic_LGPL-2.1-only`,
+   `/usr/share/common-licenses/generic_LGPL-2.1-or-later`, and
+   `/usr/share/common-licenses/generic_LGPL-3.0-or-later`, upstream at
+   https://github.com/lovell/sharp-libvips and https://github.com/libvips/libvips,
+   with complete corresponding source archives and patches covered by
+   `WRITTEN-OFFER.txt`) and `certifi` 2026.7.22 (`MPL-2.0`) — are enumerated
+   in `/opt/duduclaw/runtimes/LICENSES/COPYLEFT-NOTICE.txt`. Proprietary
+   commercial AI CLIs (Claude Code, GitHub Copilot, Grok Build, Cursor agent,
+   and Kiro CLI) are not bundled in shipping images and are installed online
+   by the user under each vendor's terms via the DuDuClaw Dashboard or CLI.
+
+5. Operating System Distribution Components
    DuDuClaw OS images assemble upstream open-source components from the Yocto
    Project / OpenEmbedded-Core, meta-openembedded, meta-virtualization,
    meta-security, the Linux kernel, systemd, glibc, Mesa, Flatpak, Podman,
    Waydroid, and other third-party projects under their respective licenses
    (including GPL-2.0, GPL-3.0, LGPL-2.1, MPL-2.0, BSD, MIT, ISC, and
-   Apache-2.0).
+   Apache-2.0). Desktop Flatpak applications (such as Chromium, LibreOffice,
+   and Steam) are not pre-bundled in an offline repository and are installed
+   online by the user from Flathub.
 
    Complete per-package license manifests and license texts are installed
    inside each release image at `/usr/share/common-licenses/` and DuDuClaw OS

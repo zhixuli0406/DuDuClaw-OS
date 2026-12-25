@@ -193,8 +193,8 @@ grep -rn "v0\.2\.0" website/   # 換成上一版的版本號
 
 - 視覺在 2026-10-16 換成 C1（見「品牌與視覺」）；資訊路徑與文案沿用，參考網站只用於資訊結構。
 - 移除「第一」與一般 Linux 的概括比較，將重複技術說明合併為核心能力；深入細節導向文件。
-- 工具名稱列依 `docs/guides/ai-runtimes.md` 與 `duduclaw-ai-runtimes.bb` 的打包內容（v0.5.0 至 v1.0.0 GA 為 `20261222` 的九套 CLI 工具包，已移除 Gemini CLI），
-  展示 Claude Code、Codex、Grok Build 與 Qwen Code；使用純文字、不稱合作夥伴或供應商背書，
+- 工具名稱列依 `docs/guides/ai-runtimes.md` 與 `duduclaw-ai-runtimes.bb` 的打包內容（v1.0.0 GA 為 `20261225` 的五套開源 CLI 工具包，商業 CLI 改為線上安裝），
+  展示 Codex、Qwen Code、Kimi、OpenCode 與 Mistral Vibe；使用純文字、不稱合作夥伴或供應商背書，
   並提醒需自行授權，以及映像版本與現今服務狀態可能不同。
 - 六張圖集仍是 v0.2.0 在 QEMU 的實拍；交辦／接手圖示明確標為示意，沒有宣稱模型已完成任務。
 - FAQ 使用原生 `details`，鍵盤與關閉 JS 都能展開；關閉 JS 時六個桌面分頁全部顯示，

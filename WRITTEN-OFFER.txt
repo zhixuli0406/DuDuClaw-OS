@@ -16,9 +16,18 @@ that grant you the right to receive the Complete Corresponding Source Code.
 Dudu Technology Ltd. hereby offers to provide any third party, upon request,
 with a complete machine-readable copy of the Corresponding Source Code for all
 GPL, LGPL, and other copyleft-licensed target software packages included in
-this DuDuClaw OS release, including the patched sources archived by the Yocto
-Project / OpenEmbedded archiver and the build recipes required to reproduce
-the binary packages.
+this DuDuClaw OS release — including the `duduclaw-shell` /
+`duduclaw-native-gui` combined binary (distributed under GPL-3.0-or-later due
+to statically linked `gpui` / `ztracing` / `zlog` crates) and the bundled
+`(MPL-1.1 OR LGPL-2.1-only)` / `LGPL-2.1-or-later` / `LGPL-3.0-or-later`
+shared library stack inside `@img/sharp-libvips-linux-x64` under
+`duduclaw-ai-runtimes` (`libvips` 8.18.3 + `libvips-cpp-soversion.patch`,
+`glib` 2.89.1 + `glib-without-gregex.patch`, `libexif`, `libheif`, `cairo`
+1.18.4 under `MPL-1.1 OR LGPL-2.1-only`, `fribidi`, `pango`, `librsvg`, and
+build scripts from https://github.com/lovell/sharp-libvips and
+https://github.com/libvips/libvips) — along with the patched sources
+archived by the Yocto Project / OpenEmbedded archiver and the build recipes
+required to reproduce the binary packages.
 
 This written offer is valid for at least three (3) years from the date of
 distribution of the applicable DuDuClaw OS release, and for as long as Dudu

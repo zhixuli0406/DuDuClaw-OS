@@ -107,5 +107,50 @@ duduclaw_check_shipping_rootfs () {
             test "$(stat -c '%u:%g:%a' "$tool")" = "0:0:${entry#*:}" ||
             bbfatal "Missing or incorrectly installed maintenance SSH executable: $tool"
     done
+
+    # Legal compliance gates (H-02 / H-03 Option A): forbid proprietary AI CLI
+    # binaries/stubs and forbid any baked offline Flatpak repository.
+    for forbidden_cli in claude copilot grok agent cursor-agent; do
+        if [ -e "$root${bindir}/$forbidden_cli" ] || [ -L "$root${bindir}/$forbidden_cli" ]; then
+            bbfatal "Shipping rootfs must not contain proprietary AI CLI entry: ${bindir}/$forbidden_cli"
+        fi
+    done
+    for forbidden_path in \
+        "$root/opt/duduclaw/runtimes/cursor-agent" \
+        "$root/opt/duduclaw/runtimes/bin/cursor-agent" \
+        "$root/opt/duduclaw/runtimes/bin/grok" \
+        "$root/opt/duduclaw/runtimes/node_modules/@anthropic-ai/claude-code" \
+        "$root/opt/duduclaw/runtimes/node_modules/@github/copilot" \
+        "$root/opt/duduclaw/runtimes/node_modules/.bin/claude" \
+        "$root/opt/duduclaw/runtimes/node_modules/.bin/copilot" \
+        "$root/opt/duduclaw-flatpak-offline-repo"; do
+        if [ -e "$forbidden_path" ] || [ -L "$forbidden_path" ]; then
+            bbfatal "Shipping rootfs contains forbidden compliance-excluded path: $forbidden_path"
+        fi
+    done
+    if [ -d "$root/opt/duduclaw/runtimes" ]; then
+        for expected_cli in codex qwen kimi opencode vibe; do
+            test -L "$root${bindir}/$expected_cli" ||
+                bbfatal "Shipping rootfs with AI runtimes is missing expected open-source CLI symlink: ${bindir}/$expected_cli"
+        done
+        for expected_entry in \
+            "$root/opt/duduclaw/runtimes/node_modules/.bin/codex" \
+            "$root/opt/duduclaw/runtimes/node_modules/.bin/qwen" \
+            "$root/opt/duduclaw/runtimes/node_modules/.bin/kimi" \
+            "$root/opt/duduclaw/runtimes/bin/opencode" \
+            "$root/opt/duduclaw/runtimes/python/bin/vibe"; do
+            if [ ! -f "$expected_entry" ] || [ ! -s "$expected_entry" ] || [ ! -x "$expected_entry" ]; then
+                bbfatal "Shipping rootfs with AI runtimes has missing, empty, or non-executable open-source CLI entry point: $expected_entry"
+            fi
+        done
+        for expected_lic in \
+            "$root/opt/duduclaw/runtimes/MANIFEST.txt" \
+            "$root/opt/duduclaw/runtimes/LICENSES/LICENSE-MANIFEST" \
+            "$root/opt/duduclaw/runtimes/LICENSES/THIRD-PARTY-INDEX.txt" \
+            "$root/opt/duduclaw/runtimes/LICENSES/COPYLEFT-NOTICE.txt"; do
+            test -s "$expected_lic" ||
+                bbfatal "Shipping rootfs with AI runtimes is missing required license metadata: $expected_lic"
+        done
+    fi
 }
 ROOTFS_POSTPROCESS_COMMAND:append = " duduclaw_check_shipping_rootfs;"

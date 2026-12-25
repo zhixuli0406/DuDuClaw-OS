@@ -228,7 +228,7 @@
           <span class="eyebrow">AI Systems &amp; Security · DuDuClaw 專用值班機與核心隔離基座</span>
           <h1>從桌面交辦<br>讓 AI 員工接手</h1>
           <p class="hero-sub">嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI 系統與資安產品線下，專為 DuDuClaw 打造的 Linux 值班機與核心隔離基座。在桌面輸入交辦事項、追蹤進度，再由你處理需要核准的操作；管理後台也能從區網瀏覽器打開。</p>
-          <p class="hero-sub">桌面版內建交辦列與九套 AI 工具鏈，共駕開啟後可用影子工作區讓 AI 操作應用程式，並保留你的接手與急停控制。</p>
+          <p class="hero-sub">桌面版內建交辦列與五套開源 AI CLI 工具鏈（並支援透過後台線上安裝商業 CLI），共駕開啟後可用影子工作區讓 AI 操作應用程式，並保留你的接手與急停控制。</p>
           <div class="hero-cta">
             <a class="btn btn-primary" href="download.html">
               <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
@@ -272,14 +272,15 @@
   <!-- bundled tools -->
   <section class="section-tight tool-strip" id="tools" aria-labelledby="tools-title">
     <div class="wrap">
-      <h2 id="tools-title">桌面版內附的九套 AI 工具</h2>
-      <ul class="tool-brands" aria-label="桌面版內附工具範例">
-        <li class="pill">Claude Code</li>
+      <h2 id="tools-title">桌面版預打包的五套開源 AI 工具（商業 CLI 支援線上安裝）</h2>
+      <ul class="tool-brands" aria-label="桌面版內附開源工具清單">
         <li class="pill">Codex</li>
-        <li class="pill">Grok Build</li>
         <li class="pill">Qwen Code</li>
+        <li class="pill">Kimi</li>
+        <li class="pill">OpenCode</li>
+        <li class="pill">Mistral Vibe</li>
       </ul>
-      <p class="tool-note">共內建九套廠商 CLI（v0.5.0 起已移除 Gemini CLI），需自行準備廠商帳號或金鑰；映像內工具版本與目前供應商服務狀態可能不同，<a href="docs/os/guides/ai-runtimes/">完整清單及設定見指南</a>。</p>
+      <p class="tool-note">v1.0.0 GA 桌面版預打包五套開源 AI CLI，Claude Code、GitHub Copilot、Grok Build、Cursor 與 Kiro CLI 則可依各廠商條款透過後台或 CLI 線上安裝至 <code>/data/duduclaw</code>；需自行準備廠商帳號或金鑰，<a href="docs/os/guides/ai-runtimes/">完整清單、授權與設定見指南</a>。</p>
     </div>
   </section>
 
@@ -496,7 +497,7 @@
         <article class="card bar reveal">
           <span class="card-icon"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-terminal"></use></svg></span>
           <h3>選用你的 AI 服務</h3>
-          <p>桌面版包含 Claude Code、Codex、Qwen Code、Kimi、Copilot、Grok Build、Cursor、OpenCode 與 Mistral Vibe 共九套 AI CLI（v0.5.0 起已移除 Gemini CLI）。以自己的廠商帳號或 API 金鑰授權，憑證存在 <code>/data/duduclaw</code>。現行公開版 v0.6.0 內嵌平台 1.88.0（v1.0.0 GA 候選同步至 1.89.0）；文件站轉載的平台功能頁對應最新平台主線。</p>
+          <p>v1.0.0 GA 桌面版預打包 Codex、Qwen Code、Kimi、OpenCode 與 Mistral Vibe 五套開源 AI CLI（附完整傳遞依賴授權於 <code>/opt/duduclaw/runtimes/LICENSES/</code>）；Claude Code、Copilot、Grok Build、Cursor 與 Kiro CLI 由使用者透過後台或 CLI 線上安裝。以自己的廠商帳號或 API 金鑰授權，憑證存在 <code>/data/duduclaw</code>。現行公開版 v0.6.0 內嵌平台 1.88.0（v1.0.0 GA 候選同步至 1.89.0）；文件站轉載的平台功能頁對應最新平台主線。</p>
           <p><a href="docs/os/guides/ai-runtimes/">查看工具清單與授權方式</a></p>
         </article>
         <article class="card bar reveal">
@@ -507,7 +508,7 @@
         <article class="card bar reveal">
           <span class="card-icon"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-package"></use></svg></span>
           <h3>瀏覽器、文書與中文輸入</h3>
-          <p>Chromium 與 LibreOffice 可由內附的離線倉庫安裝，提供 fcitx5 注音。其他軟體走 Flathub；Windows／Android 相容層的驗證仍有限。</p>
+          <p>桌面版預先配置 <code>/data/flatpak</code> 與線上 Flathub 遠端，Chromium、LibreOffice、Steam 等應用程式可由 Launcher 線上依需求安裝（v1.0.0 GA 不再預打包離線倉庫），並提供 fcitx5 注音；Windows／Android 相容層的驗證仍有限。</p>
           <p><a href="docs/os/guides/app-compat/">查看應用程式相容範圍</a></p>
         </article>
         <article class="card bar reveal">
@@ -531,14 +532,14 @@
         <article class="card edition reveal">
           <div>
             <h3>桌面版</h3>
-            <p class="persona">想試用交辦桌面、Node Mesh 與九套 AI 工具鏈</p>
+            <p class="persona">想試用交辦桌面、Node Mesh 與開源 AI 工具鏈</p>
           </div>
           <ul>
             <li>六分割區 A/B 更新鏈、UEFI Secure Boot 與 dm-verity（v1.0.0 GA 候選再加入 TPM2-LUKS PCR 7 + Signed PCR 11）</li>
-            <li>Chromium、LibreOffice 離線一鍵安裝</li>
+            <li>線上 Flathub 整合（Launcher 依需求安裝 Chromium、LibreOffice、Steam）</li>
             <li>注音輸入法與 app 相容層</li>
             <li>唯讀 root、預設拒絕防火牆與桌面版專屬維護 SSH（<code>duduclaw-maint</code>；v1.0.0 GA 候選另啟用 Node Mesh 原語）</li>
-            <li>九套 AI CLI 與 llama.cpp（Vulkan / CPU 推論）</li>
+            <li>五套開源 AI CLI（商業 CLI 線上安裝）與 llama.cpp（Vulkan / CPU 推論）</li>
           </ul>
           <a class="btn btn-primary btn-block" href="download.html#assets">
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
@@ -759,7 +760,7 @@
         </a>
         <a class="linkcard" href="docs/os/guides/ai-runtimes/">
           <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
-          <span><b>AI runtimes 指南</b><small>九套 CLI 怎麼打包、哪些沒內建</small></span>
+          <span><b>AI runtimes 指南</b><small>五套開源 CLI 打包、商業 CLI 線上安裝與授權索引</small></span>
         </a>
         <a class="linkcard" href="docs/os/guides/hardware-requirements/">
           <svg class="icon" aria-hidden="true"><use href="#i-disk"></use></svg>

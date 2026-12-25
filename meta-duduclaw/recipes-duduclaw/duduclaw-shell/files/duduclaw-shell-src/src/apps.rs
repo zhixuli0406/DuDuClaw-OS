@@ -344,7 +344,6 @@ pub(crate) fn probe_download_size(remote: &str, app_id: &str) -> Option<String> 
 /// otherwise print has already been asked, on screen, with the app name,
 /// remote, size and destination shown (`overlay::install_gate`).
 pub(crate) fn install(remote: &'static str, app_id: &str) -> Result<std::process::Child, String> {
-    let remote = pick_install_remote(remote, app_id);
     let Some(argv) = install_argv(remote, app_id) else {
         return Err(format!("refusing to run flatpak with remote={remote:?} app_id={app_id:?}"));
     };
@@ -365,38 +364,6 @@ pub(crate) fn install(remote: &'static str, app_id: &str) -> Result<std::process
             Ok(child)
         }
         Err(e) => Err(e.to_string()),
-    }
-}
-
-/// The remote the shipped offline repo is registered under on DuDuClaw OS
-/// (`duduclaw-flatpak-setup.sh` in the OS layer): a `file://` mirror of a
-/// handful of Flathub apps baked into the image, so those install in
-/// seconds with zero network.
-pub(crate) const OFFLINE_REMOTE: &str = "flathub-offline";
-
-/// 2026-09-05 (QEMU walkthrough): the catalogue names `flathub` for every
-/// app, so the Launcher's 安裝 went to the network even for the apps whose
-/// bytes were already on disk. Prefer the offline mirror whenever it has
-/// the ref (`remote-info` succeeds); fall back to the catalogue's remote
-/// otherwise. Same `--installation` scoping as everything else here.
-pub(crate) fn pick_install_remote(preferred: &'static str, app_id: &str) -> &'static str {
-    if preferred == OFFLINE_REMOTE || !is_safe_cli_arg(app_id) {
-        return preferred;
-    }
-    let probe = std::process::Command::new("flatpak")
-        .args(["remote-info", &format!("--installation={FLATPAK_INSTALLATION}"), OFFLINE_REMOTE, app_id])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match probe {
-        Ok(status) if status.success() => {
-            if crate::diag_enabled() {
-                eprintln!("[apps] {app_id} is in the offline repo — installing from {OFFLINE_REMOTE}");
-            }
-            OFFLINE_REMOTE
-        }
-        _ => preferred,
     }
 }
 

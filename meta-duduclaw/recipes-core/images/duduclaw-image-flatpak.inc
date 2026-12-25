@@ -44,14 +44,10 @@
 # wrapper's check_device_perms() actually requires (/dev/uinput
 # group=input) -- see that recipe for the full one-hand-verified reasoning.
 #
-# duduclaw-flatpak-offline-repo (Y6-3): bakes a pre-normalized 2.4G
-# OSTree/Flatpak repo (Chromium + its 7 runtime/extension deps) into
-# /opt/duduclaw-flatpak-offline-repo at IMAGE BUILD time, so a real machine
-# with zero network at first boot still has a working Chromium kiosk
-# fallback -- see that recipe's own header for why this exists (the
-# official sideload-repos mechanism does not work, confirmed on two
-# separate flatpak versions) and duduclaw-flatpak-kiosk-verify.sh's
-# "Offline preload repo" section for the consumer side.
+# Online-only Flathub installation (H-03 Option A): no offline OSTree repo or
+# .codecs-extra extension is pre-bundled in the image. duduclaw-flatpak-setup
+# registers the /data/flatpak named installation and the online Flathub remote
+# so users install Flatpak apps (Chromium, LibreOffice, Steam, etc.) on demand.
 IMAGE_INSTALL:append = " \
     dbus \
     flatpak \
@@ -60,39 +56,10 @@ IMAGE_INSTALL:append = " \
     duduclaw-polkit-flatpak \
     duduclaw-flatpak-kiosk-verify \
     duduclaw-steam-devices \
-    duduclaw-flatpak-offline-repo \
     duduclaw-flatpak-setup \
 "
 
-# --- Disk headroom on top of the baked-in offline repo --------------------
-# wic's efi-uki-bootdisk.wks.in has no fixed --size on the root partition
-# (`part / --source rootfs ...`) -- it auto-sizes off IMAGE_ROOTFS_SIZE,
-# which is computed from what IMAGE_INSTALL actually bakes in at BUILD
-# time. Y6-3 update: duduclaw-flatpak-offline-repo (added above) now bakes
-# ~2.4G of the Chromium/runtime OSTree content in as an ordinary package,
-# so that specific weight IS already counted by IMAGE_ROOTFS_SIZE's normal
-# auto-sizing -- this EXTRA_SPACE margin is no longer "the whole Chromium
-# download has zero build-time footprint" (that was the Y3-2-era
-# rationale, now stale) but headroom for: (a) `flatpak install`'s own
-# checkout of the offline repo into the named installation's app/ tree --
-# expected to mostly hardlink against the repo's own objects since both
-# live on the same rootfs, but not zero; (b) ostree/flatpak's tmp/staging
-# working set; (c) the profile directory Chromium writes into at runtime;
-# (d) the LIVE network flathub path (duduclaw-flatpak-kiosk-verify.sh
-# still falls back to it if the offline repo is absent/broken) still needs
-# room for a fresh 2.4G download on top of whatever's already on disk.
-# Kept at the same 4GB (KB units, OE convention) rather than tuned down,
-# since (a)+(d) together could plausibly approach it and this is a
-# disk-safety margin, not a tightly-budgeted allocation.
-#
-# On duduclaw-image-appliance.bb this margin applies to root-A's
-# AUTO-sizing input ONLY in the sense that IMAGE_ROOTFS_SIZE still folds it
-# in when wic decides how much headroom the populated rootfs directory
-# itself wants -- but the A/B wks's root-A/root-B partitions are
-# `--fixed-size ${DUDUCLAW_AB_SLOT_SIZE_MB}`, NOT auto-sized off
-# IMAGE_ROOTFS_SIZE, so this variable's practical effect there is bounded
-# by do_rootfs's own free-space check (do_image_wic fails outright if the
-# populated rootfs directory does not fit inside the fixed slot size) —
-# it is not silently ignored, but it no longer directly drives the final
-# partition size the way it does on the single-root data/flatpak line.
+# Disk headroom for single-root flatpak images (unused to auto-size fixed A/B
+# slots, which rely on DUDUCLAW_AB_SLOT_SIZE_MB). Kept at 4 GiB (KB units) as
+# working space for Flatpak checkout/staging on single-root verification images.
 IMAGE_ROOTFS_EXTRA_SPACE = "4194304"

@@ -13,14 +13,16 @@ script's header comment for the subpath/destsuffix/name mechanism this \
 relies on (bitbake git fetcher dedup + cargo_common.bbclass's \
 cargo_common_do_patch_paths [patch] generation)."
 HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
-# Composite license: DuDuClaw shell & native-gui code (Apache-2.0), bundled
-# MIT dependencies (incl. zed-scap / Rust crates), and embedded Inter
-# (Copyright (c) 2016 The Inter Project Authors) / Noto Sans TC (Copyright
-# 2014-2021 Adobe, Reserved Font Name 'Source') fonts in
-# duduclaw-native-gui/assets/fonts/ (OFL-1.1).
-LICENSE = "Apache-2.0 & MIT & OFL-1.1"
+# Composite license: combined binary statically links GPL-3.0-or-later crates
+# (ztracing / zlog / ztracing_macro via gpui) with Apache-2.0 DuDuClaw source,
+# MIT transitive crates (incl. zed-scap), and embedded Inter (Copyright (c)
+# 2016 The Inter Project Authors) / Noto Sans TC (Copyright 2014-2021 Adobe,
+# Reserved Font Name 'Source') fonts in duduclaw-native-gui/assets/fonts/
+# (OFL-1.1).
+LICENSE = "GPL-3.0-or-later & Apache-2.0 & MIT & OFL-1.1"
 LIC_FILES_CHKSUM = " \
     file://LICENSE;md5=661a8281a2824261a4f61e91bc3ebd35 \
+    file://${COMMON_LICENSE_DIR}/GPL-3.0-or-later;md5=1c76c4cc354acaac30ed4d5eefea7245 \
     file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302 \
     file://${COMMON_LICENSE_DIR}/OFL-1.1;md5=fac3a519e5e9eb96316656e0ca4f2b90 \
     file://${UNPACKDIR}/duduclaw-native-gui/assets/fonts/OFL-Inter.txt;md5=082d8cc7db39783f598b7eda8c911f9d \
@@ -191,6 +193,44 @@ python do_patch:append() {
     with open(home_rs) as f:
         if "../../../appliance/branding/png/" in f.read():
             bb.fatal("duduclaw-shell: snapshot home.rs still uses the pre-2026-09-05 appliance/branding include path; re-run refresh-src.sh against a platform checkout that has crates/duduclaw-shell/assets/branding/")
+}
+
+# Complete GPL-3.0-or-later corresponding source archiving (H-01 Option A):
+# OE-core's default do_ar_patched() archives only ${S} (duduclaw-shell-src),
+# omitting the sibling duduclaw-native-gui crate, the 26 git-fetched crates
+# (including GPL-3.0-or-later ztracing / zlog / ztracing_macro and patched
+# gpui), and the vendored crates.io sources under cargo_home/bitbake.
+# Capture the real ARCHIVER_OUTDIR before do_ar_patched() reassigns WORKDIR,
+# then archive the full patched UNPACKDIR tree as ${PF}-corresponding-source.
+python do_ar_patched:prepend() {
+    d.setVar("_DUDUCLAW_AR_OUTDIR", d.getVar("ARCHIVER_OUTDIR"))
+}
+
+python do_ar_patched:append() {
+    outdir = d.getVar("_DUDUCLAW_AR_OUTDIR")
+    if not outdir:
+        bb.fatal("duduclaw-shell: _DUDUCLAW_AR_OUTDIR was not captured before do_ar_patched")
+    unpackdir = d.getVar("UNPACKDIR")
+    required_trees = (
+        "duduclaw-shell-src",
+        "duduclaw-native-gui",
+        "gpui",
+        "ztracing",
+        "zlog",
+        "ztracing_macro",
+        os.path.join("cargo_home", "bitbake"),
+    )
+    missing = [
+        rel for rel in required_trees
+        if not os.path.isdir(os.path.join(unpackdir, rel))
+    ]
+    if missing:
+        bb.fatal(
+            "duduclaw-shell: incomplete GPL corresponding source tree under %s; missing: %s"
+            % (unpackdir, ", ".join(missing))
+        )
+    bb.note("Archiving complete GPL-3.0-or-later corresponding source tree from %s" % unpackdir)
+    create_tarball(d, unpackdir, "corresponding-source", outdir)
 }
 
 # Y3-6 (2026-08-26) real build failure fix: past cold_path, `duduclaw-shell`

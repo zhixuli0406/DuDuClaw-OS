@@ -26,7 +26,7 @@
 
 | 頁面／資產 | 原始檔 | 路由 | 核心區塊／用途 |
 |---|---|---|---|
-| 官方首頁 | `website/index.html` | `/`（`/index.html`） | Hero、Release Band、`#status`（v1.0.0 GA 信任鏈與實機覆核範圍）、`#tools`（九套 AI CLI）、`#desktop`（六分頁截圖圖集）、`#shadow`（影子工作區示意）、`#layers`（六項核心能力含 Node Mesh）、`#editions`（桌面版／基礎版）、`#hardware`（AVX2／UEFI／SSD）、`#start`（四步驟）、`#trust`（出貨信任鏈＋待實體機覆核清單＋minisign 公鑰）、`#faq`（含原廠研發與經銷商邊界）、`#docs`、CTA、方案 B 頁尾 |
+| 官方首頁 | `website/index.html` | `/`（`/index.html`） | Hero、Release Band、`#status`（v1.0.0 GA 信任鏈與實機覆核範圍）、`#tools`（五套開源 AI CLI 與商業 CLI 線上安裝）、`#desktop`（六分頁截圖圖集）、`#shadow`（影子工作區示意）、`#layers`（六項核心能力含 Node Mesh）、`#editions`（桌面版／基礎版）、`#hardware`（AVX2／UEFI／SSD）、`#start`（四步驟）、`#trust`（出貨信任鏈＋待實體機覆核清單＋minisign 公鑰）、`#faq`（含原廠研發與經銷商邊界）、`#docs`、CTA、方案 B 頁尾 |
 | 下載頁 | `website/download.html` | `/download.html` | Release Band、下載前須知（Live ISO 未簽 vs WIC 信任鏈、桌面版專屬 `duduclaw-maint`）、`#choose`、`#assets`（三維篩選器＋六個主要映像卡＋`.qr-card` QR 碼）、`#verify`（minisign 公鑰與 SHA-256 指令）、`#flash`（`dd`／`zstd -d --long=27`）、`#hardware`、`#rollback`（v0.6.0 舊版與單向升級界線）、方案 B 頁尾 |
 | 互動腳本與 Release Metadata | `website/assets/js/site.js` | `/assets/js/site.js` | `RELEASE` 常數、深淺主題切換（`localStorage`）、手機導覽、圖集分頁鍵盤操作、複製按鈕、捲動進場、下載篩選器 |
 | 全站樣式與自託管字型 | `website/assets/css/site.css`、`website/assets/fonts/` | `/assets/css/site.css`、`/assets/fonts/*.woff2` | Dudu C1 設計 Token（淺色 `#F5F4F0`／`#102B48`、深色 `#0B1E33`、琥珀 `#CC8B2D` 4px 色條）與本機自託管 Nunito Sans（SIL OFL-1.1，附 `OFL.txt`，零 Google Fonts CDN 外連） |

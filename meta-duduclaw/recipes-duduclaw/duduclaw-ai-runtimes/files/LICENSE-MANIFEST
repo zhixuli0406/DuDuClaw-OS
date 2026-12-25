@@ -1,69 +1,68 @@
-duduclaw-ai-runtimes — licence record for the vendored payload
-==============================================================
+duduclaw-ai-runtimes -- licence record for the open-source CLI payload
+======================================================================
 
-This package redistributes third-party software it did not write. The
-licences below were read off each component's own published metadata on
-2026-09-05 (npm registry `license` field, PyPI classifier, or the upstream
-repository's LICENSE file), not inferred from the project's reputation.
-Two of the vendor binaries ship no licence file at all; they are recorded as
-proprietary rather than guessed at.
+This package redistributes five open-source third-party AI coding CLIs under
+/opt/duduclaw/runtimes/. The licences below were verified against each
+upstream's published metadata and repository/package LICENSE texts.
 
-The full texts, as shipped by each upstream, are installed on the image at
-/opt/duduclaw/runtimes/LICENSES/ (the generator copies each npm package's
-own LICENSE/LICENSE.md out of its tree, and fetches OpenCode's from its
-tag). /opt/duduclaw/runtimes/MANIFEST.txt carries the exact version, source
-URL and sha256 of every component, plus a `skipped:` line for anything not
-present.
+Full upstream licence and NOTICE texts for both the five top-level CLIs,
+embedded vendored tools (such as @qwen-code/qwen-code's vendor/ripgrep/COPYING),
+and all transitive npm and PyPI dependencies are collected automatically into
+/opt/duduclaw/runtimes/LICENSES/ (with npm-transitive/, python-transitive/,
+THIRD-PARTY-INDEX.txt, and COPYLEFT-NOTICE.txt). /opt/duduclaw/runtimes/MANIFEST.txt
+records the exact version, source URL, and SHA-256 digest of every bundled
+component.
 
   Component                    Version pinned   Licence
   ---------------------------  ---------------  --------------------------
-  @anthropic-ai/claude-code     2.1.261          Proprietary — Anthropic
-                                                 Commercial Terms of
-                                                 Service. npm `license`
-                                                 field: "SEE LICENSE IN
-                                                 README.md".
-  @openai/codex                 0.153.4          Apache-2.0
-  @qwen-code/qwen-code          0.23.0           Apache-2.0, by the LICENSE
-                                                 file inside the package —
-                                                 but the npm metadata
-                                                 publishes NO `license`
-                                                 field, so tooling that
-                                                 reads metadata sees
-                                                 nothing. The shipped text
-                                                 is the authority here; the
-                                                 gap is upstream's.
-  @moonshot-ai/kimi-code        0.41.0           MIT
-  @github/copilot               1.0.83           Proprietary — GitHub
-                                                 Copilot / pre-release
-                                                 terms. npm `license`
-                                                 field: "SEE LICENSE IN
-                                                 LICENSE.md".
-  Grok Build (grok)             see MANIFEST     Proprietary — xAI Terms of
-                                                 Service. Closed binary,
-                                                 upstream ships no licence
-                                                 file with the artifact.
-  Cursor agent (agent)          see MANIFEST     Proprietary — Anysphere /
-                                                 Cursor Terms of Service.
-                                                 Closed, no licence file in
-                                                 the package.
-  OpenCode (opencode)           1.18.29          MIT
-                                                 (github.com/anomalyco/opencode)
-  mistral-vibe (vibe)           2.25.0           Apache-2.0
-  Kiro CLI (kiro-cli)           NOT BUNDLED      Proprietary — AWS Customer
-                                                 Agreement / Kiro Service
-                                                 Terms. Left out on size
-                                                 grounds; /usr/bin/kiro-cli
-                                                 prints the install command.
+  @openai/codex                0.153.4          Apache-2.0
+  @qwen-code/qwen-code         0.23.0           Apache-2.0 (by the LICENSE
+                                                file inside the package;
+                                                upstream npm metadata
+                                                omits the `license` field;
+                                                embeds vendor/ripgrep under
+                                                MIT / Unlicense; transitively
+                                                depends on sharp 0.35.3 ->
+                                                @img/sharp-libvips-linux-x64
+                                                1.3.2 under (MPL-1.1 OR
+                                                LGPL-2.1-only) &
+                                                LGPL-2.1-or-later &
+                                                LGPL-3.0-or-later)
+  @moonshot-ai/kimi-code       0.41.0           MIT
+  OpenCode (opencode)          1.18.29          MIT
+                                                (github.com/anomalyco/opencode)
+  mistral-vibe (vibe)          2.25.0           Apache-2.0
 
-Transitive npm and PyPI dependencies carry their own licences (overwhelm-
-ingly MIT / Apache-2.0 / BSD / ISC); the resolved set is recorded in
-/opt/duduclaw/runtimes/package-lock.json and in the .dist-info directories
-under /opt/duduclaw/runtimes/python.
+Proprietary / commercial AI CLIs (Claude Code, GitHub Copilot, Grok Build,
+Cursor agent, and Kiro CLI) are NOT bundled in shipping DuDuClaw OS images
+and have no /usr/bin stub symlinks. Users may install them online into
+/data/duduclaw under each vendor's terms via the DuDuClaw Dashboard or CLI.
 
-Redistribution consequence, stated plainly: an image built with this
-package is not freely redistributable on the strength of its open-source
-components alone. The four proprietary entries above are subject
-to their vendors' own terms, which is why this recipe sets
-LICENSE_FLAGS = "duduclaw-ai-runtimes-vendor-terms" — any distro that wants
-this payload has to accept those terms explicitly in its own configuration
-rather than inherit them silently.
+Transitive npm and PyPI dependencies carry their own open-source licences:
+predominantly permissive (MIT, Apache-2.0, BSD, ISC, Unlicense) plus
+weak-copyleft components whose complete corresponding source archives and
+external patches are packaged in duduclaw-ai-runtimes-<YYYYMMDD>-copyleft-sources.tar.zst
+(cryptographically bound to the runtime bundle via bundle_sha256 in
+SOURCES-MANIFEST.json and SOURCES-MANIFEST.sha256):
+  - (MPL-1.1 OR LGPL-2.1-only) & LGPL-2.1-or-later & LGPL-3.0-or-later:
+    @img/sharp-libvips-linux-x64 1.3.2 (pulled via @qwen-code/qwen-code ->
+    sharp 0.35.3) statically links libvips 8.18.3 (+ libvips-cpp-soversion.patch),
+    GLib 2.89.1 (+ glib-without-gregex.patch), libexif 0.6.26, libheif 1.23.1,
+    Cairo 1.18.4 (MPL-1.1 OR LGPL-2.1-only), FriBidi 1.0.16, Pango 1.58.0,
+    and librsvg 2.62.90 per upstream sharp-libvips v1.3.2 build/posix.sh.
+    All corresponding source tarballs, build scripts, and external patches are
+    archived in the per-release copyleft corresponding-source bundle and
+    covered by /usr/share/licenses/duduclaw-os/WRITTEN-OFFER.txt (full texts
+    at /usr/share/common-licenses/generic_MPL-1.1,
+    /usr/share/common-licenses/generic_LGPL-2.1-only,
+    /usr/share/common-licenses/generic_LGPL-2.1-or-later, and
+    /usr/share/common-licenses/generic_LGPL-3.0-or-later).
+  - MPL-2.0: certifi 2026.7.22 in the mistral-vibe Python environment
+    (https://github.com/certifi/python-certifi).
+
+All weak-copyleft transitive components and their upstream source URLs are
+enumerated in /opt/duduclaw/runtimes/LICENSES/COPYLEFT-NOTICE.txt, and the
+complete resolved dependency graph is recorded in
+/opt/duduclaw/runtimes/package-lock.json, in the .dist-info directories under
+/opt/duduclaw/runtimes/python/, and in
+/opt/duduclaw/runtimes/LICENSES/THIRD-PARTY-INDEX.txt.

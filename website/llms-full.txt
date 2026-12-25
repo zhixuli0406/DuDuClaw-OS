@@ -12,7 +12,7 @@
 
 ## 這是什麼
 
-DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下，專為 DuDuClaw 打造的 Linux 專用值班機與核心隔離基座。在桌面輸入交辦事項、追蹤進度，再由人處理需要核准的操作；管理後台也能從區網瀏覽器打開（http://<機器 IP>:18789）。按 Super+K 叫出交辦列。桌面版內建交辦列與九套 AI 工具鏈，共駕開啟後可用影子工作區讓 AI 操作應用程式，人保留接手（Super+Enter 交還）與急停（Super+Esc）。
+DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下，專為 DuDuClaw 打造的 Linux 專用值班機與核心隔離基座。在桌面輸入交辦事項、追蹤進度，再由人處理需要核准的操作；管理後台也能從區網瀏覽器打開（http://<機器 IP>:18789）。按 Super+K 叫出交辦列。桌面版內建交辦列與五套開源 AI CLI 工具鏈（商業 CLI 可透過後台線上安裝），共駕開啟後可用影子工作區讓 AI 操作應用程式，人保留接手（Super+Enter 交還）與急停（Super+Esc）。
 
 現行公開下載版 v0.6.0 內嵌 DuDuClaw 平台 1.88.0；v1.0.0 GA 候選版內嵌 DuDuClaw 平台 1.89.0（DISTRO_VERSION 1.89.0，移除 -y1-bringup 尾碼）。兩者基座皆為 Yocto Project 6.0「wrynose」與 Linux 6.18；OS 版號與平台版號各自獨立。
 
@@ -33,7 +33,7 @@ DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下
 
 ## 兩種版本
 
-- 桌面版（duduclaw-image-appliance / live-desktop.iso）：六分割區 A/B 更新鏈、UEFI Secure Boot PE 簽章 UKI 與 dm-verity（v1.0.0 GA 候選再加入 TPM2-LUKS PCR 7 + Signed PCR 11 與 Node Mesh OS 原語）、桌面殼、唯讀 root 與防火牆、桌面版專屬維護 SSH（duduclaw-maint）、Chromium 與 LibreOffice 離線一鍵安裝、注音輸入法（fcitx5）與 app 相容層、九套 AI CLI（Claude Code、Codex、Qwen Code、Kimi、Copilot、Grok Build、Cursor、OpenCode、Mistral Vibe；v0.5.0 起已移除 Gemini CLI）與支援 Vulkan（Intel ANV / AMD RADV）及 CPU 備援的 llama.cpp 本機推理服務。AI CLI 需要使用者自己的廠商帳號或 API 金鑰；本機模型需另行下載。
+- 桌面版（duduclaw-image-appliance / live-desktop.iso）：六分割區 A/B 更新鏈、UEFI Secure Boot PE 簽章 UKI 與 dm-verity（v1.0.0 GA 候選再加入 TPM2-LUKS PCR 7 + Signed PCR 11 與 Node Mesh OS 原語）、桌面殼、唯讀 root 與防火牆、桌面版專屬維護 SSH（duduclaw-maint）、線上 Flathub 整合（依需求安裝 Chromium、LibreOffice、Steam）、注音輸入法（fcitx5）與 app 相容層、五套開源 AI CLI（Codex、Qwen Code、Kimi、OpenCode、Mistral Vibe；Claude Code、Copilot、Grok Build、Cursor、Kiro CLI 透過後台或 CLI 線上安裝）與支援 Vulkan（Intel ANV / AMD RADV）及 CPU 備援的 llama.cpp 本機推理服務。AI CLI 需要使用者自己的廠商帳號或 API 金鑰；本機模型需另行下載。
 - 基礎版（duduclaw-image-ab / live.iso 與 live.wic.zst）：同樣的六分割區 A/B、UEFI Secure Boot 與 dm-verity 佈局（安裝後目標碟 WIC；v1.0.0 GA 候選納入 TPM2-LUKS）、桌面殼與 gateway 管理後台，防火牆與桌面版相同、SSH 預設關閉；不含應用層、app 相容層、AI CLI、llama.cpp 與桌面版專屬的 duduclaw-maint 維護套件。
 
 ## 下載資產（最新公開版 v0.6.0，零 404；v1.0.0 正式發版後切換）

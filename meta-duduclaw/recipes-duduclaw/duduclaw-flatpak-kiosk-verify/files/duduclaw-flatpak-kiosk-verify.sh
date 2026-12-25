@@ -16,49 +16,12 @@
 # under and duduclaw-polkit-flatpak/ for the OS-side permission rule that
 # lets this run without an interactive polkit prompt.
 #
-# Y14-B (2026-08-27) — two changes on top of the Y3-2/Y6-3/Y13-1 baseline:
-#
-# 1. FIXED A REAL BUG: the offline-repo remote-add below used to pass
-#    `--gpg-verify-summary=false`, which is NOT and never has been a
-#    `flatpak remote-add` command-line option (checked against this layer's
-#    own pinned flatpak SRCREV — meta-openembedded/meta-oe/recipes-extended/
-#    flatpak/flatpak_1.17.6.bb, SRCREV 9b21874f1a175a9b7c79175a221fa043
-#    e202ca73 — via `app/flatpak-builtins-remote-add.c`'s GOptionEntry
-#    arrays: only `--no-gpg-verify` exists, and it flips BOTH the
-#    `gpg-verify` AND `gpg-verify-summary` config keys to false together;
-#    there is no flag to set them independently). Y13-1's real QEMU run
-#    caught this live: `error: Unknown option --gpg-verify-summary=false`,
-#    which made `remote-add` fail, which made the whole offline-repo path a
-#    silent no-op that fell through to the live network `flathub` remote
-#    below — meaning a real zero-network first boot could not install
-#    Chromium at all. Fixed to `--no-gpg-verify`, which IS real,
-#    IS accepted by this exact flatpak version, and is also the only way to
-#    satisfy this remote's actual requirement: `gen-flatpak-offline-repo.sh`
-#    runs `flatpak build-update-repo` with no `--gpg-sign`, so the summary
-#    it produces is genuinely unsigned — leaving the CLI default
-#    (`gpg-verify-summary=true`) would make every install here fail with
-#    "GPG verification enabled, but no summary found" regardless of the
-#    remote-add bug, offline or online, zero network or not. Honest
-#    security note carried forward unchanged from Y6-3/Y13-1: this also
-#    disables per-commit GPG verification (there is no flatpak CLI surface
-#    to keep `gpg-verify=true` while only relaxing `gpg-verify-summary` —
-#    the only other option, `remote-modify`, has the identical gap; the
-#    narrower split would require hand-editing the underlying OSTree remote
-#    config file outside of any documented flatpak CLI surface, which this
-#    recipe deliberately does not do). This offline repo's real trust
-#    anchor is the image build pipeline that produced it (see the
-#    offline-repo recipe's own INHIBIT_PACKAGE_STRIP/byte-for-byte-
-#    passthrough comment), not a runtime GPG check against a local file://
-#    path with no network attacker in the loop.
-# 2. LibreOffice (`org.libreoffice.LibreOffice`) added alongside Chromium —
-#    Y13-1 grepped the whole meta-duduclaw layer and found LibreOffice had
-#    NEVER been added to any recipe (the earlier assumption that it already
-#    shipped was wrong, not a regression). It goes through the exact same
-#    offline-repo-then-network-fallback path as Chromium (see APP_IDS below)
-#    and gets its own functional launch check (LibreOffice --cat, the
-#    productivity-suite analogue of Chromium's --dump-dom: real headless
-#    document processing with observable output, not just a process that
-#    exits 0).
+# Shipping images use online Flathub only (H-03 Option A; no offline Flatpak
+# OSTree repository is bundled under /opt/duduclaw-flatpak-offline-repo).
+# Both Chromium (org.chromium.Chromium, verified via --headless=new --dump-dom)
+# and LibreOffice (org.libreoffice.LibreOffice, verified via --headless --cat)
+# are installed on demand from the online Flathub remote (`flathub`) after a
+# fail-closed check confirming no offline repository directory is present.
 
 set -uo pipefail
 
@@ -89,17 +52,11 @@ LIBREOFFICE_APP_ID="${DUDUCLAW_VERIFY_LIBREOFFICE_APP_ID:-org.libreoffice.LibreO
 # browser and a productivity suite cannot share one check).
 APP_IDS=("$CHROMIUM_APP_ID" "$LIBREOFFICE_APP_ID")
 
-# Conservative floor: refuse to even attempt a real live-network install
-# below this much free space on the partition the named installation lives
-# on. Real measured footprint (this recipe's own gen-flatpak-offline-repo.sh
-# run, 2026-08-27, both apps + shared runtime in one repo): Chromium ~2.4G +
-# LibreOffice ~1.1G (LibreOffice reuses the SAME org.freedesktop.Platform/
-# 25.08 runtime Chromium already needs — no second runtime download) =
-# ~3.5G uncompressed OSTree objects. This floor covers a from-scratch live
-# download of BOTH apps plus margin for ostree/flatpak's own working set on
-# top of that. This is a disk-safety gate, not a functional requirement of
-# flatpak itself — see the recipe's IMAGE_ROOTFS_EXTRA_SPACE comment for why
-# it can be tight on a QEMU dev image.
+# Conservative floor: refuse to attempt a real live-network install below
+# this much free space on the partition the named installation lives on.
+# Chromium (~2.4 GiB) + LibreOffice (~1.1 GiB, sharing org.freedesktop.Platform)
+# require ~3.5 GiB uncompressed OSTree objects plus working headroom. This is
+# a disk-safety gate, not a functional requirement of flatpak itself.
 MIN_FREE_KB_FOR_APPS=$((5 * 1024 * 1024))
 
 : > "$RESULT_FILE"
@@ -144,110 +101,52 @@ if ! flatpak --installation="$INSTALLATION" remotes >/dev/null 2>&1; then
 fi
 record "PASS named-installation-registered"
 
-# ── Offline preload repo (Y6-3, GPG flag fixed Y14-B) ────────────────────
-# meta-duduclaw/recipes-duduclaw/duduclaw-flatpak-offline-repo/ bakes a
-# pre-normalized OSTree repo into this fixed path at IMAGE BUILD time (see
-# that recipe + its own gen-flatpak-offline-repo.sh, sitting next to the
-# .bb file, for how it is produced: a real Flathub pull, ref-promoted from
-# `<remote>:<ref>` remote-tracking form to real head refs, then
-# `flatpak build-update-repo` — the exact replacement validated in
-# research/native-os-2026-08/flatpak-carrier-2026-08.md §2.3/§2.4 for the
-# (confirmed still-broken as of flatpak 1.16.6 AND 1.18.1, see the Y3-2
-# handoff notes' "sid-test" spike) sideload-repos mechanism, which never
-# actually falls back to local content — it always tries summary.idx over
-# the network first and gives up instead of looking at sideload dirs).
-# This is tried BEFORE the network flathub remote below, as an ordinary
-# second `file://` remote on the SAME named installation — a real machine
-# with zero network at first boot still gets a working offline fallback for
-# EVERY app in APP_IDS out of this, not just Chromium. `--no-gpg-verify`
-# (not the never-valid `--gpg-verify-summary=false` this script used to
-# pass — see this file's Y14-B header comment for the full one-hand-sourced
-# explanation of why that flag never existed and why `--no-gpg-verify` is
-# the actually-correct fix, not a downgrade of intent).
-OFFLINE_REPO_DIR=/opt/duduclaw-flatpak-offline-repo
-declare -A offline_used=()
-for app_id in "${APP_IDS[@]}"; do
-    offline_used["$app_id"]=0
-done
-
-if [[ -d "$OFFLINE_REPO_DIR/objects" ]]; then
-    if ! flatpak --installation="$INSTALLATION" remote-list | grep -qw flathub-offline; then
-        log "adding flathub-offline remote ($OFFLINE_REPO_DIR)"
-        flatpak --installation="$INSTALLATION" remote-add --if-not-exists \
-            --no-gpg-verify \
-            flathub-offline "file://$OFFLINE_REPO_DIR" 2>&1 | tee -a "$RESULT_FILE" >&2
-    fi
-    if flatpak --installation="$INSTALLATION" remote-list | grep -qw flathub-offline; then
-        record "PASS flathub-offline-remote-present"
-        for app_id in "${APP_IDS[@]}"; do
-            if flatpak --installation="$INSTALLATION" info "$app_id" >/dev/null 2>&1; then
-                record "PASS flatpak-install-offline $app_id (already present)"
-                offline_used["$app_id"]=1
-            else
-                log "installing $app_id from offline repo (zero network, local copy only)"
-                if flatpak --installation="$INSTALLATION" install -y --noninteractive \
-                    flathub-offline "$app_id" 2>&1 | tee -a "$RESULT_FILE" >&2; then
-                    record "PASS flatpak-install-offline $app_id"
-                    offline_used["$app_id"]=1
-                else
-                    record "FAIL flatpak-install-offline $app_id (falling back to network path below for this app)"
-                fi
-            fi
-        done
-    else
-        record "FAIL remote-add-flathub-offline (falling back to network path below for every app)"
-    fi
-else
-    record "SKIP flathub-offline-repo-absent path=$OFFLINE_REPO_DIR"
+# ── Online Flathub path (H-03 Option A) ─────────────────────────────────
+# Shipping DuDuClaw OS images no longer bundle an offline Flatpak OSTree repo
+# under /opt/duduclaw-flatpak-offline-repo. Fail closed if a stale offline
+# repo directory is somehow present, then install apps on demand from the
+# online Flathub remote.
+if [[ -e /opt/duduclaw-flatpak-offline-repo ]]; then
+    record "FAIL unexpected-offline-flatpak-repo path=/opt/duduclaw-flatpak-offline-repo"
+    exit 1
 fi
+record "PASS offline-flatpak-repo-absent"
 
-# Apps the offline path did not cover (repo absent, remote-add failed, or
-# that specific app's offline install failed) still get a live-network
-# attempt below — per-app, not all-or-nothing, so one app's offline success
-# is never held hostage by another app's offline failure.
-remaining_app_ids=()
-for app_id in "${APP_IDS[@]}"; do
-    if [[ "${offline_used[$app_id]}" -ne 1 ]]; then
-        remaining_app_ids+=("$app_id")
+if ! flatpak --installation="$INSTALLATION" remote-list --columns=name 2>/dev/null | grep -qxF "flathub"; then
+    log "adding flathub remote"
+    if ! flatpak --installation="$INSTALLATION" remote-add --if-not-exists \
+        flathub https://flathub.org/repo/flathub.flatpakrepo 2>&1 | tee -a "$RESULT_FILE" >&2; then
+        record "FAIL remote-add-flathub"
+        exit 1
     fi
-done
+fi
+if ! flatpak --installation="$INSTALLATION" remote-list --columns=name 2>/dev/null | grep -qxF "flathub"; then
+    record "FAIL flathub-remote-missing"
+    exit 1
+fi
+record "PASS flathub-remote-present"
 
-if [[ "${#remaining_app_ids[@]}" -gt 0 ]]; then
-    # ── Flathub remote (network path — the ticket explicitly allows 側載或網路
-    # for this milestone; only reached for apps the offline repo above did
-    # not cover) ──────────────────────────────────────────────────────────
-    if ! flatpak --installation="$INSTALLATION" remote-list | grep -qw flathub; then
-        log "adding flathub remote"
-        if ! flatpak --installation="$INSTALLATION" remote-add --if-not-exists \
-            flathub https://flathub.org/repo/flathub.flatpakrepo 2>&1 | tee -a "$RESULT_FILE" >&2; then
-            record "FAIL remote-add-flathub"
+# ── Disk-safety gate before a multi-GB live download ────────────────────
+free_kb=$(df -Pk "$INSTALL_PATH" | awk 'NR==2 {print $4}')
+if [[ -z "$free_kb" || "$free_kb" -lt "$MIN_FREE_KB_FOR_APPS" ]]; then
+    record "SKIP apps-install-disk-budget free_kb=${free_kb:-unknown} floor_kb=$MIN_FREE_KB_FOR_APPS apps=${APP_IDS[*]}"
+    record "PARTIAL — see result file: mechanism (D-Bus + named install + remote) verified, live fetch skipped for disk safety"
+    exit 0
+fi
+record "PASS disk-budget free_kb=$free_kb"
+
+# ── Install (or reuse) each app from online Flathub ─────────────────────
+for app_id in "${APP_IDS[@]}"; do
+    if ! flatpak --installation="$INSTALLATION" info "$app_id" >/dev/null 2>&1; then
+        log "installing $app_id (this downloads real content — see disk-budget gate above)"
+        if ! flatpak --installation="$INSTALLATION" install -y --noninteractive \
+            flathub "$app_id" 2>&1 | tee -a "$RESULT_FILE" >&2; then
+            record "FAIL flatpak-install $app_id"
             exit 1
         fi
     fi
-    record "PASS flathub-remote-present"
-
-    # ── Disk-safety gate before a multi-GB live download ────────────────
-    free_kb=$(df -Pk "$INSTALL_PATH" | awk 'NR==2 {print $4}')
-    if [[ -z "$free_kb" || "$free_kb" -lt "$MIN_FREE_KB_FOR_APPS" ]]; then
-        record "SKIP apps-install-disk-budget free_kb=${free_kb:-unknown} floor_kb=$MIN_FREE_KB_FOR_APPS apps=${remaining_app_ids[*]}"
-        record "PARTIAL — see result file: mechanism (D-Bus + named install + remote) verified, live fetch skipped for disk safety"
-        exit 0
-    fi
-    record "PASS disk-budget free_kb=$free_kb"
-
-    # ── Install (or reuse) each remaining app ────────────────────────────
-    for app_id in "${remaining_app_ids[@]}"; do
-        if ! flatpak --installation="$INSTALLATION" info "$app_id" >/dev/null 2>&1; then
-            log "installing $app_id (this downloads real content — see disk-budget gate above)"
-            if ! flatpak --installation="$INSTALLATION" install -y --noninteractive \
-                flathub "$app_id" 2>&1 | tee -a "$RESULT_FILE" >&2; then
-                record "FAIL flatpak-install $app_id"
-                exit 1
-            fi
-        fi
-        record "PASS flatpak-install $app_id"
-    done
-fi
+    record "PASS flatpak-install $app_id"
+done
 
 # ── Chromium: --kiosk launch against the real dashboard ─────────────────
 # --headless=new/--disable-gpu/--no-sandbox: this milestone has no

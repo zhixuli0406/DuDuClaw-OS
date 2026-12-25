@@ -34,7 +34,7 @@ DESCRIPTION = "${SUMMARY} — boots a squashfs-backed live root off optical \
 media or USB via systemd-boot, as a vehicle for an installer that writes \
 the production A/B image onto the target's internal SSD. Not signed, not \
 part of the trusted A/B boot chain."
-LICENSE = "MIT"
+LICENSE = "Apache-2.0"
 
 require recipes-core/images/core-image-minimal.bb
 
@@ -97,7 +97,7 @@ require recipes-core/images/duduclaw-image-desktop.inc
 # image-only by construction: this package is referenced from nowhere except
 # this IMAGE_INSTALL:append, so duduclaw-image.bb / duduclaw-image-ab.bb stay
 # byte-identical to before this ticket touched anything.
-IMAGE_INSTALL:append = " duduclaw-live-tweaks"
+IMAGE_INSTALL:append = " duduclaw-live-tweaks duduclaw-legal-notices"
 
 inherit image-live
 

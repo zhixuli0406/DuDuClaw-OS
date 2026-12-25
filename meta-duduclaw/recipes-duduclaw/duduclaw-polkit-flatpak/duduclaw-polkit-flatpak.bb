@@ -11,9 +11,9 @@ this does NOT reuse flatpak's own upstream org.freedesktop.Flatpak.rules \
 (privileged_group=wheel) unchanged: that rule additionally requires a \
 logind-tracked active session, which this headless/no-logind architecture \
 never has."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 # DEPENDS (build-time): mirrors meta-oe's own recipes-extended/polkit/
 # polkit-group-rule.inc pattern (DEPENDS += "polkit",

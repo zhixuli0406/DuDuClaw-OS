@@ -31,9 +31,9 @@ console-logged, non-fatal) when /data is not yet reachable, or when /data \
 has already been converted to TPM2+LUKS2 by the separate TPM wave (this \
 initrd has no TPM2 unlock path -- that lives in the main system's own \
 duduclaw-data-open generator/service, which runs after switch_root)."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 SRC_URI = "file://duduclaw-persist"
 

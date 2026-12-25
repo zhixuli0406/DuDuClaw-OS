@@ -1,0 +1,83 @@
+WRITTEN OFFER FOR CORRESPONDING SOURCE CODE
+===========================================
+
+DuDuClaw OS
+Published by: Dudu Technology Ltd.
+
+This DuDuClaw OS distribution includes software components licensed under the
+GNU General Public License (including GPL-2.0, GPL-3.0, and their "-or-later"
+variants), the GNU Lesser General Public License (LGPL-2.1, LGPL-3.0, and
+variants), the Mozilla Public License (MPL-2.0), and other open-source licenses
+that grant you the right to receive the Complete Corresponding Source Code.
+
+1. Three-Year Written Offer (GPL-2.0 Section 3(b) / GPL-3.0 Section 6(b))
+-------------------------------------------------------------------------
+
+Dudu Technology Ltd. hereby offers to provide any third party, upon request,
+with a complete machine-readable copy of the Corresponding Source Code for all
+GPL, LGPL, and other copyleft-licensed target software packages included in
+this DuDuClaw OS release, including the patched sources archived by the Yocto
+Project / OpenEmbedded archiver and the build recipes required to reproduce
+the binary packages.
+
+This written offer is valid for at least three (3) years from the date of
+distribution of the applicable DuDuClaw OS release, and for as long as Dudu
+Technology Ltd. offers spare parts or customer support for the corresponding
+product model, whichever is longer.
+
+2. Online Corresponding Source & Compliance Hosting (GPL-3.0 Section 6(d))
+--------------------------------------------------------------------------
+
+Alongside every binary DuDuClaw OS GitHub Release, Dudu Technology Ltd. offers
+equivalent, free-of-charge network access from the same release page to the
+Corresponding Source archives and compliance artifacts:
+
+  - GitHub Release page (signed binary images, per-release copyleft patched
+    source archives `*.copyleft-sources.tar.zst*` and SHA-256 inventory
+    `*.copyleft-sources.txt`, SPDX SBOM, per-image `license.manifest`,
+    `NOTICE`, and `WRITTEN-OFFER.txt`):
+      https://github.com/zhixuli0406/DuDuClaw-OS/releases
+  - OS Yocto layer, pinned upstream revisions, and build scripts:
+      https://github.com/zhixuli0406/DuDuClaw-OS
+  - DuDuClaw platform source:
+      https://github.com/zhixuli0406/DuDuClaw
+  - Project documentation:
+      https://os.duduclaw.dudustudio.monster
+
+Each release image also installs a complete package license manifest,
+per-package license texts, and DuDuClaw OS legal notices inside the root
+filesystem under:
+  /usr/share/common-licenses/
+  /usr/share/licenses/duduclaw-os/
+
+3. Backup Three-Year Written Offer & Physical Media Requests
+------------------------------------------------------------
+
+As a backup to online download under Section 2, or if you prefer delivery on a
+physical medium customarily used for software interchange, you may request the
+complete machine-readable Corresponding Source archive directly from Dudu
+Technology Ltd. within the offer period in Section 1 by specifying the exact
+DuDuClaw OS release tag, target machine (`duduclaw-qemux86-64` or
+`duduclaw-genericx86-64`), and image variant:
+
+  Entity:  Dudu Technology Ltd.
+  Email:   info@dudustudio.monster
+  Web:     https://os.duduclaw.dudustudio.monster
+  Repo:    https://github.com/zhixuli0406/DuDuClaw-OS
+
+Online delivery of the corresponding source archive is provided free of charge.
+For physical media requests, Dudu Technology Ltd. will charge no more than the
+reasonable cost of physically performing source distribution (media and
+shipping).
+
+4. Installation Information (GPL-3.0 Section 6)
+-----------------------------------------------
+
+For devices shipping with UEFI Secure Boot, dm-verity, or TPM2-sealed storage
+enabled, complete instructions for entering UEFI Setup Mode, replacing Secure
+Boot keys (PK/KEK/db), re-signing Unified Kernel Images (UKIs) and dm-verity
+root hashes, and re-binding TPM2 PCR policies to boot modified GPLv3 software
+are documented in:
+
+  docs/compliance/secure-boot-installation-info.md
+  https://github.com/zhixuli0406/DuDuClaw-OS/blob/main/docs/compliance/secure-boot-installation-info.md

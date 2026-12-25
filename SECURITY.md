@@ -23,7 +23,7 @@ no long-term support line yet.
 
 ### Alternative: Email
 
-Send an email to **louis.li@dudustudio.monster** with the subject
+Send an email to **info@dudustudio.monster** with the subject
 `[SECURITY] Brief description`, the affected release (tag and machine), the
 impact, and minimal steps to reproduce.
 

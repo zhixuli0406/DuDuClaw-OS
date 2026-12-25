@@ -1,6 +1,7 @@
 SUMMARY = "Restricted DuDuClaw maintenance menu and root helper"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
 LICENSE = "Apache-2.0"
-LIC_FILES_CHKSUM = "file://LICENSE;md5=87e8e4a396af46e141a08fbc9f1b0455"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=661a8281a2824261a4f61e91bc3ebd35"
 
 inherit cargo pkgconfig
 DEPENDS += "openssl cmake-native"

@@ -112,7 +112,7 @@ impl IdentityState {
         Self {
             requested: false,
             config: Loadable::Loading,
-            resolve_input: TextField::new(cx, "louis@dudustudio.monster", false, ""),
+            resolve_input: TextField::new(cx, "user@example.com", false, ""),
             resolve_channel: "email".to_string(),
             resolve_result: None,
         }
@@ -486,14 +486,14 @@ mod tests {
     fn parse_resolve_response_found_reads_every_field() {
         let v = json!({
             "found": true, "provider": "wiki-cache", "channel": "email", "is_project_member": true,
-            "person": { "person_id": "p1", "display_name": "Louis Li", "roles": ["負責人"],
+            "person": { "person_id": "p1", "display_name": "Alex Chen", "roles": ["負責人"],
                         "project_ids": ["duduclaw", "distributor-tw"], "emails": [], "channel_handles": {},
                         "source": "wiki-cache", "fetched_at": "2026-08-21T00:00:00Z" },
         });
         match parse_resolve_response(&v) {
             ResolveOutcome::Found { person, is_project_member } => {
                 assert!(is_project_member);
-                assert_eq!(person.display_name, "Louis Li");
+                assert_eq!(person.display_name, "Alex Chen");
                 assert_eq!(person.roles, vec!["負責人".to_string()]);
                 assert_eq!(person.project_ids.len(), 2);
                 assert_eq!(person.source, "wiki-cache");

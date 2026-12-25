@@ -1,0 +1,47 @@
+DuDuClaw OS
+Copyright 2025-2026 Dudu Technology Ltd.
+
+This product includes software developed by Dudu Technology Ltd.
+(https://os.duduclaw.dudustudio.monster / https://github.com/zhixuli0406/DuDuClaw-OS).
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use this software except in compliance with the License. You may obtain a copy
+of the License at http://www.apache.org/licenses/LICENSE-2.0.
+
+Third-Party Notices and Attribution
+-----------------------------------
+
+1. Wayland Compositor (`duduclaw-comp`)
+   Portions of `duduclaw-comp` are adapted from the Smithay `smallvil`
+   reference compositor (MIT License):
+   Copyright (c) 2017 Victor Berger and Victoria Brekenfeld
+   (Full text: LICENSE-Smithay-MIT.txt)
+
+2. Bundled Fonts (SIL Open Font License 1.1)
+   - Inter:
+     Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+     (Full text: OFL-Inter.txt)
+   - Noto Sans TC (derived from Source Han Sans / Noto CJK):
+     Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+     (Full text: OFL-NotoSansTC.txt)
+   - Geist Mono (embedded in `duduclaw-cli` web dashboard):
+     Copyright 2026 The Geist Project Authors (https://github.com/vercel/geist-font)
+     (Full text: OFL-GeistMono.txt)
+   Bundled in `duduclaw-comp`, `duduclaw-shell` (`duduclaw-native-gui`), and
+   the `duduclaw-cli` embedded web dashboard under the SIL Open Font License,
+   Version 1.1 (OFL-1.1).
+
+3. Operating System Distribution Components
+   DuDuClaw OS images assemble upstream open-source components from the Yocto
+   Project / OpenEmbedded-Core, meta-openembedded, meta-virtualization,
+   meta-security, the Linux kernel, systemd, glibc, Mesa, Flatpak, Podman,
+   Waydroid, and other third-party projects under their respective licenses
+   (including GPL-2.0, GPL-3.0, LGPL-2.1, MPL-2.0, BSD, MIT, ISC, and
+   Apache-2.0).
+
+   Complete per-package license manifests and license texts are installed
+   inside each release image at `/usr/share/common-licenses/` and DuDuClaw OS
+   legal notices / MIT & OFL texts are installed at
+   `/usr/share/licenses/duduclaw-os/`. Release assets also ship `NOTICE`,
+   `WRITTEN-OFFER.txt`, SPDX SBOM, per-image `license.manifest`, and the
+   per-release copyleft corresponding source archive.

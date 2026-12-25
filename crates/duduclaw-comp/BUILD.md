@@ -78,7 +78,7 @@ Linux container, not via `cargo build` at the repo root.
 >
 > ```bash
 > docker run --rm \
->   -v /Users/lizhixu/Project/DuDuClaw:/work \
+>   -v <PATH_TO_DUDUCLAW>:/work \
 >   -v duduclaw-comp-cargo:/usr/local/cargo/registry \
 >   -v duduclaw-comp-cargo-git:/usr/local/cargo/git \
 >   -v duduclaw-comp-target:/target \
@@ -103,7 +103,7 @@ Linux container, not via `cargo build` at the repo root.
 
 ```bash
 docker run --rm \
-  -v /Users/lizhixu/Project/DuDuClaw:/work \
+  -v <PATH_TO_DUDUCLAW>:/work \
   -w /work/crates/duduclaw-comp \
   rust:bookworm bash -c '
     set -e
@@ -322,7 +322,7 @@ client but wasn't needed once `foot` connected cleanly).
 
 ```bash
 docker run --rm \
-  -v /Users/lizhixu/Project/DuDuClaw:/work \
+  -v <PATH_TO_DUDUCLAW>:/work \
   -w /work/crates/duduclaw-comp \
   rust:bookworm bash -c '
 set -euo pipefail
@@ -607,7 +607,7 @@ docker volume create duduclaw-shell-cargo-git >/dev/null
 docker volume create duduclaw-shell-target >/dev/null
 
 docker run --rm \
-  -v /Users/lizhixu/Project/DuDuClaw:/work \
+  -v <PATH_TO_DUDUCLAW>:/work \
   -v duduclaw-shell-cargo:/usr/local/cargo/registry \
   -v duduclaw-shell-cargo-git:/usr/local/cargo/git \
   -v duduclaw-shell-target:/target \
@@ -1466,7 +1466,7 @@ Same as the CD-0 stack plus `socat` and a published port (host port 17777 —
 
 ```bash
 docker run -d --name cd1-live -p 127.0.0.1:17777:7777 \
-  -v /Users/lizhixu/Project/DuDuClaw:/work \
+  -v <PATH_TO_DUDUCLAW>:/work \
   -v duduclaw-shell-cargo:/usr/local/cargo/registry \
   -v duduclaw-shell-cargo-git:/usr/local/cargo/git \
   -v duduclaw-shell-target:/target \
@@ -3322,7 +3322,7 @@ docker volume create duduclaw-comp-cargo-git >/dev/null
 docker volume create duduclaw-comp-target >/dev/null
 
 docker run --rm \
-  -v /Users/lizhixu/Project/DuDuClaw:/work \
+  -v <PATH_TO_DUDUCLAW>:/work \
   -v duduclaw-comp-cargo:/usr/local/cargo/registry \
   -v duduclaw-comp-cargo-git:/usr/local/cargo/git \
   -v duduclaw-comp-target:/target \

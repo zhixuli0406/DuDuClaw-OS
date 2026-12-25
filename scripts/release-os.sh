@@ -140,15 +140,13 @@
 #
 # Release kas overlay: `build`/`smoke`/`package` chain
 # meta-duduclaw/kas/serial1.yml onto every kas config by default (serial
-# BB_NUMBER_THREADS/PARALLEL_MAKE for the 8 GB builder VM, and SPDX/SBOM
-# generation turned off) — a v0.2.0 release attempt on 2026-09-09 built
-# with only the machine kas config and crashed on a pruned-SPDX error the
-# overlay exists specifically to avoid. Set DUDUCLAW_OS_KAS_OVERLAY= (empty)
-# to disable the overlay, or to another path to swap it; see
-# kas_cfg_chain() below for the exact chaining/fail-closed rules. A large
-# Linux builder (the GCP n2-standard-16, 2026-10) uses
-# DUDUCLAW_OS_KAS_OVERLAY=meta-duduclaw/kas/release-linux-builder.yml —
-# SPDX off like serial1.yml, but without the -j1 throttle.
+# BB_NUMBER_THREADS/PARALLEL_MAKE for the 8 GB builder VM). Set
+# DUDUCLAW_OS_KAS_OVERLAY= (empty) to disable the overlay, or to another path
+# to swap it; see kas_cfg_chain() below for the exact chaining/fail-closed
+# rules. A large Linux builder (the GCP n2-standard-16, 2026-10) uses
+# DUDUCLAW_OS_KAS_OVERLAY=meta-duduclaw/kas/release-linux-builder.yml — four
+# parallel jobs without the -j1 throttle. Both overlays retain OE-core's
+# default SPDX/SBOM generation for compliance.
 #
 # Design: commercial/docs/DESIGN-unified-release-2026-08.md (version
 # single-source + release.sh/release-os.sh split) and
@@ -185,13 +183,8 @@ DEFAULT_MACHINES=(duduclaw-qemux86-64 duduclaw-genericx86-64)
 
 # Release bake overlay (meta-duduclaw/kas/serial1.yml, added in commit
 # 3580dce): BB_NUMBER_THREADS=1 + PARALLEL_MAKE=-j1 for the 8 GB builder
-# VM, and `INHERIT:remove = "create-spdx create-spdx-2.2 create-spdx-3.0"`
-# because deploy/spdx is pruned at release time. 2026-09-09 incident: the
-# v0.2.0 `build` ran with only the machine kas config (no overlay), so
-# SPDX generation stayed on and the bake died on
-# `do_create_recipe_spdx: Could not find a static SPDX document named
-# static-cmake-native` — v0.1.0 had chained the overlay by hand
-# (`kas build duduclaw-os.yml:serial1.yml`) but this script never did.
+# VM. OE-core's default SPDX/SBOM generation remains enabled (restored in
+# v1.0.0 legal remediation), so deploy/spdx must not be pruned mid-bake.
 # Note the `-` (not `:-`): an explicitly empty
 # DUDUCLAW_OS_KAS_OVERLAY="" disables the overlay on purpose; only an
 # UNSET var falls back to the default path.
@@ -240,6 +233,11 @@ builder_exec() {
     docker exec -u 1000 -w /workspace "$BUILDER_CONTAINER" "$@"
 }
 
+# Variant for commands that consume standard input (e.g. heredoc scripts).
+builder_exec_stdin() {
+    docker exec -i -u 1000 -w /workspace "$BUILDER_CONTAINER" "$@"
+}
+
 image_metadata() {
     local image="$2"
     if [[ ! "$image" =~ ^[a-z0-9][a-z0-9+_.-]*$ ]]; then
@@ -248,7 +246,7 @@ image_metadata() {
     fi
     builder_exec bash -o pipefail -c '
         kas shell "$1" -c "bitbake -e $2" |
-            grep -E "^(export )?(DEPLOY_DIR_IMAGE|IMAGE_LINK_NAME|DISTRO_VERSION|DUDUCLAW_SB_ENABLE|DUDUCLAW_VERITY_ENABLE|DUDUCLAW_TPM_ENABLE|UKI_SB_KEY|UKI_SB_CERT|DUDUCLAW_SB_ENROLL_KEYDIR|DUDUCLAW_PCR_PRIVATE_KEY|DUDUCLAW_PCR_PUBLIC_KEY|BB_NUMBER_THREADS|PARALLEL_MAKE)="
+            grep -E "^(export )?(DEPLOY_DIR_IMAGE|DEPLOY_DIR_SRC|TMPDIR|PKGDATA_DIR|IMAGE_LINK_NAME|IMAGE_NAME|LICENSE_DIRECTORY|SSTATE_PKGARCH|TARGET_SYS|TUNE_PKGARCH|MACHINE_ARCH|TARGET_OS|TARGET_VENDOR|INHERIT|DISTRO_VERSION|DUDUCLAW_SB_ENABLE|DUDUCLAW_VERITY_ENABLE|DUDUCLAW_TPM_ENABLE|UKI_SB_KEY|UKI_SB_CERT|DUDUCLAW_SB_ENROLL_KEYDIR|DUDUCLAW_PCR_PRIVATE_KEY|DUDUCLAW_PCR_PUBLIC_KEY|BB_NUMBER_THREADS|PARALLEL_MAKE)="
     ' _ "$1" "$image"
 }
 
@@ -711,6 +709,9 @@ run_build() {
         printf '  3. docker exec -u 1000 -w /workspace %q env KAS_TARGET=%q kas build %q\n' \
             "$BUILDER_CONTAINER" "$image" "$kas_cfg"
         echo "  4. Verify the deployed trust-chain artifacts for an Option A build."
+        echo "  5. Capture immutable build-time copyleft source snapshot(s)"
+        echo "     (<stem>.copyleft-snapshot.json) binding image SHA-256, same-batch"
+        echo "     pkgdata PN-PV-PR, and deploy/sources archive SHA-256 digests."
         echo ""
         echo "No docker/network calls were made."
         return 0
@@ -733,7 +734,8 @@ run_build() {
         return 1
     fi
 
-    local metadata deploy_dir version_full image_link payload iso payload_metadata
+    local metadata build_deploy_dir build_version_full build_image_link payload iso payload_metadata
+    local payload_deploy_dir payload_image_link payload_version_full
     local next_image="$image"
     if payload="$(live_payload_image "$image")"; then
         next_image="$payload"
@@ -749,25 +751,42 @@ run_build() {
         echo "Error: kas build failed for target '$image' / $machine." >&2
         return 1
     fi
-    deploy_dir="$(metadata_value "$metadata" DEPLOY_DIR_IMAGE)"
-    version_full="$(metadata_value "$metadata" DISTRO_VERSION)"
-    image_link="$(metadata_value "$metadata" IMAGE_LINK_NAME)"
-    if [[ -z "$deploy_dir" || -z "$image_link" ]]; then
+    build_deploy_dir="$(metadata_value "$metadata" DEPLOY_DIR_IMAGE)"
+    build_version_full="$(metadata_value "$metadata" DISTRO_VERSION)"
+    build_image_link="$(metadata_value "$metadata" IMAGE_LINK_NAME)"
+    if [[ -z "$build_deploy_dir" || -z "$build_image_link" ]]; then
         echo "Error: could not resolve the built image's deploy path." >&2
         return 1
     fi
-    echo "  DEPLOY_DIR_IMAGE = $deploy_dir"
-    if trust_chain_requested "$metadata"; then
-        if [[ -n "$payload" ]]; then
-            iso="$deploy_dir/$image_link.iso"
-            payload_metadata="$(image_metadata "$kas_cfg" "$payload")" || return 1
-            deploy_dir="$(metadata_value "$payload_metadata" DEPLOY_DIR_IMAGE)"
-            image_link="$(metadata_value "$payload_metadata" IMAGE_LINK_NAME)"
-            version_full="$(metadata_value "$payload_metadata" DISTRO_VERSION)"
+    echo "  DEPLOY_DIR_IMAGE = $build_deploy_dir"
+    if [[ -n "$payload" ]]; then
+        iso="$build_deploy_dir/$build_image_link.iso"
+        payload_metadata="$(image_metadata "$kas_cfg" "$payload")" || return 1
+        payload_deploy_dir="$(metadata_value "$payload_metadata" DEPLOY_DIR_IMAGE)"
+        payload_image_link="$(metadata_value "$payload_metadata" IMAGE_LINK_NAME)"
+        payload_version_full="$(metadata_value "$payload_metadata" DISTRO_VERSION)"
+        if trust_chain_requested "$metadata"; then
+            verify_trust_chain "$payload_deploy_dir/$payload_image_link.wic" "$payload_deploy_dir" "$payload_version_full" "$payload_metadata" || return 1
+            verify_iso_payload "$iso" "$payload_deploy_dir/$payload_image_link.wic" || return 1
         fi
-        verify_trust_chain "$deploy_dir/$image_link.wic" "$deploy_dir" "$version_full" "${payload_metadata:-$metadata}" || return 1
-        if [[ -n "${iso:-}" ]]; then
-            verify_iso_payload "$iso" "$deploy_dir/$image_link.wic" || return 1
+        if [[ "${DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE:-0}" == 1 ]]; then
+            capture_copyleft_source_snapshot "$iso" ".iso" "$metadata" "$machine" ||
+                echo "Warning: build-time copyleft source snapshot skipped for $image (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+            verify_existing_copyleft_source_snapshot "$payload_deploy_dir/$payload_image_link.wic" ".wic" "$payload_metadata" ||
+                echo "Warning: embedded payload WIC copyleft source snapshot check skipped for $payload (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+        else
+            capture_copyleft_source_snapshot "$iso" ".iso" "$metadata" "$machine" || return 1
+            verify_existing_copyleft_source_snapshot "$payload_deploy_dir/$payload_image_link.wic" ".wic" "$payload_metadata" || return 1
+        fi
+    else
+        if trust_chain_requested "$metadata"; then
+            verify_trust_chain "$build_deploy_dir/$build_image_link.wic" "$build_deploy_dir" "$build_version_full" "$metadata" || return 1
+        fi
+        if [[ "${DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE:-0}" == 1 ]]; then
+            capture_copyleft_source_snapshot "$build_deploy_dir/$build_image_link.wic" ".wic" "$metadata" "$machine" ||
+                echo "Warning: build-time copyleft source snapshot skipped for $image (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+        else
+            capture_copyleft_source_snapshot "$build_deploy_dir/$build_image_link.wic" ".wic" "$metadata" "$machine" || return 1
         fi
     fi
     echo ""
@@ -958,8 +977,13 @@ run_smoke_test() {
 #     "image": "<bitbake recipe name>",     e.g. "duduclaw-image-appliance"
 #     "generated_at": "<ISO-8601 UTC>",
 #     "artifact": {"name","size","sha256"}, the primary WIC payload
-#     "additional_artifacts": [...]          optional ISO and OTA payloads
-#                                            with the same fields
+#     "additional_artifacts": [...]          optional ISO, OTA, and compliance
+#                                            artifacts with the same fields
+#     "compliance_artifacts": {...}          explicit status record for
+#                                            spdx_sbom, license_manifest,
+#                                            live_spdx_sbom, live_license_manifest,
+#                                            written_offer, notice, and
+#                                            copyleft_sources (deploy/sources)
 #     "signed_with": "<pubkey file basename>",
 #     "rpm_feed": {"note","file_count","total_bytes"}
 #                                            AUXILIARY ONLY — the RPM feed
@@ -1037,7 +1061,12 @@ run_package() (
         echo "     DUDUCLAW_OS_ALLOW_OVERSIZE=1 is set."
         echo "  4. If trust-chain metadata enables Option A, verify GPT, ESP, signatures and verity."
         echo "     For stock release images, require the matching built ISO and confirm its WIC."
-        echo "     Stage ISO/verity/slot-B inputs with the same 2 GiB guard and signing flow."
+        echo "     Verify and collect same-batch compliance artifacts (fail-closed by default):"
+        echo "       - primary WIC (and live ISO, when paired) SPDX SBOM + license.manifest,"
+        echo "       - repo-root WRITTEN-OFFER.txt and NOTICE,"
+        echo "       - immutable build-time copyleft source snapshot (<stem>.copyleft-snapshot.json)"
+        echo "         re-hashed against the built image, license.manifest, and deploy/sources."
+        echo "     Stage ISO/verity/slot-B/compliance inputs with the same 2 GiB guard and signing flow."
         echo "     shasum -a 256 -> $out_dir/$artifact_wic.sha256"
         echo "  5. minisign -S -s $OS_SIGN_KEY -m $out_dir/$artifact_wic"
         echo "     -> $out_dir/$artifact_wic.minisig"
@@ -1084,10 +1113,15 @@ run_package() (
 
     echo ""
     echo "Resolving deploy metadata inside $BUILDER_CONTAINER..."
-    local metadata deploy_dir image_link version_full
+    local metadata deploy_dir deploy_dir_src image_link image_name license_dir sstate_pkgarch inherit_classes version_full
     metadata="$(image_metadata "$kas_cfg" "$image")" || return 1
     deploy_dir="$(metadata_value "$metadata" DEPLOY_DIR_IMAGE)"
+    deploy_dir_src="$(metadata_value "$metadata" DEPLOY_DIR_SRC)"
     image_link="$(metadata_value "$metadata" IMAGE_LINK_NAME)"
+    image_name="$(metadata_value "$metadata" IMAGE_NAME)"
+    license_dir="$(metadata_value "$metadata" LICENSE_DIRECTORY)"
+    sstate_pkgarch="$(metadata_value "$metadata" SSTATE_PKGARCH)"
+    inherit_classes="$(metadata_value "$metadata" INHERIT)"
     version_full="$(metadata_value "$metadata" DISTRO_VERSION)"
     if [[ -z "$deploy_dir" || -z "$image_link" || -z "$version_full" ]]; then
         echo "Error: could not resolve deploy metadata for $image." >&2
@@ -1105,7 +1139,18 @@ run_package() (
     fi
     echo "  Resolved wic: $wic_real"
 
-    local -a extra_sources=() extra_names=()
+    local -a extra_sources=() extra_names=() host_sources=() host_names=() copyleft_archive_names=()
+    local spdx_name="" license_manifest_name="" written_offer_name="" notice_name=""
+    local live_spdx_name="" live_license_manifest_name="" copyleft_sources_name=""
+    local primary_lic_src="" live_lic_src="" iso_real=""
+    local live_stem="" live_deploy_dir="" live_image_link="" live_license_dir="" live_sstate_pkgarch="" live_suffix=""
+    local allow_missing_compliance="${DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE:-0}"
+    if [[ "$allow_missing_compliance" == 1 ]] && ! $no_sign; then
+        echo "Error: DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1 is for unsigned local debugging only (pass --no-sign)." >&2
+        return 1
+    fi
+    local wic_stem
+    wic_stem="$(basename "$wic_real" .wic)"
     if trust_chain_requested "$metadata"; then
         require_option_a_config "$metadata" || return 1
         verify_trust_chain "$wic_real" "$deploy_dir" "$version_full" "$metadata" || return 1
@@ -1127,15 +1172,151 @@ run_package() (
     if [[ -n "$live_image" ]]; then
         local live_metadata iso
         live_metadata="$(image_metadata "$kas_cfg" "$live_image")" || return 1
-        iso="$(metadata_value "$live_metadata" DEPLOY_DIR_IMAGE)/$(metadata_value "$live_metadata" IMAGE_LINK_NAME).iso"
-        check_builder_asset_size "$iso" || return 1
-        verify_iso_payload "$iso" "$wic_real" || return 1
-        extra_sources+=("$iso")
-        extra_names+=("$artifact_base.${live_image#duduclaw-image-}.iso")
+        live_deploy_dir="$(metadata_value "$live_metadata" DEPLOY_DIR_IMAGE)"
+        live_image_link="$(metadata_value "$live_metadata" IMAGE_LINK_NAME)"
+        live_license_dir="$(metadata_value "$live_metadata" LICENSE_DIRECTORY)"
+        live_sstate_pkgarch="$(metadata_value "$live_metadata" SSTATE_PKGARCH)"
+        live_suffix="${live_image#duduclaw-image-}"
+        iso="$live_deploy_dir/$live_image_link.iso"
+        iso_real="$(docker exec -u 1000 "$BUILDER_CONTAINER" readlink -f "$iso" 2>/dev/null || true)"
+        if [[ -z "$iso_real" ]] || ! docker exec -u 1000 "$BUILDER_CONTAINER" test -f "$iso_real" 2>/dev/null; then
+            echo "Error: no built .iso found at $iso" >&2
+            return 1
+        fi
+        live_stem="$(basename "$iso_real" .iso)"
+        check_builder_asset_size "$iso_real" || return 1
+        verify_iso_payload "$iso_real" "$wic_real" || return 1
+        extra_sources+=("$iso_real")
+        extra_names+=("$artifact_base.$live_suffix.iso")
     fi
+
+    # Compliance artifacts (H-04 / P1-1): require same-batch SPDX SBOM and
+    # license.manifest matching the resolved WIC (and live ISO, if paired),
+    # plus repo-root WRITTEN-OFFER.txt, NOTICE, and Yocto archiver
+    # deploy/sources verification. Fail closed on missing or cross-batch
+    # artifacts unless DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1 is set.
+    local resolved
+    if resolved="$(resolve_same_batch_spdx "$deploy_dir" "$wic_stem" "$image_link")"; then
+        if [[ "$resolved" == *.spdx.tar.zst ]]; then
+            spdx_name="$artifact_base.spdx.tar.zst"
+        else
+            spdx_name="$artifact_base.spdx.json"
+        fi
+        extra_sources+=("$resolved")
+        extra_names+=("$spdx_name")
+        echo "  Compliance SPDX SBOM (primary): $resolved -> $spdx_name"
+    elif [[ "$allow_missing_compliance" == 1 ]]; then
+        echo "Warning: same-batch SPDX SBOM missing for $wic_stem (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+    else
+        echo "Error: same-batch SPDX SBOM missing or mismatched for $wic_stem in $deploy_dir." >&2
+        echo "       Expected $wic_stem.spdx.json (or .spdx.tar.zst). Set DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1 only for local debugging." >&2
+        return 1
+    fi
+
+    if resolved="$(resolve_same_batch_license_manifest "$deploy_dir" "$license_dir" "$sstate_pkgarch" "$wic_stem" "$image_link")"; then
+        primary_lic_src="$resolved"
+        license_manifest_name="$artifact_base.license.manifest"
+        extra_sources+=("$resolved")
+        extra_names+=("$license_manifest_name")
+        echo "  Compliance license.manifest (primary): $resolved -> $license_manifest_name"
+    elif [[ "$allow_missing_compliance" == 1 ]]; then
+        echo "Warning: same-batch license.manifest missing for $wic_stem (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+    else
+        echo "Error: same-batch license.manifest missing or mismatched for $wic_stem." >&2
+        echo "       Expected license manifest directory matching $wic_stem. Set DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1 only for local debugging." >&2
+        return 1
+    fi
+
+    if [[ -n "$live_image" ]]; then
+        if resolved="$(resolve_same_batch_spdx "$live_deploy_dir" "$live_stem" "$live_image_link")"; then
+            if [[ "$resolved" == *.spdx.tar.zst ]]; then
+                live_spdx_name="$artifact_base.$live_suffix.spdx.tar.zst"
+            else
+                live_spdx_name="$artifact_base.$live_suffix.spdx.json"
+            fi
+            extra_sources+=("$resolved")
+            extra_names+=("$live_spdx_name")
+            echo "  Compliance SPDX SBOM ($live_suffix): $resolved -> $live_spdx_name"
+        elif [[ "$allow_missing_compliance" == 1 ]]; then
+            echo "Warning: same-batch SPDX SBOM missing for live image $live_stem (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+        else
+            echo "Error: same-batch SPDX SBOM missing or mismatched for live image $live_stem in $live_deploy_dir." >&2
+            return 1
+        fi
+
+        if resolved="$(resolve_same_batch_license_manifest "$live_deploy_dir" "$live_license_dir" "$live_sstate_pkgarch" "$live_stem" "$live_image_link")"; then
+            live_lic_src="$resolved"
+            live_license_manifest_name="$artifact_base.$live_suffix.license.manifest"
+            extra_sources+=("$resolved")
+            extra_names+=("$live_license_manifest_name")
+            echo "  Compliance license.manifest ($live_suffix): $resolved -> $live_license_manifest_name"
+        elif [[ "$allow_missing_compliance" == 1 ]]; then
+            echo "Warning: same-batch license.manifest missing for live image $live_stem (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+        else
+            echo "Error: same-batch license.manifest missing or mismatched for live image $live_stem." >&2
+            return 1
+        fi
+    fi
+
+    if [[ -s "$REPO_ROOT/WRITTEN-OFFER.txt" ]]; then
+        written_offer_name="$artifact_base.WRITTEN-OFFER.txt"
+        host_sources+=("$REPO_ROOT/WRITTEN-OFFER.txt")
+        host_names+=("$written_offer_name")
+        echo "  Compliance WRITTEN-OFFER.txt: $REPO_ROOT/WRITTEN-OFFER.txt -> $written_offer_name"
+    else
+        echo "Error: required compliance file missing or empty: $REPO_ROOT/WRITTEN-OFFER.txt" >&2
+        return 1
+    fi
+
+    if [[ -s "$REPO_ROOT/NOTICE" ]]; then
+        notice_name="$artifact_base.NOTICE"
+        host_sources+=("$REPO_ROOT/NOTICE")
+        host_names+=("$notice_name")
+        echo "  Compliance NOTICE: $REPO_ROOT/NOTICE -> $notice_name"
+    else
+        echo "Error: required compliance file missing or empty: $REPO_ROOT/NOTICE" >&2
+        return 1
+    fi
+
+    local src_dir src_recipe_count=0 src_count=0 src_size=0 src_status="not_produced"
+    local src_part_count=0 src_total_sha256="" src_total_size=0
+    local primary_snapshot="$deploy_dir/$wic_stem.copyleft-snapshot.json"
+    local live_snapshot=""
+    [[ -n "$live_image" ]] && live_snapshot="$live_deploy_dir/$live_stem.copyleft-snapshot.json"
+    src_dir="${deploy_dir_src:-$(dirname "$(dirname "$deploy_dir")")/sources}"
+    local -a snapshot_triplets=()
+    if [[ -n "$primary_lic_src" ]]; then
+        snapshot_triplets+=("$primary_snapshot" "$wic_real" "$primary_lic_src")
+    fi
+    if [[ -n "$live_image" && -n "$live_lic_src" && -n "$iso_real" ]]; then
+        snapshot_triplets+=("$live_snapshot" "$iso_real" "$live_lic_src")
+    fi
+    local missing_snapshot=false
+    if [[ ${#snapshot_triplets[@]} -eq 0 ]] ||
+       ! docker exec -u 1000 "$BUILDER_CONTAINER" test -d "$src_dir" 2>/dev/null ||
+       ! docker exec -u 1000 "$BUILDER_CONTAINER" test -f "$primary_snapshot" 2>/dev/null ||
+       { [[ -n "$live_snapshot" ]] && ! docker exec -u 1000 "$BUILDER_CONTAINER" test -f "$live_snapshot" 2>/dev/null; }; then
+        missing_snapshot=true
+    fi
+    if $missing_snapshot; then
+        if [[ "$allow_missing_compliance" == 1 ]]; then
+            src_status="missing_allowed"
+            echo "Warning: immutable build-time copyleft source snapshot or deploy/sources missing (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+        else
+            echo "Error: immutable build-time copyleft source snapshot or deploy/sources missing." >&2
+            echo "       Expected: $primary_snapshot${live_snapshot:+ and $live_snapshot} + $src_dir" >&2
+            echo "       Run 'release-os.sh build' first (package never reads mutable TMPDIR/pkgdata)." >&2
+            echo "       Set DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1 --no-sign only for local debugging." >&2
+            return 1
+        fi
+    fi
+
     local index
     for ((index=0; index<${#extra_sources[@]}; index++)); do
         check_builder_asset_size "${extra_sources[index]}" || return 1
+    done
+    for ((index=0; index<${#host_sources[@]}; index++)); do
+        check_asset_size "${host_sources[index]}" || return 1
     done
 
     if ! $skip_smoke; then
@@ -1162,9 +1343,48 @@ run_package() (
     for ((index=0; index<${#extra_sources[@]}; index++)); do
         builder_exec cp -- "${extra_sources[index]}" "/workspace/$stage/${extra_names[index]}" || return 1
     done
+    for ((index=0; index<${#host_sources[@]}; index++)); do
+        cp -- "${host_sources[index]}" "$stage/${host_names[index]}" || return 1
+    done
+    if [[ "$src_status" != missing_allowed ]]; then
+        local src_meta
+        if src_meta="$(package_same_batch_copyleft_sources "$src_dir" "/workspace/$stage" "$artifact_base" "${snapshot_triplets[@]}")"; then
+            src_status="included"
+            copyleft_sources_name="$artifact_base.copyleft-sources.txt"
+            src_recipe_count="$(sed -n 's/^RECIPE_COUNT=//p' <<< "$src_meta")"
+            src_count="$(sed -n 's/^FILE_COUNT=//p' <<< "$src_meta")"
+            src_size="$(sed -n 's/^TOTAL_BYTES=//p' <<< "$src_meta")"
+            src_part_count="$(sed -n 's/^ARCHIVE_PART_COUNT=//p' <<< "$src_meta")"
+            src_total_sha256="$(sed -n 's/^ARCHIVE_TOTAL_SHA256=//p' <<< "$src_meta")"
+            src_total_size="$(sed -n 's/^ARCHIVE_TOTAL_SIZE=//p' <<< "$src_meta")"
+            local arch_name
+            while IFS= read -r arch_name; do
+                [[ -n "$arch_name" ]] || continue
+                copyleft_archive_names+=("$arch_name")
+                host_names+=("$arch_name")
+            done < <(sed -n 's/^ARCHIVE=//p' <<< "$src_meta")
+            if [[ ${#copyleft_archive_names[@]} -eq 0 || ! -s "$stage/$copyleft_sources_name" || \
+                  "${src_part_count:-0}" != "${#copyleft_archive_names[@]}" || \
+                  ! "$src_total_sha256" =~ ^[0-9a-f]{64}$ || ! "${src_total_size:-0}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "Error: copyleft source packager returned incomplete archives, part count, or digest metadata." >&2
+                return 1
+            fi
+            host_names+=("$copyleft_sources_name")
+            echo "  Compliance copyleft sources ($src_dir): ${src_recipe_count:-0} recipes, ${src_count:-0} files, ${src_size:-0} bytes -> ${copyleft_archive_names[*]} (${src_part_count} part(s), archive=${src_total_size} bytes, sha256=${src_total_sha256}) + $copyleft_sources_name"
+        elif [[ "$allow_missing_compliance" == 1 ]]; then
+            src_status="missing_allowed"
+            echo "Warning: same-batch copyleft source packaging failed (allowed by DUDUCLAW_OS_ALLOW_MISSING_COMPLIANCE=1)." >&2
+        else
+            return 1
+        fi
+    fi
 
+    local -a staged_extras=(
+        ${extra_names[@]+"${extra_names[@]}"}
+        ${host_names[@]+"${host_names[@]}"}
+    )
     local payload
-    for payload in "$artifact_wic" ${extra_names[@]+"${extra_names[@]}"}; do
+    for payload in "$artifact_wic" ${staged_extras[@]+"${staged_extras[@]}"}; do
         check_asset_size "$stage/$payload" || return 1
         ( cd "$stage" && shasum -a 256 "$payload" > "$payload.sha256" ) || return 1
         if ! $no_sign; then
@@ -1184,13 +1404,57 @@ run_package() (
     rpm_size="$(docker exec -u 1000 "$BUILDER_CONTAINER" bash -c "du -sb '$rpm_dir' 2>/dev/null | cut -f1" 2>/dev/null | tr -d ' ')"
     echo "  RPM feed ($rpm_dir): ${rpm_count:-0} files, ${rpm_size:-0} bytes (auxiliary, not shipped as a signed artifact this round)"
 
-    local artifact_sha platform_v
+    local artifact_sha platform_v copyleft_archives_csv=""
+    if [[ ${#copyleft_archive_names[@]} -gt 0 ]]; then
+        copyleft_archives_csv="$(IFS=,; echo "${copyleft_archive_names[*]}")"
+    fi
     artifact_sha="$(shasum -a 256 "$stage/$artifact_wic" | awk '{print $1}')"
     platform_v="$(grep -m1 -E "^DUDUCLAW_PLATFORM_VERSION = \"$SEMVER\"" "$PLATFORM_VERSION_INC" 2>/dev/null | sed -E "s/.*\"($SEMVER)\".*/\1/")"
-    python3 - "$stage" "$artifact_base" "$version" "$version_full" "$machine" "$image" "$artifact_wic" "$artifact_sha" "${rpm_count:-0}" "${rpm_size:-0}" "$OS_SIGN_KEY" "${platform_v:-}" "$OS_ZSTD_LONG" ${extra_names[@]+"${extra_names[@]}"} <<'PYEOF'
+    python3 - "$stage" "$artifact_base" "$version" "$version_full" "$machine" "$image" "$artifact_wic" "$artifact_sha" "${rpm_count:-0}" "${rpm_size:-0}" "$OS_SIGN_KEY" "${platform_v:-}" "$OS_ZSTD_LONG" "$spdx_name" "$license_manifest_name" "$live_spdx_name" "$live_license_manifest_name" "$written_offer_name" "$notice_name" "$copyleft_sources_name" "$copyleft_archives_csv" "$src_status" "$src_dir" "${src_recipe_count:-0}" "${src_count:-0}" "${src_size:-0}" "${src_part_count:-0}" "$src_total_sha256" "${src_total_size:-0}" "$allow_missing_compliance" "${live_image:-}" ${staged_extras[@]+"${staged_extras[@]}"} <<'PYEOF'
 import json, sys, datetime, pathlib
-out_dir, artifact_base, version, version_full, machine, image, artifact_wic, artifact_sha, rpm_count, rpm_size, sign_key, platform_version, zstd_long = sys.argv[1:14]
+(
+    out_dir, artifact_base, version, version_full, machine, image,
+    artifact_wic, artifact_sha, rpm_count, rpm_size, sign_key,
+    platform_version, zstd_long, spdx_name, license_manifest_name,
+    live_spdx_name, live_license_manifest_name, written_offer_name,
+    notice_name, copyleft_sources_name, copyleft_archives_csv,
+    src_status, src_dir, src_recipe_count, src_count, src_size,
+    src_part_count, src_total_sha256, src_total_size,
+    allow_missing, live_image,
+) = sys.argv[1:32]
 wic_path = pathlib.Path(out_dir, artifact_wic)
+
+def artifact_entry(name):
+    return {
+        "name": name,
+        "size": pathlib.Path(out_dir, name).stat().st_size,
+        "sha256": pathlib.Path(out_dir, f"{name}.sha256").read_text().split()[0],
+    }
+
+def compliance_record(name, required=True):
+    if name:
+        return {"status": "included", **artifact_entry(name)}
+    if not required:
+        return {"status": "not_applicable"}
+    return {"status": "missing_allowed" if allow_missing == "1" else "not_produced"}
+
+part_count_int = int(src_part_count) if src_part_count.isdigit() and int(src_part_count) > 0 else None
+total_size_int = int(src_total_size) if src_total_size.isdigit() and int(src_total_size) > 0 else None
+copyleft_record = {
+    "status": src_status,
+    "deploy_dir_src": src_dir,
+    "recipe_count": int(src_recipe_count) if src_recipe_count.isdigit() else None,
+    "file_count": int(src_count) if src_count.isdigit() else None,
+    "total_bytes": int(src_size) if src_size.isdigit() else None,
+    "part_count": part_count_int,
+    "total_archive_size": total_size_int,
+    "total_archive_sha256": src_total_sha256 or None,
+}
+if copyleft_archives_csv:
+    copyleft_record["archives"] = [artifact_entry(n) for n in copyleft_archives_csv.split(",") if n]
+if copyleft_sources_name:
+    copyleft_record["inventory"] = artifact_entry(copyleft_sources_name)
+
 manifest = {
     "schema": 2,
     "version": version,
@@ -1209,6 +1473,18 @@ manifest = {
     # (or a big enough --memory=) or it will refuse the frame.
     "decompress_hint": f"zstd -d --long={zstd_long} <file>",
     "signed_with": pathlib.Path(sign_key).name.replace(".key", ".pub"),
+    "compliance_artifacts": {
+        "spdx_sbom": compliance_record(spdx_name, required=True),
+        "license_manifest": compliance_record(license_manifest_name, required=True),
+        "live_spdx_sbom": compliance_record(live_spdx_name, required=bool(live_image)),
+        "live_license_manifest": compliance_record(live_license_manifest_name, required=bool(live_image)),
+        "written_offer": compliance_record(written_offer_name, required=True),
+        "notice": compliance_record(notice_name, required=True),
+        "copyleft_sources": copyleft_record,
+        "copyleft_sources_part_count": part_count_int,
+        "copyleft_sources_total_size": total_size_int,
+        "copyleft_sources_total_sha256": src_total_sha256 or None,
+    },
     "rpm_feed": {
         "note": ("auxiliary provenance only -- NOT part of the signed artifact "
                  "set this round, see DESIGN-os-release-pipeline-2026-08.md §5 item 2"),
@@ -1216,16 +1492,12 @@ manifest = {
         "total_bytes": int(rpm_size) if rpm_size.isdigit() else None,
     },
 }
-if sys.argv[14:]:
-    manifest["additional_artifacts"] = [
-        {"name": name, "size": pathlib.Path(out_dir, name).stat().st_size,
-         "sha256": pathlib.Path(out_dir, f"{name}.sha256").read_text().split()[0]}
-        for name in sys.argv[14:]
-    ]
+if sys.argv[32:]:
+    manifest["additional_artifacts"] = [artifact_entry(name) for name in sys.argv[32:]]
 pathlib.Path(out_dir, f"{artifact_base}.manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PYEOF
     # Commit the manifest last so readers never see it describe an incomplete set.
-    for payload in "$artifact_wic" ${extra_names[@]+"${extra_names[@]}"}; do
+    for payload in "$artifact_wic" ${staged_extras[@]+"${staged_extras[@]}"}; do
         mv -f -- "$stage/$payload" "$stage/$payload.sha256" "$out_dir/" || return 1
         if $no_sign; then
             rm -f -- "$out_dir/$payload.minisig" || return 1
@@ -1235,11 +1507,821 @@ PYEOF
     done
     mv -f -- "$stage/$artifact_base.manifest.json" "$out_dir/" || return 1
     echo "Packaged: $out_dir"
-    printf '  %s\n' "$artifact_wic" ${extra_names[@]+"${extra_names[@]}"}
+    printf '  %s\n' "$artifact_wic" ${staged_extras[@]+"${staged_extras[@]}"}
     if $no_sign; then
         echo "Copy the staged set to the key host and run 'release-os.sh sign v$version --machine $machine'."
     fi
 )
+
+resolve_same_batch_spdx() {
+    local deploy_dir="$1" stem="$2" link="$3" candidate resolved base
+    for candidate in \
+        "$deploy_dir/$stem.spdx.json" \
+        "$deploy_dir/$stem.spdx.tar.zst" \
+        "$deploy_dir/$link.spdx.json" \
+        "$deploy_dir/$link.spdx.tar.zst"; do
+        [[ -n "$candidate" ]] || continue
+        resolved="$(docker exec -u 1000 "$BUILDER_CONTAINER" readlink -f "$candidate" 2>/dev/null || true)"
+        [[ -n "$resolved" ]] || continue
+        base="$(basename "$resolved")"
+        if [[ "$base" == "$stem.spdx.json" || "$base" == "$stem.spdx.tar.zst" ]] &&
+           docker exec -u 1000 "$BUILDER_CONTAINER" test -s "$resolved" 2>/dev/null; then
+            echo "$resolved"
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_same_batch_license_manifest() {
+    local deploy_dir="$1" license_dir="$2" sstate_pkgarch="$3" stem="$4" link="$5"
+    local default_lic_dir candidate resolved parent_dir
+    default_lic_dir="$(dirname "$(dirname "$deploy_dir")")/licenses"
+    for candidate in \
+        "${license_dir:+$license_dir/$sstate_pkgarch/$stem/license.manifest}" \
+        "${license_dir:+$license_dir/$stem/license.manifest}" \
+        "$default_lic_dir/$sstate_pkgarch/$stem/license.manifest" \
+        "$default_lic_dir/$stem/license.manifest" \
+        "${license_dir:+$license_dir/$sstate_pkgarch/$link/license.manifest}" \
+        "${license_dir:+$license_dir/$link/license.manifest}" \
+        "$default_lic_dir/$sstate_pkgarch/$link/license.manifest" \
+        "$default_lic_dir/$link/license.manifest"; do
+        [[ -n "$candidate" ]] || continue
+        resolved="$(docker exec -u 1000 "$BUILDER_CONTAINER" readlink -f "$candidate" 2>/dev/null || true)"
+        [[ -n "$resolved" ]] || continue
+        parent_dir="$(basename "$(dirname "$resolved")")"
+        if [[ "$parent_dir" == "$stem" ]] &&
+           docker exec -u 1000 "$BUILDER_CONTAINER" test -s "$resolved" 2>/dev/null; then
+            echo "$resolved"
+            return 0
+        fi
+    done
+    return 1
+}
+
+target_arches_csv_from_metadata() {
+    local metadata="$1" target_sys tune_pkgarch machine_arch target_os target_vendor
+    target_sys="$(metadata_value "$metadata" TARGET_SYS)"
+    tune_pkgarch="$(metadata_value "$metadata" TUNE_PKGARCH)"
+    machine_arch="$(metadata_value "$metadata" MACHINE_ARCH)"
+    target_os="$(metadata_value "$metadata" TARGET_OS)"
+    target_vendor="$(metadata_value "$metadata" TARGET_VENDOR)"
+    printf '%s,%s,%s,%s,%s,allarch,%s\n' \
+        "$target_sys" \
+        "$tune_pkgarch" \
+        "$machine_arch" \
+        "${tune_pkgarch:+${tune_pkgarch}${target_vendor}-${target_os}}" \
+        "${machine_arch:+${machine_arch}${target_vendor}-${target_os}}" \
+        "${target_os:+all${target_vendor}-${target_os}}"
+}
+
+# Capture an immutable build-time snapshot (`<stem>.copyleft-snapshot.json`)
+# immediately after `kas build` finishes, binding the built image's exact
+# SHA-256, same-batch license.manifest SHA-256, BitBake pkgdata `PN-PV-PR`,
+# and every target-arch `deploy/sources` archive's exact size and SHA-256.
+# `release-os.sh package` later verifies strictly against this immutable
+# snapshot instead of reading mutable `TMPDIR/pkgdata/<MACHINE>`.
+capture_copyleft_source_snapshot() {
+    local image_symlink="$1" image_ext="$2" metadata="$3" machine="$4"
+    local deploy_dir deploy_dir_src tmp_dir pkgdata_dir image_link license_dir sstate_pkgarch
+    local image_real image_stem lic_src src_dir resolved_pkgdata_dir target_arches_csv snapshot_path snap_out
+
+    deploy_dir="$(metadata_value "$metadata" DEPLOY_DIR_IMAGE)"
+    deploy_dir_src="$(metadata_value "$metadata" DEPLOY_DIR_SRC)"
+    tmp_dir="$(metadata_value "$metadata" TMPDIR)"
+    pkgdata_dir="$(metadata_value "$metadata" PKGDATA_DIR)"
+    image_link="$(metadata_value "$metadata" IMAGE_LINK_NAME)"
+    license_dir="$(metadata_value "$metadata" LICENSE_DIRECTORY)"
+    sstate_pkgarch="$(metadata_value "$metadata" SSTATE_PKGARCH)"
+    src_dir="${deploy_dir_src:-$(dirname "$(dirname "$deploy_dir")")/sources}"
+    resolved_pkgdata_dir="${pkgdata_dir:-${tmp_dir:+$tmp_dir/pkgdata/$machine}}"
+    target_arches_csv="$(target_arches_csv_from_metadata "$metadata")"
+
+    image_real="$(docker exec -u 1000 "$BUILDER_CONTAINER" readlink -f "$image_symlink" 2>/dev/null || true)"
+    if [[ -z "$image_real" ]] || ! docker exec -u 1000 "$BUILDER_CONTAINER" test -f "$image_real" 2>/dev/null; then
+        echo "Error: cannot capture build-time copyleft snapshot — image not found at $image_symlink" >&2
+        return 1
+    fi
+    image_stem="$(basename "$image_real" "$image_ext")"
+    if [[ -z "$image_stem" || "$image_stem" == "$(basename "$image_real")" ]]; then
+        echo "Error: built image '$image_real' does not end with expected suffix '$image_ext'" >&2
+        return 1
+    fi
+    if ! lic_src="$(resolve_same_batch_license_manifest "$deploy_dir" "$license_dir" "$sstate_pkgarch" "$image_stem" "$image_link")"; then
+        echo "Error: same-batch license.manifest missing for $image_stem during build-time snapshot capture." >&2
+        return 1
+    fi
+    snapshot_path="$deploy_dir/$image_stem.copyleft-snapshot.json"
+
+    if ! snap_out="$(builder_exec_stdin python3 - "$image_real" "$image_stem" "$lic_src" "$src_dir" "$resolved_pkgdata_dir" "$target_arches_csv" "$snapshot_path" <<'PYEOF'
+import datetime, hashlib, json, os, pathlib, re, sys
+
+image_path = pathlib.Path(sys.argv[1])
+image_stem = sys.argv[2]
+lic_path = pathlib.Path(sys.argv[3])
+src_dir = pathlib.Path(sys.argv[4])
+pkgdata_dir = pathlib.Path(sys.argv[5]) if sys.argv[5].strip() else None
+allowed_arches = {a.strip() for a in sys.argv[6].split(",") if a.strip()}
+snapshot_path = pathlib.Path(sys.argv[7])
+
+def sha256_and_size(path):
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+if not image_path.is_file():
+    sys.exit(f"Error: built image not found for snapshot capture: {image_path}")
+if not lic_path.is_file():
+    sys.exit(f"Error: license manifest not found for snapshot capture: {lic_path}")
+if not src_dir.is_dir():
+    sys.exit(f"Error: Yocto archiver deploy/sources directory missing at {src_dir}")
+if not allowed_arches:
+    sys.exit("Error: target architecture list for deploy/sources lookup is empty.")
+
+image_sha256, image_size = sha256_and_size(image_path)
+lic_sha256, lic_size = sha256_and_size(lic_path)
+if image_size == 0 or lic_size == 0:
+    sys.exit("Error: empty image or license.manifest during snapshot capture.")
+
+# Preserve true immutability if an existing snapshot for this exact timestamped
+# image_stem already matches the built image, license.manifest, and all
+# recorded archives; fail closed if an existing snapshot disagrees.
+if snapshot_path.exists():
+    try:
+        existing = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.exit(f"Error: existing copyleft snapshot is unreadable ({snapshot_path}): {exc}")
+    if (existing.get("schema") != 1
+            or existing.get("image_file") != image_path.name
+            or existing.get("image_stem") != image_stem
+            or existing.get("image_size") != image_size
+            or existing.get("image_sha256") != image_sha256
+            or existing.get("license_manifest_size") != lic_size
+            or existing.get("license_manifest_sha256") != lic_sha256):
+        sys.exit(
+            f"Error: immutable snapshot conflict at {snapshot_path} — existing snapshot "
+            f"binds a different image or license.manifest digest for {image_stem}"
+        )
+    entries = existing.get("recipes")
+    if not isinstance(entries, list) or not entries:
+        sys.exit(f"Error: existing copyleft snapshot has empty recipes list: {snapshot_path}")
+    src_root = src_dir.resolve()
+    for entry in entries:
+        rel = entry.get("rel_path", "")
+        fpath = (src_dir / rel).resolve()
+        try:
+            fpath.relative_to(src_root)
+        except ValueError:
+            sys.exit(f"Error: existing snapshot contains out-of-tree rel_path: {rel}")
+        if not fpath.is_file():
+            sys.exit(f"Error: existing snapshot archive missing: {fpath}")
+        f_sha, f_sz = sha256_and_size(fpath)
+        if f_sz != entry.get("size") or f_sha != entry.get("sha256"):
+            sys.exit(f"Error: existing snapshot archive digest mismatch for {rel}")
+    print(f"SNAPSHOT={snapshot_path}")
+    print(f"IMAGE_SHA256={image_sha256}")
+    print(f"RECIPE_COUNT={existing.get('recipe_count', 0)}")
+    print(f"FILE_COUNT={existing.get('file_count', 0)}")
+    sys.exit(0)
+
+if pkgdata_dir is None or not (pkgdata_dir / "runtime").is_dir():
+    sys.exit(f"Error: BitBake pkgdata runtime directory missing at {pkgdata_dir}/runtime (required for exact PN-PV-PR binding).")
+
+copyleft_re = re.compile(r"(?:^|[^A-Za-z0-9])L?GPL(?:-[0-9]|[^A-Za-z0-9]|$)")
+recipes = {}
+block = {}
+for raw in lic_path.read_text(encoding="utf-8", errors="replace").splitlines() + [""]:
+    line = raw.strip()
+    if not line:
+        if block:
+            lic = block.get("LICENSE", "")
+            pkg = block.get("PACKAGE NAME", "")
+            rname = block.get("RECIPE NAME", "")
+            ver = block.get("PACKAGE VERSION", "")
+            if pkg and rname and ver and copyleft_re.search(lic):
+                recipes.setdefault((rname, ver), set()).add(pkg)
+            block = {}
+        continue
+    if ": " in line:
+        k, v = line.split(": ", 1)
+        block[k.strip()] = v.strip()
+
+if not recipes:
+    sys.exit(f"Error: no GPL/LGPL target recipes parsed from same-batch license.manifest: {lic_path}")
+
+def read_kv_file(path):
+    data = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            data[k.strip()] = v.strip()
+    return data
+
+runtime_dir = pkgdata_dir / "runtime"
+reverse_dir = pkgdata_dir / "runtime-reverse"
+pr_token_re = re.compile(r"^(r[0-9]+(?:\.[0-9]+)?)$")
+
+def resolve_pkg_pr(pkg_name, expected_pn, expected_ver):
+    pkg_file = runtime_dir / pkg_name
+    if not pkg_file.is_file() and reverse_dir.is_dir():
+        rev = reverse_dir / pkg_name
+        if rev.exists():
+            target = rev.resolve()
+            if target.is_file():
+                pkg_file = target
+    if not pkg_file.is_file():
+        return None, f"missing pkgdata entry for package '{pkg_name}' ({expected_pn} {expected_ver}) in {runtime_dir}"
+    kv = read_kv_file(pkg_file)
+    pn = kv.get("PN", "")
+    pv = kv.get("PV", "")
+    pe = kv.get("PE", "") or kv.get("PKGE", "")
+    raw_pr = kv.get("PR", "") or kv.get("PKGR", "")
+    if pn != expected_pn:
+        return None, f"pkgdata PN mismatch for '{pkg_name}': got '{pn}', expected '{expected_pn}'"
+    expected_no_epoch = re.sub(r"^[0-9]+:", "", expected_ver)
+    pv_no_epoch = re.sub(r"^[0-9]+:", "", pv)
+    pkgv_no_epoch = re.sub(r"^[0-9]+:", "", kv.get("PKGV", ""))
+    if expected_no_epoch not in {pv_no_epoch, pkgv_no_epoch}:
+        return None, f"pkgdata PV mismatch for '{pkg_name}': got PV='{pv}' PKGV='{kv.get('PKGV', '')}', expected '{expected_ver}'"
+    pr_val = raw_pr.split(".", 1)[0] if raw_pr and not pr_token_re.fullmatch(raw_pr) else raw_pr
+    if not pr_val or not pr_token_re.fullmatch(pr_val):
+        return None, f"missing or invalid PR/PKGR in pkgdata for '{pkg_name}' (got '{raw_pr}')"
+    return (pe, pv_no_epoch or expected_no_epoch, pr_val), None
+
+arch_pf_dirs = {}
+for arch_dir in sorted(p for p in src_dir.iterdir() if p.is_dir()):
+    if arch_dir.name not in allowed_arches:
+        continue
+    for pf_dir in sorted(p for p in arch_dir.iterdir() if p.is_dir()):
+        arch_pf_dirs.setdefault(pf_dir.name, []).append(pf_dir)
+
+if not arch_pf_dirs:
+    sys.exit(f"Error: no target-arch directories found in {src_dir} matching {sorted(allowed_arches)}.")
+
+GCC_SHARED_RECIPES = {
+    "libgcc", "libgcc-initial", "gcc-runtime", "libgfortran",
+    "libgomp", "gcc-sanitizers", "libitm", "gcc",
+}
+
+def select_archiver_tarballs(pf_dir, allow_gcc_shared_exception=False):
+    pf_name = pf_dir.name
+    patched_re = re.compile(rf"^{re.escape(pf_name)}-patched\.tar\.(?:xz|gz|bz2|zst)$")
+    top_files = [p for p in sorted(pf_dir.iterdir()) if p.is_file() and p.stat().st_size > 0]
+    patched = [p for p in top_files if patched_re.fullmatch(p.name)]
+    if patched:
+        return patched, "patched"
+    if allow_gcc_shared_exception and pf_name.startswith("gcc-source-"):
+        shared_re = re.compile(rf"^{re.escape(pf_name)}\.tar\.(?:xz|gz|bz2|zst)$")
+        shared = [p for p in top_files if shared_re.fullmatch(p.name)]
+        if shared:
+            return shared, "gcc-source-shared-unpatched-exception"
+    return [], None
+
+def resolve_recipe_source(recipe_name, pkg_version, pkg_names):
+    resolved_tuples = set()
+    for pkg in sorted(pkg_names):
+        tup, err = resolve_pkg_pr(pkg, recipe_name, pkg_version)
+        if err:
+            return None, [], None, None, err
+        resolved_tuples.add(tup)
+    if len(resolved_tuples) != 1:
+        return None, [], None, None, f"conflicting pkgdata (PE,PV,PR) across packages of {recipe_name} ({pkg_version}): {sorted(resolved_tuples)}"
+    pe, pv_no_epoch, pr = next(iter(resolved_tuples))
+
+    epoch_match = re.match(r"^([0-9]+):(.*)$", pkg_version)
+    effective_pe = epoch_match.group(1) if epoch_match else pe
+    pe_prefix = f"{effective_pe}_" if effective_pe and effective_pe != "0" else ""
+
+    exact_pf = f"{recipe_name}-{pe_prefix}{pv_no_epoch}-{pr}"
+    any_pr_pat = re.compile(rf"^{re.escape(recipe_name)}-{re.escape(pe_prefix)}{re.escape(pv_no_epoch)}(?:-r[0-9]+(?:\.[0-9]+)?)?$")
+
+    same_pv_dirs = sorted({
+        d for pf_name, dirs in arch_pf_dirs.items()
+        if any_pr_pat.fullmatch(pf_name) for d in dirs
+    })
+    if same_pv_dirs:
+        if len(same_pv_dirs) > 1:
+            rels = ", ".join(d.relative_to(src_dir).as_posix() for d in same_pv_dirs)
+            return None, [], None, None, (
+                f"conflicting PR/arch directories for {recipe_name} ({pkg_version}, expected {exact_pf}): {rels} "
+                f"(clean stale PR directories in deploy/sources before building)"
+            )
+        chosen_dir = same_pv_dirs[0]
+        if chosen_dir.name != exact_pf:
+            return None, [], None, None, (
+                f"deploy/sources PR mismatch for {recipe_name} ({pkg_version}): "
+                f"found '{chosen_dir.relative_to(src_dir).as_posix()}', expected '{exact_pf}'"
+            )
+        tarballs, mode = select_archiver_tarballs(chosen_dir, allow_gcc_shared_exception=False)
+        if not tarballs:
+            return None, [], None, None, (
+                f"missing required -patched.tar.* archive in {chosen_dir.relative_to(src_dir).as_posix()} "
+                f"(ARCHIVER_MODE[src]='patched'; fallback to -original is forbidden)"
+            )
+        return chosen_dir, tarballs, mode, pr, None
+
+    if recipe_name in GCC_SHARED_RECIPES:
+        gcc_exact_pfs = {f"gcc-source-{pv_no_epoch}-{pv_no_epoch}-{pr}", f"gcc-source-{pv_no_epoch}-{pr}"}
+        gcc_any_pr_pat = re.compile(rf"^gcc-source-{re.escape(pv_no_epoch)}(?:-{re.escape(pv_no_epoch)})?(?:-r[0-9]+(?:\.[0-9]+)?)?$")
+        gcc_dirs = sorted({
+            d for pf_name, dirs in arch_pf_dirs.items()
+            if gcc_any_pr_pat.fullmatch(pf_name) for d in dirs
+        })
+        if len(gcc_dirs) > 1:
+            rels = ", ".join(d.relative_to(src_dir).as_posix() for d in gcc_dirs)
+            return None, [], None, None, (
+                f"conflicting gcc-source PR directories for {recipe_name} ({pkg_version}, expected {pr}): {rels}"
+            )
+        if len(gcc_dirs) == 1:
+            chosen_dir = gcc_dirs[0]
+            if chosen_dir.name not in gcc_exact_pfs:
+                return None, [], None, None, (
+                    f"gcc-source PR mismatch for {recipe_name} ({pkg_version}): "
+                    f"found '{chosen_dir.relative_to(src_dir).as_posix()}', expected PR '{pr}'"
+                )
+            tarballs, mode = select_archiver_tarballs(chosen_dir, allow_gcc_shared_exception=True)
+            if not tarballs:
+                return None, [], None, None, (
+                    f"missing archiver source tarball in {chosen_dir.relative_to(src_dir).as_posix()}"
+                )
+            return chosen_dir, tarballs, mode, pr, None
+
+    return None, [], None, None, f"no matching deploy/sources directory '{exact_pf}' for {recipe_name} ({pkg_version})"
+
+selected = []
+errors = []
+for (rname, ver), pkg_names in sorted(recipes.items()):
+    chosen_dir, tarballs, mode, pr, err = resolve_recipe_source(rname, ver, pkg_names)
+    if err:
+        errors.append(err)
+    else:
+        for fpath in tarballs:
+            selected.append((rname, ver, pr, mode, chosen_dir.relative_to(src_dir).as_posix(), fpath))
+
+if errors:
+    sample = "; ".join(errors[:8])
+    suffix = f" ... (+{len(errors) - 8} more)" if len(errors) > 8 else ""
+    sys.exit(f"Error: build-time copyleft snapshot verification failed ({len(errors)} recipe(s)): {sample}{suffix}")
+
+file_digests = {}
+snapshot_entries = []
+for rname, ver, pr, mode, source_dir_rel, fpath in selected:
+    rel = fpath.relative_to(src_dir).as_posix()
+    if rel not in file_digests:
+        file_digests[rel] = sha256_and_size(fpath)
+    digest, size = file_digests[rel]
+    snapshot_entries.append({
+        "recipe_name": rname,
+        "package_version": ver,
+        "pr": pr,
+        "mode": mode,
+        "source_dir": source_dir_rel,
+        "rel_path": rel,
+        "size": size,
+        "sha256": digest,
+    })
+
+snapshot_doc = {
+    "schema": 1,
+    "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "image_file": image_path.name,
+    "image_stem": image_stem,
+    "image_size": image_size,
+    "image_sha256": image_sha256,
+    "license_manifest": str(lic_path),
+    "license_manifest_size": lic_size,
+    "license_manifest_sha256": lic_sha256,
+    "deploy_dir_src": str(src_dir),
+    "pkgdata_dir": str(pkgdata_dir),
+    "recipe_count": len(recipes),
+    "file_count": len(file_digests),
+    "recipes": snapshot_entries,
+}
+
+tmp_path = snapshot_path.with_name(f".{snapshot_path.name}.tmp.{os.getpid()}")
+tmp_path.write_text(json.dumps(snapshot_doc, indent=2) + "\n", encoding="utf-8")
+os.chmod(tmp_path, 0o444)
+os.replace(tmp_path, snapshot_path)
+
+print(f"SNAPSHOT={snapshot_path}")
+print(f"IMAGE_SHA256={image_sha256}")
+print(f"RECIPE_COUNT={len(recipes)}")
+print(f"FILE_COUNT={len(file_digests)}")
+PYEOF
+)"; then
+        return 1
+    fi
+    if [[ -z "$snap_out" ]] || ! grep -q '^SNAPSHOT=' <<< "$snap_out"; then
+        echo "Error: build-time copyleft source snapshot capture produced no output." >&2
+        return 1
+    fi
+    local snap_sha snap_recipes snap_files
+    snap_sha="$(sed -n 's/^IMAGE_SHA256=//p' <<< "$snap_out")"
+    snap_recipes="$(sed -n 's/^RECIPE_COUNT=//p' <<< "$snap_out")"
+    snap_files="$(sed -n 's/^FILE_COUNT=//p' <<< "$snap_out")"
+    echo "  Copyleft source snapshot: $snapshot_path (image_sha256=${snap_sha}, recipes=${snap_recipes}, files=${snap_files})"
+}
+
+# Read-only verification of an already-captured build-time copyleft source
+# snapshot (`<stem>.copyleft-snapshot.json`). Used during Live ISO builds to
+# verify the embedded payload WIC without EVER minting a new snapshot for a
+# pre-existing WIC against current mutable pkgdata/sources.
+verify_existing_copyleft_source_snapshot() {
+    local image_symlink="$1" image_ext="$2" metadata="$3"
+    local deploy_dir deploy_dir_src image_link license_dir sstate_pkgarch
+    local image_real image_stem lic_src src_dir snapshot_path verify_out
+
+    deploy_dir="$(metadata_value "$metadata" DEPLOY_DIR_IMAGE)"
+    deploy_dir_src="$(metadata_value "$metadata" DEPLOY_DIR_SRC)"
+    image_link="$(metadata_value "$metadata" IMAGE_LINK_NAME)"
+    license_dir="$(metadata_value "$metadata" LICENSE_DIRECTORY)"
+    sstate_pkgarch="$(metadata_value "$metadata" SSTATE_PKGARCH)"
+    src_dir="${deploy_dir_src:-$(dirname "$(dirname "$deploy_dir")")/sources}"
+
+    image_real="$(docker exec -u 1000 "$BUILDER_CONTAINER" readlink -f "$image_symlink" 2>/dev/null || true)"
+    if [[ -z "$image_real" ]] || ! docker exec -u 1000 "$BUILDER_CONTAINER" test -f "$image_real" 2>/dev/null; then
+        echo "Error: embedded payload image not found for snapshot verification: $image_symlink" >&2
+        return 1
+    fi
+    image_stem="$(basename "$image_real" "$image_ext")"
+    if [[ -z "$image_stem" || "$image_stem" == "$(basename "$image_real")" ]]; then
+        echo "Error: embedded payload image '$image_real' does not end with expected suffix '$image_ext'" >&2
+        return 1
+    fi
+    if ! lic_src="$(resolve_same_batch_license_manifest "$deploy_dir" "$license_dir" "$sstate_pkgarch" "$image_stem" "$image_link")"; then
+        echo "Error: same-batch license.manifest missing for embedded payload '$image_stem'." >&2
+        return 1
+    fi
+    snapshot_path="$deploy_dir/$image_stem.copyleft-snapshot.json"
+
+    if ! verify_out="$(builder_exec_stdin python3 - "$image_real" "$image_stem" "$lic_src" "$src_dir" "$snapshot_path" <<'PYEOF'
+import hashlib, json, pathlib, re, sys
+
+image_path = pathlib.Path(sys.argv[1])
+image_stem = sys.argv[2]
+lic_path = pathlib.Path(sys.argv[3])
+src_dir = pathlib.Path(sys.argv[4])
+snapshot_path = pathlib.Path(sys.argv[5])
+
+def sha256_and_size(path):
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+if not snapshot_path.is_file():
+    sys.exit(
+        f"Error: immutable build-time copyleft snapshot missing for embedded payload '{image_stem}' "
+        f"({snapshot_path}). Run 'release-os.sh build' for the payload WIC image first; Live ISO "
+        f"builds never mint a snapshot for a pre-existing WIC."
+    )
+if not image_path.is_file():
+    sys.exit(f"Error: embedded payload image not found: {image_path}")
+if not lic_path.is_file():
+    sys.exit(f"Error: embedded payload license.manifest not found: {lic_path}")
+if not src_dir.is_dir():
+    sys.exit(f"Error: Yocto archiver deploy/sources directory missing at {src_dir}")
+
+try:
+    snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"Error: invalid JSON in existing copyleft snapshot {snapshot_path}: {exc}")
+
+if not isinstance(snap, dict) or snap.get("schema") != 1:
+    sys.exit(f"Error: unsupported or invalid copyleft snapshot schema in {snapshot_path}")
+
+image_sha256, image_size = sha256_and_size(image_path)
+lic_sha256, lic_size = sha256_and_size(lic_path)
+if (snap.get("image_file") != image_path.name
+        or snap.get("image_stem") != image_stem
+        or snap.get("image_size") != image_size
+        or snap.get("image_sha256") != image_sha256):
+    sys.exit(
+        f"Error: embedded payload image '{image_path}' SHA-256/size does not match existing "
+        f"immutable snapshot {snapshot_path}; rebuild the payload WIC via 'release-os.sh build'."
+    )
+if snap.get("license_manifest_size") != lic_size or snap.get("license_manifest_sha256") != lic_sha256:
+    sys.exit(
+        f"Error: embedded payload license.manifest '{lic_path}' does not match existing "
+        f"immutable snapshot {snapshot_path}."
+    )
+
+entries = snap.get("recipes")
+if not isinstance(entries, list) or not entries:
+    sys.exit(f"Error: existing copyleft snapshot has empty recipes list: {snapshot_path}")
+
+pr_token_re = re.compile(r"^r[0-9]+(?:\.[0-9]+)?$")
+sha256_re = re.compile(r"^[0-9a-f]{64}$")
+src_root = src_dir.resolve()
+seen_recipes = set()
+seen_rels = set()
+checked_digests = {}
+for entry in entries:
+    if not isinstance(entry, dict):
+        sys.exit(f"Error: malformed entry in existing copyleft snapshot {snapshot_path}")
+    rname = entry.get("recipe_name")
+    ver = entry.get("package_version")
+    pr = entry.get("pr")
+    rel = entry.get("rel_path")
+    expected_size = entry.get("size")
+    expected_sha = entry.get("sha256")
+    if (not isinstance(rname, str) or not rname
+            or not isinstance(ver, str) or not ver
+            or not isinstance(pr, str) or not pr_token_re.fullmatch(pr)
+            or not isinstance(rel, str) or not rel or rel.startswith("/")
+            or not isinstance(expected_size, int) or expected_size <= 0
+            or not isinstance(expected_sha, str) or not sha256_re.fullmatch(expected_sha)):
+        sys.exit(f"Error: invalid entry in existing copyleft snapshot {snapshot_path}: {entry}")
+    fpath = (src_dir / rel).resolve()
+    try:
+        fpath.relative_to(src_root)
+    except ValueError:
+        sys.exit(f"Error: existing snapshot contains out-of-tree rel_path: {rel}")
+    if not fpath.is_file():
+        sys.exit(f"Error: source archive referenced by existing snapshot is missing: {fpath}")
+    if rel not in checked_digests:
+        actual_sha, actual_size = sha256_and_size(fpath)
+        if actual_size != expected_size or actual_sha != expected_sha:
+            sys.exit(f"Error: source archive '{rel}' SHA-256/size mismatch against {snapshot_path}")
+        checked_digests[rel] = (actual_sha, actual_size)
+    seen_recipes.add((rname, ver))
+    seen_rels.add(rel)
+
+if snap.get("recipe_count") != len(seen_recipes) or snap.get("file_count") != len(seen_rels):
+    sys.exit(f"Error: existing copyleft snapshot summary counts disagree with entries in {snapshot_path}")
+
+print(f"VERIFIED_SNAPSHOT={snapshot_path}")
+print(f"IMAGE_SHA256={image_sha256}")
+print(f"RECIPE_COUNT={len(seen_recipes)}")
+print(f"FILE_COUNT={len(seen_rels)}")
+PYEOF
+)"; then
+        return 1
+    fi
+    if [[ -z "$verify_out" ]] || ! grep -q '^VERIFIED_SNAPSHOT=' <<< "$verify_out"; then
+        echo "Error: read-only payload snapshot verification produced no output." >&2
+        return 1
+    fi
+    local snap_sha snap_recipes snap_files
+    snap_sha="$(sed -n 's/^IMAGE_SHA256=//p' <<< "$verify_out")"
+    snap_recipes="$(sed -n 's/^RECIPE_COUNT=//p' <<< "$verify_out")"
+    snap_files="$(sed -n 's/^FILE_COUNT=//p' <<< "$verify_out")"
+    echo "  Verified existing payload copyleft snapshot (read-only): $snapshot_path (image_sha256=${snap_sha}, recipes=${snap_recipes}, files=${snap_files})"
+}
+
+# Package copyleft source archives verified strictly against immutable
+# build-time snapshot(s) (`<stem>.copyleft-snapshot.json`). Never reads mutable
+# `TMPDIR/pkgdata/<MACHINE>` at package time: re-hashes each built image,
+# same-batch license.manifest, and every deploy/sources archive against the
+# snapshot digests (failing closed on any mismatch or missing snapshot), then
+# archives and splits cleanly below GitHub's 2 GiB asset cap.
+package_same_batch_copyleft_sources() {
+    local src_dir="$1" stage_in_builder="$2" artifact_base="$3"
+    shift 3
+    builder_exec_stdin python3 - "$src_dir" "$stage_in_builder" "$artifact_base" "$GH_ASSET_MAX_BYTES" "$@" <<'PYEOF'
+import hashlib, json, pathlib, re, subprocess, sys
+
+src_dir = pathlib.Path(sys.argv[1])
+stage_dir = pathlib.Path(sys.argv[2])
+artifact_base = sys.argv[3]
+max_bytes = int(sys.argv[4])
+triplet_args = sys.argv[5:]
+
+if not triplet_args or len(triplet_args) % 3 != 0:
+    sys.exit("Error: copyleft source packager requires one or more (snapshot, image, license_manifest) triplets.")
+if not src_dir.is_dir():
+    sys.exit(f"Error: Yocto archiver deploy/sources directory missing at {src_dir}")
+
+def sha256_and_size(path):
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+copyleft_re = re.compile(r"(?:^|[^A-Za-z0-9])L?GPL(?:-[0-9]|[^A-Za-z0-9]|$)")
+pr_token_re = re.compile(r"^r[0-9]+(?:\.[0-9]+)?$")
+sha256_re = re.compile(r"^[0-9a-f]{64}$")
+patched_name_re = re.compile(r"^.+-patched\.tar\.(?:xz|gz|bz2|zst)$")
+gcc_shared_name_re = re.compile(r"^gcc-source-.+\.tar\.(?:xz|gz|bz2|zst)$")
+original_name_re = re.compile(r"-original\.tar\.")
+src_root = src_dir.resolve()
+
+rel_to_path = {}
+file_digests = {}
+inventory_entries = []
+all_recipe_keys = set()
+
+for idx in range(0, len(triplet_args), 3):
+    snapshot_path = pathlib.Path(triplet_args[idx])
+    image_path = pathlib.Path(triplet_args[idx + 1])
+    lic_path = pathlib.Path(triplet_args[idx + 2])
+
+    if not snapshot_path.is_file():
+        sys.exit(f"Error: immutable build-time copyleft snapshot missing: {snapshot_path}")
+    if not image_path.is_file():
+        sys.exit(f"Error: built image missing during snapshot verification: {image_path}")
+    if not lic_path.is_file():
+        sys.exit(f"Error: same-batch license.manifest missing during snapshot verification: {lic_path}")
+
+    try:
+        snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.exit(f"Error: invalid JSON in copyleft snapshot {snapshot_path}: {exc}")
+
+    if not isinstance(snap, dict) or snap.get("schema") != 1:
+        sys.exit(f"Error: unsupported or invalid copyleft snapshot schema in {snapshot_path}")
+
+    expected_stem = image_path.name
+    for ext in (".wic", ".iso"):
+        if expected_stem.endswith(ext):
+            expected_stem = expected_stem[:-len(ext)]
+            break
+    if snap.get("image_file") != image_path.name or snap.get("image_stem") != expected_stem:
+        sys.exit(
+            f"Error: copyleft snapshot {snapshot_path} targets '{snap.get('image_file')}' "
+            f"(stem '{snap.get('image_stem')}'), not '{image_path.name}'"
+        )
+
+    actual_image_sha256, actual_image_size = sha256_and_size(image_path)
+    if actual_image_size != snap.get("image_size") or actual_image_sha256 != snap.get("image_sha256"):
+        sys.exit(
+            f"Error: built image '{image_path}' SHA-256/size mismatch against immutable build-time snapshot "
+            f"{snapshot_path} (expected {snap.get('image_sha256')}/{snap.get('image_size')}, "
+            f"got {actual_image_sha256}/{actual_image_size})"
+        )
+
+    actual_lic_sha256, actual_lic_size = sha256_and_size(lic_path)
+    if actual_lic_size != snap.get("license_manifest_size") or actual_lic_sha256 != snap.get("license_manifest_sha256"):
+        sys.exit(
+            f"Error: same-batch license.manifest '{lic_path}' SHA-256/size mismatch against immutable "
+            f"build-time snapshot {snapshot_path}"
+        )
+
+    # Cross-check that every GPL/LGPL recipe in the verified license.manifest
+    # is covered by this snapshot.
+    manifest_recipes = set()
+    block = {}
+    for raw in lic_path.read_text(encoding="utf-8", errors="replace").splitlines() + [""]:
+        line = raw.strip()
+        if not line:
+            if block:
+                lic = block.get("LICENSE", "")
+                pkg = block.get("PACKAGE NAME", "")
+                rname = block.get("RECIPE NAME", "")
+                ver = block.get("PACKAGE VERSION", "")
+                if pkg and rname and ver and copyleft_re.search(lic):
+                    manifest_recipes.add((rname, ver))
+                block = {}
+            continue
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            block[k.strip()] = v.strip()
+    if not manifest_recipes:
+        sys.exit(f"Error: verified license.manifest contains no GPL/LGPL recipes: {lic_path}")
+
+    entries = snap.get("recipes")
+    if not isinstance(entries, list) or not entries:
+        sys.exit(f"Error: copyleft snapshot {snapshot_path} contains no recipe entries")
+
+    snap_recipes = set()
+    snap_rels = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            sys.exit(f"Error: malformed recipe entry in snapshot {snapshot_path}")
+        rname = entry.get("recipe_name")
+        ver = entry.get("package_version")
+        pr = entry.get("pr")
+        mode = entry.get("mode")
+        source_dir_rel = entry.get("source_dir")
+        rel = entry.get("rel_path")
+        expected_size = entry.get("size")
+        expected_sha = entry.get("sha256")
+
+        if (not isinstance(rname, str) or not rname
+                or not isinstance(ver, str) or not ver
+                or not isinstance(pr, str) or not pr_token_re.fullmatch(pr)
+                or mode not in {"patched", "gcc-source-shared-unpatched-exception"}
+                or not isinstance(source_dir_rel, str) or not source_dir_rel
+                or not isinstance(rel, str) or not rel or rel.startswith("/")
+                or not isinstance(expected_size, int) or expected_size <= 0
+                or not isinstance(expected_sha, str) or not sha256_re.fullmatch(expected_sha)):
+            sys.exit(f"Error: invalid snapshot entry fields in {snapshot_path}: {entry}")
+
+        fname = pathlib.Path(rel).name
+        if original_name_re.search(fname):
+            sys.exit(f"Error: forbidden -original source archive in snapshot {snapshot_path}: {rel}")
+        if mode == "patched" and not patched_name_re.fullmatch(fname):
+            sys.exit(f"Error: snapshot patched entry does not match *-patched.tar.*: {rel}")
+        if mode == "gcc-source-shared-unpatched-exception" and not gcc_shared_name_re.fullmatch(fname):
+            sys.exit(f"Error: snapshot gcc-source exception entry has invalid filename: {rel}")
+
+        fpath = (src_dir / rel).resolve()
+        try:
+            fpath.relative_to(src_root)
+        except ValueError:
+            sys.exit(f"Error: snapshot rel_path escapes deploy/sources root: {rel}")
+        if not fpath.is_file():
+            sys.exit(f"Error: source archive referenced by build-time snapshot is missing: {fpath}")
+
+        if rel not in file_digests:
+            actual_sha, actual_size = sha256_and_size(fpath)
+            if actual_size != expected_size or actual_sha != expected_sha:
+                sys.exit(
+                    f"Error: source archive '{rel}' SHA-256/size mismatch against immutable build-time "
+                    f"snapshot {snapshot_path} (expected {expected_sha}/{expected_size}, "
+                    f"got {actual_sha}/{actual_size})"
+                )
+            file_digests[rel] = (actual_sha, actual_size)
+            rel_to_path[rel] = fpath
+        else:
+            prev_sha, prev_size = file_digests[rel]
+            if prev_size != expected_size or prev_sha != expected_sha:
+                sys.exit(
+                    f"Error: conflicting snapshot digest for shared source archive '{rel}' in {snapshot_path}"
+                )
+
+        snap_recipes.add((rname, ver))
+        snap_rels.add(rel)
+        all_recipe_keys.add((rname, ver))
+        inventory_entries.append((rname, ver, pr, mode, source_dir_rel, rel))
+
+    missing_from_snap = manifest_recipes - snap_recipes
+    if missing_from_snap:
+        sys.exit(
+            f"Error: copyleft snapshot {snapshot_path} is missing {len(missing_from_snap)} GPL/LGPL "
+            f"recipe(s) required by license.manifest: {sorted(missing_from_snap)[:5]}"
+        )
+    if snap.get("recipe_count") != len(snap_recipes) or snap.get("file_count") != len(snap_rels):
+        sys.exit(f"Error: copyleft snapshot summary counts disagree with entries in {snapshot_path}")
+
+ordered_rels = sorted(rel_to_path.keys())
+total_bytes = sum(file_digests[rel][1] for rel in ordered_rels)
+
+inventory_lines = []
+for rname, ver, pr, mode, source_dir_rel, rel in sorted(set(inventory_entries)):
+    digest, size = file_digests[rel]
+    inventory_lines.append(f"{digest}  {size:12d}  {rname}@{ver}-{pr}  mode={mode}  {source_dir_rel}  {rel}\n")
+
+inv_path = stage_dir / f"{artifact_base}.copyleft-sources.txt"
+inv_path.write_text("".join(inventory_lines), encoding="utf-8")
+
+tar_zst = stage_dir / f"{artifact_base}.copyleft-sources.tar.zst"
+file_list = stage_dir / ".copyleft-sources.filelist"
+file_list.write_bytes(b"\0".join(rel.encode("utf-8") for rel in ordered_rels) + b"\0")
+try:
+    tar_proc = subprocess.Popen(
+        ["tar", "-C", str(src_dir), "--null", "-T", str(file_list), "-cf", "-"],
+        stdout=subprocess.PIPE,
+    )
+    zstd_proc = subprocess.Popen(
+        ["zstd", "-6", "-T4", "-f", "-o", str(tar_zst)],
+        stdin=tar_proc.stdout,
+    )
+    assert tar_proc.stdout is not None
+    tar_proc.stdout.close()
+    zstd_rc = zstd_proc.wait()
+    tar_rc = tar_proc.wait()
+    if tar_rc != 0 or zstd_rc != 0:
+        sys.exit(f"Error: failed to archive same-batch copyleft sources (tar={tar_rc}, zstd={zstd_rc}).")
+finally:
+    file_list.unlink(missing_ok=True)
+
+# Record full pre-split archive size & SHA-256 so sign/publish can verify
+# completeness and detect any missing trailing split part.
+archive_total_size = tar_zst.stat().st_size
+archive_total_sha256, _ = sha256_and_size(tar_zst)
+
+archives = []
+if archive_total_size < max_bytes:
+    archives.append(tar_zst.name)
+else:
+    prefix = str(stage_dir / f"{artifact_base}.copyleft-sources.tar.zst.part")
+    subprocess.run(["split", "-b", "1900M", "-d", "-a", "2", str(tar_zst), prefix], check=True)
+    tar_zst.unlink()
+    archives = sorted(p.name for p in stage_dir.glob(f"{artifact_base}.copyleft-sources.tar.zst.part[0-9][0-9]"))
+    if len(archives) < 2:
+        sys.exit("Error: splitting oversized copyleft-sources archive produced fewer than two parts.")
+
+print(f"RECIPE_COUNT={len(all_recipe_keys)}")
+print(f"FILE_COUNT={len(ordered_rels)}")
+print(f"TOTAL_BYTES={total_bytes}")
+print(f"ARCHIVE_PART_COUNT={len(archives)}")
+print(f"ARCHIVE_TOTAL_SIZE={archive_total_size}")
+print(f"ARCHIVE_TOTAL_SHA256={archive_total_sha256}")
+for name in archives:
+    print(f"ARCHIVE={name}")
+PYEOF
+}
 
 check_builder_asset_size() {
     local bytes
@@ -1306,12 +2388,119 @@ try:
 
     wic = f"{base}.wic.zst"
     allowed = {f"{base}.{suffix}" for suffix in (
-        "live.iso", "live-desktop.iso", "slot-b.efi", "verity-x86-64.raw", "verity-x86-64.roothash"
+        "live.iso", "live-desktop.iso", "slot-b.efi", "verity-x86-64.raw",
+        "verity-x86-64.roothash", "spdx.json", "spdx.tar.zst",
+        "license.manifest", "live.spdx.json", "live.spdx.tar.zst",
+        "live.license.manifest", "live-desktop.spdx.json",
+        "live-desktop.spdx.tar.zst", "live-desktop.license.manifest",
+        "WRITTEN-OFFER.txt", "NOTICE", "copyleft-sources.txt",
+        "copyleft-sources.tar.zst"
     )}
+    part_re = re.compile(rf"^{re.escape(base)}\.copyleft-sources\.tar\.zst\.part[0-9]{{2}}$")
     entries = [data["artifact"], *data.get("additional_artifacts", [])]
     names = [entry["name"] for entry in entries]
-    if names[0] != wic or not set(names[1:]) <= allowed or len(names) != len(set(names)):
+    if (names[0] != wic
+            or any(n not in allowed and not part_re.fullmatch(n) for n in names[1:])
+            or len(names) != len(set(names))):
         raise ValueError("unexpected or duplicate artifact name")
+
+    # Enforce complete, role-specific compliance artifacts on sign/publish:
+    # each role must bind to its own expected filename (no cross-role
+    # substitution such as NOTICE standing in for SBOM/sources/inventory),
+    # and split source archives must be contiguous starting at .part00.
+    compliance = data.get("compliance_artifacts")
+    if not isinstance(compliance, dict):
+        raise ValueError("manifest missing compliance_artifacts block")
+    additional_by_name = {entry["name"]: entry for entry in entries[1:]}
+    role_names = []
+
+    def require_role(key, expected_names):
+        rec = compliance.get(key)
+        if not isinstance(rec, dict) or rec.get("status") != "included":
+            raise ValueError(f"incomplete compliance artifact '{key}' (status={rec.get('status') if isinstance(rec, dict) else 'missing'})")
+        name = rec.get("name")
+        if name not in expected_names:
+            raise ValueError(f"compliance artifact '{key}' has unexpected filename '{name}'")
+        entry = additional_by_name.get(name)
+        if entry is None:
+            raise ValueError(f"compliance artifact '{key}' ({name}) not listed in additional_artifacts")
+        if rec.get("size") != entry.get("size") or rec.get("sha256") != entry.get("sha256") or not entry.get("size"):
+            raise ValueError(f"compliance artifact '{key}' metadata mismatch with additional_artifacts")
+        role_names.append(name)
+
+    require_role("spdx_sbom", {f"{base}.spdx.json", f"{base}.spdx.tar.zst"})
+    require_role("license_manifest", {f"{base}.license.manifest"})
+    require_role("written_offer", {f"{base}.WRITTEN-OFFER.txt"})
+    require_role("notice", {f"{base}.NOTICE"})
+
+    live_isos = [n for n in additional_by_name if n.endswith((".live.iso", ".live-desktop.iso"))]
+    if len(live_isos) > 1:
+        raise ValueError("multiple live ISOs in one release manifest")
+    if live_isos:
+        live_suffix = "live-desktop" if live_isos[0].endswith(".live-desktop.iso") else "live"
+        require_role("live_spdx_sbom", {f"{base}.{live_suffix}.spdx.json", f"{base}.{live_suffix}.spdx.tar.zst"})
+        require_role("live_license_manifest", {f"{base}.{live_suffix}.license.manifest"})
+
+    src_rec = compliance.get("copyleft_sources")
+    if not isinstance(src_rec, dict) or src_rec.get("status") != "included":
+        raise ValueError(f"incomplete compliance artifact 'copyleft_sources' (status={src_rec.get('status') if isinstance(src_rec, dict) else 'missing'})")
+    src_archives = src_rec.get("archives")
+    src_inventory = src_rec.get("inventory")
+    if not isinstance(src_archives, list) or not src_archives or not isinstance(src_inventory, dict):
+        raise ValueError("copyleft_sources must include non-empty archives and inventory")
+
+    inv_name = src_inventory.get("name")
+    if inv_name != f"{base}.copyleft-sources.txt":
+        raise ValueError(f"copyleft_sources inventory has unexpected filename '{inv_name}'")
+    inv_entry = additional_by_name.get(inv_name)
+    if (inv_entry is None or src_inventory.get("size") != inv_entry.get("size")
+            or src_inventory.get("sha256") != inv_entry.get("sha256") or not inv_entry.get("size")):
+        raise ValueError("copyleft_sources inventory missing or mismatched in additional_artifacts")
+    role_names.append(inv_name)
+
+    archive_names = []
+    for arch in src_archives:
+        if not isinstance(arch, dict):
+            raise ValueError("invalid copyleft_sources archive entry")
+        aname = arch.get("name")
+        aentry = additional_by_name.get(aname)
+        if (aentry is None or arch.get("size") != aentry.get("size")
+                or arch.get("sha256") != aentry.get("sha256") or not aentry.get("size")):
+            raise ValueError(f"copyleft_sources archive '{aname}' missing or mismatched in additional_artifacts")
+        archive_names.append(aname)
+    single_archive = f"{base}.copyleft-sources.tar.zst"
+    declared_part_count = compliance.get("copyleft_sources_part_count")
+    declared_total_size = compliance.get("copyleft_sources_total_size")
+    declared_total_sha256 = compliance.get("copyleft_sources_total_sha256")
+    if (not isinstance(declared_part_count, int) or isinstance(declared_part_count, bool)
+            or declared_part_count < 1):
+        raise ValueError("manifest missing valid compliance_artifacts.copyleft_sources_part_count")
+    if (not isinstance(declared_total_size, int) or isinstance(declared_total_size, bool)
+            or declared_total_size < 1):
+        raise ValueError("manifest missing valid compliance_artifacts.copyleft_sources_total_size")
+    if not isinstance(declared_total_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", declared_total_sha256):
+        raise ValueError("manifest missing valid compliance_artifacts.copyleft_sources_total_sha256")
+    if (src_rec.get("part_count") not in (None, declared_part_count)
+            or src_rec.get("total_archive_size") not in (None, declared_total_size)
+            or src_rec.get("total_archive_sha256") not in (None, declared_total_sha256)):
+        raise ValueError("copyleft_sources summary fields disagree with compliance_artifacts totals")
+    if len(archive_names) != declared_part_count:
+        raise ValueError(f"copyleft_sources archive count ({len(archive_names)}) != copyleft_sources_part_count ({declared_part_count})")
+    if sum(a["size"] for a in src_archives) != declared_total_size:
+        raise ValueError("copyleft_sources archive part sizes do not sum to copyleft_sources_total_size")
+    if declared_part_count == 1:
+        if archive_names != [single_archive] or src_archives[0]["sha256"] != declared_total_sha256:
+            raise ValueError("single copyleft_sources archive name or sha256 mismatch")
+    else:
+        expected_parts = [f"{single_archive}.part{i:02d}" for i in range(declared_part_count)]
+        if archive_names != expected_parts:
+            raise ValueError(f"split copyleft_sources archives must match exact contiguous .part00..{declared_part_count - 1:02d} (got {archive_names})")
+    staged_source_archives = {n for n in additional_by_name if n == single_archive or part_re.fullmatch(n)}
+    if staged_source_archives != set(archive_names):
+        raise ValueError("staged copyleft_sources archive files do not match manifest declaration")
+    role_names.extend(archive_names)
+    if len(role_names) != len(set(role_names)):
+        raise ValueError("duplicate filename assigned across compliance artifact roles")
     if verify == "true":
         for entry in entries:
             name = entry["name"]
@@ -1326,6 +2515,17 @@ try:
             actual = digest.hexdigest()
             if actual != entry["sha256"] or checksum.read_text().split() != [actual, name]:
                 raise ValueError(f"{name}: SHA-256 mismatch")
+        # Re-hash concatenated copyleft source archive parts to verify lossless
+        # reassembly against copyleft_sources_total_sha256 and total size.
+        combined_hash = hashlib.sha256()
+        combined_size = 0
+        for aname in archive_names:
+            with (path.parent / aname).open("rb") as contents:
+                for chunk in iter(lambda: contents.read(1024 * 1024), b""):
+                    combined_hash.update(chunk)
+                    combined_size += len(chunk)
+        if combined_size != declared_total_size or combined_hash.hexdigest() != declared_total_sha256:
+            raise ValueError("concatenated copyleft_sources archive fails total size/SHA-256 verification")
 except (OSError, ValueError, TypeError, KeyError) as error:
     sys.exit(f"Error: invalid release manifest or artifacts: {error}")
 print(image, *names, sep="\n")
@@ -1462,6 +2662,7 @@ Verify before flashing:
 Artifacts:
 - $artifact_wic — zstd-compressed whole-disk image (decompress with zstd -d --long=$OS_ZSTD_LONG, then flash with bmaptool/dd; --long=$OS_ZSTD_LONG on the decompressor is REQUIRED, or use --memory=128MiB)
 - $artifact_wic.sha256, $artifact_wic.minisig — integrity
+- $artifact_base.spdx.json / $artifact_base.license.manifest / $artifact_base.WRITTEN-OFFER.txt / $artifact_base.NOTICE / $artifact_base.copyleft-sources.tar.zst* / $artifact_base.copyleft-sources.txt — compliance & corresponding source artifacts
 - $artifact_base.manifest.json — build provenance (NOT part of the trust chain)"; then
             echo "Error: gh release create failed." >&2
             return 1

@@ -4,9 +4,17 @@ Source: crates/duduclaw-comp, already a standalone cargo project (its own \
 [workspace] empty table, hardcoded version/edition -- created that way from \
 day one because smithay is Linux-only and must never touch the macOS \
 gateway build's Cargo.lock), snapshotted verbatim by refresh-src.sh."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "Apache-2.0"
-LIC_FILES_CHKSUM = "file://LICENSE;md5=87e8e4a396af46e141a08fbc9f1b0455"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+# Composite license: DuDuClaw compositor code (Apache-2.0), portions adapted
+# from Smithay's smallvil example (MIT), and embedded Inter (Copyright (c)
+# 2016 The Inter Project Authors) / Noto Sans TC (Copyright 2014-2021 Adobe,
+# Reserved Font Name 'Source') titlebar fonts under assets/fonts/ (OFL-1.1).
+LICENSE = "Apache-2.0 & MIT & OFL-1.1"
+LIC_FILES_CHKSUM = " \
+    file://LICENSE;md5=661a8281a2824261a4f61e91bc3ebd35 \
+    file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302 \
+    file://${COMMON_LICENSE_DIR}/OFL-1.1;md5=fac3a519e5e9eb96316656e0ca4f2b90 \
+"
 
 # Y2-1 (2026-08-25) status: recipe + crate closure prepared using the same
 # proven method as duduclaw-sysd/duduclaw-cli (crate:// per-entry SRC_URI,

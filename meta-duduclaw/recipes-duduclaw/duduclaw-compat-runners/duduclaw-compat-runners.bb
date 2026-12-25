@@ -24,9 +24,9 @@ image .inc by this recipe -- so on today's image duduclaw compat list is \
 expected to report waydroid and windows-vm as missing, which is the \
 honest, working-as-designed state these declarations exist to surface, \
 not a bug in this recipe."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 SRC_URI = " \
     file://bottles.toml \

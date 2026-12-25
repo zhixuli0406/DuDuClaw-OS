@@ -45,7 +45,7 @@ require duduclaw-image-ab.bb (A/B GPT layout + systemd-sysupdate chain) \
 + duduclaw-image-data.inc (duduclaw-firstboot /data provisioning) \
 + duduclaw-image-flatpak.inc (flatpak/bubblewrap/ostree/Steam/Chromium \
 offline-repo carriage chain)."
-LICENSE = "MIT"
+LICENSE = "Apache-2.0"
 
 require recipes-core/images/duduclaw-image-ab.bb
 require recipes-core/images/duduclaw-image-data.inc

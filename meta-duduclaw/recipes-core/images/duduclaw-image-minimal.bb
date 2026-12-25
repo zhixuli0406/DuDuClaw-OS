@@ -16,7 +16,7 @@
 SUMMARY = "DuDuClaw OS minimal bring-up image (Y1-1)"
 DESCRIPTION = "${SUMMARY} — console-only, UKI + systemd-boot, proves the \
 Yocto base layer boots before any product payload is added."
-LICENSE = "MIT"
+LICENSE = "Apache-2.0"
 
 require recipes-core/images/core-image-minimal.bb
 
@@ -37,3 +37,7 @@ IMAGE_CLASSES:append = " uki"
 # bootloader) — root is found by GPT partition LABEL, matching
 # efi-uki-bootdisk.wks.in's `part / --source rootfs ... --label root`.
 UKI_CMDLINE = "rootwait root=LABEL=root console=${KERNEL_CONSOLE}"
+
+# Install DuDuClaw OS legal notices (NOTICE, WRITTEN-OFFER.txt, OFL texts)
+# into /usr/share/licenses/duduclaw-os/ on every disk image.
+IMAGE_INSTALL:append = " duduclaw-legal-notices"

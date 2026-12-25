@@ -30,7 +30,7 @@ duduclaw-image.bb (required below) already carries duduclaw-comp/-shell \
 and duduclaw-kiosk.service as of Y3-1/Y4-0 -- see \
 meta-duduclaw/recipes-duduclaw/duduclaw-flatpak-kiosk-verify/ for the \
 Steam-reaches-its-login-screen verification this image now also carries."
-LICENSE = "MIT"
+LICENSE = "Apache-2.0"
 
 # Y9-1 (2026-08-27): rebased from duduclaw-image.bb onto duduclaw-image-data.bb
 # (which itself just `require`s duduclaw-image.bb + adds a /data partition +

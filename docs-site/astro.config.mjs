@@ -79,21 +79,6 @@ export default defineConfig({
           attrs: { rel: 'apple-touch-icon', href: `${docsBasePrefix()}/apple-touch-icon.png` },
         },
         {
-          tag: 'link',
-          attrs: { rel: 'preconnect', href: 'https://fonts.googleapis.com' },
-        },
-        {
-          tag: 'link',
-          attrs: { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: true },
-        },
-        {
-          tag: 'link',
-          attrs: {
-            rel: 'stylesheet',
-            href: 'https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;600;700&display=swap',
-          },
-        },
-        {
           tag: 'script',
           attrs: {
             async: true,

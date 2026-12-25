@@ -70,7 +70,7 @@ const SECTIONS = ['features', 'guides', 'architecture', 'spec', 'api'];
 const EXCLUDED_PLATFORM_IDS = new Set(['guides/white-label']);
 
 /**
- * Platform-repo pages whose OS version statements lag behind DuDuClaw OS v0.6.0
+ * Platform-repo pages whose OS version statements lag behind DuDuClaw OS v1.0.0 GA
  * (e.g. still citing v0.4.0 / 1.73.4 / Secure Boot disabled). Prepend a
  * localized caution banner directing readers to the authoritative OS-repo docs.
  */
@@ -88,7 +88,7 @@ function staleOsPlatformNotice(locale) {
   if (locale === 'en') {
     return [
       ':::caution[OS release note]',
-      `This page is synced from the DuDuClaw platform repository and still describes older OS v0.4.0 (platform 1.73.4) details. For current DuDuClaw OS **v0.6.0** (platform **1.88.0**) facts — including Secure Boot + dm-verity on WIC images, nine bundled AI CLIs, desktop-only maintenance SSH (\`duduclaw-maint\`), and Vulkan \`llama.cpp\` — refer to the [DuDuClaw OS README](${readmeUrl}) and [Hardware Requirements Guide](${hwUrl}).`,
+      `This page is synced from the DuDuClaw platform repository and may still describe earlier OS v0.4.0 (platform 1.73.4) details. The latest published OS release is **v0.6.0** (platform **1.88.0**, QEMU OVMF verified with UEFI Secure Boot + dm-verity on WIC images, nine bundled AI CLIs, desktop-only maintenance SSH \`duduclaw-maint\`, and Vulkan \`llama.cpp\`), while the **v1.0.0 GA candidate** (platform **1.89.0**, TPM2-LUKS PCR 7 + Signed PCR 11, Node Mesh OS primitives; isolated \`swtpm\` verified, in pre-release legal & security convergence) is tracked in the [DuDuClaw OS README](${readmeUrl}) and [Hardware Requirements Guide](${hwUrl}).`,
       ':::',
       '',
     ].join('\n');
@@ -96,14 +96,14 @@ function staleOsPlatformNotice(locale) {
   if (locale === 'ja') {
     return [
       ':::caution[OS バージョンに関する注意]',
-      `このページは DuDuClaw プラットフォームリポジトリから同期されており、一部の記述は旧版の OS v0.4.0（プラットフォーム 1.73.4）時点のままです。現行の DuDuClaw OS **v0.6.0**（プラットフォーム **1.88.0**、WIC の Secure Boot＋dm-verity 有効化、9 種の AI CLI、デスクトップ版メンテナンス SSH 等）の最新仕様は [DuDuClaw OS README](${readmeUrl}) と [ハードウェア要件ガイド](${hwUrl}) を参照してください。`,
+      `このページは DuDuClaw プラットフォームリポジトリから同期されており、一部の記述は旧版の OS v0.4.0（プラットフォーム 1.73.4）時点のままです。最新の公開リリースは **v0.6.0**（プラットフォーム **1.88.0**、WIC の UEFI Secure Boot＋dm-verity を QEMU OVMF 検証済み、9 種の AI CLI、デスクトップ版専用メンテナンス SSH \`duduclaw-maint\`、Vulkan \`llama.cpp\`）であり、**v1.0.0 GA 候補**（プラットフォーム **1.89.0**、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh OS プリミティブ、分離 \`swtpm\` 検証済み・リリース前法務／セキュリティ収束中）の最新仕様は [DuDuClaw OS README](${readmeUrl}) と [ハードウェア要件ガイド](${hwUrl}) を参照してください。`,
       ':::',
       '',
     ].join('\n');
   }
   return [
     ':::caution[OS 版本資訊提示]',
-    `此頁同步自 DuDuClaw 平台文件庫，部分 OS 敘述仍停留在較早的 v0.4.0（內嵌平台 1.73.4）時期。現行 DuDuClaw OS **v0.6.0**（內嵌平台 **1.88.0**、WIC 已啟用 Secure Boot 與 dm-verity、九套 AI CLI、桌面版維護 SSH \`duduclaw-maint\` 與 Vulkan \`llama.cpp\`）請以 [DuDuClaw OS README](${readmeUrl}) 與 [硬體需求指南](${hwUrl}) 為準。`,
+    `此頁同步自 DuDuClaw 平台文件庫，部分 OS 敘述仍停留在較早的 v0.4.0（內嵌平台 1.73.4）時期。目前最新公開發布版為 **v0.6.0**（內嵌平台 **1.88.0**，WIC 已於 QEMU OVMF 驗證 UEFI Secure Boot＋dm-verity、九套 AI CLI、桌面版專屬維護 SSH \`duduclaw-maint\` 與 Vulkan \`llama.cpp\`）；**v1.0.0 GA 候選版**（內嵌平台 **1.89.0**、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh OS 原語，已完成隔離 \`swtpm\` 驗收、正進行發版前法務與資安收斂）請以 [DuDuClaw OS README](${readmeUrl}) 與 [硬體需求指南](${hwUrl}) 為準。`,
     ':::',
     '',
   ].join('\n');

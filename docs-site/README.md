@@ -183,7 +183,7 @@ custom properties, so the docs read as a section of the same site: cream page
 `#F5F4F0` with navy text `#102B48` (dark theme: `#0B1E33` page, cream text),
 amber `#CC8B2D` for bars, icons and focus rings, `#8A5A10` / `#E0A54F` for
 accent-coloured text and links, hairline rules, 10px card radius, Avenir Next /
-Nunito Sans with system CJK fonts. Code blocks are navy with cream text in both
+Nunito Sans (self-hosted WOFF2 under SIL OFL-1.1 in `src/assets/fonts/`, with the standalone license text published at `public/fonts/OFL.txt` → `/docs/fonts/OFL.txt` and zero Google Fonts CDN external connections) with system CJK fonts. Code blocks are navy with cream text in both
 themes, so Expressive Code runs a single dark theme with navy overrides in
 `astro.config.mjs`. The sidebar marks the current page with the same 4px amber
 bar the main site uses. Light, dark and system all work: Starlight stamps

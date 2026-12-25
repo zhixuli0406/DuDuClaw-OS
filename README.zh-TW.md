@@ -10,16 +10,20 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 
 ![DuDuClaw OS 桌面：首頁交辦列與 Dock](website/assets/screens/home-dark.png)
 
-<sub>桌面版首頁（v0.2.0 畫面，尚未針對 v0.6.0 重拍，預計於 v1.0.0 GA 前重拍）。</sub>
+<sub>桌面版首頁（v0.2.0 畫面，尚未針對 v1.0.0 GA 重拍，預計以 C1 GA 映像重拍）。</sub>
 
 這個 repo 是 **base-OS 線**：`meta-duduclaw/` Yocto layer（distro 政策、機器定義、`duduclaw-*` binary 的 recipe）加上 `scripts/release-os.sh` 建置／簽章／發布產線。DuDuClaw 平台的 Rust workspace 在另一個 repo，這裡以剪枝過的快照 vendor 進來。
 
-[![Version](https://img.shields.io/badge/version-0.6.0-blue)](https://github.com/zhixuli0406/DuDuClaw-OS/releases)
+[![Version](https://img.shields.io/badge/latest%20release-0.6.0-blue)](https://github.com/zhixuli0406/DuDuClaw-OS/releases)
+[![GA Candidate](https://img.shields.io/badge/v1.0.0%20GA%20candidate-platform%201.89.0-amber)](https://github.com/zhixuli0406/DuDuClaw-OS/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-> **狀態：pre-GA 預覽版（0.6.0，內嵌平台 v1.88.0）。** 已發布的 v0.6.0 映像正式啟用**自簽 Secure Boot 與雙簽 UKI**、**dm-verity 逐塊驗證**（六分割區 GPT）、**A/B 原子更新與回滾**、**rootless gateway 與 rootless Podman**、**維護模式 SSH（`duduclaw-maint`）**，以及**支援 Vulkan 與 CPU 備援的 `llama.cpp`**。`v1.0.0` 為第一個 GA 里程碑（規劃補齊 TPM2-LUKS 磁碟加密、GA 版本線與實機驗收）。目前開機驗證皆在 QEMU OVMF 上完成，**真實 x86-64 硬體（Intel N305／AMD Ryzen 7 8845HS）尚待實機覆核**。
+> **狀態：目前最新公開下載版為 `v0.6.0`（pre-GA，2026-12-23，內嵌平台 `v1.88.0`）；本原始碼分支追蹤 `v1.0.0` GA 候選版（`VERSION = 1.0.0`，內嵌平台 `v1.89.0`，`DISTRO_VERSION = 1.89.0`）。**
+> - **現行公開版 `v0.6.0`（可立即下載，QEMU OVMF 驗證）**：WIC 映像出貨 **UEFI Secure Boot PE 簽章 UKI**、**SHA-256 dm-verity**（六分割區 GPT，唯讀 `dm-0`）、**A/B 原子更新與回滾**、**rootless gateway 與 rootless Podman**、**桌面版專屬維護模式 SSH（`duduclaw-maint`）**，以及**支援 Vulkan 與 CPU 備援的 `llama.cpp`**（`v0.6.0` 尚未啟用 TPM2-LUKS，亦尚未隨附 SPDX SBOM／`WRITTEN-OFFER.txt`）。
+> - **`v1.0.0` GA 候選版（已完成隔離 `swtpm` 驗收，正進行發版前法務與資安收斂）**：新增 **TPM2-LUKS `/data` 磁碟加密（PCR 7 + Signed PCR 11）**、**Node Mesh OS 原語**（`duduclaw-spawnd.socket`、受限 gateway cgroup 委派、`0700` `/run/duduclaw/work` tmpfs、Outbound WSS）、GA 版本線 `1.89.0`，並規劃於正式發版隨附映像內 `/usr/share/licenses`、SPDX SBOM 與 `WRITTEN-OFFER.txt`；待正式公開發布後切換下載。
+> - **待實體機覆核清單**：**Intel N305／AMD Ryzen 7 8845HS** 實機 UEFI／NVMe 開機與安裝、實體 dTPM／fTPM 註冊與解鎖及 **iGPU Vulkan 卸載與效能**皆尚未於實體硬體驗證。
 
-**v0.5.0 與 v0.6.0 的變更**（2026-12-23）：內嵌平台同步至 **v1.88.0**；桌面版 AI 工具包移除 Gemini CLI，保留**九套廠商 CLI**（`20261222` 工具包）；桌面版（`duduclaw-image-appliance`）出貨**維護模式 SSH**（`duduclaw-maint`，UID/GID 4800，由後台逐次匯入暫存公鑰進入受限選單，禁止 root、密碼登入與連接埠轉送；精簡基礎版 `duduclaw-image-ab` 不含該套件）；v0.6.0 出貨 WIC 映像正式啟用 **Secure Boot 與 dm-verity**（QEMU OVMF 已驗證開機至登入提示並以唯讀 `dm-0` 掛載根檔案系統，三組出貨產物皆通過靜態信任鏈查核與 ISO 內嵌 WIC 逐位元組比對；Live 安裝器 ISO 本身仍為 `boot.conf` 載入未簽 `bzImage` 的安裝環境）；**`llama.cpp`** 啟用 Vulkan（Intel ANV／AMD RADV）並於無 GPU 的 QEMU 驗證 CPU 推論；generic x86-64 保留 systemd 網路介面命名（`pni-names`）、將 `console=tty0` 置於序列埠前，並補齊 N305／8845HS HDMI／DP 音訊與 Intel BE200 Wi-Fi 7 模組。自 v0.4.0 起 gateway 以一般帳號 `duduclaw`（uid 1000）執行且升級為**單向**（不可退回 `1.73.4-y1-bringup` 以下）；四分割區舊機（v0.4.0／v0.5.0）須以安裝器重新安裝才能進入 v0.6.0 的六分割區 verity 佈局。完整清單見 [CHANGELOG](CHANGELOG.md)。
+**`v1.0.0` GA 候選版變更重點（正進行發版前法務與資安收斂）**：內嵌平台同步至 **v1.89.0**（`00aff05cda9a`）並進入 GA 版本線（`VERSION = 1.0.0`、`DISTRO_VERSION = 1.89.0` 移除 `-y1-bringup` 尾碼，保留回滾下限 `1.73.4-y1-bringup`）；**TPM2-LUKS** 對符合工廠預備條件的 `/data` 使用 LUKS2 加密並綁定 **PCR 7 + Signed PCR 11**（已完成隔離 `swtpm` 驗收；A/B UKI 共用 PCR 政策公鑰、各槽簽署自身 PCR 11 量測，既有 ext4 升級維持原資料格式）；**Node Mesh OS 原語**在桌面 appliance 啟用 `duduclaw-spawnd.socket` 與持久化狀態、提供 gateway 受限 cgroup 委派、`0700` `/run/duduclaw/work` tmpfs、Outbound WSS 規則，以及 `duduclaw-sysd` gateway cgroup 精確白名單與 T6 救援 UKI 回滾修正；官網與三語文件站對齊方案 B 品牌架構並改採本機自託管 Nunito Sans（OFL-1.1，零 Google Fonts CDN 外連）。已於現行公開版 **v0.6.0** 出貨（QEMU OVMF 驗證）：桌面版保留**九套廠商 CLI**（`20261222` 工具包，已移除 Gemini CLI）；**維護模式 SSH**（`duduclaw-maint`，UID/GID 4800）**僅限桌面版** `duduclaw-image-appliance`（精簡基礎版 `duduclaw-image-ab` 不含該套件）；**UEFI Secure Boot＋dm-verity** 啟用於目標碟 WIC 映像（Live 安裝器 ISO 本身仍為 `boot.conf` 載入未簽 `bzImage`、不含自動註冊的安裝環境）；**`llama.cpp`** 啟用 Vulkan（Intel ANV／AMD RADV）並於 QEMU 驗證 CPU 備援；generic x86-64 保留 `pni-names`、`console=tty0` 順序，含 N305／8845HS HDMI／DP 音訊與 Intel BE200 Wi-Fi 7 模組。自 v0.4.0 起升級為**單向**（不可退回 `1.73.4-y1-bringup` 以下）；四分割區舊機（v0.4.0／v0.5.0）須重裝進入六分割區 verity 佈局，六分割區 v0.6.0 為後續 v1.0.0 GA 的 A/B 升級基線。完整清單見 [CHANGELOG](CHANGELOG.md)。
 
 維護模式 SSH 設定細節請見[公鑰登錄與登入說明](SECURITY.md#maintenance-ssh)。
 
@@ -45,9 +49,9 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 |---|---|---|
 | 首次設定 | SSH 進去手動改設定 | 首次開機自動 provision，後台直接出現在區網 |
 | 系統更新 | 套件管理器，失敗要自己救 | A/B 雙槽原子更新，開機失敗自動回滾 |
-| 防竄改 | 自行設定 | 唯讀 root＋dm-verity SHA-256 逐塊驗證（v0.6.0 已啟用，QEMU OVMF 驗證以唯讀 `dm-0` 掛載） |
-| 開機信任 | 多半直接關掉 Secure Boot | 自簽 Secure Boot（`PK`/`KEK`/`db`）、每槽雙簽 UKI、首次開機自動 enroll（v0.6.0 已啟用，QEMU OVMF 驗證通過） |
-| 磁碟金鑰 | 手動 LUKS | TPM2 加 LUKS 磁碟加密（v0.6.0 尚未啟用，規劃於 v1.0.0 GA 導入） |
+| 防竄改 | 自行設定 | 唯讀 root＋dm-verity SHA-256 逐塊驗證（WIC 映像已啟用，QEMU OVMF 驗證以唯讀 `dm-0` 掛載） |
+| 開機信任 | 多半直接關掉 Secure Boot | 自簽 UEFI Secure Boot（`PK`/`KEK`/`db`）、每槽 PE 簽章 UKI、WIC 首次開機自動 enroll（Live 安裝器 ISO 本身仍為未簽 `bzImage`、無自動註冊） |
+| 磁碟金鑰 | 手動 LUKS | TPM2-LUKS `/data` 磁碟加密，解鎖綁定 PCR 7 + Signed PCR 11（`v1.0.0` GA 候選已完成隔離 `swtpm` 驗收；現行公開版 `v0.6.0` 尚未啟用；既有 ext4 升級保留原格式；實機 dTPM／fTPM 待覆核） |
 | 桌面與應用 | 逐一安裝 | 自家 compositor/shell、Flatpak 離線倉庫（Chromium、LibreOffice 從 Launcher 一鍵安裝，不需網路）、注音輸入法 |
 | 人與 AI 共用一台機器 | 各開各的視窗，互不知情 | 桌面殼內建交辦列（Cmd+K）；agent 的 GUI 工作預設在影子工作區跑，不碰你的視窗與游標；你一動鍵盤滑鼠，正在你桌面上操作的 agent 立刻凍結 |
 | AI 工具鏈 | 一家一家 `npm install -g`，換機重來 | 九套廠商 CLI 直接在映像裡：`claude`／`codex`／`qwen`／`kimi`／`copilot`／`grok`／`agent`・`cursor-agent`（Cursor）／`opencode`／`vibe`（v0.5.0 起移除 Gemini CLI），開機即可用，憑證存在 `/data`，更新不會被洗掉 |
@@ -59,13 +63,13 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 
 - **Yocto Project 6.0 "wrynose"**（LTS），預設 kernel Linux 6.18。
 - 兩種 machine：`duduclaw-qemux86-64`（QEMU 測試目標）與 `duduclaw-genericx86-64`（真實 x86-64 硬體，x86-64-v3 tune）。
-- v0.6.0 三組出貨產物（每份出貨檔均低於 2 GiB；映像與 OTA 檔案附獨立 `.sha256` 與 `.minisig`，`.manifest.json` 附 `.minisig` 且其雜湊收錄於已簽章之總表 `SHA256SUMS`／`SHA256SUMS.minisig`）：
+- 三組出貨產物（目前 GitHub Releases 最新公開下載為 **v0.6.0**；每份出貨檔均低於 2 GiB，映像與 OTA 檔案附獨立 `.sha256` 與 `.minisig`，`.manifest.json` 附 `.minisig` 且其雜湊收錄於已簽章之總表 `SHA256SUMS`／`SHA256SUMS.minisig`）：
 
 | 產物 | 內容 | 用途 |
 |---|---|---|
-| `duduclaw-os-<machine>-v<ver>.wic.zst` | **桌面版** `duduclaw-image-appliance`：六分割區 A/B＋Secure Boot＋dm-verity＋桌面殼＋Flatpak 離線倉庫（Chromium／LibreOffice）＋注音 IME＋app 相容層＋九套 AI CLI＋Vulkan `llama.cpp`＋唯讀 root＋防火牆＋維護 SSH（`duduclaw-maint`） | 整碟燒錄（`qemux86-64` 與 `genericx86-64`） |
+| `duduclaw-os-<machine>-v<ver>.wic.zst` | **桌面版** `duduclaw-image-appliance`：現行公開版 **v0.6.0** 具備六分割區 A/B＋UEFI Secure Boot PE 簽章 UKI＋dm-verity＋桌面殼＋Flatpak 離線倉庫（Chromium／LibreOffice）＋注音 IME＋app 相容層＋九套 AI CLI＋Vulkan `llama.cpp`＋唯讀 root＋防火牆＋桌面版專屬維護 SSH（`duduclaw-maint`）；**TPM2-LUKS（PCR 7 + Signed PCR 11）** 與 **Node Mesh OS 原語**已合入 `main` 並通過隔離 `swtpm` 驗收，將於 **v1.0.0 GA** 正式發版提供 | 整碟燒錄（`qemux86-64` 與 `genericx86-64`） |
 | `duduclaw-os-<machine>-v<ver>.live-desktop.iso` | `duduclaw-image-live-desktop`：未簽 squashfs Live 安裝環境（`boot.conf` 載入未簽 `bzImage`，不含自動註冊），將已簽章之**桌面版**內嵌 WIC（`duduclaw-image-appliance`）寫入目標 SSD | 燒成 USB 開機安裝（`qemux86-64` 與 `genericx86-64`） |
-| `duduclaw-os-duduclaw-genericx86-64-v<ver>.live.iso` 與 `.live.wic.zst` | **基礎版（精簡 Live）** `duduclaw-image-live`／`duduclaw-image-ab`：寫入目標碟的 WIC 採同樣六分割區 A/B＋Secure Boot＋dm-verity 佈局，含桌面殼、gateway 與預設拒絕防火牆（SSH 預設關閉），不含應用層、app 相容層、AI CLI、`llama.cpp` 與桌面版專屬 `duduclaw-maint` | USB 安裝器 ISO（未簽 Live 環境）或整碟 WIC（`genericx86-64`） |
+| `duduclaw-os-duduclaw-genericx86-64-v<ver>.live.iso` 與 `.live.wic.zst` | **基礎版（精簡 Live）** `duduclaw-image-live`／`duduclaw-image-ab`：現行公開版 **v0.6.0** 寫入目標碟的 WIC 具備六分割區 A/B＋UEFI Secure Boot PE 簽章 UKI＋dm-verity（**TPM2-LUKS PCR 7 + Signed PCR 11** 已合入 `main` 並通過隔離 `swtpm` 驗收，將於 **v1.0.0 GA** 正式發版提供），含桌面殼、gateway 與預設拒絕防火牆（SSH 預設關閉），不含應用層、app 相容層、AI CLI、`llama.cpp` 與桌面版專屬 `duduclaw-maint` | USB 安裝器 ISO（未簽 Live 環境）或整碟 WIC（`genericx86-64`） |
 
 <a id="desktop"></a>
 
@@ -86,14 +90,16 @@ DuDuClaw OS 是**嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Syst
 
 ## 信任鏈
 
-自 **v0.6.0** 起，發布映像以 `kas/release-linux-builder.yml:kas/sb-signing.yml` 建置，正式啟用開機與根檔案系統信任鏈：
+現行公開版 **v0.6.0** 映像以 `kas/release-linux-builder.yml:kas/sb-signing.yml` 建置（UEFI Secure Boot＋dm-verity）；`main` 分支的 **v1.0.0 GA** 候選版進一步疊加 `kas/tpm-luks.yml`（TPM2-LUKS `/data` 加密，已通過隔離 `swtpm` 驗收，將於 v1.0.0 GA 正式發版提供）：
 
-- **Secure Boot＋dm-verity**（`kas/sb-signing.yml`，**v0.6.0 WIC 映像已啟用**）：ESP 內附自簽 `PK`/`KEK`/`db` 註冊檔、每槽雙簽 UKI 與已簽救援 UKI，以及含 SHA-256 dm-verity（`root-a-verity`／`root-b-verity`）的六分割區 GPT。QEMU OVMF 已驗證在 Secure Boot 啟用下開機至登入提示，核心以唯讀 `dm-0` 掛載根檔案系統；三組 v0.6.0 出貨產物皆通過靜態信任鏈與 ISO 內嵌 WIC 逐位元組核對。*（註：Live 安裝器 ISO 本身以 `boot.conf` 載入未簽 `bzImage`、不含自動註冊；簽章與 verity 信任鏈套用於安裝後寫入目標碟的內嵌 WIC 及獨立 `.wic.zst` 映像。）*
-- **A/B 原子更新＋rootless 權限模型＋維護 SSH**（**已啟用**）：六分割區 A/B 更新由 `duduclaw-sysd` 驗證簽章，回滾下限 `1.73.4-y1-bringup`（v0.4.0 起單向升級），gateway 以非特權 `duduclaw`（uid 1000）搭配 rootless Podman 執行，兩版皆具備預設拒絕防火牆且 SSH 預設關閉；桌面版（`duduclaw-image-appliance`）另出貨維護模式受限 SSH（`duduclaw-maint`，精簡基礎版 `duduclaw-image-ab` 不含該套件）。
+- **UEFI Secure Boot＋dm-verity**（`kas/sb-signing.yml`，**現行公開版 v0.6.0 WIC 映像已啟用**）：ESP 內附自簽 `PK`/`KEK`/`db` 註冊檔、每槽 PE 簽章 UKI 與已簽救援 UKI，以及含 SHA-256 dm-verity（`root-a-verity`／`root-b-verity`）的六分割區 GPT。*（邊界說明：Live 安裝器 ISO 本身以 `boot.conf` 載入未簽 `bzImage`、不含自動註冊；簽章與 verity 信任鏈套用於安裝後寫入目標碟的內嵌 WIC 及獨立 `.wic.zst` 映像。）*
+- **TPM2-LUKS `/data` 磁碟加密**（`kas/tpm-luks.yml`，**已合入 `main` 並通過隔離 `swtpm` 驗收，將於 v1.0.0 GA 正式發版提供**）：符合工廠預備條件的 `/data` 使用 LUKS2，解鎖綁定 **PCR 7 + Signed PCR 11**；A/B UKI 共用 PCR 政策公鑰，各槽簽署自己的 PCR 11 量測，既有 ext4 `/data` 升級維持原資料格式。現行公開版 `v0.6.0` 尚未啟用；Intel N305／AMD Ryzen 7 8845HS 實機 dTPM／fTPM 驗收列於待實體機覆核清單。
+- **A/B 原子更新＋rootless 權限模型＋桌面版專屬維護 SSH（＋v1.0.0 GA 納入 Node Mesh OS 原語）**：六分割區 A/B 更新由 `duduclaw-sysd` 驗證簽章，回滾下限 `1.73.4-y1-bringup`（v0.4.0 起單向升級），gateway 以非特權 `duduclaw`（uid 1000）搭配 rootless Podman 執行；兩版皆具備預設拒絕防火牆且 SSH 預設關閉；桌面版（`duduclaw-image-appliance`）專屬維護模式受限 SSH（`duduclaw-maint`，精簡基礎版 `duduclaw-image-ab` 不含該套件）。Node Mesh OS 原語（桌面版 `duduclaw-spawnd.socket`、受限 gateway cgroup 委派、`0700` `/run/duduclaw/work` tmpfs、Outbound WSS 規則，以及 `duduclaw-sysd` gateway cgroup 精確白名單與 T6 救援 UKI 回滾修正）已合入 `main` 並通過隔離 `swtpm` 驗收，將於 **v1.0.0 GA** 正式發版提供。
 - **發布產物簽章**（**已啟用**）：每份映像與 OTA 檔案皆附獨立 `.sha256` 與 minisign `.minisig`，`.manifest.json` 附 `.minisig` 且其雜湊統一收錄於已簽章之 `SHA256SUMS`（`SHA256SUMS.minisig`）；公鑰釘在 `scripts/release-os.sh`，上傳前 fail-closed 重驗。漏洞回報方式見 [SECURITY.md](SECURITY.md)。
-- **TPM2 + LUKS**（`kas/tpm-luks.yml`，**規劃於 v1.0.0 GA 啟用**）：v0.6.0 尚未啟用；非變磚 TPM2-LUKS 磁碟加密與實機 dTPM／fTPM 驗收列為 v1.0.0 GA 目標。
 
-`scripts/release-os.sh` 支援以 `DUDUCLAW_OS_KAS_OVERLAY` 依序冒號串接多個 overlay（例如 `meta-duduclaw/kas/release-linux-builder.yml:meta-duduclaw/kas/sb-signing.yml`）；記憶體受限的本機建置仍預設 `kas/serial1.yml`。
+- **預設外連端點揭露**：DuDuClaw OS 預設外連端點包含 **GitHub Releases**（映像與 A/B 更新）、**Flathub 線上安裝**（離線 Chromium／LibreOffice 以外之選用應用程式），以及**商業授權模式下之控制平面**；**開源模式不強制外連**（斷網與本機 `llama.cpp` 推論均可獨立運作；雲端 AI CLI 僅於使用者自行設定並呼叫時連線至對應廠商 API）。
+
+`scripts/release-os.sh` 支援以 `DUDUCLAW_OS_KAS_OVERLAY` 依序冒號串接多個 overlay（例如 `meta-duduclaw/kas/release-linux-builder.yml:meta-duduclaw/kas/sb-signing.yml:meta-duduclaw/kas/tpm-luks.yml`）；記憶體受限的本機建置仍預設 `kas/serial1.yml`。
 
 <a id="quickstart"></a>
 
@@ -115,7 +121,7 @@ shasum -a 256 -c <檔案>.sha256
 dd if=<iso> of=/dev/<usb> bs=4M conv=fsync    # 或用 balenaEtcher
 ```
 
-目標機用 UEFI 開機。**請區分 Live 安裝器 ISO 與寫入目標碟後的 WIC 系統**：Live 安裝器 ISO 本身以 `loader/entries/boot.conf` 載入未簽 `bzImage`、不含 Secure Boot 自動註冊，從 USB 開機執行安裝精靈時請先於韌體關閉 Secure Boot；安裝器寫入目標 SSD 的**內嵌 WIC**（與獨立 `.wic.zst` 逐位元組相同）才包含 PE 簽章 UKI、SHA-256 dm-verity 與 ESP `PK`/`KEK`/`db` 註冊檔（`secure-boot-enroll force`），安裝完成切回目標 SSD 首開時，韌體切至 **Setup Mode** 即可自動註冊金鑰（若不註冊自簽金鑰，亦可維持關閉 Secure Boot）。從 USB 開機進圖形安裝精靈，選目標 SSD 安裝；重開機後即為六分割區 A/B UKI + dm-verity + systemd-boot 系統，用同一區網的瀏覽器開後台。
+目標機用 UEFI 開機。**請區分 Live 安裝器 ISO 與寫入目標碟後的 WIC 系統**：Live 安裝器 ISO 本身以 `loader/entries/boot.conf` 載入未簽 `bzImage`、不含 Secure Boot 自動註冊，從 USB 開機執行安裝精靈時請先於韌體關閉 Secure Boot。**現行公開版 `v0.6.0`** 由安裝器寫入目標 SSD 的**內嵌 WIC**（與獨立 `.wic.zst` 逐位元組相同）具備 **UEFI Secure Boot PE 簽章 UKI**、**SHA-256 dm-verity** 與 ESP `PK`/`KEK`/`db` 註冊檔（`secure-boot-enroll force`），安裝完成切回目標 SSD 首開時，韌體切至 **Setup Mode** 即可自動註冊金鑰（若不註冊自簽金鑰，亦可維持關閉 Secure Boot）。**TPM2-LUKS（PCR 7 + Signed PCR 11）** 與 **Node Mesh OS 原語**已合入 `main` 並通過隔離 `swtpm` 驗收，將於 **v1.0.0 GA** 正式發版提供。從 USB 開機進圖形安裝精靈，選目標 SSD 安裝；重開機後現行 `v0.6.0` 即為六分割區 A/B UKI + dm-verity + systemd-boot 系統（待 v1.0.0 GA 發版後可經 A/B 升級），用同一區網的瀏覽器開後台。
 
 **整碟映像（`.wic.zst`＝桌面版；`.live.wic.zst`＝基礎版）**
 
@@ -124,9 +130,12 @@ zstd -d --long=27 <wic.zst>
 dd if=<wic> of=/dev/<目標磁碟> bs=4M conv=fsync    # 或 bmaptool copy
 ```
 
-> **v0.6.0 驗證範圍。** 在 GCP builder 上，`duduclaw-qemux86-64` 已於 QEMU OVMF 啟用 Secure Boot 與 dm-verity 開機至登入提示（根檔案系統以唯讀 `dm-0` 掛載），並於無 GPU 的 QEMU 環境驗證 `llama-server` CPU 推論。三組 v0.6.0 出貨產物（QEMU live-desktop／appliance、Generic live-desktop／appliance、Generic live）皆通過靜態信任鏈驗證（六分割區 GPT、ESP 註冊資料、EFI 簽章、dm-verity roothash、`pni-names`／`99-default.link`、`console=tty0` 順序）以及 ISO 內嵌 WIC 逐位元組比對。**尚待實機覆核**：Intel N305 與 AMD Ryzen 7 8845HS 實機開機與安裝、Vulkan iGPU 實際卸載、HDMI／DP 音訊、Wi-Fi 7、無螢幕開機、KVM／Windows 虛擬機與多輪重啟網卡穩定性（列為 v1.0.0 GA 驗收項目）。
+> **驗證範圍與待實體機覆核清單。**
+> - **現行公開版 `v0.6.0`（QEMU OVMF 驗證）**：`duduclaw-qemux86-64` 已於 QEMU OVMF 啟用 Secure Boot＋dm-verity 開機至登入提示（根檔案系統唯讀 `dm-0`）、無 GPU 下驗證 `llama-server` CPU 推論，三組產物通過靜態信任鏈及 Live ISO 內嵌 WIC 逐位元組核對。
+> - **`v1.0.0` GA 候選版（隔離 `swtpm` 驗證，正進行法務與資安收斂）**：TPM2-LUKS `/data` 加密（PCR 7 + Signed PCR 11）與 Node Mesh OS 原語已完成隔離 `swtpm` 驗收；待法務與資安收斂（含隨附 `/usr/share/licenses`、SPDX SBOM 與 `WRITTEN-OFFER.txt`）並正式發版後切換下載。
+> - **待實體機覆核清單**：**Intel N305** 與 **AMD Ryzen 7 8845HS** 實機 UEFI／NVMe 開機與安裝、實機 dTPM／fTPM TPM2-LUKS 註冊與解鎖（PCR 7 + Signed PCR 11）、**iGPU Vulkan 卸載與效能**（Intel ANV／AMD RADV）、HDMI／DP 音訊、Intel BE200 Wi-Fi 7、無螢幕開機、KVM／Windows 虛擬機、雙螢幕 DRM 及多輪重啟網卡命名穩定性。
 >
-> **升級界線。** 自 v0.4.0 起升級為**單向**（裝置不可退回 `1.73.4-y1-bringup` 以下 gateway 以 root 執行的映像）。此外 v0.6.0 採用含 verity 的**六分割區 GPT 佈局**，四分割區舊機（v0.4.0／v0.5.0）須以安裝器重新安裝；六分割區 v0.6.0 為後續 v1.0.0 GA 的 A/B 升級基線。
+> **升級界線。** 自 v0.4.0 起升級為**單向**（裝置不可退回 `1.73.4-y1-bringup` 以下 gateway 以 root 執行的映像）。此外 v0.6.0 起採用含 verity 的**六分割區 GPT 佈局**，四分割區舊機（v0.4.0／v0.5.0）須以安裝器重新安裝；六分割區 v0.6.0 為 v1.0.0 GA 的 A/B 升級基線，既有 ext4 `/data` 升級維持原資料格式。
 
 <a id="build"></a>
 
@@ -176,10 +185,12 @@ smoke 判斷「到了登入畫面」與「QEMU／kas 已經放棄」用的 log �
 - [`meta-duduclaw/README.md`](meta-duduclaw/README.md)：layer 參考，含 layout、各 image 用途、builder 容器與 `kas build`。
 - [`CHANGELOG.md`](CHANGELOG.md)：版本紀錄，依 Keep a Changelog。
 - [`CONTRIBUTING.md`](CONTRIBUTING.md)、[`SECURITY.md`](SECURITY.md)：貢獻方式與漏洞回報。
-- 本 repo 的 OS 指南：[硬體需求與相容性](docs/guides/zh-TW/hardware-requirements.md)、[AI runtimes 指南](docs/guides/ai-runtimes.md)、[app 相容層指南](docs/guides/zh-TW/app-compat.md)、[平台版本同步](docs/guides/platform-sync.md)。平台 repo 撰寫並發佈在文件站的功能頁：[OS 快捷鍵](https://os.duduclaw.dudustudio.monster/docs/features/51-os-keyboard-shortcuts/)、[本機模型](https://os.duduclaw.dudustudio.monster/docs/features/53-local-models/)。
+- 本 repo 的 OS 指南：[硬體需求與相容性](docs/guides/zh-TW/hardware-requirements.md)、[AI runtimes 指南](docs/guides/ai-runtimes.md)、[app 相容層指南](docs/guides/zh-TW/app-compat.md)、[平台版本同步](docs/guides/platform-sync.md)、[官網與文件站功能地圖](docs/feature-map.md)。平台 repo 撰寫並發佈在文件站的功能頁：[OS 快捷鍵](https://os.duduclaw.dudustudio.monster/docs/features/51-os-keyboard-shortcuts/)、[本機模型](https://os.duduclaw.dudustudio.monster/docs/features/53-local-models/)。
 
 <a id="license"></a>
 
 ## 授權
 
-Apache License 2.0，與 DuDuClaw 平台相同。見 [LICENSE](LICENSE)。
+**DuDuClaw-OS 建置層（`meta-duduclaw`）與自研元件**採 **Apache License 2.0** 授權（見 [LICENSE](LICENSE)），與 DuDuClaw 平台相同。
+
+**完整可開機映像**內含 **Linux 核心、systemd、BusyBox** 等第三方開源套件，分別適用各自之 **GPL／LGPL／MIT／BSD／OFL** 授權。現行公開版 `v0.6.0` 尚未隨附合規套件，規劃於 **v1.0.0 GA 正式發版**時隨附映像內 `/usr/share/licenses`、**SPDX SBOM** 與 **`WRITTEN-OFFER.txt`**。（官網與文件站之 Nunito Sans 字型採本機自託管 SIL OFL-1.1，附獨立 `OFL.txt` 且零 Google Fonts CDN 外連。）

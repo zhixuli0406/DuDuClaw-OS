@@ -1,6 +1,6 @@
 # DuDuClaw OS Documentation
 
-> Public documentation index for DuDuClaw OS (v0.6.0, pre-GA preview, embedding platform v1.88.0). Every
+> Public documentation index for DuDuClaw OS (latest published release **v0.6.0**, embedding platform **v1.88.0**; source tree tracks **v1.0.0 GA candidate**, embedding platform **v1.89.0**, isolated `swtpm` verified, undergoing pre-release legal & security convergence). Every
 > document in this repo is filed by the same TYPE × CONFIDENTIALITY rule as
 > the DuDuClaw platform repo — see [`../CLAUDE.md`](../CLAUDE.md) →
 > "Documentation Classification & Placement".
@@ -12,7 +12,8 @@
 | Document | Description |
 |----------|-------------|
 | <https://os.duduclaw.dudustudio.monster> | The live website and docs site (home + download pages, and this whole doc tree plus the platform repo's public docs at `/docs/`, zh-TW / en / ja) |
-| [../README.md](../README.md) · [../README.zh-TW.md](../README.zh-TW.md) | What DuDuClaw OS is, v0.6.0 release artifacts and trust chain, verify / flash quick start, build pipeline |
+| [../README.md](../README.md) · [../README.zh-TW.md](../README.zh-TW.md) | What DuDuClaw OS is, v1.0.0 GA release artifacts and trust chain (Secure Boot + dm-verity + TPM2-LUKS), verify / flash quick start, build pipeline |
+| [feature-map.md](feature-map.md) | Workflow Standard v2 feature map for `website/` and `docs-site/` (routes, trilingual locale matrix, Plan B brand checks, reusable verification commands, expected screenshots) |
 | [../CHANGELOG.md](../CHANGELOG.md) | Release history (Keep a Changelog 1.1.0; the OS version line is independent of the platform) |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Where changes go, definition of done, docs-in-the-same-commit rule |
 | [../SECURITY.md](../SECURITY.md) | Vulnerability reporting, scope, release-artifact verification |
@@ -36,7 +37,7 @@ duplicated here.
 
 | Document | Description |
 |----------|-------------|
-| [guides/hardware-requirements.md](guides/hardware-requirements.md) · [zh-TW](guides/zh-TW/hardware-requirements.md) · [ja-JP](guides/ja-JP/hardware-requirements.md) | Hardware requirements and UEFI / Secure Boot boundary (v0.6.0): x86-64-v3 (AVX2), Live ISO vs installed WIC trust chain, six-partition SSD layout, Vulkan iGPU + CPU fallback, and real-hardware acceptance scope |
+| [guides/hardware-requirements.md](guides/hardware-requirements.md) · [zh-TW](guides/zh-TW/hardware-requirements.md) · [ja-JP](guides/ja-JP/hardware-requirements.md) | Hardware requirements and UEFI / Secure Boot / TPM2-LUKS boundary (v1.0.0 GA): x86-64-v3 (AVX2), Live ISO vs installed WIC trust chain, six-partition SSD layout, Vulkan iGPU + CPU fallback, and pending physical-hardware verification checklist |
 | [guides/ai-runtimes.md](guides/ai-runtimes.md) | The bundled AI coding CLIs (nine vendor CLIs since v0.5.0) and Vulkan `llama.cpp`: what is installed, what is deliberately not, where credentials live, how to run a local model, how to regenerate the runtime bundle, and the root-slot budget it consumes |
 | [guides/app-compat.md](guides/app-compat.md) · [zh-TW](guides/zh-TW/app-compat.md) · [ja-JP](guides/ja-JP/app-compat.md) | The app compatibility layer: `compat.d` runners, Bottles, the Windows VM, Waydroid, and what is and is not promised (moved here from the platform repo on 2026-09-29) |
 | [guides/platform-sync.md](guides/platform-sync.md) | Bringing the OS layer to one platform release with `scripts/sync-platform.sh`: the four snapshot refreshes, the embedded platform version bump + recipe renames, the fail-closed guards (stale detached lockfile, clobbered dependency version, stale dashboard dist), and what to bake and verify afterwards |
@@ -51,7 +52,7 @@ The remaining subdirectories are created when their first document lands:
 | `spec/` | open formats: release manifest schema, update payload layout |
 | `adr/` · `rfc/` · `todo/` | decisions, proposals, public tracking |
 
-User-facing OS docs, authored in the platform repo and published on the docs site (not linked via GitHub; for current v0.6.0 OS hardware and trust-chain facts, prefer the OS-repo guides above):
+User-facing OS docs, authored in the platform repo and published on the docs site (not linked via GitHub; for current v1.0.0 GA OS hardware and trust-chain facts, prefer the OS-repo guides above):
 
 | Document | Description |
 |----------|-------------|
@@ -82,6 +83,7 @@ User-facing OS docs, authored in the platform repo and published on the docs sit
 ```
 docs/                        # L1 PUBLIC — typed product & developer docs
 ├── README.md                # This index
+├── feature-map.md           # Workflow Standard v2 feature map (website & docs-site)
 ├── architecture/            # (created with its first document)
 ├── guides/
 ├── features/

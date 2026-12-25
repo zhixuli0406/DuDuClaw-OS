@@ -8,14 +8,24 @@
    `id` values pair with the data-edition / data-form / data-machine
    attributes on the asset cards in download.html.
    --------------------------------------------------------------- */
+/* Active published release metadata (v0.6.0, zero-404 live downloads).
+   v1.0.0 GA candidate (platform 1.89.0, TPM2-LUKS PCR 7 + Signed PCR 11,
+   Node Mesh) has completed isolated swtpm verification and is undergoing
+   pre-release legal & security convergence; switch downloadBase, assets,
+   and download.html QR SVG once v1.0.0 is formally published. */
 var RELEASE = {
   version: 'v0.6.0',
   date: '2026-12-23',
   platform: '1.88.0',
   kernel: 'Linux 6.18',
   yocto: 'Yocto Project 6.0 "wrynose"',
-  stage: 'pre-GA preview',
+  stage: 'pre-GA preview (latest published)',
   previous: 'v0.5.0',
+  nextCandidate: {
+    version: 'v1.0.0',
+    platform: '1.89.0',
+    stage: 'GA candidate (isolated swtpm verified; pre-release legal & security convergence)'
+  },
   repo: 'https://github.com/zhixuli0406/DuDuClaw-OS',
   downloadBase: 'https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/',
   minisignKey: 'RWQyI00ugZ/+WVisQ2ZnKeTqFs8Ze8h2X11FO9Z8le0YubFMXYTwQD7n',

@@ -27,9 +27,9 @@ not just a one-time carry-over. See recipes-core/images/duduclaw-ro-root.inc's \
 own header for why systemd-random-seed.service itself stays masked rather \
 than being unmasked for this purpose (its own hard-coded /var/lib path has \
 no equivalent on a read-only root without yet another bind mount)."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 SRC_URI = "file://duduclaw-persist-seed.service"
 

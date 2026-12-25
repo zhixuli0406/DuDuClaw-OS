@@ -8,9 +8,9 @@ compiled payload). See files/25-wireless-dhcp.network for the full \
 reasoning and the one deliberate numeric divergence from the Debian line \
 (RouteMetric baseline is systemd-conf's wired.network=10 here, not the \
 Debian line's own hand-written 20-wired-dhcp.network=100)."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
-LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 SRC_URI = "file://25-wireless-dhcp.network"
 # D-Bus policy: the gateway account (uid 1000, rootless since 2026-10-15)

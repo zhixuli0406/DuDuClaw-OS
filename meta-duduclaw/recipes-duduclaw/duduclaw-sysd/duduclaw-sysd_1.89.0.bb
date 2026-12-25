@@ -7,13 +7,13 @@ socket. Source: crates/duduclaw-sysd in the main DuDuClaw repo, snapshotted \
 into files/duduclaw-sysd-src by refresh-src.sh -- see that script's header \
 comment for why a flattened standalone-crate snapshot is used instead of \
 pointing S at the monorepo path directly."
-HOMEPAGE = "https://github.com/duduclaw/duduclaw"
+HOMEPAGE = "https://github.com/zhixuli0406/DuDuClaw-OS"
 LICENSE = "Apache-2.0"
 # md5 of the repo's own LICENSE file (copied into the snapshot by
 # refresh-src.sh), not oe-core's common-licenses/Apache-2.0 -- verified by
 # computing it directly (`md5 LICENSE`), not guessed/reused from another
 # recipe.
-LIC_FILES_CHKSUM = "file://LICENSE;md5=87e8e4a396af46e141a08fbc9f1b0455"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=661a8281a2824261a4f61e91bc3ebd35"
 
 # Y2-1 (2026-08-25): smallest of the five duduclaw-* Rust binaries, first
 # real cargo-native Yocto recipe in this layer (Y1-2 in the map's own

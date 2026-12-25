@@ -7,19 +7,20 @@ Owner 拍板：DuDuClaw OS 的 Yocto builder 改跑在 GCP（取代 Mac Docker D
 | 項目 | 值 |
 |---|---|
 | 名稱 | `duduclaw-os-builder` |
-| 專案／區域 | `louis-460302` / `asia-east1-b` |
+| 專案／區域 | `<GCP_PROJECT_ID>` / `asia-east1-b` |
 | 機型 | `n2-standard-16`（16 vCPU / 64 GB，無 swap） |
 | 開機碟 | Ubuntu 24.04 LTS（`ubuntu-2404-noble-amd64-v20261009`），600 GB `pd-balanced`，root 581 GB 可用 |
 | 網路 | default VPC；內部 IP 10.140.0.3；**臨時外部 IP**（stop 後會換）——只用於對外抓取（GitHub、Docker Hub、Yocto mirrors），專案無 Cloud NAT。防火牆沿用 default（22/icmp/3389 對外，3389 VM 上沒有服務聽）；VM 上沒有開任何服務 |
 | 標籤 | `purpose=duduclaw-os-build` |
 | Shielded VM | Secure Boot + vTPM + integrity monitoring |
-| 登入 | `gcloud compute ssh duduclaw-os-builder --zone asia-east1-b --project louis-460302`（使用者 `lizhixu`，uid 1001） |
+| 登入 | `gcloud compute ssh duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}"`（使用者 `${BUILDER_USER}`，uid 1001） |
 
 建立指令：
 
 ```bash
+# 先設定：export GCP_PROJECT_ID="your-gcp-project-id"
 gcloud compute instances create duduclaw-os-builder \
-  --project louis-460302 --zone asia-east1-b \
+  --project "${GCP_PROJECT_ID}" --zone asia-east1-b \
   --machine-type n2-standard-16 \
   --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
   --boot-disk-size 600GB --boot-disk-type pd-balanced \
@@ -50,16 +51,17 @@ sudo mkdir -p /srv/yocto-cache/downloads /srv/yocto-cache/sstate-cache
 
 # uid 對齊：VM 使用者是 uid 1001，容器內 yocto 是 uid 1000（= VM 的 ubuntu 群組）。
 # Linux bind mount 不像 Docker Desktop 會轉換擁有者，所以把工作樹與快取交給 1000:1000，
-# 並讓 lizhixu（屬於 gid 1000 群組）可寫：
+# 並讓 ${BUILDER_USER}（屬於 gid 1000 群組）可寫：
+export BUILDER_USER="${BUILDER_USER:-$USER}"
 sudo chown -R 1000:1000 /srv/yocto-cache ~/DuDuClaw-OS
 sudo chmod -R g+w /srv/yocto-cache ~/DuDuClaw-OS
 sudo find /srv/yocto-cache ~/DuDuClaw-OS -type d -exec chmod g+s {} +
-git config --global --add safe.directory /home/lizhixu/DuDuClaw-OS
-chmod o+x /home/lizhixu
+git config --global --add safe.directory "/home/${BUILDER_USER}/DuDuClaw-OS"
+chmod o+x "/home/${BUILDER_USER}"
 
 docker volume create duduclaw-yocto-tmpdir
 docker run -d --name duduclaw-yocto --restart unless-stopped \
-    -v /home/lizhixu/DuDuClaw-OS:/workspace \
+    -v "/home/${BUILDER_USER}/DuDuClaw-OS:/workspace" \
     -v /srv/yocto-cache:/yocto-cache \
     -v duduclaw-yocto-tmpdir:/yocto-vmfs \
     -w /workspace \
@@ -85,7 +87,7 @@ BitBake Build Tool Core version 2.18.0   (/workspace/bitbake/bin/bitbake)
 - **簽章拆到 Mac（已落地，PR #11）**：`release-os.sh package --no-sign` 在 VM 上做 smoke 閘門、壓縮、sha256、manifest；`artifacts/os/v<版本>/<機型>/` 複製回 Mac 後 `release-os.sh sign` 先核對 `.sha256` 與 manifest 的 sha256／大小，再 `minisign -S` 並以釘住的公鑰自驗。金鑰（`~/.minisign/duduclaw-os-release.key`）不上 VM。
 - `check_host_disk_free` 用 `df -Pk "$HOME"`，Linux 上可以跑，但它檢查的是 `$HOME` 所在磁碟；這台 named volume、快取、工作樹都在同一顆 root 碟，所以剛好有意義。註解裡的 Docker.raw 說法不適用。
 - `shasum` 在 Ubuntu 由 perl 提供（存在）；`stat -f%z || stat -c%s` 已有 Linux fallback。
-- **`serial1.yml` 是給 8 GB VM 的 -j1 節流**，release-os.sh 預設會串上。已另做 `meta-duduclaw/kas/release-linux-builder.yml`（只關 SPDX，`BB_NUMBER_THREADS` 8、`PARALLEL_MAKE` `-j 8`），以 `DUDUCLAW_OS_KAS_OVERLAY=` 指定，`build`／`smoke`／`package` 都帶同一個值。實測記憶體最低剩 30 GB 可用，還有餘裕。
+- **`serial1.yml` 是給 8 GB VM 的 -j1 節流**，release-os.sh 預設會串上。大型 Linux builder 改用 `meta-duduclaw/kas/release-linux-builder.yml`（保留 OE-core 預設 SPDX／SBOM 產出，將平行上限釘在 `BB_NUMBER_THREADS = "4"`、`PARALLEL_MAKE = "-j 4"`），以 `DUDUCLAW_OS_KAS_OVERLAY=` 指定，`build`／`smoke`／`package` 都帶同一個值。實測記憶體最低剩 30 GB 可用，還有餘裕。
 - 無 swap；若 OOM 再考慮加 swapfile。
 
 ## 費用（估算，非 gcloud 報價）
@@ -101,9 +103,10 @@ BitBake Build Tool Core version 2.18.0   (/workspace/bitbake/bin/bitbake)
 ## 停機／刪除
 
 ```bash
-gcloud compute instances stop   duduclaw-os-builder --zone asia-east1-b --project louis-460302   # 停算力，保留磁碟
-gcloud compute instances start  duduclaw-os-builder --zone asia-east1-b --project louis-460302   # 容器 restart=unless-stopped 會自動起來
-gcloud compute instances delete duduclaw-os-builder --zone asia-east1-b --project louis-460302   # 連同開機碟一起刪（快取/sstate 全失）
+# 先設定：export GCP_PROJECT_ID="your-gcp-project-id"
+gcloud compute instances stop   duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 停算力，保留磁碟
+gcloud compute instances start  duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 容器 restart=unless-stopped 會自動起來
+gcloud compute instances delete duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 連同開機碟一起刪（快取/sstate 全失）
 ```
 
 ## v0.3.0 建置紀錄（2026-10-13～14）
@@ -141,9 +144,9 @@ gcloud compute instances delete duduclaw-os-builder --zone asia-east1-b --projec
 
 1. **driver 連跑兩個 `release-os.sh build` 被並行防呆擋下**：`kas build` 結束後 bitbake-server 還會留幾秒，下一個 build 的 `check_builder_idle` 看到它就拒絕（防呆是對的）。driver 每次 build 前先輪詢到容器裡沒有 bitbake/kas 再開始。
 2. **ISO 開機測試誤判失敗**：沿用 `release-os.sh` smoke 的失敗樣式 `failed with error`，被 kernel 的 `cfg80211: … regulatory.db failed with error -2`（無害）命中，QEMU 被提早砍掉。改成只認 `runqemu - ERROR|Shell returned non-zero` 後兩個 ISO 都通過。`release-os.sh` 本身的 smoke 迴圈也有同一個樣式；這次 wic 在那行訊息出現前就到了 login，所以沒觸發，但它是潛在的假失敗（fail closed，不會放行壞映像），待修。
-3. **gcloud 憑證中途失效**：使用者帳號 session 過期（Workspace 短 session 政策），改啟用的部署 SA `xuanhe-deployer` 沒有 Compute 角色（只有 run／cloudbuild／storage／iam.serviceAccountUser／artifactregistry），`gcloud compute ssh` 被拒。之後改用 gcloud 先前放進 VM 的 `~/.ssh/google_compute_engine` 金鑰直接 SSH 外部 IP（host key 用 `google_compute_known_hosts` 裡該 VM 的 `compute.<id>` 項驗證）繼續工作。
+3. **gcloud 憑證中途失效**：使用者帳號 session 過期（Workspace 短 session 政策），改啟用的部署 SA `<DEPLOYER_SA>` 沒有 Compute 角色（只有 run／cloudbuild／storage／iam.serviceAccountUser／artifactregistry），`gcloud compute ssh` 被拒。之後改用 gcloud 先前放進 VM 的 `~/.ssh/google_compute_engine` 金鑰直接 SSH 外部 IP（host key 用 `google_compute_known_hosts` 裡該 VM 的 `compute.<id>` 項驗證）繼續工作。
 4. **VM 刪不掉**：同上，SA 沒有 `compute.instances.delete`，使用者帳號與 ADC 都過期。建置證據收回後從 VM 內 `sudo shutdown -h now` 停機（停算力，開機碟仍計費約 US$0.09／小時）。GCE 端的實例狀態（應為 TERMINATED）因同樣沒有權限而無法用 gcloud 查證，只確認了外部 SSH 不再回應。**刪除要 owner 重新 `gcloud auth login` 後執行**：
-   `gcloud compute instances delete duduclaw-os-builder --zone asia-east1-b --project louis-460302 --quiet`
+   `gcloud compute instances delete duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}" --quiet`
 5. cargo `-j 1`（`duduclaw-cli` recipe，為 12 GB Mac builder 設的 OOM 防護）在 64 GB 機上是最大瓶頸：cli 序列編譯約 3 小時，期間其他 CPU 大多閒置。下次可以讓 overlay 能放寬它（目前 recipe 寫死 append）。
 
 ### 費用（估算）
@@ -178,7 +181,7 @@ v0.3.0 那台 VM 已刪除，這一輪重新建立，規格與上方「VM」一�
 
 1. **bbappend 的 `%` 只比對版本**：`container-host-config_%.bbappend` 要求 recipe 檔名帶 `_<版本>`，上游這個 recipe 沒有版本號，bitbake 直接報 bbappend 沒有對應 recipe。檔名改成不帶 `_%`。
 2. **`refresh-src.sh` 手列依賴會悄悄漏掉新 crate**：平台 sysd 加了 `minisign-verify`、`sha2`，快照沒帶，要到 bitbake do_compile 才爆。現在 refresh 時檢查，少帶就停（fail closed）。
-3. **gcloud 的全域帳號會被別的工具切回部署 SA**：中途有其他工具把 `gcloud config` 的 account 換回 `xuanhe-deployer`，而這個 SA 沒有 Compute 角色。compute 相關指令一律明確帶 `--account`，不依賴全域設定。
+3. **gcloud 的全域帳號會被別的工具切回部署 SA**：中途有其他工具把 `gcloud config` 的 account 換回 `<DEPLOYER_SA>`，而這個 SA 沒有 Compute 角色。compute 相關指令一律明確帶 `--account`，不依賴全域設定。
 4. **舊的 bitbake 還在收尾時開第二個會卡在鎖上**：第一個 build 失敗後還有進行中的 task 要跑完，這時開新的 bitbake 只會等 lock。先等舊的完全結束再開。
 5. **舊 run 還活著時改 log 檔名**：把 log 改名後開新 run，舊 run 結尾的 `echo BUILD_EXIT` 落進新的 log，看起來像新 run 結束了。每次 run 用新的檔名，不要改舊檔的名字。
 6. **`gh release create` 沒帶 `--target` 會在預設分支 HEAD 打 tag**：建置期間 main 已經往前走，不帶 `--target` 的話 tag 會指到實際沒建置的 commit。這次 draft release 明確釘在 `d95c57a`。

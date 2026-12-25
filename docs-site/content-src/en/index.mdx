@@ -42,7 +42,7 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
   <LinkCard
     title="Hardware requirements"
     href={base + 'os/guides/hardware-requirements/'}
-    description="x86-64-v3 / UEFI / SSD hard floor, Live ISO vs installed WIC Secure Boot boundary, and target mini-PCs."
+    description="x86-64-v3 / UEFI / SSD hard floor, Live ISO vs installed WIC Secure Boot & TPM2-LUKS boundary, and pending physical-hardware checklist."
   />
   <LinkCard
     title="App compatibility"
@@ -82,7 +82,7 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
   <LinkCard
     title="OS project & trust chain"
     href={base + 'os/readme/#trust'}
-    description="DuDuClaw OS v0.6.0 image layout, Secure Boot + dm-verity trust chain, rootless privileges, and upgrade boundaries."
+    description="Published v0.6.0 (Secure Boot + dm-verity) and v1.0.0 GA candidate (TPM2-LUKS PCR 7 + Signed PCR 11, Node Mesh) trust chain and upgrade boundaries."
   />
   <LinkCard
     title="Guides"

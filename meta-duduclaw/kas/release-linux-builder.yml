@@ -8,9 +8,9 @@
 # Pass the same DUDUCLAW_OS_KAS_OVERLAY to `smoke` and `package` so every
 # kas call in a release run sees the same local.conf.
 #
-# serial1.yml does two unrelated things: -j1 (an OOM guard for the 8–12 GB
-# Docker Desktop VM) and SPDX off. Only the second is needed here. The SPDX
-# block is copied verbatim from serial1.yml; keep the two in step.
+# serial1.yml applies a -j1 OOM guard for 8-12 GB Docker Desktop VMs; this
+# overlay raises the build limit to four parallel jobs on larger Linux hosts.
+# Both overlays preserve OE-core's default SPDX/SBOM generation for compliance.
 #
 # Pin the release job limit to four, matching the base config's defaults.
 # The CLI recipe applies its own single-job limit for Cargo.
@@ -20,9 +20,6 @@ local_conf_header:
   release-linux-builder: |
     BB_NUMBER_THREADS = "4"
     PARALLEL_MAKE = "-j 4"
-  # Same as serial1.yml's spdx-off: SPDX/SBOM output is optional metadata,
-  # not part of the image or the trust chain, and its deploy/spdx documents
-  # go missing after release-time pruning ("Could not find a static SPDX
-  # document named ..."), so a release bake keeps it off.
-  spdx-off: |
-    INHERIT:remove = "create-spdx create-spdx-2.2 create-spdx-3.0"
+  # OE-core default SPDX/SBOM generation (create-spdx / SPDX 3.0) remains
+  # enabled here, matching serial1.yml. Keep deploy/spdx intact across
+  # incremental release bakes.

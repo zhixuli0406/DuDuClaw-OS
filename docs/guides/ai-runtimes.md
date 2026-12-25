@@ -8,13 +8,13 @@ without installing anything: `claude`, `codex`, `qwen`, `kimi`, `copilot`,
 `PATH` at first boot, and Vulkan-enabled `llama-server` (with x86-64-v3 CPU
 fallback) is there for running a model locally with no network at all.
 
-Starting in **v0.5.0** (and carried into **v0.6.0**, embedding platform
-**v1.88.0**), the recipe targets bundle stamp `20261222`
+Starting in **v0.5.0** and carried through **v1.0.0 GA** (embedding platform
+**v1.89.0**), the recipe targets bundle stamp `20261222`
 (`DUDUCLAW_AI_RUNTIMES_DATE = "20261222"`) and ships **nine vendor CLIs**.
 Gemini CLI (`@google/gemini-cli`) was removed from the dependency list,
 license manifest, and dispatcher in v0.5.0 (following its removal from the
 DuDuClaw platform in v1.75.0; the Gemini API provider is unaffected). Every
-bundled CLI is a runtime in platform v1.88.0's runtime catalog
+bundled CLI is a runtime in platform v1.89.0's runtime catalog
 (`crates/duduclaw-core/src/runtime_catalog.rs` in the platform repo). The
 catalog also lists Kiro CLI, which the image does not bundle (see
 [Not installed](#not-installed)).
@@ -173,9 +173,9 @@ may not contain `--host` or `--port`.
 
 ### Vulkan acceleration and CPU fallback
 
-The v0.6.0 recipe enables Vulkan by default. On supported Intel and AMD
+The Vulkan recipe (introduced in v0.6.0 and carried into v1.0.0 GA) enables Vulkan by default. On supported Intel and AMD
 integrated GPUs, llama.cpp uses its default `-ngl auto` to choose how many
-model layers to offload. Existing `LLAMA_EXTRA_ARGS` settings can still
+model layers to offload (physical-hardware Intel N305 / AMD Ryzen 7 8845HS iGPU Vulkan offload and throughput remain on the pending physical-hardware verification checklist). Existing `LLAMA_EXTRA_ARGS` settings can still
 override the layer count. The service gets the supplementary `render`
 group and access to DRM devices through systemd. Mesa stores its shader
 cache in the service-owned `/run/duduclaw-llama-server` directory for the
@@ -286,7 +286,7 @@ Rough baseline costs, measured on the initial 2026-09-05 six-npm-CLI generation 
 Anything added to `duduclaw-image-runtimes.inc` from here needs a measured
 before/after against that ceiling.
 
-The v0.6.0 Vulkan recipe installs private shared libraries under the
+The Vulkan recipe (since v0.6.0) installs private shared libraries under the
 system library directory's `duduclaw-llama/` subdirectory. The server
 and CLI use one copy of the compiled SPIR-V shaders. Measure the new
 package and root filesystem after the Vulkan build, and verify the

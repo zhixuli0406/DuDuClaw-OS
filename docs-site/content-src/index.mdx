@@ -42,7 +42,7 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
   <LinkCard
     title="硬體需求"
     href={base + 'os/guides/hardware-requirements/'}
-    description="x86-64-v3、UEFI、Live ISO 與安裝後 WIC 的 Secure Boot 界線、SSD 六分割區與推薦機型。"
+    description="x86-64-v3、UEFI、Live ISO 與安裝後 WIC 的 Secure Boot／TPM2-LUKS 界線、SSD 六分割區與待實機覆核清單。"
   />
   <LinkCard
     title="app 相容層"
@@ -82,7 +82,7 @@ export const home = import.meta.env.BASE_URL.replace(/\/?$/, '/').replace(/[^/]+
   <LinkCard
     title="OS 專案與信任鏈"
     href={base + 'os/readme/#trust'}
-    description="DuDuClaw OS v0.6.0 映像內容、Secure Boot 與 dm-verity 信任鏈、rootless 權限與升級界線。"
+    description="現行公開版 v0.6.0（Secure Boot＋dm-verity）與 v1.0.0 GA 候選（TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）信任鏈與升級界線。"
   />
   <LinkCard
     title="指南"

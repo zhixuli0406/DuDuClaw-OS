@@ -1,26 +1,28 @@
 # DuDuClaw OS
 
-> 嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI 系統與安全產品線（AI Systems & Security）下，DuDuClaw 的專用值班機與核心隔離基座。內嵌 DuDuClaw AI 員工平台與交辦桌面的 x86-64 Linux 作業系統映像。目前版本 v0.6.0（2026-12-23 發布），pre-GA 預覽版：已在 QEMU OVMF 驗證 Secure Boot 與 dm-verity 開機，尚未完成真實 x86-64 硬體實機驗收。
+> 嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI 系統與資安產品線（AI Systems & Security）下，DuDuClaw 的專用值班機與核心隔離基座。內嵌 DuDuClaw AI 員工平台與交辦桌面的 x86-64 Linux 作業系統映像。目前公開下載之最新發布版為 v0.6.0（2026-12-23，內嵌平台 1.88.0，已於 QEMU OVMF 驗證目標碟 WIC 之 Secure Boot 與 dm-verity）；v1.0.0 GA 候選版（內嵌平台 1.89.0、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）已完成隔離 swtpm 驗收，正進行發版前法務與資安收斂，正式發版後將切換下載。
 
-原廠研發：Dudu Technology Ltd.（嘟嘟數位科技有限公司，統編 94139082，https://www.dudustudio.monster/）。授權：Apache-2.0。v0.6.0 內嵌 DuDuClaw 平台 1.88.0，基座為 Yocto Project 6.0「wrynose」與 Linux 6.18。
+原廠研發：Dudu Technology Ltd.（嘟嘟數位科技有限公司，統編 94139082，https://www.dudustudio.monster/）。授權邊界：DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 /usr/share/licenses、SPDX SBOM 與 WRITTEN-OFFER.txt）。基座為 Yocto Project 6.0「wrynose」與 Linux 6.18。
 
 ## 現況（照實標註）
 
-- v0.6.0 屬於 pre-GA 預覽版，v1.0.0 才是第一個 GA 里程碑（規劃補齊 TPM2-LUKS 磁碟加密與實機 G7 驗收）。
-- 發布前的驗證：QEMU 版桌面映像在 QEMU OVMF 啟用 Secure Boot 與 dm-verity 開機至登入提示，根檔案系統以唯讀 dm-0 掛載；無 GPU 環境下亦驗證 llama-server CPU 推論。三組出貨映像已檢查六分割區 GPT、ESP 註冊資料、EFI 簽章、dm-verity roothash 及 Live ISO 內嵌 WIC 逐位元組相符。
-- 尚未驗證：真實 x86-64 硬體（Intel N305 / AMD Ryzen 7 8845HS）開機、Vulkan iGPU 實際卸載、Wi-Fi／音訊、Windows 虛擬機與雙螢幕。
-- v0.6.0 已啟用自簽 Secure Boot 與 dm-verity；TPM2 加 LUKS 磁碟加密尚未啟用，列為 v1.0.0 GA 目標。
-- v0.4.0 起 gateway 以一般帳號 duduclaw 執行，升級是單向的（開過 v0.4.0 以上映像的裝置不能經 A/B 更新退回 v0.3.0）；v0.5.0 起桌面版（duduclaw-image-appliance）出貨維護模式 SSH 登入（duduclaw-maint，預設關閉，由後台逐次匯入暫存公鑰進入受限選單）並移除 Gemini CLI（保留九套廠商 CLI）；精簡基礎版（duduclaw-image-ab）不含 duduclaw-maint 維護套件。
+- 現行公開下載為 v0.6.0（pre-GA 預覽版，2026-12-23，內嵌平台 1.88.0）：QEMU OVMF 已驗證目標碟 WIC 之 Secure Boot 與 dm-verity（唯讀 dm-0）及無 GPU 下 llama-server CPU 推論；三組產物通過靜態信任鏈與 Live ISO 內嵌 WIC 逐位元組核對。
+- v1.0.0 GA 候選版（內嵌平台 1.89.0、移除 -y1-bringup、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh OS 原語）：已完成隔離 swtpm 驗收，正進行發版前法務與資安收斂（含隨附 /usr/share/licenses、SPDX SBOM 與 WRITTEN-OFFER.txt），正式發版後將切換下載連結與 QR Code。
+- Live ISO 與落盤目標碟 WIC 信任鏈分界：Live 安裝器 ISO 本身為未簽 bzImage（boot.conf、無自動註冊）；寫入目標碟的 WIC 與獨立 .wic.zst 才含 UEFI Secure Boot PE 簽章 UKI 與 SHA-256 dm-verity（v1.0.0 GA 正式版再加入 TPM2-LUKS PCR 7 + Signed PCR 11）。
+- 待實體機覆核清單：Intel N305 / AMD Ryzen 7 8845HS 實機開機與安裝、實體 dTPM／fTPM 註冊與解鎖、iGPU Vulkan 卸載與效能、HDMI／DP 音訊、Intel BE200 Wi-Fi 7、無螢幕開機、KVM／Windows 虛擬機、雙螢幕 DRM 與多輪重啟網卡穩定性。
+- v0.4.0 起 gateway 以一般帳號 duduclaw 執行且升級為單向（回滾下限 1.73.4-y1-bringup）；維護模式 SSH（duduclaw-maint，預設關閉、後台逐次匯入暫存公鑰進入受限選單）僅限桌面版 duduclaw-image-appliance，精簡基礎版 duduclaw-image-ab 不含該套件；桌面版內建九套廠商 CLI（v0.5.0 起移除 Gemini CLI）。
+- OS 預設外連端點：GitHub Releases（映像與 A/B 更新）、Flathub 線上安裝、商業授權模式下之控制平面；開源模式不強制外連。官網與文件站字型（Nunito Sans，OFL-1.1）採本機自託管，零 Google Fonts CDN 外連。
 
 ## 主要頁面
 
-- [首頁](https://os.duduclaw.dudustudio.monster/): 產品定位、pre-GA 狀態、桌面截圖、版本與硬體、FAQ
-- [下載 v0.6.0](https://os.duduclaw.dudustudio.monster/download.html): 六個主要映像資產、SHA-256 與 minisign 驗簽、燒錄步驟
+- [首頁](https://os.duduclaw.dudustudio.monster/): 產品定位、v0.6.0 現況與 v1.0.0 GA 候選驗證範圍、桌面截圖、版本與硬體、FAQ
+- [下載 v0.6.0](https://os.duduclaw.dudustudio.monster/download.html): 最新公開版六個主要映像資產、SHA-256 與 minisign 驗簽、燒錄步驟
 - [文件站](https://os.duduclaw.dudustudio.monster/docs/): OS 與平台文件，繁體中文、English、日本語
 - [OS README](https://os.duduclaw.dudustudio.monster/docs/os/readme/): 專案總覽、映像內容與建置方式
-- [CHANGELOG](https://os.duduclaw.dudustudio.monster/docs/os/changelog/): 每個版本的變更與已知問題
+- [功能地圖](https://os.duduclaw.dudustudio.monster/docs/os/feature-map/): 官網與三語文件站核心頁面、路由、驗證指令與預期截圖清單
+- [CHANGELOG](https://os.duduclaw.dudustudio.monster/docs/os/changelog/): 每個版本的變更與升級界線
 - [AI runtimes 指南](https://os.duduclaw.dudustudio.monster/docs/os/guides/ai-runtimes/): 桌面版內附的九套 AI CLI 與授權方式
-- [硬體需求](https://os.duduclaw.dudustudio.monster/docs/os/guides/hardware-requirements/): CPU、UEFI／Secure Boot 界線與儲存條件
+- [硬體需求](https://os.duduclaw.dudustudio.monster/docs/os/guides/hardware-requirements/): CPU、UEFI／Secure Boot／TPM2-LUKS 界線與儲存條件
 - [原始碼](https://github.com/zhixuli0406/DuDuClaw-OS): GitHub repository
 - [Releases](https://github.com/zhixuli0406/DuDuClaw-OS/releases): 映像、OTA 檔案、.sha256 與 .minisig
 
@@ -31,4 +33,4 @@
 
 ## Optional
 
-- [llms-full.txt](https://os.duduclaw.dudustudio.monster/llms-full.txt): 版本差異、下載資產、硬體條件、安全界線與原廠／經銷權責的完整說明
+- [llms-full.txt](https://os.duduclaw.dudustudio.monster/llms-full.txt): 版本差異、現行 v0.6.0 下載資產、v1.0.0 GA 候選驗收狀態、硬體條件、安全界線與原廠／經銷權責的完整說明

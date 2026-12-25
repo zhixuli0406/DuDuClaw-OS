@@ -1,7 +1,6 @@
 /* DuDuClaw OS website behaviour.
-   No framework, no build step. Every piece degrades to plain HTML.
+   Zero framework, zero build step. Every piece degrades cleanly to plain HTML.
 
-   ---------------------------------------------------------------
    RELEASE — single source of truth for release metadata in JS.
    When a new OS version ships, update this object AND the matching
    static text in index.html / download.html (see website/README.md).
@@ -32,33 +31,51 @@ var RELEASE = {
   assets: [
     {
       file: 'duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso',
-      bytes: 2083520512, size: '1.94 GiB',
-      edition: 'desktop', form: 'iso', machine: 'generic'
+      bytes: 2083520512,
+      size: '1.94 GiB',
+      edition: 'desktop',
+      form: 'iso',
+      machine: 'generic'
     },
     {
       file: 'duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso',
-      bytes: 2072322048, size: '1.93 GiB',
-      edition: 'desktop', form: 'iso', machine: 'qemu'
+      bytes: 2072322048,
+      size: '1.93 GiB',
+      edition: 'desktop',
+      form: 'iso',
+      machine: 'qemu'
     },
     {
       file: 'duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst',
-      bytes: 1804053696, size: '1.68 GiB',
-      edition: 'desktop', form: 'wic', machine: 'generic'
+      bytes: 1804053696,
+      size: '1.68 GiB',
+      edition: 'desktop',
+      form: 'wic',
+      machine: 'generic'
     },
     {
       file: 'duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst',
-      bytes: 1799762763, size: '1.68 GiB',
-      edition: 'desktop', form: 'wic', machine: 'qemu'
+      bytes: 1799762763,
+      size: '1.68 GiB',
+      edition: 'desktop',
+      form: 'wic',
+      machine: 'qemu'
     },
     {
       file: 'duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso',
-      bytes: 569376768, size: '543 MiB',
-      edition: 'base', form: 'iso', machine: 'generic'
+      bytes: 569376768,
+      size: '543 MiB',
+      edition: 'base',
+      form: 'iso',
+      machine: 'generic'
     },
     {
       file: 'duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst',
-      bytes: 289843922, size: '276 MiB',
-      edition: 'base', form: 'wic', machine: 'generic'
+      bytes: 289843922,
+      size: '276 MiB',
+      edition: 'base',
+      form: 'wic',
+      machine: 'generic'
     }
   ]
 };
@@ -233,12 +250,12 @@ var RELEASE = {
           observer.unobserve(entry.target);
         }
       });
-    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.05 });
+    }, { rootMargin: '0px 0px -6% 0px', threshold: 0.04 });
 
     each(items, function (el) { observer.observe(el); });
   }
 
-  /* ---------- download selector ---------- */
+  /* ---------- download segmented filter ---------- */
 
   function initSelector() {
     var selector = document.querySelector('[data-selector]');
@@ -247,11 +264,12 @@ var RELEASE = {
 
     var cards = Array.prototype.slice.call(listing.querySelectorAll('.asset'));
     var note = document.getElementById('asset-empty');
+    var controls = selector.querySelectorAll('.seg-btn');
     var state = {};
 
-    each(selector.querySelectorAll('.chip'), function (chip) {
-      if (chip.getAttribute('aria-pressed') === 'true') {
-        state[chip.getAttribute('data-group')] = chip.getAttribute('data-value');
+    each(controls, function (btn) {
+      if (btn.getAttribute('aria-pressed') === 'true') {
+        state[btn.getAttribute('data-group')] = btn.getAttribute('data-value');
       }
     });
 
@@ -272,16 +290,16 @@ var RELEASE = {
         if (ok) shown += 1;
       });
       if (note) note.hidden = shown !== 0;
-      each(selector.querySelectorAll('.chip'), function (chip) {
-        var on = state[chip.getAttribute('data-group')] === chip.getAttribute('data-value');
-        chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+      each(controls, function (btn) {
+        var on = state[btn.getAttribute('data-group')] === btn.getAttribute('data-value');
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
     }
 
-    each(selector.querySelectorAll('.chip'), function (chip) {
-      chip.addEventListener('click', function () {
-        var group = chip.getAttribute('data-group');
-        var value = chip.getAttribute('data-value');
+    each(controls, function (btn) {
+      btn.addEventListener('click', function () {
+        var group = btn.getAttribute('data-group');
+        var value = btn.getAttribute('data-value');
         state[group] = state[group] === value ? null : value;
         apply();
       });

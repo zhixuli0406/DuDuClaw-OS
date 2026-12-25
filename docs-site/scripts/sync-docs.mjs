@@ -17,8 +17,8 @@
  *   carrying a short notice that the page is the English original.
  *
  * The script is idempotent: it wipes and rebuilds src/content/docs/ on every
- * run. If the platform checkout is missing it warns and builds the OS docs
- * only, so the site always builds.
+ * run. It fails closed (exits non-zero) if DUDUCLAW_PLATFORM_DOCS or any
+ * required public section is missing or empty, preventing partial deployments.
  *
  * Env
  *   DUDUCLAW_PLATFORM_DOCS  path to the platform repo's docs/ directory
@@ -27,6 +27,7 @@
  *                           (default: /docs)
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +45,8 @@ const OUT = path.join(SITE_ROOT, 'src', 'content', 'docs');
 const CONTENT_SRC = path.join(SITE_ROOT, 'content-src');
 /** Written for astro.config.mjs; see START_SLUGS below. */
 const START_LINKS_JSON = path.join(SITE_ROOT, 'src', 'start-links.json');
+/** Input source metadata read by scripts/build-site.sh during a full sync+build+assemble run. */
+export const SOURCE_INFO_JSON = path.join(SITE_ROOT, '.astro', 'platform-source.json');
 
 /**
  * The "入門與安裝" sidebar group, in order. Starlight rejects a sidebar slug
@@ -65,6 +68,95 @@ const BASE = docsBasePrefix();
 
 /** Public whitelist for the platform repo. Nothing else is ever read. */
 const SECTIONS = ['features', 'guides', 'architecture', 'spec', 'api'];
+
+/** Approved public v1.89.0 platform commits and their pinned whitelisted docs tree hashes. */
+export const APPROVED_PLATFORM_COMMITS = new Set([
+  '00aff05cda9aad01a33abf203b67570e73c1ebe0',
+  'a589f6e0ec7e05598a5a8d6c37aea44f1897756f',
+]);
+
+export const APPROVED_PLATFORM_SECTION_TREES = {
+  features: 'b9562a38fc21f25221ae93a4c338ccd3ad93f0a7',
+  guides: '12d0d1abfa14c9284e6c9851e9e00e095905b954',
+  architecture: '083efa8c2aca3dae51e29fbb2afa6bf7e8edf7c2',
+  spec: '3ebe9b460072d5b3a2e75c6db6347bffe92b538f',
+  api: '57134fc8f72648a5d7e64fdace235b51717bb8a3',
+};
+
+function gitOutput(cwd, args) {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+export function verifyApprovedPlatformSource(
+  platformDocsDir = PLATFORM_DOCS,
+  { allowUnpinned = process.env.ALLOW_UNPINNED_PLATFORM_DOCS === '1' } = {},
+) {
+  if (allowUnpinned) {
+    return { verified: false, skipped: true, commit: null, sectionTrees: {} };
+  }
+
+  let head;
+  try {
+    head = gitOutput(platformDocsDir, ['rev-parse', 'HEAD']);
+  } catch (err) {
+    throw new Error(
+      `sync-docs: platform docs at ${platformDocsDir} must be a clean git checkout pinned to v1.89.0 ` +
+        `(set ALLOW_UNPINNED_PLATFORM_DOCS=1 only for local development): ${err.message}`,
+    );
+  }
+
+  if (!APPROVED_PLATFORM_COMMITS.has(head)) {
+    throw new Error(
+      `sync-docs: refusing unapproved platform docs commit ${head} at ${platformDocsDir} ` +
+        `(expected public v1.89.0 commit ${[...APPROVED_PLATFORM_COMMITS].join(' or ')}; ` +
+        `set ALLOW_UNPINNED_PLATFORM_DOCS=1 only for local development)`,
+    );
+  }
+
+  const sectionTrees = {};
+  for (const section of SECTIONS) {
+    let treeHash;
+    try {
+      treeHash = gitOutput(platformDocsDir, ['rev-parse', `HEAD:docs/${section}`]);
+    } catch (err) {
+      throw new Error(
+        `sync-docs: unable to read git tree hash for HEAD:docs/${section} at ${platformDocsDir}: ${err.message}`,
+      );
+    }
+    const expected = APPROVED_PLATFORM_SECTION_TREES[section];
+    if (treeHash !== expected) {
+      throw new Error(
+        `sync-docs: git tree hash mismatch for docs/${section} (${treeHash} !== ${expected})`,
+      );
+    }
+    sectionTrees[section] = treeHash;
+  }
+
+  const dirty = gitOutput(platformDocsDir, ['status', '--porcelain', '--', ...SECTIONS]);
+  if (dirty) {
+    throw new Error(
+      `sync-docs: refusing dirty working tree in whitelisted platform docs sections at ${platformDocsDir}:\n${dirty}`,
+    );
+  }
+
+  return { verified: true, commit: head, sectionTrees };
+}
+
+export function writePlatformSourceInfo(provenance, destPath = SOURCE_INFO_JSON) {
+  const payload = {
+    schema: 'duduclaw-os.platform-docs-source.v1',
+    verified: Boolean(provenance.verified),
+    platform_release: provenance.verified ? 'v1.89.0' : null,
+    commit: provenance.verified ? provenance.commit : null,
+    section_trees: provenance.verified ? provenance.sectionTrees : {},
+  };
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  fs.writeFileSync(destPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  return payload;
+}
 
 /** Platform pages inside SECTIONS that stay off this public site. */
 const EXCLUDED_PLATFORM_IDS = new Set(['guides/white-label']);
@@ -383,9 +475,21 @@ function handleImage(target, sourceFile, outFile) {
   return rel + hash;
 }
 
+function sanitizeSyncedText(text) {
+  return text.replace(
+    /\/(Users|home)\/([\w.-]+)(?=\/|[\s`'"<>),]|$)/gi,
+    (full, root, user) => (root.toLowerCase() === 'home' && user === 'duduclaw') ? full : `/${root}/<user>`,
+  );
+}
+
 function transformLinks(body, { sourceFile, outFile, locale, pageIndex, currentId }) {
   const masked = maskCode(body);
   let text = masked.text;
+
+  // Replace third-party shields.io badges with plain text so /docs/ never makes
+  // external image requests (keeping img-src 'self' data: strict).
+  text = text.replace(/!\[([^\]]*)\]\(https?:\/\/img\.shields\.io\/[^)\s]+(?:\s+"[^"]*")?\)/gi, (_m, alt) => alt || '');
+  text = text.replace(/<img\b[^>]*\bsrc=(['"])https?:\/\/img\.shields\.io\/[^'"]*\1[^>]*>/gi, '');
 
   // Images first, so the link pass never sees them.
   text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)/g, (_m, alt, target, title) => {
@@ -430,23 +534,27 @@ function transformLinks(body, { sourceFile, outFile, locale, pageIndex, currentI
  *             enOnly?: boolean, origin: 'platform'|'os' }} Page
  */
 
-function collectPlatformPages() {
+export function collectPlatformPages(platformDocsDir = PLATFORM_DOCS, options = {}) {
   /** @type {Page[]} */
   const pages = [];
-  if (!fs.existsSync(PLATFORM_DOCS)) {
-    stats.warnings.push(
-      `platform docs not found at ${PLATFORM_DOCS} — building OS docs only ` +
-        `(set DUDUCLAW_PLATFORM_DOCS to fix)`,
+  if (!fs.existsSync(platformDocsDir) || !fs.statSync(platformDocsDir).isDirectory()) {
+    throw new Error(
+      `sync-docs: required platform docs directory not found at ${platformDocsDir} ` +
+        `(set DUDUCLAW_PLATFORM_DOCS to the public v1.89.0 platform docs checkout)`,
     );
-    return pages;
   }
 
+  verifyApprovedPlatformSource(platformDocsDir, options);
+
   for (const section of SECTIONS) {
-    const dir = path.join(PLATFORM_DOCS, section);
-    if (!fs.existsSync(dir)) {
-      stats.warnings.push(`whitelisted section missing: ${section}`);
-      continue;
+    const dir = path.join(platformDocsDir, section);
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+      throw new Error(
+        `sync-docs: required whitelisted platform docs section missing: ${section} (${dir})`,
+      );
     }
+
+    const sectionStartCount = pages.length;
 
     const englishFiles = fs
       .readdirSync(dir, { withFileTypes: true })
@@ -484,6 +592,12 @@ function collectPlatformPages() {
         if (EXCLUDED_PLATFORM_IDS.has(id)) continue;
         pages.push({ id, locale, source: path.join(sub, e.name), origin: 'platform' });
       }
+    }
+
+    if (pages.length === sectionStartCount) {
+      throw new Error(
+        `sync-docs: required whitelisted platform docs section is empty: ${section} (${dir})`,
+      );
     }
   }
   return pages;
@@ -569,8 +683,107 @@ function copyTree(from, to) {
   return n;
 }
 
+export function stripEmptyUnreleasedSection(body) {
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let fence = null;
+
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+
+    if (fence) {
+      out.push(line);
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
+        fence = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      fence = { char: open[1][0], len: open[1].length };
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    if (/^ {0,3}##[ \t]+\[Unreleased\](?:[ \t]+#+)?[ \t]*$/.test(line)) {
+      let j = i + 1;
+      while (j < lines.length && /^[ \t]*$/.test(lines[j])) {
+        j += 1;
+      }
+      if (j === lines.length || /^ {0,3}##(?:[ \t]+|$)/.test(lines[j])) {
+        if (j === lines.length) {
+          while (out.length > 0 && /^[ \t]*$/.test(out[out.length - 1])) {
+            out.pop();
+          }
+        }
+        i = j;
+        continue;
+      }
+    }
+
+    out.push(line);
+    i += 1;
+  }
+
+  return out.join('\n');
+}
+
+/**
+ * Strip unpublished changelog sections (`## [Unreleased]` and any
+ * `## [...] - 待發布` / `Unreleased` heading plus its body) from the public
+ * docs build using a CommonMark fenced-code-block state machine.
+ */
+export function stripUnreleasedChangelogSections(body) {
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let fence = null;
+  let skipping = false;
+
+  const isUnpublishedHeading = (line) =>
+    /^ {0,3}##[ \t]+\[Unreleased\](?:[ \t]+#+)?[ \t]*$/i.test(line) ||
+    /^ {0,3}##[ \t]+.*(?:[-–—][ \t]*(?:待發布|待發佈|Unreleased))(?:[ \t]+#+)?[ \t]*$/i.test(line);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+
+    if (fence) {
+      if (!skipping) out.push(line);
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
+        fence = null;
+      }
+      continue;
+    }
+
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      fence = { char: open[1][0], len: open[1].length };
+      if (!skipping) out.push(line);
+      continue;
+    }
+
+    if (/^ {0,3}##(?:[ \t]+|$)/.test(line)) {
+      if (isUnpublishedHeading(line)) {
+        skipping = true;
+        continue;
+      }
+      skipping = false;
+    }
+
+    if (!skipping) out.push(line);
+  }
+
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
+}
+
 function main() {
-  const pages = [...collectPlatformPages(), ...collectOsPages()];
+  const provenance = verifyApprovedPlatformSource(PLATFORM_DOCS);
+  writePlatformSourceInfo(provenance, SOURCE_INFO_JSON);
+  const pages = [...collectPlatformPages(PLATFORM_DOCS, { allowUnpinned: true }), ...collectOsPages()];
 
   // Index every source file so links between them can be rewritten.
   const pageIndex = new Map();
@@ -591,11 +804,15 @@ function main() {
     seen.add(key);
 
     const outFile = filePathFor(p.id, p.locale);
-    const raw = fs.readFileSync(p.source, 'utf8');
+    const raw = sanitizeSyncedText(fs.readFileSync(p.source, 'utf8'));
     const fallbackTitle = path.basename(p.source, '.md');
     const { title, description, body } = extractFrontmatterParts(raw, fallbackTitle);
 
-    const transformed = transformLinks(body, {
+    const effectiveBody =
+      p.id === 'os/changelog'
+        ? stripUnreleasedChangelogSections(stripEmptyUnreleasedSection(body))
+        : body;
+    const transformed = transformLinks(effectiveBody, {
       sourceFile: p.source,
       outFile,
       locale: p.locale,
@@ -655,4 +872,6 @@ function main() {
   console.log(lines.join('\n'));
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

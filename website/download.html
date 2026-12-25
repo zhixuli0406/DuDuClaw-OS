@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-Hant-TW">
+<html lang="zh-Hant-TW" data-site-id="duduclaw_os_site">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -16,13 +16,14 @@
   "@type": "BreadcrumbList",
   "itemListElement": [
     { "@type": "ListItem", "position": 1, "name": "DuDuClaw OS", "item": "https://os.duduclaw.dudustudio.monster/" },
-    { "@type": "ListItem", "position": 2, "name": "下載 v0.6.0（最新公開版）", "item": "https://os.duduclaw.dudustudio.monster/download.html" }
+    { "@type": "ListItem", "position": 2, "name": "下載 v0.6.0", "item": "https://os.duduclaw.dudustudio.monster/download.html" }
   ]
 }
 </script>
 
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="DuDuClaw OS">
+<meta property="og:url" content="https://os.duduclaw.dudustudio.monster/download.html">
 <meta property="og:locale" content="zh_TW">
 <meta property="og:title" content="下載 DuDuClaw OS v0.6.0（v1.0.0 GA 候選收斂中）">
 <meta property="og:description" content="六個主要映像資產、SHA-256 與 minisign 簽章、燒錄步驟與硬體條件都在同一頁。">
@@ -44,17 +45,7 @@
 <meta name="theme-color" content="#0B1E33" media="(prefers-color-scheme: dark)">
 
 <link rel="stylesheet" href="assets/css/site.css">
-<script>
-/* Applies the stored theme before first paint and marks JS as available. */
-(function () {
-  var r = document.documentElement;
-  r.setAttribute('data-js', '');
-  try {
-    var t = localStorage.getItem('duduclaw-os-theme');
-    if (t === 'light' || t === 'dark') r.setAttribute('data-theme', t);
-  } catch (e) { /* storage blocked */ }
-}());
-</script>
+<script src="assets/js/theme-init.js"></script>
 <script async src="https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js"></script>
 <script src="plausible-init.js"></script>
 </head>
@@ -109,14 +100,12 @@
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
-    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14L21 3"/></symbol>
     <symbol id="i-key" viewBox="0 0 24 24"><path d="M21 2l-2 2"/><path d="M11.39 11.61a5.5 5.5 0 1 1-7.78 7.78 5.5 5.5 0 0 1 7.78-7.78z"/><path d="M11.39 11.61L19 4l3 3-3.5 3.5-3-3"/></symbol>
     <symbol id="i-disk" viewBox="0 0 24 24"><path d="M22 12H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M6 16h.01M10 16h.01"/></symbol>
     <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></symbol>
     <symbol id="i-power" viewBox="0 0 24 24"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><path d="M12 2v10"/></symbol>
-    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8M16 17H8M10 9H8"/></symbol>
   </defs>
 </svg>
 
@@ -127,16 +116,17 @@
       <span>DuDuClaw OS</span>
     </a>
     <nav class="nav-links" aria-label="主要導覽">
-      <a href="index.html#layers">特色</a>
+      <a href="index.html#trust">架構與驗證</a>
       <a href="index.html#desktop">桌面</a>
-      <a href="index.html#hardware">硬體</a>
+      <a href="#verify">驗簽</a>
+      <a href="#flash">燒錄</a>
       <a href="download.html" aria-current="page">下載</a>
-      <a href="docs/">文件</a>
-      <a href="https://duduclaw.dudustudio.monster/" rel="noopener">DuDuClaw 平台</a>
-      <a href="https://vettalon.dudustudio.monster/" rel="noopener">Vettalon</a>
+      <a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"nav"}'>文件</a>
+      <a href="https://duduclaw.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"duduclaw","placement":"nav"}'>DuDuClaw 平台</a>
+      <a href="https://vettalon.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"vettalon","placement":"nav"}'>Vettalon</a>
     </nav>
     <div class="nav-tools">
-      <a class="icon-btn" href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" aria-label="在 GitHub 上檢視 DuDuClaw OS">
+      <a class="icon-btn" href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" aria-label="在 GitHub 上檢視 DuDuClaw OS" data-track-event="outbound_github" data-track-props='{"placement":"nav"}'>
         <svg class="icon" aria-hidden="true"><use href="#i-github"></use></svg>
       </a>
       <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="切換主題">
@@ -149,55 +139,45 @@
     </div>
   </div>
   <div class="nav-panel" id="nav-panel" data-open="false">
-    <a href="index.html#layers">特色</a>
+    <a href="index.html#trust">架構與驗證</a>
     <a href="index.html#desktop">桌面</a>
-    <a href="index.html#hardware">硬體</a>
+    <a href="#verify">驗簽</a>
+    <a href="#flash">燒錄</a>
     <a href="download.html">下載</a>
-    <a href="docs/">文件</a>
-    <a href="https://duduclaw.dudustudio.monster/" rel="noopener">DuDuClaw 平台</a>
-    <a href="https://vettalon.dudustudio.monster/" rel="noopener">Vettalon</a>
-    <a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener">GitHub</a>
+    <a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"nav"}'>文件</a>
+    <a href="https://duduclaw.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"duduclaw","placement":"nav"}'>DuDuClaw 平台</a>
+    <a href="https://vettalon.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"vettalon","placement":"nav"}'>Vettalon</a>
+    <a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"nav"}'>GitHub</a>
   </div>
 </header>
 
-<div class="release-band">
-  <div class="wrap">
-    <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/tag/v0.6.0" rel="noopener">
-      <span class="dot" aria-hidden="true"></span>
-      <strong>最新公開版 v0.6.0</strong>
-      <span>2026-12-23</span>
-      <span>內嵌平台 1.88.0</span>
-      <span>v1.0.0 GA 候選（平台 1.89.0）法務與資安收斂中</span>
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow"></use></svg>
-    </a>
-  </div>
-</div>
-
 <main id="main">
 
-  <section class="page-head">
+  <!-- Immediate utility header with quick-jump CTAs and honest pre-GA summary -->
+  <section class="page-head" data-qa-hero>
     <div class="wrap">
-      <div class="page-head-inner bar">
-      <h1>下載 DuDuClaw OS v0.6.0</h1>
-      <p>目前公開且經校驗之最新發布版為 <strong>v0.6.0</strong>（2026-12-23，內嵌平台 1.88.0，六分割區 A/B 基線）；<strong>v1.0.0 GA 候選版</strong>（內嵌平台 1.89.0、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）已完成隔離 <code>swtpm</code> 驗收，正進行發版前法務與資安收斂，正式發版後將切換本頁下載。每份二進位／映像檔皆附獨立 <code>.sha256</code> 與 <code>.minisig</code>，寫入前請驗證並備份目標硬碟。</p>
-      <div class="badge-row">
-        <span class="pill">最新公開版 v0.6.0（2026-12-23）</span>
-        <span class="pill">內嵌平台 1.88.0</span>
-        <span class="pill">v1.0.0 GA 候選（平台 1.89.0）收斂中</span>
-        <span class="pill">Linux 6.18</span>
-        <span class="pill">Yocto Project 6.0 「wrynose」</span>
-        <span class="pill">Secure Boot + dm-verity</span>
-        <span class="pill">建置層與自研元件 Apache-2.0</span>
-      </div>
+      <div class="bar">
+        <h1>下載 DuDuClaw OS v0.6.0</h1>
+        <p>目前公開且經校驗之最新發布版為 <strong>v0.6.0</strong>（2026-12-23，內嵌平台 1.88.0，六分割區 A/B 基線）；<strong>v1.0.0 GA 候選版</strong>（內嵌平台 1.89.0、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）已完成隔離 <code>swtpm</code> 驗收，正進行發版前法務與資安收斂，正式發版後將切換本頁下載。每份二進位／映像檔皆附獨立 <code>.sha256</code> 與 <code>.minisig</code>，寫入前請驗證並備份目標硬碟。</p>
+        <div class="page-head-actions">
+          <a class="btn btn-primary" href="#assets" data-qa-primary-cta data-track-event="cta_primary_click" data-track-props='{"placement":"download_jump","target":"assets_anchor"}'>
+            <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+            跳至映像下載
+          </a>
+          <a class="btn btn-ghost" href="#verify">先看驗簽指令</a>
+        </div>
+        <p class="page-head-meta">全部六份主要資產皆低於 2 GiB 並附獨立 <code>.sha256</code> 與 <code>.minisig</code>，寫入前請務必確認下方 pre-GA 驗證範圍並備份目標碟。</p>
       </div>
     </div>
   </section>
 
-  <section class="section-tight">
+  <!-- Honest pre-GA notice kept prominent right below header without obscuring risks -->
+  <section class="section-tight" id="prega-notes" aria-labelledby="notes-title">
     <div class="wrap">
-      <div class="notice bar">
-        <h2>下載前先知道這幾件事</h2>
-        <ul>
+      <div class="status-panel bar">
+        <h2 id="notes-title">下載前先知道這幾件事</h2>
+        <ul class="status-list">
+          <li><strong>OS 映像與獨立平台版本區分</strong>：本頁提供之 DuDuClaw OS <code>v0.6.0</code> 映像內嵌平台版本為 <code>1.88.0</code>；獨立 DuDuClaw 平台已正式發布 <code>v1.89.0</code>（本站文件同步自 <code>v1.89.0</code>），平台 <code>v1.89.0</code> 新增功能尚未進入 <code>v0.6.0</code> 映像。</li>
           <li><strong>現行公開下載為 v0.6.0（pre-GA 預覽版，內嵌平台 <code>1.88.0</code>）</strong>：下方六個直連資產皆指向已上線、可驗簽之 <code>v0.6.0</code> GitHub Release（零 404）。<code>duduclaw-qemux86-64</code> 已於 QEMU OVMF 啟用 Secure Boot 與 dm-verity 開機至登入提示（唯讀 <code>dm-0</code> 根檔案系統）並驗證無 GPU 下 <code>llama-server</code> CPU 推論；三組產物皆通過六分割區 GPT、ESP 註冊資料、EFI 簽章、dm-verity roothash 靜態查核與 Live ISO 內嵌 WIC 逐位元組比對。<em>（v0.6.0 尚未啟用 TPM2-LUKS。）</em></li>
           <li><strong>v1.0.0 GA 候選版（內嵌平台 <code>1.89.0</code>、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）正進行發版前法務與資安收斂</strong>：已完成隔離 <code>swtpm</code> 驗收（導入無 <code>-y1-bringup</code> 之 GA 版本線 <code>1.89.0</code>、工廠預備 <code>/data</code> LUKS2 綁定 PCR 7 + Signed PCR 11、既有 ext4 升級保留格式，以及桌面版 Node Mesh 原語），待法務與資安收斂並正式發版後，本頁下載連結、精確位元組數與 QR Code 將統一切換至 <code>v1.0.0</code>。</li>
           <li><strong>Live ISO（未簽安裝環境）與落盤目標碟 WIC 信任鏈嚴格分界</strong>：Live 安裝器 ISO（<code>.live-desktop.iso</code>／<code>.live.iso</code>）本身以 <code>boot.conf</code> 載入<strong>未簽章 <code>bzImage</code></strong> 且<strong>無自動註冊</strong>，從 USB 開機跑安裝精靈前請先於韌體關閉 Secure Boot；寫入目標 SSD 的內嵌 WIC 與獨立 <code>.wic.zst</code> 才包含 <strong>UEFI Secure Boot PE 簽章 UKI</strong>、<strong>SHA-256 dm-verity</strong>（六分割區 GPT）與 ESP <code>PK/KEK/db</code> 註冊檔（<code>v1.0.0 GA</code> 正式版再加入 TPM2-LUKS PCR 7 + Signed PCR 11）。</li>
@@ -211,95 +191,58 @@
     </div>
   </section>
 
-  <section class="section section-alt cv-auto" id="choose">
+  <!-- Assets workbench -->
+  <section class="section-tight" id="assets" aria-labelledby="assets-title">
     <div class="wrap">
       <div class="section-head">
-        <span class="eyebrow">怎麼選</span>
-        <h2>先選用途，再選安裝方式</h2>
+        <h2 id="assets-title">選擇版本與機器目標下載</h2>
+        <p>六份直連 GitHub Release 的主要映像資產皆低於 2 GiB，可透過篩選器快速定位。</p>
       </div>
-      <div class="grid grid-3">
-        <article class="card">
-          <h3>試用桌面與開源 AI 工具鏈</h3>
-          <p>選桌面版的安裝器 ISO（<code>.live-desktop.iso</code>）。燒進 USB，開機跑圖形安裝精靈，選碟、確認、寫入、重開。</p>
-        </article>
-        <article class="card">
-          <h3>只要精簡 gateway 值班機</h3>
-          <p>選基礎版（精簡 Live，檔名含 <code>.live.</code>）。同樣的六分割區 A/B、UEFI Secure Boot、dm-verity 與桌面殼加 gateway，防火牆與桌面版相同、SSH 預設關閉；不含應用層、AI CLI 工具鏈、llama.cpp 與桌面版專屬的 <code>duduclaw-maint</code> 維護套件。</p>
-        </article>
-        <article class="card">
-          <h3>想直接寫進整顆碟</h3>
-          <p>選整碟映像（<code>.wic.zst</code>）。解壓之後以 <code>dd</code> 或 <code>bmaptool</code> 寫進目標硬碟，跳過安裝精靈。</p>
-        </article>
-      </div>
-      <p style="margin-top:20px;color:var(--muted)">機器維度也要選對：<code>duduclaw-qemux86-64</code> 是 QEMU 測試目標，v0.6.0 桌面映像已於 QEMU OVMF 驗證 Secure Boot 與 dm-verity 開機；<code>duduclaw-genericx86-64</code> 是真實硬體目標（Intel N305／AMD Ryzen 7 8845HS），在 QEMU 上開不起來，實機開機與 iGPU Vulkan 效能列於待實體機覆核清單。</p>
-    </div>
-  </section>
-
-  <!-- assets -->
-  <section class="section" id="assets">
-    <div class="wrap">
-      <div class="section-head">
-        <span class="eyebrow">資產</span>
-        <h2>下載現行公開版 v0.6.0 資產</h2>
-        <p>下面六列全部直連已公開且經校驗之 <code>v0.6.0</code> GitHub Release 主要映像網址（每份皆低於 2 GiB，零 404）。待 <code>v1.0.0 GA</code> 完成法務與資安收斂正式發版後，本區塊將切換至 <code>v1.0.0</code>。</p>
-      </div>
-
-      <p class="dl-notice">
-        <svg class="icon" aria-hidden="true"><use href="#i-disk"></use></svg>
-        <span>這些是 276 MiB 到 1.94 GiB 的映像檔，建議在電腦上下載並寫入隨身碟。</span>
-      </p>
 
       <div class="selector needs-js" data-selector>
-        <div class="selector-row">
-          <span class="label" id="lbl-edition">版本</span>
-          <div class="chipset" role="group" aria-labelledby="lbl-edition">
-            <button class="chip" type="button" data-group="edition" data-value="desktop" aria-pressed="true">桌面版</button>
-            <button class="chip" type="button" data-group="edition" data-value="base" aria-pressed="false">基礎版（精簡 Live）</button>
+        <div class="selector-group">
+          <span class="selector-label" id="lbl-edition">版本</span>
+          <div class="segmented" role="group" aria-labelledby="lbl-edition">
+            <button class="seg-btn" type="button" data-group="edition" data-value="desktop" aria-pressed="true" data-track-event="os_filter_select" data-track-props='{"group":"edition","value":"desktop"}'>桌面版</button>
+            <button class="seg-btn" type="button" data-group="edition" data-value="base" aria-pressed="false" data-track-event="os_filter_select" data-track-props='{"group":"edition","value":"base"}'>基礎版</button>
           </div>
         </div>
-        <div class="selector-row">
-          <span class="label" id="lbl-form">形式</span>
-          <div class="chipset" role="group" aria-labelledby="lbl-form">
-            <button class="chip" type="button" data-group="form" data-value="iso" aria-pressed="true">安裝器 ISO</button>
-            <button class="chip" type="button" data-group="form" data-value="wic" aria-pressed="false">整碟映像</button>
+        <div class="selector-group">
+          <span class="selector-label" id="lbl-form">形式</span>
+          <div class="segmented" role="group" aria-labelledby="lbl-form">
+            <button class="seg-btn" type="button" data-group="form" data-value="iso" aria-pressed="true" data-track-event="os_filter_select" data-track-props='{"group":"form","value":"iso"}'>安裝器 ISO</button>
+            <button class="seg-btn" type="button" data-group="form" data-value="wic" aria-pressed="false" data-track-event="os_filter_select" data-track-props='{"group":"form","value":"wic"}'>整碟 WIC</button>
           </div>
         </div>
-        <div class="selector-row">
-          <span class="label" id="lbl-machine">機器</span>
-          <div class="chipset" role="group" aria-labelledby="lbl-machine">
-            <button class="chip" type="button" data-group="machine" data-value="generic" aria-pressed="false">真實 x86-64 硬體</button>
-            <button class="chip" type="button" data-group="machine" data-value="qemu" aria-pressed="false">QEMU</button>
+        <div class="selector-group">
+          <span class="selector-label" id="lbl-machine">目標</span>
+          <div class="segmented" role="group" aria-labelledby="lbl-machine">
+            <button class="seg-btn" type="button" data-group="machine" data-value="generic" aria-pressed="false" data-track-event="os_filter_select" data-track-props='{"group":"machine","value":"generic"}'>真實硬體</button>
+            <button class="seg-btn" type="button" data-group="machine" data-value="qemu" aria-pressed="false" data-track-event="os_filter_select" data-track-props='{"group":"machine","value":"qemu"}'>QEMU</button>
           </div>
         </div>
-        <div class="selector-row">
-          <span class="label"></span>
-          <button class="btn btn-ghost btn-sm" type="button" data-selector-reset>顯示全部六個</button>
-        </div>
+        <button class="selector-reset" type="button" data-selector-reset data-track-event="os_filter_select" data-track-props='{"group":"reset","value":"all"}'>顯示全部六個</button>
       </div>
 
       <div class="asset-list" id="asset-list">
 
         <article class="asset" data-edition="desktop" data-form="iso" data-machine="generic">
           <div class="asset-meta">
-            <div class="badge-row">
-              <span class="pill pill-accent">桌面版</span>
-              <span class="pill">安裝器 ISO（未簽 Live 環境）</span>
-              <span class="pill pill-warn">真機目標，靜態驗證通過、列於待實體機覆核清單</span>
-            </div>
+            <p class="asset-kicker">桌面版 · 安裝器 ISO · 真實硬體目標（靜態驗證通過，實機待覆核）</p>
             <p class="asset-name">duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso</p>
             <p class="asset-sub">
               <span>1.94 GiB（2,083,520,512 bytes）</span>
-              <span>duduclaw-genericx86-64</span>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso.sha256" rel="noopener">.sha256</a>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso.minisig" rel="noopener">.minisig</a>
+              <span><code>duduclaw-genericx86-64</code></span>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso.sha256" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"iso","machine":"generic","kind":"sha256","version":"v0.6.0"}'>.sha256</a>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso.minisig" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"iso","machine":"generic","kind":"minisig","version":"v0.6.0"}'>.minisig</a>
             </p>
           </div>
           <div class="asset-actions">
-            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso" rel="noopener">
+            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"iso","machine":"generic","kind":"image","version":"v0.6.0"}'>
               <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-              下載 ISO
+              下載桌面版 ISO
             </a>
-            <button class="btn btn-ghost btn-sm needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso">
+            <button class="copy-link-btn needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso" data-track-event="os_copy_asset_url" data-track-props='{"edition":"desktop","form":"iso","machine":"generic","source":"asset_card"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製連結</span>
             </button>
@@ -308,25 +251,21 @@
 
         <article class="asset" data-edition="desktop" data-form="iso" data-machine="qemu">
           <div class="asset-meta">
-            <div class="badge-row">
-              <span class="pill pill-accent">桌面版</span>
-              <span class="pill">安裝器 ISO（未簽 Live 環境）</span>
-              <span class="pill pill-ok">內嵌 WIC 逐位元組核對通過</span>
-            </div>
+            <p class="asset-kicker">桌面版 · 安裝器 ISO · QEMU 目標（內嵌 WIC 逐位元組核對通過）</p>
             <p class="asset-name">duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso</p>
             <p class="asset-sub">
               <span>1.93 GiB（2,072,322,048 bytes）</span>
-              <span>duduclaw-qemux86-64</span>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso.sha256" rel="noopener">.sha256</a>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso.minisig" rel="noopener">.minisig</a>
+              <span><code>duduclaw-qemux86-64</code></span>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso.sha256" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"iso","machine":"qemu","kind":"sha256","version":"v0.6.0"}'>.sha256</a>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso.minisig" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"iso","machine":"qemu","kind":"minisig","version":"v0.6.0"}'>.minisig</a>
             </p>
           </div>
           <div class="asset-actions">
-            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso" rel="noopener">
+            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"iso","machine":"qemu","kind":"image","version":"v0.6.0"}'>
               <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-              下載 ISO
+              下載 QEMU ISO
             </a>
-            <button class="btn btn-ghost btn-sm needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso">
+            <button class="copy-link-btn needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.live-desktop.iso" data-track-event="os_copy_asset_url" data-track-props='{"edition":"desktop","form":"iso","machine":"qemu","source":"asset_card"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製連結</span>
             </button>
@@ -335,25 +274,21 @@
 
         <article class="asset" data-edition="desktop" data-form="wic" data-machine="generic">
           <div class="asset-meta">
-            <div class="badge-row">
-              <span class="pill pill-accent">桌面版</span>
-              <span class="pill">整碟映像 WIC（Secure Boot＋dm-verity）</span>
-              <span class="pill pill-warn">真機目標，靜態信任鏈通過、列於待實體機覆核清單</span>
-            </div>
+            <p class="asset-kicker">桌面版 · 整碟映像 · 真實硬體目標（靜態信任鏈通過，實機待覆核）</p>
             <p class="asset-name">duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst</p>
             <p class="asset-sub">
               <span>1.68 GiB（1,804,053,696 bytes）</span>
-              <span>duduclaw-genericx86-64</span>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst.sha256" rel="noopener">.sha256</a>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst.minisig" rel="noopener">.minisig</a>
+              <span><code>duduclaw-genericx86-64</code></span>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst.sha256" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"wic","machine":"generic","kind":"sha256","version":"v0.6.0"}'>.sha256</a>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst.minisig" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"wic","machine":"generic","kind":"minisig","version":"v0.6.0"}'>.minisig</a>
             </p>
           </div>
           <div class="asset-actions">
-            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst" rel="noopener">
+            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"wic","machine":"generic","kind":"image","version":"v0.6.0"}'>
               <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-              下載映像
+              下載整碟映像
             </a>
-            <button class="btn btn-ghost btn-sm needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst">
+            <button class="copy-link-btn needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic.zst" data-track-event="os_copy_asset_url" data-track-props='{"edition":"desktop","form":"wic","machine":"generic","source":"asset_card"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製連結</span>
             </button>
@@ -362,25 +297,21 @@
 
         <article class="asset" data-edition="desktop" data-form="wic" data-machine="qemu">
           <div class="asset-meta">
-            <div class="badge-row">
-              <span class="pill pill-accent">桌面版</span>
-              <span class="pill">整碟映像 WIC（Secure Boot＋dm-verity）</span>
-              <span class="pill pill-ok">QEMU OVMF 開機驗證通過</span>
-            </div>
+            <p class="asset-kicker">桌面版 · 整碟映像 · QEMU 目標（QEMU OVMF 開機驗證通過）</p>
             <p class="asset-name">duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst</p>
             <p class="asset-sub">
               <span>1.68 GiB（1,799,762,763 bytes）</span>
-              <span>duduclaw-qemux86-64</span>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst.sha256" rel="noopener">.sha256</a>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst.minisig" rel="noopener">.minisig</a>
+              <span><code>duduclaw-qemux86-64</code></span>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst.sha256" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"wic","machine":"qemu","kind":"sha256","version":"v0.6.0"}'>.sha256</a>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst.minisig" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"wic","machine":"qemu","kind":"minisig","version":"v0.6.0"}'>.minisig</a>
             </p>
           </div>
           <div class="asset-actions">
-            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst" rel="noopener">
+            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"desktop","form":"wic","machine":"qemu","kind":"image","version":"v0.6.0"}'>
               <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-              下載映像
+              下載 QEMU 映像
             </a>
-            <button class="btn btn-ghost btn-sm needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst">
+            <button class="copy-link-btn needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-qemux86-64-v0.6.0.wic.zst" data-track-event="os_copy_asset_url" data-track-props='{"edition":"desktop","form":"wic","machine":"qemu","source":"asset_card"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製連結</span>
             </button>
@@ -389,25 +320,21 @@
 
         <article class="asset" data-edition="base" data-form="iso" data-machine="generic">
           <div class="asset-meta">
-            <div class="badge-row">
-              <span class="pill">基礎版（精簡 Live，不含 duduclaw-maint）</span>
-              <span class="pill">安裝器 ISO（未簽 Live 環境）</span>
-              <span class="pill pill-warn">真機目標，靜態驗證通過、列於待實體機覆核清單</span>
-            </div>
+            <p class="asset-kicker">基礎版（精簡 Live） · 安裝器 ISO · 真實硬體目標（靜態驗證通過，實機待覆核）</p>
             <p class="asset-name">duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso</p>
             <p class="asset-sub">
               <span>543 MiB（569,376,768 bytes）</span>
-              <span>duduclaw-genericx86-64</span>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso.sha256" rel="noopener">.sha256</a>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso.minisig" rel="noopener">.minisig</a>
+              <span><code>duduclaw-genericx86-64</code></span>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso.sha256" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"base","form":"iso","machine":"generic","kind":"sha256","version":"v0.6.0"}'>.sha256</a>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso.minisig" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"base","form":"iso","machine":"generic","kind":"minisig","version":"v0.6.0"}'>.minisig</a>
             </p>
           </div>
           <div class="asset-actions">
-            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso" rel="noopener">
+            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"base","form":"iso","machine":"generic","kind":"image","version":"v0.6.0"}'>
               <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-              下載 ISO
+              下載基礎版 ISO
             </a>
-            <button class="btn btn-ghost btn-sm needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso">
+            <button class="copy-link-btn needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.iso" data-track-event="os_copy_asset_url" data-track-props='{"edition":"base","form":"iso","machine":"generic","source":"asset_card"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製連結</span>
             </button>
@@ -416,25 +343,21 @@
 
         <article class="asset" data-edition="base" data-form="wic" data-machine="generic">
           <div class="asset-meta">
-            <div class="badge-row">
-              <span class="pill">基礎版（精簡 Live，不含 duduclaw-maint）</span>
-              <span class="pill">整碟映像 WIC（Secure Boot＋dm-verity）</span>
-              <span class="pill pill-warn">真機目標，靜態信任鏈通過、列於待實體機覆核清單</span>
-            </div>
+            <p class="asset-kicker">基礎版（精簡 Live） · 整碟映像 · 真實硬體目標（靜態信任鏈通過，實機待覆核）</p>
             <p class="asset-name">duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst</p>
             <p class="asset-sub">
               <span>276 MiB（289,843,922 bytes）</span>
-              <span>duduclaw-genericx86-64</span>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst.sha256" rel="noopener">.sha256</a>
-              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst.minisig" rel="noopener">.minisig</a>
+              <span><code>duduclaw-genericx86-64</code></span>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst.sha256" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"base","form":"wic","machine":"generic","kind":"sha256","version":"v0.6.0"}'>.sha256</a>
+              <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst.minisig" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"base","form":"wic","machine":"generic","kind":"minisig","version":"v0.6.0"}'>.minisig</a>
             </p>
           </div>
           <div class="asset-actions">
-            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst" rel="noopener">
+            <a class="btn btn-primary" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst" rel="noopener" data-track-event="os_download_asset" data-track-props='{"edition":"base","form":"wic","machine":"generic","kind":"image","version":"v0.6.0"}'>
               <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-              下載映像
+              下載基礎版映像
             </a>
-            <button class="btn btn-ghost btn-sm needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst">
+            <button class="copy-link-btn needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live.wic.zst" data-track-event="os_copy_asset_url" data-track-props='{"edition":"base","form":"wic","machine":"generic","source":"asset_card"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製連結</span>
             </button>
@@ -443,6 +366,9 @@
 
       </div>
 
+      <p class="empty-note" id="asset-empty" hidden>目前篩選條件沒有對應資產。v0.6.0 基礎版（精簡 Live）僅提供真實 x86-64 硬體目標（無 QEMU 基礎版映像）。</p>
+
+      <p class="caption">三組目標另附 A/B OTA 所需的 <code>.slot-b.efi</code>、<code>.verity-x86-64.raw</code>、<code>.verity-x86-64.roothash</code>、<code>.manifest.json</code> 與總表 <code>SHA256SUMS</code> / <code>SHA256SUMS.minisig</code>，全部 53 份資產列於 <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/tag/v0.6.0" rel="noopener">v0.6.0 GitHub Release 頁</a>。</p>
 
       <section class="qr-card" aria-labelledby="qr-title">
         <div class="qr-frame">
@@ -459,39 +385,29 @@
         </div>
         <div class="qr-body">
           <h3 id="qr-title">用手機帶走下載連結</h3>
-          <p>這張 QR Code 編碼的是目前公開版 v0.6.0 預設推薦資產之直連網址：桌面版安裝器 ISO、真實 x86-64 硬體目標（1.94 GiB）。手機掃描存檔後再於電腦開啟下載；待 v1.0.0 GA 正式發版後將以 <code>segno 1.6.6</code> 重生切換。</p>
+          <p>此 QR code 指向桌面版安裝器 ISO（真實 x86-64 硬體目標，1.94 GiB）。建議先掃碼保存網址，再到準備燒錄隨身碟的電腦開啟下載。</p>
           <p class="qr-file">duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso</p>
-          <button class="btn btn-ghost btn-sm needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso">
+          <button class="copy-link-btn needs-js-inline" type="button" data-copy-url="https://github.com/zhixuli0406/DuDuClaw-OS/releases/download/v0.6.0/duduclaw-os-duduclaw-genericx86-64-v0.6.0.live-desktop.iso" data-track-event="os_copy_asset_url" data-track-props='{"edition":"desktop","form":"iso","machine":"generic","source":"qr_card"}'>
             <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
-            <span data-copy-label>複製連結</span>
+            <span data-copy-label>複製下載連結</span>
           </button>
         </div>
       </section>
-
-      <p class="empty-note" id="asset-empty" hidden>目前的篩選沒有對應的資產。基礎版（精簡 Live）僅提供真實 x86-64 硬體目標（無 QEMU 基礎版映像）。</p>
-
-      <p style="margin-top:20px;color:var(--muted);font-size:14.5px">三組目標另附 A/B OTA 所需的 <code>.slot-b.efi</code>、<code>.verity-x86-64.raw</code>、<code>.verity-x86-64.roothash</code>、<code>.manifest.json</code> 與總表 <code>SHA256SUMS</code>／<code>SHA256SUMS.minisig</code>，全部資產列在 <a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/tag/v0.6.0" rel="noopener">v0.6.0 Release 頁</a>。</p>
     </div>
   </section>
 
-  <!-- how to choose -->
-  <!-- verify -->
-  <section class="section cv-auto" id="verify">
+  <!-- Verification -->
+  <section class="section section-rule cv-auto" id="verify" aria-labelledby="verify-title">
     <div class="wrap">
       <div class="section-head">
-        <span class="eyebrow">先驗簽再燒</span>
-        <h2>確認你拿到的就是我們發布的</h2>
-        <p>檔案是從 GitHub 的伺服器下載的。驗簽是你自己確認手上這份位元組，就是我們簽出去的那一份。</p>
+        <h2 id="verify-title">先驗簽再寫入裝置</h2>
+        <p>所有 v0.6.0 二進位與映像檔均附獨立 <code>.sha256</code> 與 <code>.minisig</code>，<code>.manifest.json</code> 附 <code>.minisig</code> 且雜湊收錄於已簽章之 <code>SHA256SUMS</code>。公鑰自 v0.1.0 起固定為同一把。</p>
       </div>
 
-      <div class="card" style="margin-bottom:20px">
-        <h3 class="card-title">
-          <svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg>
-          minisign 公鑰
-        </h3>
-        <p style="color:var(--muted);margin:8px 0 14px">現行公開版 v0.6.0（與 v0.1.0 至 v0.5.0）以及規劃發行的 v1.0.0 GA 資產與 <code>SHA256SUMS</code> 共用同一把公鑰。</p>
-        <div class="code key-block">
-          <button class="copy-btn" type="button" data-copy="minisign-key">
+      <div class="surface-block" style="margin-bottom:24px">
+        <h3>釘選 minisign 公鑰</h3>
+        <div class="code key-block" style="margin-top:12px">
+          <button class="copy-btn" type="button" data-copy="minisign-key" data-track-event="os_copy_verify_cmd" data-track-props='{"cmd_id":"minisign_key"}'>
             <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
             <span data-copy-label>複製</span>
           </button>
@@ -500,22 +416,22 @@
       </div>
 
       <div class="grid grid-2">
-        <div class="card">
-          <h3>驗簽章</h3>
-          <p style="color:var(--muted);margin:8px 0 14px">把 <code>&lt;檔案&gt;</code> 換成你下載的檔名，同目錄要有對應的 <code>.minisig</code>。</p>
-          <div class="code">
-            <button class="copy-btn" type="button" data-copy="cmd-minisign">
+        <div class="feature-item">
+          <h3>驗證 minisign 簽章</h3>
+          <p>將 <code>&lt;檔案&gt;</code> 換成下載檔名，同目錄須放置對應的 <code>.minisig</code>。</p>
+          <div class="code" style="margin-top:12px">
+            <button class="copy-btn" type="button" data-copy="cmd-minisign" data-track-event="os_copy_verify_cmd" data-track-props='{"cmd_id":"verify_minisign"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製</span>
             </button>
             <pre><code id="cmd-minisign">minisign -V -P RWQyI00ugZ/+WVisQ2ZnKeTqFs8Ze8h2X11FO9Z8le0YubFMXYTwQD7n -m &lt;檔案&gt;</code></pre>
           </div>
         </div>
-        <div class="card">
-          <h3>驗 SHA-256</h3>
-          <p style="color:var(--muted);margin:8px 0 14px">同目錄要有對應的 <code>.sha256</code>。Linux 上把 <code>shasum -a 256</code> 換成 <code>sha256sum</code>。</p>
-          <div class="code">
-            <button class="copy-btn" type="button" data-copy="cmd-sha">
+        <div class="feature-item">
+          <h3>驗證 SHA-256 雜湊</h3>
+          <p>同目錄須放置對應的 <code>.sha256</code>；Linux 環境請將 <code>shasum -a 256</code> 換成 <code>sha256sum</code>。</p>
+          <div class="code" style="margin-top:12px">
+            <button class="copy-btn" type="button" data-copy="cmd-sha" data-track-event="os_copy_verify_cmd" data-track-props='{"cmd_id":"verify_sha256"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製</span>
             </button>
@@ -526,21 +442,20 @@
     </div>
   </section>
 
-  <!-- flashing -->
-  <section class="section section-alt cv-auto" id="flash">
+  <!-- Flashing -->
+  <section class="section section-rule cv-auto" id="flash" aria-labelledby="flash-title">
     <div class="wrap">
       <div class="section-head">
-        <span class="eyebrow">燒錄</span>
-        <h2>寫進 USB 或硬碟</h2>
-        <p><code>dd</code> 會把目標裝置整個覆蓋掉。下指令之前先用 <code>lsblk</code> 或 <code>diskutil list</code> 確認 <code>/dev/sdX</code> 是你要寫的那一顆。</p>
+        <h2 id="flash-title">寫入隨身碟或目標硬碟</h2>
+        <p><code>dd</code> 會覆蓋整個目標裝置。操作前請先以 <code>lsblk</code> 或 <code>diskutil list</code> 確認目標路徑並做好備份。</p>
       </div>
 
       <div class="grid grid-2">
-        <div class="card">
-          <h3>安裝器 ISO 寫進 USB</h3>
-          <p style="color:var(--muted);margin:8px 0 14px">或者用 balenaEtcher 這類圖形工具，選檔案、選隨身碟、按開始。</p>
-          <div class="code">
-            <button class="copy-btn" type="button" data-copy="cmd-dd-iso">
+        <div class="feature-item">
+          <h3>安裝器 ISO 寫入 USB</h3>
+          <p>亦可使用 balenaEtcher 等圖形燒錄工具選取 ISO 寫入隨身碟。</p>
+          <div class="code" style="margin-top:12px">
+            <button class="copy-btn" type="button" data-copy="cmd-dd-iso" data-track-event="os_copy_verify_cmd" data-track-props='{"cmd_id":"flash_iso"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製</span>
             </button>
@@ -548,11 +463,11 @@
    of=/dev/sdX bs=4M conv=fsync status=progress</code></pre>
           </div>
         </div>
-        <div class="card">
-          <h3>整碟映像寫進硬碟</h3>
-          <p style="color:var(--muted);margin:8px 0 14px">先解壓再寫。用 <code>bmaptool copy</code> 也可以，會跳過空區塊。</p>
-          <div class="code">
-            <button class="copy-btn" type="button" data-copy="cmd-dd-wic">
+        <div class="feature-item">
+          <h3>整碟 WIC 映像寫入硬碟</h3>
+          <p>先以 <code>--long=27</code> 解壓再寫入，或使用 <code>bmaptool copy</code> 跳過空白區塊。</p>
+          <div class="code" style="margin-top:12px">
+            <button class="copy-btn" type="button" data-copy="cmd-dd-wic" data-track-event="os_copy_verify_cmd" data-track-props='{"cmd_id":"flash_wic"}'>
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
               <span data-copy-label>複製</span>
             </button>
@@ -563,76 +478,46 @@ dd if=duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic \
         </div>
       </div>
 
-      <ol class="steps-list" style="margin-top:24px">
-        <li><strong>zstd 視窗參數</strong>：映像用 <code>--long=27</code> 壓縮（各 <code>.manifest.json</code> 亦有 <code>decompress_hint</code>），解壓指令為 <code>zstd -d --long=27</code>。</li>
-        <li><strong>目標機開機設定</strong>：韌體切到 UEFI 開機。若使用 <strong>Live 安裝器 ISO</strong>，ISO 本身的 <code>boot.conf</code> 載入未簽 <code>bzImage</code> 且不含自動註冊，開機跑安裝精靈前請先於韌體關閉 Secure Boot；安裝器寫入目標硬碟的<strong>內嵌 WIC</strong>（以及直接燒錄的 <code>.wic.zst</code>）包含 UEFI Secure Boot PE 簽章 UKI、dm-verity 與 ESP <code>PK/KEK/db</code> 註冊檔（<code>v1.0.0 GA</code> 正式版再加入 TPM2-LUKS PCR 7 + Signed PCR 11），改從目標硬碟首開時可於 Setup Mode 自動註冊自簽金鑰（若不註冊亦可維持關閉 Secure Boot）。</li>
-        <li><strong>安裝流程</strong>：ISO 開機後是圖形安裝精靈，選碟、確認、看寫入進度、重開。第一次開機接著跑首次設定精靈。</li>
+      <ol class="steps-list">
+        <li><strong>zstd 解壓參數</strong>：整碟映像使用 <code>--long=27</code> 壓縮（各 <code>.manifest.json</code> 亦有 <code>decompress_hint</code>），解壓請執行 <code>zstd -d --long=27</code>。</li>
+        <li><strong>UEFI 與 Secure Boot 切換邊界</strong>：Live 安裝器 ISO 本身以 <code>boot.conf</code> 載入未簽 <code>bzImage</code> 且不含自動註冊，從 USB 開機跑安裝精靈前請於韌體關閉 Secure Boot；寫入目標碟的內嵌 WIC 與獨立 <code>.wic.zst</code> 含 PE 簽章 UKI、dm-verity 與 ESP <code>PK/KEK/db</code> 註冊檔，切回硬碟首開時可於 Setup Mode 自動註冊或維持關閉。</li>
+        <li><strong>機器目標不可混用</strong>：<code>duduclaw-qemux86-64</code> 專供 QEMU 測試（已通過 QEMU OVMF 開機驗證）；<code>duduclaw-genericx86-64</code> 供真實 x86-64 硬體使用，在 QEMU 上無法開機，本版已完成靜態信任鏈查核與封裝，實機開機尚待覆核。</li>
       </ol>
     </div>
   </section>
 
-  <!-- hardware reminder -->
-  <section class="section cv-auto" id="hardware">
+  <!-- Rollback & changelog -->
+  <section class="section section-rule cv-auto" id="rollback" aria-labelledby="rollback-title">
     <div class="wrap">
       <div class="section-head">
-        <span class="eyebrow">硬體</span>
-        <h2>三個硬性條件</h2>
+        <h2 id="rollback-title">舊版與變更紀錄</h2>
       </div>
-      <div class="grid grid-3">
-        <article class="card">
-          <span class="card-icon"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-cpu"></use></svg></span>
-          <h3>x86-64 且支援 AVX2</h3>
-          <p>Intel Haswell（2013 年）以後、Intel N100 / N200 / N305、AMD Excavator（2015 年）以後與 Zen 全系。arm64 機器不能用。</p>
-        </article>
-        <article class="card">
-          <span class="card-icon"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-power"></use></svg></span>
-          <h3>UEFI 開機</h3>
-          <p>Live 安裝器 ISO 為未簽 <code>bzImage</code>（無自動註冊），開 USB 安裝時須先關閉 Secure Boot；寫入目標碟的 WIC 映像含 PE 簽章 UKI 與 <code>PK/KEK/db</code>（v1.0.0 GA 候選另含 TPM2-LUKS PCR 7 + Signed PCR 11），可於 Setup Mode 首開自動註冊或維持關閉。</p>
-        </article>
-        <article class="card">
-          <span class="card-icon"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-disk"></use></svg></span>
-          <h3>SSD</h3>
-          <p>最低 4 GB 記憶體與 64 GB SSD；建議 8 GB 與 128 GB。</p>
-        </article>
-      </div>
-      <p style="margin-top:24px">
-        <a class="btn btn-ghost" href="docs/os/guides/hardware-requirements/">
-          硬體需求指南
-          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow"></use></svg>
-        </a>
-      </p>
-    </div>
-  </section>
-
-  <!-- rollback -->
-  <section class="section section-alt cv-auto" id="rollback">
-    <div class="wrap">
       <div class="grid grid-2">
-        <article class="card">
-          <h3>要回舊版</h3>
-          <p style="margin:8px 0 16px">v0.5.0（2026-12-23 發布，內嵌平台 1.88.0）與更早的版本仍然留在 Releases，驗簽方式與釘選公鑰相同。開過 v0.4.0 以上映像的裝置不能經 A/B 更新退回 <code>1.73.4-y1-bringup</code> 以下版本；四分割區舊機進入六分割區 v0.6.0 佈局須重新安裝。</p>
-          <a class="btn btn-ghost" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/tag/v0.5.0" rel="noopener">
-            v0.5.0 Release
-            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-external"></use></svg>
-          </a>
+        <article class="feature-item">
+          <h3>需要退回舊版</h3>
+          <p>v0.5.0（2026-12-23，內嵌平台 1.88.0）與更早版本皆保留於 Releases，驗簽方式與釘選公鑰相同；四分割區舊機與六分割區佈局不可直接跨版 A/B 退回。</p>
+          <p><a class="inline-link" href="https://github.com/zhixuli0406/DuDuClaw-OS/releases/tag/v0.5.0" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"rollback"}'>前往 v0.5.0 Release<svg class="icon icon-sm" aria-hidden="true"><use href="#i-external"></use></svg></a></p>
         </article>
-        <article class="card">
-          <h3>這版改了什麼</h3>
-          <p style="margin:8px 0 16px">每個版本的變更、已知問題與升級注意事項都記在 CHANGELOG。</p>
-          <a class="btn btn-ghost" href="https://github.com/zhixuli0406/DuDuClaw-OS/blob/main/CHANGELOG.md" rel="noopener">
-            CHANGELOG
-            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-external"></use></svg>
-          </a>
+        <article class="feature-item">
+          <h3>檢視完整變更紀錄</h3>
+          <p>各版本的工程變更、同步基準與已知限制皆收錄於 CHANGELOG 與文件站。</p>
+          <p><a class="inline-link" href="docs/os/changelog/" data-track-event="outbound_docs" data-track-props='{"placement":"download_rollback"}'>閱讀文件站 CHANGELOG<svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow"></use></svg></a></p>
         </article>
       </div>
     </div>
   </section>
 
+  <!-- Closing single-CTA -->
   <section class="cta" aria-labelledby="download-next-title">
-    <div class="wrap cta-inner">
-      <h2 id="download-next-title">下載後，從驗簽與入門指南開始</h2>
-      <p>請先備份、確認目標碟、Live ISO／WIC 信任鏈邊界與待實體機覆核清單。遇到問題時附上版本與機器目標，方便追蹤。</p>
-      <div class="hero-cta"><a class="btn btn-primary" href="docs/os/readme/">閱讀入門文件</a><a class="btn btn-ghost" href="https://github.com/zhixuli0406/DuDuClaw-OS/issues" rel="noopener">回報試用問題</a></div>
+    <div class="wrap">
+      <div class="cta-inner bar">
+        <h2 id="download-next-title">完成驗簽後，從入門文件開始</h2>
+        <p>首次開機、硬體門檻與 AI 工具鏈授權步驟都整理在三語文件站；若於試用過程遇到問題，請附上映像版號與機器目標至 GitHub Issues 回報。</p>
+        <div class="cta-links">
+          <a class="btn btn-primary" href="docs/os/readme/" data-track-event="outbound_docs" data-track-props='{"placement":"download_cta"}'>閱讀入門文件</a>
+          <a class="inline-link" href="https://github.com/zhixuli0406/DuDuClaw-OS/issues" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"download_cta"}'>回報試用問題</a>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -646,34 +531,34 @@ dd if=duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic \
           <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#mark-os"></use></svg>
           <span>DuDuClaw OS</span>
         </a>
-        <p>嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Systems &amp; Security 產品線下，DuDuClaw 的專用值班機與核心隔離基座，基座為 Yocto Project 6.0 「wrynose」。</p>
+        <p>嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Systems &amp; Security 產品線下，DuDuClaw 的專用值班機與核心隔離基座，基座為 Yocto Project 6.0「wrynose」。</p>
       </div>
       <div>
         <h4>專案</h4>
         <ul>
-          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener">GitHub</a></li>
-          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases" rel="noopener">Releases</a></li>
-          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS/blob/main/CHANGELOG.md" rel="noopener">CHANGELOG</a></li>
-          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS/blob/main/LICENSE" rel="noopener">Apache-2.0 授權</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>GitHub</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>Releases</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS/blob/main/CHANGELOG.md" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>CHANGELOG</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS/blob/main/LICENSE" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>Apache-2.0 授權</a></li>
         </ul>
       </div>
       <div>
         <h4>文件</h4>
         <ul>
-          <li><a href="docs/os/readme/">OS README</a></li>
-          <li><a href="docs/">文件索引</a></li>
-          <li><a href="docs/os/guides/ai-runtimes/">AI runtimes 指南</a></li>
-          <li><a href="docs/os/security/">SECURITY.md</a></li>
+          <li><a href="docs/os/readme/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>OS README</a></li>
+          <li><a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>文件索引</a></li>
+          <li><a href="docs/os/guides/ai-runtimes/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>AI runtimes 指南</a></li>
+          <li><a href="docs/os/security/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>SECURITY.md</a></li>
         </ul>
       </div>
       <div>
         <h4>產品線</h4>
         <ul>
-          <li><a href="https://duduclaw.dudustudio.monster/" rel="noopener">DuDuClaw 平台</a></li>
-          <li><a href="https://vettalon.dudustudio.monster/" rel="noopener">Vettalon</a></li>
-          <li><a href="https://github.com/zhixuli0406/DuDuClaw" rel="noopener">平台 GitHub</a></li>
-          <li><a href="docs/os/guides/hardware-requirements/">硬體需求</a></li>
-          <li><a href="docs/os/guides/app-compat/">app 相容層</a></li>
+          <li><a href="https://duduclaw.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"duduclaw","placement":"footer"}'>DuDuClaw 平台</a></li>
+          <li><a href="https://vettalon.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"vettalon","placement":"footer"}'>Vettalon</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>平台 GitHub</a></li>
+          <li><a href="docs/os/guides/hardware-requirements/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>硬體需求</a></li>
+          <li><a href="docs/os/guides/app-compat/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>app 相容層</a></li>
           <li><a href="index.html">首頁</a></li>
         </ul>
       </div>
@@ -684,16 +569,17 @@ dd if=duduclaw-os-duduclaw-genericx86-64-v0.6.0.wic \
     </div>
     <p class="footer-legal">
       <span>© 2026 嘟嘟數位科技有限公司</span>
-      <span>DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 <code>/usr/share/licenses</code>、SPDX SBOM 與 <code>WRITTEN-OFFER.txt</code>；站點字型 Nunito Sans 採自託管 <a href="assets/fonts/OFL.txt">OFL-1.1</a>）</span>
+      <span>DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 <code>/usr/share/licenses</code>、SPDX SBOM 與 <code>WRITTEN-OFFER.txt</code>；站點字型 Uncut Sans 採自託管 <a href="assets/fonts/UncutSans-LICENSE.txt">OFL-1.1</a>）</span>
       <span>OS 預設外連端點：GitHub Releases、Flathub 線上安裝、商業授權模式下之控制平面（開源模式不強制外連）</span>
       <span>Linux® 是 Linus Torvalds 的註冊商標</span>
-      <a href="https://www.dudustudio.monster/privacy.html" rel="noopener">隱私權政策</a>
-      <a href="https://www.dudustudio.monster/terms.html" rel="noopener">服務條款</a>
-      <a href="https://www.dudustudio.monster/" rel="noopener">公司網站</a>
+      <a href="privacy.html">隱私權政策</a>
+      <a href="https://www.dudustudio.monster/terms.html" rel="noopener" data-utm-skip="true">服務條款</a>
+      <a href="https://www.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"company","placement":"footer"}'>公司網站</a>
     </p>
   </div>
 </footer>
 
 <script src="assets/js/site.js"></script>
+<script src="assets/js/analytics-events.js" defer></script>
 </body>
 </html>

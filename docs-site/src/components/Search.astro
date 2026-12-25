@@ -1,0 +1,613 @@
+---
+/**
+ * CSP-strict pure-JS static documentation search component.
+ * Replaces Starlight's WebAssembly-based Pagefind UI so the entire site runs
+ * under `script-src 'self' https://plausible.io` with zero `unsafe-inline`
+ * and zero `wasm-unsafe-eval`.
+ */
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const rest = Astro.url.pathname.startsWith(base) ? Astro.url.pathname.slice(base.length) : '';
+const locale = rest.startsWith('en/') ? 'en' : rest.startsWith('ja/') ? 'ja' : 'zh-TW';
+
+const copy = {
+  'zh-TW': {
+    label: '搜尋',
+    placeholder: '搜尋文件…',
+    cancel: '取消',
+    clear: '清除',
+    ctrlKey: 'Ctrl',
+    prompt: '輸入關鍵字搜尋繁體中文文件（支援標題與內文檢索，於瀏覽器本機比對靜態索引）。',
+    loading: '載入本機搜尋索引中…',
+    zeroResults: '找不到與「{query}」相符的文件。',
+    manyResults: '找到 {count} 筆結果',
+    oneResult: '找到 1 筆結果',
+    error: '無法載入搜尋索引，請稍後再試。',
+    devHint: '開發模式未產生靜態索引，請執行 npm run build 與 npm run preview 檢視搜尋。',
+  },
+  en: {
+    label: 'Search',
+    placeholder: 'Search documentation...',
+    cancel: 'Cancel',
+    clear: 'Clear',
+    ctrlKey: 'Ctrl',
+    prompt: 'Type keywords to search the English documentation locally against the static index.',
+    loading: 'Loading local search index...',
+    zeroResults: 'No documentation pages match "{query}".',
+    manyResults: '{count} results',
+    oneResult: '1 result',
+    error: 'Unable to load the search index. Please try again.',
+    devHint: 'Static search indexes are generated on build; run npm run build and npm run preview to test search.',
+  },
+  ja: {
+    label: '検索',
+    placeholder: 'ドキュメントを検索…',
+    cancel: 'キャンセル',
+    clear: 'クリア',
+    ctrlKey: 'Ctrl',
+    prompt: 'キーワードを入力して日本語ドキュメントをブラウザ内の静的インデックスから検索します。',
+    loading: '検索インデックスを読み込み中…',
+    zeroResults: '「{query}」に一致するドキュメントは見つかりませんでした。',
+    manyResults: '{count} 件の結果',
+    oneResult: '1 件の結果',
+    error: '検索インデックスを読み込めませんでした。',
+    devHint: '静的検索インデックスはビルド時に生成されます。npm run build と npm run preview で確認してください。',
+  },
+};
+
+const c = copy[locale];
+const indexUrl = `${base}search-index-${locale}.json`;
+---
+
+<site-search
+  class={Astro.props.class}
+  data-index-url={indexUrl}
+  data-locale={locale}
+  data-copy={JSON.stringify(c)}
+>
+  <button
+    data-open-modal
+    type="button"
+    aria-label={c.label}
+    aria-keyshortcuts="Control+K"
+  >
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M21.71 20.29 18 16.61A9 9 0 1 0 16.61 18l3.68 3.68a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.39ZM11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z" />
+    </svg>
+    <span class="sl-hidden md:sl-block" aria-hidden="true">{c.label}</span>
+    <kbd class="sl-hidden md:sl-flex" data-shortcut-kbd>
+      <kbd data-platform-key>{c.ctrlKey}</kbd><kbd>K</kbd>
+    </kbd>
+  </button>
+
+  <dialog aria-label={c.label}>
+    <div class="dialog-frame sl-flex">
+      <div class="ddc-search-bar">
+        <label class="sr-only" for="ddc-docs-search-input">{c.label}</label>
+        <svg class="ddc-search-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+          <path d="M21.71 20.29 18 16.61A9 9 0 1 0 16.61 18l3.68 3.68a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.39ZM11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z" />
+        </svg>
+        <input
+          id="ddc-docs-search-input"
+          type="search"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder={c.placeholder}
+          data-search-input
+        />
+        <button type="button" class="ddc-search-clear" data-clear-search hidden>{c.clear}</button>
+        <button type="button" class="ddc-search-close" data-close-modal>{c.cancel}</button>
+      </div>
+      <div class="ddc-search-status" role="status" aria-live="polite" data-search-status>{c.prompt}</div>
+      <ol class="ddc-search-results" data-search-results></ol>
+    </div>
+  </dialog>
+</site-search>
+
+<script>
+  interface SearchDoc {
+    u: string;
+    t: string;
+    d?: string;
+    h?: string[];
+    b?: string;
+  }
+
+  interface SearchCopy {
+    label: string;
+    placeholder: string;
+    cancel: string;
+    clear: string;
+    ctrlKey: string;
+    prompt: string;
+    loading: string;
+    zeroResults: string;
+    manyResults: string;
+    oneResult: string;
+    error: string;
+    devHint: string;
+  }
+
+  function tokenize(query: string): string[] {
+    return query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/u)
+      .filter(Boolean);
+  }
+
+  function scoreDoc(doc: SearchDoc, fullQuery: string, terms: string[]): { score: number; matchedHeading: string } {
+    const title = (doc.t || '').toLowerCase();
+    const desc = (doc.d || '').toLowerCase();
+    const headings = Array.isArray(doc.h) ? doc.h : [];
+    const headingsLower = headings.map((item) => item.toLowerCase());
+    const body = (doc.b || '').toLowerCase();
+    const combined = `${title}\n${headingsLower.join('\n')}\n${desc}\n${body}`;
+
+    for (const term of terms) {
+      if (!combined.includes(term)) {
+        return { score: 0, matchedHeading: '' };
+      }
+    }
+
+    let score = 0;
+    let matchedHeading = '';
+
+    if (fullQuery.length >= 2) {
+      if (title === fullQuery) score += 200;
+      else if (title.includes(fullQuery)) score += 120;
+      if (desc.includes(fullQuery)) score += 35;
+      if (body.includes(fullQuery)) score += 20;
+    }
+
+    for (const term of terms) {
+      const titlePos = title.indexOf(term);
+      if (titlePos !== -1) {
+        score += 45 + Math.max(0, 15 - titlePos);
+      }
+
+      for (let i = 0; i < headingsLower.length; i += 1) {
+        if (headingsLower[i].includes(term)) {
+          score += 28;
+          if (!matchedHeading) matchedHeading = headings[i];
+          break;
+        }
+      }
+
+      if (desc.includes(term)) {
+        score += 18;
+      }
+
+      const bodyPos = body.indexOf(term);
+      if (bodyPos !== -1) {
+        score += 10 + Math.max(0, 8 - Math.floor(bodyPos / 160));
+      }
+    }
+
+    return { score, matchedHeading };
+  }
+
+  function buildExcerpt(doc: SearchDoc, terms: string[]): string {
+    const source = (doc.b || doc.d || '').trim();
+    if (!source) return '';
+    const lower = source.toLowerCase();
+    let bestPos = -1;
+    for (const term of terms) {
+      const idx = lower.indexOf(term);
+      if (idx !== -1 && (bestPos === -1 || idx < bestPos)) {
+        bestPos = idx;
+      }
+    }
+    const maxLen = 180;
+    if (bestPos === -1 || source.length <= maxLen) {
+      return source.length > maxLen ? `${source.slice(0, maxLen).trimEnd()}…` : source;
+    }
+    const start = Math.max(0, bestPos - 48);
+    const end = Math.min(source.length, start + maxLen);
+    const prefix = start > 0 ? '…' : '';
+    const suffix = end < source.length ? '…' : '';
+    return `${prefix}${source.slice(start, end).trim()}${suffix}`;
+  }
+
+  function appendHighlighted(parent: HTMLElement, text: string, terms: string[]): void {
+    if (!text || terms.length === 0) {
+      parent.textContent = text;
+      return;
+    }
+    const escaped = [...terms]
+      .sort((a, b) => b.length - a.length)
+      .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const re = new RegExp(`(${escaped.join('|')})`, 'giu');
+    const parts = text.split(re);
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (!part) continue;
+      if (i % 2 === 1) {
+        const mark = document.createElement('mark');
+        mark.textContent = part;
+        parent.appendChild(mark);
+      } else {
+        parent.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+
+  class SiteSearch extends HTMLElement {
+    private docsPromise: Promise<SearchDoc[]> | null = null;
+    private docs: SearchDoc[] | null = null;
+    private copy: SearchCopy;
+
+    constructor() {
+      super();
+      this.copy = JSON.parse(this.dataset.copy || '{}') as SearchCopy;
+      const openBtn = this.querySelector<HTMLButtonElement>('button[data-open-modal]');
+      const closeBtn = this.querySelector<HTMLButtonElement>('button[data-close-modal]');
+      const clearBtn = this.querySelector<HTMLButtonElement>('button[data-clear-search]');
+      const dialog = this.querySelector<HTMLDialogElement>('dialog');
+      const dialogFrame = this.querySelector<HTMLElement>('.dialog-frame');
+      const input = this.querySelector<HTMLInputElement>('input[data-search-input]');
+      const statusEl = this.querySelector<HTMLElement>('[data-search-status]');
+      const resultsEl = this.querySelector<HTMLOListElement>('[data-search-results]');
+      if (!openBtn || !closeBtn || !dialog || !dialogFrame || !input || !statusEl || !resultsEl) {
+        return;
+      }
+
+      const platformKey = openBtn.querySelector<HTMLElement>('[data-platform-key]');
+      if (platformKey && /(Mac|iPhone|iPod|iPad)/i.test(navigator.platform || '')) {
+        platformKey.textContent = '⌘';
+        openBtn.setAttribute('aria-keyshortcuts', 'Meta+K');
+      }
+
+      const closeModal = () => {
+        if (dialog.open) dialog.close();
+      };
+
+      const onWindowClick = (event: MouseEvent) => {
+        const target = event.target as HTMLElement | null;
+        if (!target) return;
+        if (target.closest('a[href]')) {
+          closeModal();
+          return;
+        }
+        if (document.body.contains(target) && !dialogFrame.contains(target)) {
+          closeModal();
+        }
+      };
+
+      const ensureIndex = async (): Promise<SearchDoc[]> => {
+        if (this.docs) return this.docs;
+        if (!this.docsPromise) {
+          const url = this.dataset.indexUrl || '';
+          this.docsPromise = fetch(url, { credentials: 'same-origin' })
+            .then((res) => {
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              return res.json() as Promise<SearchDoc[]>;
+            })
+            .then((data) => {
+              this.docs = Array.isArray(data) ? data : [];
+              return this.docs;
+            });
+        }
+        return this.docsPromise;
+      };
+
+      const renderQuery = async () => {
+        const raw = input.value;
+        const terms = tokenize(raw);
+        if (clearBtn) clearBtn.hidden = raw.length === 0;
+        resultsEl.replaceChildren();
+
+        if (terms.length === 0) {
+          statusEl.textContent = this.copy.prompt;
+          return;
+        }
+
+        if (!this.docs) {
+          statusEl.textContent = this.copy.loading;
+        }
+
+        let docs: SearchDoc[];
+        try {
+          docs = await ensureIndex();
+        } catch {
+          this.docsPromise = null;
+          statusEl.textContent = import.meta.env.DEV ? this.copy.devHint : this.copy.error;
+          return;
+        }
+
+        if (input.value !== raw) return;
+
+        const fullQuery = raw.trim().toLowerCase();
+        const ranked = docs
+          .map((doc) => ({ doc, ...scoreDoc(doc, fullQuery, terms) }))
+          .filter((entry) => entry.score > 0)
+          .sort((a, b) => b.score - a.score || a.doc.u.localeCompare(b.doc.u));
+
+        if (ranked.length === 0) {
+          statusEl.textContent = this.copy.zeroResults.replace('{query}', raw.trim());
+          return;
+        }
+
+        statusEl.textContent =
+          ranked.length === 1
+            ? this.copy.oneResult
+            : this.copy.manyResults.replace('{count}', String(ranked.length));
+
+        const top = ranked.slice(0, 15);
+        for (const item of top) {
+          const li = document.createElement('li');
+          li.className = 'ddc-search-item';
+
+          const link = document.createElement('a');
+          link.className = 'ddc-search-link';
+          link.href = item.doc.u;
+
+          const title = document.createElement('span');
+          title.className = 'ddc-search-title';
+          appendHighlighted(title, item.doc.t, terms);
+          link.appendChild(title);
+
+          if (item.matchedHeading) {
+            const sub = document.createElement('span');
+            sub.className = 'ddc-search-heading';
+            appendHighlighted(sub, item.matchedHeading, terms);
+            link.appendChild(sub);
+          }
+
+          const excerptText = buildExcerpt(item.doc, terms);
+          if (excerptText) {
+            const excerpt = document.createElement('span');
+            excerpt.className = 'ddc-search-excerpt';
+            appendHighlighted(excerpt, excerptText, terms);
+            link.appendChild(excerpt);
+          }
+
+          li.appendChild(link);
+          resultsEl.appendChild(li);
+        }
+      };
+
+      const openModal = (event?: Event) => {
+        if (!dialog.open) {
+          dialog.showModal();
+          document.body.toggleAttribute('data-search-modal-open', true);
+          window.addEventListener('click', onWindowClick);
+        }
+        input.focus();
+        event?.stopPropagation();
+        void ensureIndex().catch(() => {
+          this.docsPromise = null;
+        });
+      };
+
+      openBtn.addEventListener('click', openModal);
+      closeBtn.addEventListener('click', closeModal);
+      clearBtn?.addEventListener('click', () => {
+        input.value = '';
+        input.focus();
+        void renderQuery();
+      });
+      input.addEventListener('input', () => {
+        void renderQuery();
+      });
+
+      dialog.addEventListener('close', () => {
+        document.body.toggleAttribute('data-search-modal-open', false);
+        window.removeEventListener('click', onWindowClick);
+      });
+
+      window.addEventListener('keydown', (event: KeyboardEvent) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+          event.preventDefault();
+          if (dialog.open) closeModal();
+          else openModal();
+        }
+      });
+    }
+  }
+
+  if (!customElements.get('site-search')) {
+    customElements.define('site-search', SiteSearch);
+  }
+</script>
+
+<style>
+  @layer starlight.core {
+    site-search {
+      display: contents;
+    }
+
+    button[data-open-modal] {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      border: 0;
+      background-color: transparent;
+      color: var(--sl-color-gray-1);
+      cursor: pointer;
+      height: 2.5rem;
+      font-size: var(--sl-text-xl);
+    }
+
+    @media (min-width: 50rem) {
+      button[data-open-modal] {
+        border: 1px solid var(--sl-color-hairline);
+        border-radius: 0.5rem;
+        padding-inline-start: 0.75rem;
+        padding-inline-end: 0.5rem;
+        background-color: var(--sl-color-black);
+        color: var(--sl-color-gray-2);
+        font-size: var(--sl-text-sm);
+        width: 100%;
+        max-width: 22rem;
+      }
+
+      button[data-open-modal]:hover {
+        border-color: var(--sl-color-gray-2);
+        color: var(--sl-color-white);
+      }
+
+      button[data-open-modal] > :last-child {
+        margin-inline-start: auto;
+      }
+    }
+
+    button > kbd {
+      border-radius: 0.25rem;
+      font-size: var(--sl-text-2xs);
+      gap: 0.25em;
+      padding-inline: 0.375rem;
+      background-color: var(--sl-color-gray-6);
+    }
+
+    dialog {
+      margin: 0;
+      padding: 0;
+      background-color: var(--sl-color-bg);
+      color: var(--sl-color-text);
+      border: 1px solid var(--sl-color-hairline);
+      width: 100%;
+      max-width: 100%;
+      height: 100%;
+      max-height: 100%;
+      box-shadow: var(--sl-shadow-lg);
+    }
+
+    dialog[open] {
+      display: flex;
+    }
+
+    @media (min-width: 50rem) {
+      dialog {
+        margin: 4rem auto auto;
+        border-radius: 0.5rem;
+        width: 90%;
+        max-width: 42rem;
+        height: max-content;
+        min-height: 16rem;
+        max-height: calc(100% - 8rem);
+      }
+    }
+
+    dialog::backdrop {
+      background-color: var(--sl-color-backdrop-overlay);
+      -webkit-backdrop-filter: blur(0.25rem);
+      backdrop-filter: blur(0.25rem);
+    }
+
+    .dialog-frame {
+      position: relative;
+      overflow: auto;
+      flex-direction: column;
+      flex-grow: 1;
+      gap: 0.75rem;
+      padding: 1rem 1.25rem 1.25rem;
+    }
+
+    .ddc-search-bar {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      border-bottom: 1px solid var(--sl-color-hairline);
+      padding-bottom: 0.75rem;
+    }
+
+    .ddc-search-icon {
+      flex: none;
+      color: var(--sl-color-gray-3);
+    }
+
+    .ddc-search-bar input {
+      flex: 1 1 auto;
+      min-width: 0;
+      border: 1px solid var(--sl-color-hairline);
+      border-radius: 0.375rem;
+      background-color: var(--ddc-surface, var(--sl-color-black));
+      color: var(--sl-color-white);
+      font-size: var(--sl-text-base);
+      padding: 0.5rem 0.75rem;
+    }
+
+    .ddc-search-bar input:focus-visible {
+      outline: 2px solid var(--sl-color-accent);
+      outline-offset: 1px;
+    }
+
+    .ddc-search-clear,
+    .ddc-search-close {
+      flex: none;
+      border: 1px solid var(--sl-color-hairline);
+      border-radius: 0.375rem;
+      background: transparent;
+      color: var(--sl-color-gray-2);
+      font-size: var(--sl-text-xs);
+      padding: 0.45rem 0.7rem;
+      cursor: pointer;
+    }
+
+    .ddc-search-clear:hover,
+    .ddc-search-close:hover {
+      border-color: var(--sl-color-white);
+      color: var(--sl-color-white);
+    }
+
+    .ddc-search-status {
+      font-size: var(--sl-text-xs);
+      color: var(--sl-color-gray-3);
+    }
+
+    .ddc-search-results {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+
+    .ddc-search-results :global(.ddc-search-item) {
+      margin: 0;
+    }
+
+    .ddc-search-results :global(.ddc-search-link) {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      padding: 0.7rem 0.85rem;
+      border: 1px solid var(--sl-color-hairline);
+      border-radius: 0.5rem;
+      background-color: var(--ddc-surface, var(--sl-color-black));
+      text-decoration: none;
+      color: var(--sl-color-text);
+    }
+
+    .ddc-search-results :global(.ddc-search-link:hover),
+    .ddc-search-results :global(.ddc-search-link:focus-visible) {
+      border-color: var(--sl-color-accent);
+    }
+
+    .ddc-search-results :global(.ddc-search-title) {
+      font-weight: 600;
+      font-size: var(--sl-text-sm);
+      color: var(--sl-color-white);
+    }
+
+    .ddc-search-results :global(.ddc-search-heading) {
+      font-size: var(--sl-text-xs);
+      color: var(--sl-color-text-accent);
+    }
+
+    .ddc-search-results :global(.ddc-search-excerpt) {
+      font-size: var(--sl-text-xs);
+      line-height: 1.5;
+      color: var(--sl-color-gray-3);
+    }
+
+    .ddc-search-results :global(mark) {
+      background-color: var(--ddc-accent-soft);
+      color: var(--sl-color-white);
+      font-weight: 600;
+      padding: 0 0.15em;
+      border-radius: 2px;
+    }
+  }
+</style>

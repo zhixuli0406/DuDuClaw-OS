@@ -50,6 +50,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: zhixuli0406/DuDuClaw
+          # Pinned to the public v1.89.0 release commit so docs builds remain reproducible.
+          ref: 00aff05cda9aad01a33abf203b67570e73c1ebe0
           path: platform
           # Only the public docs whitelist is read by scripts/sync-docs.mjs;
           # a sparse checkout keeps the job small.
@@ -75,18 +77,14 @@ jobs:
       # project page, so the docs base becomes '/docs' or '/<repo>/docs'.
       # docs-site/base.mjs collapses the '//docs' that a base_path of '/'
       # would produce.
-      - name: Build docs
-        working-directory: docs-site
+      - name: Build and assemble _site
         env:
           DUDUCLAW_PLATFORM_DOCS: ${{ github.workspace }}/platform/docs
           SITE_URL: ${{ steps.pages.outputs.origin || 'https://example.invalid' }}
           DOCS_BASE: ${{ steps.pages.outputs.base_path }}/docs
-        run: npm run build
-
-      - name: Assemble _site
-        env:
-          SKIP_DOCS: '1'
-        run: scripts/build-site.sh
+        run: |
+          scripts/build-site.sh
+          bash scripts/verify-site-bundle.sh _site
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

@@ -8,6 +8,7 @@
 import Default from '@astrojs/starlight/components/Footer.astro';
 
 const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const mainSite = base.replace(/[^/]+\/$/, '') || '/';
 const rest = Astro.url.pathname.startsWith(base) ? Astro.url.pathname.slice(base.length) : '';
 const locale = rest.startsWith('en/') ? 'en' : rest.startsWith('ja/') ? 'ja' : 'zh-TW';
 
@@ -17,7 +18,7 @@ const copy = {
     line: 'AI Systems & Security 產品線 · DuDuClaw 專用值班機與核心隔離基座',
     copyright: '© 2026 嘟嘟數位科技有限公司',
     licensePrefix:
-      'DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 /usr/share/licenses、SPDX SBOM 與 WRITTEN-OFFER.txt；站點字型 Nunito Sans 採自託管 ',
+      'DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 /usr/share/licenses、SPDX SBOM 與 WRITTEN-OFFER.txt；站點字型 Uncut Sans 採自託管 ',
     licenseSuffix: '）。',
     outbound:
       'OS 預設外連端點：GitHub Releases（映像與 A/B 更新）、Flathub 線上安裝，以及商業授權模式下之控制平面；開源模式不強制外連。',
@@ -33,7 +34,7 @@ const copy = {
     line: 'AI Systems & Security · Dedicated Appliance & Core Isolation Foundation for DuDuClaw',
     copyright: '© 2026 Dudu Technology Ltd.',
     licensePrefix:
-      'The DuDuClaw-OS build layer (meta-duduclaw) and first-party components are licensed under Apache-2.0; complete bootable images include third-party open-source packages such as the Linux kernel, systemd, and BusyBox, each governed by its respective GPL/LGPL/MIT/BSD/OFL license (published v0.6.0 predates the compliance bundle; in-image /usr/share/licenses, SPDX SBOM, and WRITTEN-OFFER.txt are planned to ship with the formal v1.0.0 GA release; site font Nunito Sans self-hosted under ',
+      'The DuDuClaw-OS build layer (meta-duduclaw) and first-party components are licensed under Apache-2.0; complete bootable images include third-party open-source packages such as the Linux kernel, systemd, and BusyBox, each governed by its respective GPL/LGPL/MIT/BSD/OFL license (published v0.6.0 predates the compliance bundle; in-image /usr/share/licenses, SPDX SBOM, and WRITTEN-OFFER.txt are planned to ship with the formal v1.0.0 GA release; site font Uncut Sans self-hosted under ',
     licenseSuffix: ').',
     outbound:
       'Default OS outbound endpoints: GitHub Releases (images & A/B updates), Flathub online installs, and the control plane under commercial licensing mode; open-source mode does not enforce mandatory outbound connections.',
@@ -49,7 +50,7 @@ const copy = {
     line: 'AI Systems & Security 製品ライン · DuDuClaw 専用アプライアンス＆コア分離基盤',
     copyright: '© 2026 Dudu Technology Ltd.',
     licensePrefix:
-      'DuDuClaw-OS のビルド層（meta-duduclaw）および自社開発コンポーネントは Apache-2.0 ライセンスです。完全な起動可能イメージには Linux カーネル、systemd、BusyBox 等のサードパーティ製オープンソースパッケージが含まれ、各々 GPL/LGPL/MIT/BSD/OFL ライセンスが適用されます（現行公開版 v0.6.0 には未同梱であり、イメージ内 /usr/share/licenses、SPDX SBOM、および WRITTEN-OFFER.txt は v1.0.0 GA 正式リリースでの同梱を計画しています。サイト書体 Nunito Sans は自社ホスト ',
+      'DuDuClaw-OS のビルド層（meta-duduclaw）および自社開発コンポーネントは Apache-2.0 ライセンスです。完全な起動可能イメージには Linux カーネル、systemd、BusyBox 等のサードパーティ製オープンソースパッケージが含まれ、各々 GPL/LGPL/MIT/BSD/OFL ライセンスが適用されます（現行公開版 v0.6.0 には未同梱であり、イメージ内 /usr/share/licenses、SPDX SBOM、および WRITTEN-OFFER.txt は v1.0.0 GA 正式リリースでの同梱を計画しています。サイト書体 Uncut Sans は自社ホスト ',
     licenseSuffix: '）。',
     outbound:
       'OS の既定外部通信先：GitHub Releases（イメージ・A/B 更新）、Flathub オンラインインストール、および商用ライセンスモード時のコントロールプレーン。オープンソースモードでは外部通信を強制しません。',
@@ -91,14 +92,14 @@ const c = copy[locale];
       <p class="ddc-footer-line">{c.line}</p>
     </div>
   </div>
-  <p class="ddc-footer-notice">{c.licensePrefix}<a href={`${base}fonts/OFL.txt`}>OFL-1.1</a>{c.licenseSuffix}</p>
+  <p class="ddc-footer-notice">{c.licensePrefix}<a href={`${base}fonts/UncutSans-LICENSE.txt`}>OFL-1.1</a>{c.licenseSuffix}</p>
   <p class="ddc-footer-notice">{c.outbound}</p>
   <p class="ddc-footer-legal">
     <span>{c.copyright}</span>
     <span>{c.trademark}</span>
     <a href="https://duduclaw.dudustudio.monster/" rel="noopener">{c.duduclaw}</a>
     <a href="https://vettalon.dudustudio.monster/" rel="noopener">{c.vettalon}</a>
-    <a href="https://www.dudustudio.monster/privacy.html" rel="noopener">{c.privacy}</a>
+    <a href={`${mainSite}privacy.html`}>{c.privacy}</a>
     <a href="https://www.dudustudio.monster/terms.html" rel="noopener">{c.terms}</a>
     <a href="https://www.dudustudio.monster/" rel="noopener">{c.corporate}</a>
   </p>

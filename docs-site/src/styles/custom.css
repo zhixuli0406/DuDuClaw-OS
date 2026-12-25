@@ -11,67 +11,19 @@
  * `prefers-color-scheme`, so light / dark / system all work.
  */
 
-/* ---------- self-hosted fonts (Nunito Sans, SIL OFL-1.1; see ../assets/fonts/OFL.txt) ---------- */
-
-@font-face {
-  font-family: 'Nunito Sans';
-  font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: url('../assets/fonts/nunito-sans-latin-ext-400-normal.woff2') format('woff2');
-  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
-}
-
-@font-face {
-  font-family: 'Nunito Sans';
-  font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: url('../assets/fonts/nunito-sans-latin-400-normal.woff2') format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-}
-
-@font-face {
-  font-family: 'Nunito Sans';
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: url('../assets/fonts/nunito-sans-latin-ext-600-normal.woff2') format('woff2');
-  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
-}
-
-@font-face {
-  font-family: 'Nunito Sans';
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: url('../assets/fonts/nunito-sans-latin-600-normal.woff2') format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-}
-
-@font-face {
-  font-family: 'Nunito Sans';
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-  src: url('../assets/fonts/nunito-sans-latin-ext-700-normal.woff2') format('woff2');
-  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
-}
-
-@font-face {
-  font-family: 'Nunito Sans';
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-  src: url('../assets/fonts/nunito-sans-latin-700-normal.woff2') format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-}
-
 /* ---------- fonts + shared metrics ---------- */
 
+@font-face {
+  font-family: 'Uncut Sans';
+  src: url('../assets/fonts/UncutSans-Variable.woff2') format('woff2');
+  font-weight: 300 700;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
-  --sl-font: 'Avenir Next', 'Nunito Sans', system-ui, -apple-system, 'Segoe UI',
-    'PingFang TC', 'Noto Sans TC', 'Microsoft JhengHei', sans-serif;
+  --sl-font: 'Uncut Sans', 'PingFang TC', 'Noto Sans TC', 'Microsoft JhengHei',
+    system-ui, -apple-system, sans-serif;
   --sl-font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
 
   --sl-content-width: 50rem;
@@ -81,16 +33,16 @@
   --ddc-navy: #102b48;
   --ddc-cream: #f5f4f0;
 
-  --ddc-radius-card: 10px;
+  --ddc-radius-card: 8px;
   --ddc-radius-btn: 8px;
-  --ddc-ease: cubic-bezier(0.25, 1, 0.5, 1);
+  --ddc-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --ddc-dur: 180ms;
 }
 
 :root:lang(ja),
 :root [lang='ja'] {
-  --sl-font: 'Avenir Next', 'Nunito Sans', system-ui, -apple-system, 'Segoe UI',
-    'Hiragino Sans', 'Noto Sans JP', 'Yu Gothic', sans-serif;
+  --sl-font: 'Uncut Sans', 'Hiragino Sans', 'Noto Sans JP', 'Yu Gothic',
+    system-ui, -apple-system, sans-serif;
 }
 
 /* ---------- dark (Starlight default state) ---------- */
@@ -164,8 +116,8 @@
   --sl-color-white: #102b48;
   --sl-color-gray-1: #1b3b5e;
   --sl-color-gray-2: #2e4560;
-  --sl-color-gray-3: #5b6470;
-  --sl-color-gray-4: #8a9099;
+  --sl-color-gray-3: #4a5568;
+  --sl-color-gray-4: #5b6470;
   --sl-color-gray-5: #d4d7d8;
   --sl-color-gray-6: #e6e6e1;
   --sl-color-gray-7: #eeede8;
@@ -178,7 +130,7 @@
   --sl-color-bg-accent: #102b48;
 
   --sl-color-text: #102b48;
-  --sl-color-text-accent: #8a5a10;
+  --sl-color-text-accent: #82530e;
   --sl-color-text-invert: #f5f4f0;
 
   --sl-color-hairline: #d4d7d8;
@@ -382,7 +334,7 @@ starlight-menu-button button,
 
 .hero > img,
 .hero .hero-html img {
-  max-height: 13rem;
+  max-height: 11rem;
   filter: none;
 }
 
@@ -392,8 +344,20 @@ starlight-menu-button button,
 }
 
 .hero h1 {
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: -0.02em;
+}
+
+@media (max-width: 50rem) {
+  .hero {
+    padding-block: 1.5rem 2rem;
+    gap: 1.25rem;
+  }
+
+  .hero > img,
+  .hero .hero-html img {
+    max-height: 5.5rem;
+  }
 }
 
 /* Splash pages have no sidebar, so they also have no mobile menu to hold the
@@ -432,6 +396,54 @@ starlight-menu-button button,
 
 .pagination-links a:hover {
   border-color: var(--sl-color-white);
+}
+
+a.sl-skip-link:not(:focus):not(:focus-visible) {
+  position: fixed;
+  top: 0.75rem;
+  inset-inline-start: 0.75rem;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+  opacity: 0;
+  font-size: 0;
+}
+
+a.sl-skip-link:focus,
+a.sl-skip-link:focus-visible {
+  position: fixed;
+  top: 0.75rem;
+  inset-inline-start: 0.75rem;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0.5rem 1rem;
+  overflow: visible;
+  clip: auto;
+  clip-path: none;
+  opacity: 1;
+  font-size: var(--sl-text-base);
+  border-radius: var(--ddc-radius-btn);
+  text-decoration: none;
+  color: var(--sl-color-text-invert);
+  background-color: var(--sl-color-text-accent);
+  z-index: var(--sl-z-index-skiplink);
+}
+
+.sl-heading-wrapper .sl-anchor-link {
+  opacity: 1;
+  color: var(--sl-color-gray-3);
+}
+
+.sl-heading-wrapper .sl-anchor-link:hover,
+.sl-heading-wrapper .sl-anchor-link:focus {
+  color: var(--sl-color-text-accent);
 }
 
 @media (prefers-reduced-motion: reduce) {

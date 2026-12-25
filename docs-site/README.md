@@ -30,8 +30,13 @@ npm run sync         # regenerate the content tree without building
 ```
 
 `npm run dev` and `npm run build` both run `scripts/sync-docs.mjs` first, so the
-content tree is always rebuilt from the current sources. Nothing under
-`src/content/docs/` is authored by hand — it is generated and gitignored.
+content tree is always rebuilt from the current sources. `npm run build` also
+runs `postbuild` (`../scripts/build-docs-search-index.mjs dist`) so
+`npm run preview` serves live pure-JS static search indexes under `DOCS_BASE`.
+During `npm run dev`, static search indexes are not prebuilt (use `npm run build`
+and `npm run preview`, or `../scripts/build-site.sh`, to exercise search).
+Nothing under `src/content/docs/` is authored by hand — it is generated and
+gitignored.
 
 To assemble the full public site (marketing pages + these docs) into `_site/`:
 
@@ -105,9 +110,13 @@ directory to `SECTIONS` in `scripts/sync-docs.mjs` is the only way to widen the
 whitelist, which makes the decision reviewable in a diff.
 
 The platform checkout is found via `DUDUCLAW_PLATFORM_DOCS`, defaulting to
-`../DuDuClaw/docs` next to this repo (CI sets it to `platform/docs`). If the
-path does not exist the build still succeeds: it warns and publishes the OS
-documents only.
+`../DuDuClaw/docs` next to this repo (CI pins `zhixuli0406/DuDuClaw` to the
+public `v1.89.0` commit `00aff05cda9aad01a33abf203b67570e73c1ebe0` in
+`platform/docs`). By default `scripts/sync-docs.mjs` fails closed if the
+directory is missing, if any required whitelisted section is missing or empty,
+or if the git commit / section tree hashes do not match the approved `v1.89.0`
+public baseline (set `ALLOW_UNPINNED_PLATFORM_DOCS=1` only for local
+development against an unpinned checkout).
 
 ## Languages
 
@@ -182,8 +191,10 @@ under `src/content/docs/`.
 custom properties, so the docs read as a section of the same site: cream page
 `#F5F4F0` with navy text `#102B48` (dark theme: `#0B1E33` page, cream text),
 amber `#CC8B2D` for bars, icons and focus rings, `#8A5A10` / `#E0A54F` for
-accent-coloured text and links, hairline rules, 10px card radius, Avenir Next /
-Nunito Sans (self-hosted WOFF2 under SIL OFL-1.1 in `src/assets/fonts/`, with the standalone license text published at `public/fonts/OFL.txt` → `/docs/fonts/OFL.txt` and zero Google Fonts CDN external connections) with system CJK fonts. Code blocks are navy with cream text in both
+accent-coloured text and links, hairline rules, 8px card radius, and self-hosted
+Uncut Sans (SIL OFL-1.1) with system CJK fonts. The active font license is
+published at /docs/fonts/UncutSans-LICENSE.txt. The prior Nunito Sans license
+remains at /docs/fonts/OFL.txt. No font loads from Google Fonts CDN. Code blocks are navy with cream text in both
 themes, so Expressive Code runs a single dark theme with navy overrides in
 `astro.config.mjs`. The sidebar marks the current page with the same 4px amber
 bar the main site uses. Light, dark and system all work: Starlight stamps
@@ -206,8 +217,11 @@ renders the trilingual Dudu Technology Ltd. parent-brand endorsement, AI
 Systems & Security positioning, legal links, and Apache-2.0 notice on every
 `/docs/**` page).
 
-Search is Pagefind, Starlight's built-in static index — no third-party search
-service, no runtime dependency.
+Search is a pure-JS static JSON search component (`src/components/Search.astro`)
+backed by per-locale indexes (`search-index-{zh-TW,en,ja}.json`) built by
+`../scripts/build-docs-search-index.mjs` during `postbuild` and
+`../scripts/build-site.sh` — no third-party search service, no WebAssembly, and
+fully compatible with strict `script-src 'self' https://plausible.io` CSP.
 
 ## Relationship to the main site
 

@@ -8,13 +8,13 @@
 - 原始碼: https://github.com/zhixuli0406/DuDuClaw-OS
 - 原廠研發: Dudu Technology Ltd.（嘟嘟數位科技有限公司，統編 94139082，https://www.dudustudio.monster/）
 - 產品線: AI Systems & Security（DuDuClaw 專用值班機／核心隔離基座）
-- 授權邊界: DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 /usr/share/licenses、SPDX SBOM 與 WRITTEN-OFFER.txt；站點字型 Nunito Sans 採本機自託管 OFL-1.1，零 Google Fonts CDN 外連）
+- 授權邊界: DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 /usr/share/licenses、SPDX SBOM 與 WRITTEN-OFFER.txt；站點字型 Uncut Sans 採本機自託管 OFL-1.1，零 Google Fonts CDN 外連）
 
 ## 這是什麼
 
 DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下，專為 DuDuClaw 打造的 Linux 專用值班機與核心隔離基座。在桌面輸入交辦事項、追蹤進度，再由人處理需要核准的操作；管理後台也能從區網瀏覽器打開（http://<機器 IP>:18789）。按 Super+K 叫出交辦列。桌面版內建交辦列與五套開源 AI CLI 工具鏈（商業 CLI 可透過後台線上安裝），共駕開啟後可用影子工作區讓 AI 操作應用程式，人保留接手（Super+Enter 交還）與急停（Super+Esc）。
 
-現行公開下載版 v0.6.0 內嵌 DuDuClaw 平台 1.88.0；v1.0.0 GA 候選版內嵌 DuDuClaw 平台 1.89.0（DISTRO_VERSION 1.89.0，移除 -y1-bringup 尾碼）。兩者基座皆為 Yocto Project 6.0「wrynose」與 Linux 6.18；OS 版號與平台版號各自獨立。
+現行公開下載版 v0.6.0 內嵌 DuDuClaw 平台 1.88.0；v1.0.0 GA 候選版內嵌 DuDuClaw 平台 1.89.0（DISTRO_VERSION 1.89.0，移除 -y1-bringup 尾碼）。兩者基座皆為 Yocto Project 6.0「wrynose」與 Linux 6.18；OS 版號與平台版號各自獨立。 獨立 DuDuClaw 平台已發布 v1.89.0，本文件站釘選該公開版本。
 
 ## 現況（照實標註：區分 v0.6.0 公開版與 v1.0.0 GA 候選版）
 
@@ -30,6 +30,8 @@ DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下
 - v0.4.0 起 gateway 以一般帳號 duduclaw（uid 1000）執行，桌面版容器改用 rootless Podman，升級是單向的（回滾下限 1.73.4-y1-bringup，不可退回 v0.3.0 或更早版本）。
 - 維護模式 SSH（duduclaw-maint，uid/gid 4800）僅限桌面版 duduclaw-image-appliance：Dropbear 預設關閉，管理員從後台為每次維護時段匯入暫存公鑰後開放 22 埠並進入受限選單，禁止 root、密碼登入與連接埠轉送，關閉維護時段即撤銷公鑰並結束連線。精簡基礎版 duduclaw-image-ab SSH 同樣預設關閉，但不含 duduclaw-maint 維護套件。
 - 四分割區（v0.4.0／v0.5.0）與六分割區（v0.6.0 起含 root-a-verity／root-b-verity）GPT 幾何不同，舊版四分割區機器須以安裝器重裝；六分割區 v0.6.0 為後續 v1.0.0 GA 的 A/B 升級基線。
+
+- 平台版本區分：獨立 DuDuClaw 平台已正式發布 v1.89.0（實際發布版本以 GitHub Releases 為準），本站文件同步自公開平台 v1.89.0；現行 DuDuClaw OS v0.6.0 映像內嵌之平台版本為 1.88.0。平台 v1.89.0 新增功能（成員收件匣通知、逐裝置瀏覽器推播、受控自動化與 Gmail 逐封核准草稿、Odoo 19 JSON-2 唯讀入口、通道路由升級預覽，以及平台側 Linux sysd T6 回滾與 cgroup v2 DelegateSubgroup=gateway 調整）均尚未進入 v0.6.0 映像，待後續對應 OS 映像與驗收證據完成後再行調整。
 
 ## 兩種版本
 
@@ -70,7 +72,7 @@ DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下
 
 ## 相關產品
 
-- DuDuClaw（可部署在現有電腦的 AI 員工平台）: https://duduclaw.dudustudio.monster/
+- DuDuClaw（可部署在現有電腦的 AI 員工平台，已正式發布 v1.89.0；實際資產以 GitHub Releases 為準）: https://duduclaw.dudustudio.monster/
 - Vettalon（多模型對抗式資安稽核器）: https://vettalon.dudustudio.monster/
 
 ## 原廠研發與商業經銷界線

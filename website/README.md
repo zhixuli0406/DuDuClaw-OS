@@ -1,7 +1,7 @@
 # DuDuClaw OS 官方網站
 
 這是 DuDuClaw OS 的官方網站原始檔：兩頁靜態網站（首頁與下載頁），純 HTML／CSS／vanilla JS，
-沒有框架、沒有建置步驟。字型（Nunito Sans，SIL OFL-1.1）改為本機靜態自託管於 `assets/fonts/`，**零 Google Fonts CDN 外連**（避免歐盟 GDPR IP 傳輸風險）；外部資源僅載入 Plausible 隱私友善分析腳本（無 Cookie）。
+沒有框架、沒有建置步驟。字型（Uncut Sans，SIL OFL-1.1）改為本機靜態自託管於 `assets/fonts/`，**零 Google Fonts CDN 外連**（避免歐盟 GDPR IP 傳輸風險）；外部資源僅載入 Plausible 隱私友善分析腳本（無 Cookie）。
 
 ## 目錄結構
 
@@ -21,8 +21,8 @@ website/
 ├── .nojekyll               讓 GitHub Pages 原樣輸出，不跑 Jekyll
 ├── README.md               這份說明
 └── assets/
-    ├── css/site.css        C1 設計 token、自託管 Nunito Sans `@font-face` 與全站樣式
-    ├── fonts/              自託管 Nunito Sans（400/600/700 `.woff2`）與 `OFL.txt`（SIL OFL-1.1）
+    ├── css/site.css        C1 設計 token、自託管 Uncut Sans `@font-face` 與全站樣式
+    ├── fonts/              自託管 Uncut Sans（可變字重 WOFF2）與 `UncutSans-LICENSE.txt`（SIL OFL-1.1）
     ├── js/site.js          主題切換、導覽、分頁、複製、捲動進場、下載篩選
     ├── brand/              C1 品牌資產（見下方「品牌與視覺」）
     └── screens/            OS 實際畫面截圖（v0.2.0）
@@ -53,7 +53,7 @@ python3 scripts/tests/website-jsonld.py
 依公司的 Dudu C1 網頁設計規範（`Dudu_Brand_C1_Web/WEB-DESIGN-SPEC.md`）：米白底 `#F5F4F0`、
 海軍藍文字 `#102B48`、琥珀 `#CC8B2D` 只用在色條、圖示與 focus ring，琥珀色的文字與連結用
 `#8A5A10`（深色主題 `#E0A54F`）。深色主題底色 `#0B1E33`、卡片 `#102B48`。程式碼區塊兩種主題都是海軍藍底。
-字體是 Avenir Next（Apple 裝置內建）＋本機自託管之 Nunito Sans（SIL OFL-1.1，置於 `assets/fonts/`，不連 Google Fonts CDN），中文走系統字（PingFang TC、Noto Sans TC、微軟正黑體）。
+字體是 本機自託管之 Uncut Sans（SIL OFL-1.1，置於 `assets/fonts/`，不連 Google Fonts CDN），中文走系統字（PingFang TC、Noto Sans TC、微軟正黑體）。
 反覆出現的細節是左側 4px 的琥珀色條：hero 文字區、下載頁標題、狀態卡與核心能力卡。
 
 `assets/brand/` 的檔案全部來自 Codex 的 C1 輸出，不要手改幾何：

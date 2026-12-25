@@ -31,7 +31,7 @@ def reject_constant(value):
 
 
 website = Path(__file__).resolve().parents[2] / "website"
-for page in ("index.html", "download.html"):
+for page in ("index.html", "download.html", "privacy.html"):
     parser = JsonLdParser()
     parser.feed((website / page).read_text(encoding="utf-8"))
     parser.close()

@@ -6,20 +6,20 @@ Owner 拍板：DuDuClaw OS 的 Yocto builder 改跑在 GCP（取代 Mac Docker D
 
 | 項目 | 值 |
 |---|---|
-| 名稱 | `duduclaw-os-builder` |
+| 名稱 | `${BUILDER_VM}` |
 | 專案／區域 | `<GCP_PROJECT_ID>` / `asia-east1-b` |
 | 機型 | `n2-standard-16`（16 vCPU / 64 GB，無 swap） |
 | 開機碟 | Ubuntu 24.04 LTS（`ubuntu-2404-noble-amd64-v20261009`），600 GB `pd-balanced`，root 581 GB 可用 |
-| 網路 | default VPC；內部 IP 10.140.0.3；**臨時外部 IP**（stop 後會換）——只用於對外抓取（GitHub、Docker Hub、Yocto mirrors），專案無 Cloud NAT。防火牆沿用 default（22/icmp/3389 對外，3389 VM 上沒有服務聽）；VM 上沒有開任何服務 |
+| 網路 | default VPC；內部 RFC1918 位址；**臨時外部 IP**（stop 後會換）——只用於對外抓取（GitHub、Docker Hub、Yocto mirrors），專案無 Cloud NAT。防火牆沿用 default（22/icmp/3389 對外，3389 VM 上沒有服務聽）；VM 上沒有開任何服務 |
 | 標籤 | `purpose=duduclaw-os-build` |
 | Shielded VM | Secure Boot + vTPM + integrity monitoring |
-| 登入 | `gcloud compute ssh duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}"`（使用者 `${BUILDER_USER}`，uid 1001） |
+| 登入 | `gcloud compute ssh "${BUILDER_VM}" --zone asia-east1-b --project "${GCP_PROJECT_ID}"`（使用者 `${BUILDER_USER}`，uid 1001） |
 
 建立指令：
 
 ```bash
-# 先設定：export GCP_PROJECT_ID="your-gcp-project-id"
-gcloud compute instances create duduclaw-os-builder \
+# Set GCP_PROJECT_ID and BUILDER_VM before running the commands below.
+gcloud compute instances create "${BUILDER_VM}" \
   --project "${GCP_PROJECT_ID}" --zone asia-east1-b \
   --machine-type n2-standard-16 \
   --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
@@ -103,10 +103,10 @@ BitBake Build Tool Core version 2.18.0   (/workspace/bitbake/bin/bitbake)
 ## 停機／刪除
 
 ```bash
-# 先設定：export GCP_PROJECT_ID="your-gcp-project-id"
-gcloud compute instances stop   duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 停算力，保留磁碟
-gcloud compute instances start  duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 容器 restart=unless-stopped 會自動起來
-gcloud compute instances delete duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 連同開機碟一起刪（快取/sstate 全失）
+# Set GCP_PROJECT_ID and BUILDER_VM before running the commands below.
+gcloud compute instances stop   "${BUILDER_VM}" --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 停算力，保留磁碟
+gcloud compute instances start  "${BUILDER_VM}" --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 容器 restart=unless-stopped 會自動起來
+gcloud compute instances delete "${BUILDER_VM}" --zone asia-east1-b --project "${GCP_PROJECT_ID}"   # 連同開機碟一起刪（快取/sstate 全失）
 ```
 
 ## v0.3.0 建置紀錄（2026-10-13～14）
@@ -146,7 +146,7 @@ gcloud compute instances delete duduclaw-os-builder --zone asia-east1-b --projec
 2. **ISO 開機測試誤判失敗**：沿用 `release-os.sh` smoke 的失敗樣式 `failed with error`，被 kernel 的 `cfg80211: … regulatory.db failed with error -2`（無害）命中，QEMU 被提早砍掉。改成只認 `runqemu - ERROR|Shell returned non-zero` 後兩個 ISO 都通過。`release-os.sh` 本身的 smoke 迴圈也有同一個樣式；這次 wic 在那行訊息出現前就到了 login，所以沒觸發，但它是潛在的假失敗（fail closed，不會放行壞映像），待修。
 3. **gcloud 憑證中途失效**：使用者帳號 session 過期（Workspace 短 session 政策），改啟用的部署 SA `<DEPLOYER_SA>` 沒有 Compute 角色（只有 run／cloudbuild／storage／iam.serviceAccountUser／artifactregistry），`gcloud compute ssh` 被拒。之後改用 gcloud 先前放進 VM 的 `~/.ssh/google_compute_engine` 金鑰直接 SSH 外部 IP（host key 用 `google_compute_known_hosts` 裡該 VM 的 `compute.<id>` 項驗證）繼續工作。
 4. **VM 刪不掉**：同上，SA 沒有 `compute.instances.delete`，使用者帳號與 ADC 都過期。建置證據收回後從 VM 內 `sudo shutdown -h now` 停機（停算力，開機碟仍計費約 US$0.09／小時）。GCE 端的實例狀態（應為 TERMINATED）因同樣沒有權限而無法用 gcloud 查證，只確認了外部 SSH 不再回應。**刪除要 owner 重新 `gcloud auth login` 後執行**：
-   `gcloud compute instances delete duduclaw-os-builder --zone asia-east1-b --project "${GCP_PROJECT_ID}" --quiet`
+   `gcloud compute instances delete "${BUILDER_VM}" --zone asia-east1-b --project "${GCP_PROJECT_ID}" --quiet`
 5. cargo `-j 1`（`duduclaw-cli` recipe，為 12 GB Mac builder 設的 OOM 防護）在 64 GB 機上是最大瓶頸：cli 序列編譯約 3 小時，期間其他 CPU 大多閒置。下次可以讓 overlay 能放寬它（目前 recipe 寫死 append）。
 
 ### 費用（估算）

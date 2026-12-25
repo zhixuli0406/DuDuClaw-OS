@@ -1,0 +1,85 @@
+# DuDuClaw OS Website Feature Map
+
+This document maps the public website and documentation architecture for
+`os.duduclaw.dudustudio.monster`, the assembly and verification workflow, and
+the non-negotiable compliance guardrails.
+
+## Routes and sources
+
+| Route | Source | Role |
+|---|---|---|
+| `/` | `website/index.html` | Full-width architectural landing page, QEMU desktop preview stage, subtractive inline SVG trust-chain architecture diagram, native version/evidence comparison tables, desktop gallery, shadow-workspace co-driving overview, hardware specs, FAQ, and docs links |
+| `/download.html` | `website/download.html` | Immediate download utility workbench for `v0.6.0` (6 primary image assets under 2 GiB), quick-jump anchors, prominent pre-GA notice, connected segmented filter, QR code, pinned minisign public key, SHA-256 verification, and `dd` / `zstd --long=27` flashing instructions |
+| `/privacy.html` | `website/privacy.html` | Site-specific privacy and local storage disclosure (zero font CDN, cookieless Plausible transient IP hash and URL/UTM metrics, local-only `duduclaw-os-theme`/`starlight-theme`, local browser-only static docs search, in-memory 4-layer UTM, link to parent privacy policy) |
+| `/docs/` | `docs-site/content-src/index.mdx` + synced docs | Traditional Chinese (`zh-TW`, root locale) documentation landing page and Starlight tree |
+| `/docs/en/` | `docs-site/content-src/en/index.mdx` + synced docs | English documentation landing page and Starlight tree |
+| `/docs/ja/` | `docs-site/content-src/ja/index.mdx` + synced docs | Japanese documentation landing page and Starlight tree |
+| `/docs/404.html` | Starlight build + `scripts/404-head-links.mjs` | Static 404 fallback with invalid `/404/` canonical/hreflang/`og:url` metadata stripped and `noindex, nofollow` enforced |
+| `/docs/search-index-{zh-TW,en,ja}.json` | `scripts/build-docs-search-index.mjs` | Pure-JS per-locale static search indexes loaded by `docs-site/src/components/Search.astro` (zero WebAssembly) |
+| `/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/llms-full.txt` | `website/` | Crawler and GEO metadata; `/sitemap.xml` lists landing routes while `/docs/sitemap-index.xml` lists `/docs/**` without duplicate `/docs/` entries |
+
+## Assembly and deployment pipeline
+
+`scripts/build-site.sh` builds `docs-site/` (via `docs-site/scripts/sync-docs.mjs`
+and Astro + Starlight) and assembles `_site/`:
+
+1. Copies `website/` verbatim into `_site/` and removes repository-only `_site/README.md`.
+2. Syncs OS docs (`docs/**`, root `README*.md`, `CHANGELOG.md`, `SECURITY.md`) and the five whitelisted public platform sections (`features`, `guides`, `architecture`, `spec`, `api`) from `DUDUCLAW_PLATFORM_DOCS` (pinned in `.github/workflows/pages.yml` to the public `v1.89.0` commit `00aff05cda9aad01a33abf203b67570e73c1ebe0`). `docs-site/scripts/sync-docs.mjs` fails closed if `DUDUCLAW_PLATFORM_DOCS` is missing, if any required public section is missing or empty, or if the git commit / section tree hashes do not match the approved `v1.89.0` baseline (overridable only via `ALLOW_UNPINNED_PLATFORM_DOCS=1` during local development).
+3. Strips empty draft headings and any unpublished changelog sections from public `/docs/os/changelog/` via a CommonMark fenced-code-block state machine in `docs-site/scripts/sync-docs.mjs`.
+4. `docs-site` runs `postbuild` (`../scripts/build-docs-search-index.mjs dist`) so standalone `npm run build && npm run preview` serves full-document per-locale pure-JS search indexes (`search-index-{zh-TW,en,ja}.json`, retaining complete whitespace-normalized body text with zero truncation and zero symbol stripping). During `scripts/build-site.sh`, `docs-site/dist/` is copied into `_site/docs/`, `scripts/404-head-links.mjs` sanitizes `_site/docs/404.html`, `scripts/build-docs-search-index.mjs` rebuilds indexes using `DOCS_BASE`, and `scripts/externalize-inline-scripts.mjs` extracts all executable Starlight inline `<script>` blocks into SHA-256 deduplicated external files under `_site/docs/_astro/` with `DOCS_BASE`-prefixed `src` URLs (failing closed if any executable inline script remains in `_site/`). Only after a full same-invocation `sync + astro build + post-process` succeeds does `scripts/site-provenance.mjs` compute the deterministic sorted SHA-256 `bundle_digest_sha256` across all files in `_site/` and stamp `_site/.build-provenance.json` (denied publicly by Nginx `location ~ /\.`). `SKIP_DOCS=1`, `LANDING_ONLY=1`, and `ALLOW_UNPINNED_PLATFORM_DOCS=1` never emit `.build-provenance.json`.
+5. `scripts/deploy-cloudrun.sh` rejects `LANDING_ONLY=1` and `ALLOW_UNPINNED_PLATFORM_DOCS=1`, and runs `scripts/verify-site-bundle.sh _site` before staging `deploy/cloudrun/_site` to verify `_site/.build-provenance.json` matches the approved `v1.89.0` commit, five section tree hashes, and live recomputed sorted SHA-256 `bundle_digest_sha256` over every file in `_site/` (rejecting stale `SKIP_DOCS=1` or post-build modified bundles even under `SKIP_BUILD=1`), every URL in `sitemap.xml`, `docs/sitemap-0.xml`, and `docs/search-index-{zh-TW,en,ja}.json` resolves to an existing HTML page, every same-origin `<script src>` and `<link rel="stylesheet" href>` across `_site/` exists, per-locale docs/search counts meet thresholds, and zero inline scripts remain.
+
+## Reusable build and verification commands
+
+Always cap Node/npm concurrency on 16 GB macOS hosts (`GOMAXPROCS=2 UV_THREADPOOL_SIZE=2 npm_config_maxsockets=4`):
+
+```bash
+# 1. Full site assembly (requires DUDUCLAW_PLATFORM_DOCS at a clean v1.89.0 git checkout)
+SITE_URL=https://os.duduclaw.dudustudio.monster DOCS_BASE=/docs \
+DUDUCLAW_PLATFORM_DOCS="$PLATFORM_DOCS_DIR" \
+GOMAXPROCS=2 UV_THREADPOOL_SIZE=2 npm_config_maxsockets=4 \
+scripts/build-site.sh
+
+# Optional standalone docs build & preview (postbuild generates dist/search-index-*.json)
+(cd docs-site && DUDUCLAW_PLATFORM_DOCS="$PLATFORM_DOCS_DIR" npm run build && npm run preview)
+
+# 2. Pre-deploy bundle gate, unit tests, static syntax, and JSON-LD checks
+bash scripts/verify-site-bundle.sh _site
+node --test scripts/tests/site-hardening.test.mjs
+python3 scripts/tests/website-jsonld.py
+bash scripts/tests/shell-syntax.sh
+
+# 3. Local link and anchor integrity (must report 0 errors)
+python3 "$CHECK_LOCAL_LINKS" _site https://os.duduclaw.dudustudio.monster
+
+# 4. 4-viewport WCAG pixel-contrast, overflow, mobile CTA, and reduced-motion QA
+# Start a temporary local HTTP server on PORT, run QA against the same PORT, then stop it.
+PORT="${QA_PORT:-8766}"
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory _site >/dev/null 2>&1 &
+SRV_PID=$!
+trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT
+GOMAXPROCS=2 UV_THREADPOOL_SIZE=2 node "$RUN_V3_QA" \
+  --url "http://127.0.0.1:$PORT" \
+  --routes /,/download.html,/privacy.html,/docs/,/docs/en/ \
+  --out-dir "$QA_OUT_DIR"
+kill "$SRV_PID" 2>/dev/null || true
+trap - EXIT
+```
+
+### External verification tool provenance and snapshots
+
+`CHECK_LOCAL_LINKS` and `RUN_V3_QA` are external release-verification harnesses supplied by environment variable so this public repository carries no private host paths:
+
+| Env var | Tool origin & schema | Verified runtime / dependencies | Verified script SHA-256 |
+|---|---|---|---|
+| `CHECK_LOCAL_LINKS` | `check-local-links.py` from the DuDuClaw release-delivery sites verification bundle (`duduclaw.local-link-check.v1`) | Python 3.15.2 (standard library only; Python 3.10+ compatible) | `035f4dff1704d20b65982971d58a12caff7e8e8891088764ec533a5d0af9c0fe` |
+| `RUN_V3_QA` | `run-v3-qa.mjs` from the DemoLab v3 website QA toolkit (paired with `layer_pipeline.mjs`) | Node.js `v24.15.0`, `playwright` `^1.52.0`, `sharp` `^0.35.6` | `debdcde2d268365f7a144db850bed6bedbb5280522a8e6fb473ba6dbf0ca85ca` |
+
+## Guardrails
+
+- **Visual identity (Dudu C1)**: Warm cream (`#F5F4F0`), deep navy (`#102B48` / `#0B1E33`), amber accent (`#CC8B2D` for bars/icons/focus only; `#82530E` / `#E5AC58` for text). Self-hosted `Uncut Sans` (`website/assets/fonts/UncutSans-Variable.woff2` and `docs-site/src/assets/fonts/UncutSans-Variable.woff2`) with native CJK stacks and zero external Google Fonts CDN requests.
+- **Zero generative image APIs and zero 4K parallax**: Architecture visuals use dependency-free subtractive inline SVG; comparison matrices use native semantic HTML `<table>` elements.
+- **Honest version and evidence boundaries**: Clearly separate the standalone DuDuClaw platform release (`v1.89.0`, source of synced `/docs/` platform pages) from the current DuDuClaw OS `v0.6.0` pre-GA preview (2026-12-23, embedding platform `1.88.0`). Never claim real-hardware acceptance (N305 / 8845HS), `v1.0.0 GA`, or `TPM2-LUKS` as shipped or verified on physical hardware until real-hardware evidence is published.
+- **Analytics and unified strict CSP**: 100% of generated HTML pages retain cookieless Plausible (`pa-em1GzaJ2tKQDemmm0Ac5j.js` + `plausible-init.js` with `{formSubmissions:false,fileDownloads:false,outboundLinks:false}`). Theme initialization is externalized in `website/assets/js/theme-init.js`, and cookieless custom events (`cta_primary_click`, `os_download_asset`, `os_copy_asset_url`, `os_copy_verify_cmd`, `os_filter_select`, `outbound_docs`, `outbound_github`, `outbound_reseller`, `cross_site_nav`) plus in-memory 4-layer UTM pass-through live in `website/assets/js/analytics-events.js`. All Starlight inline scripts are externalized into SHA-256 hashed files under `/docs/_astro/`, and docs search uses pure-JS static JSON indexes (`docs-site/src/components/Search.astro` + `/docs/search-index-{zh-TW,en,ja}.json`). `deploy/cloudrun/nginx.conf` enforces one unified strict CSP across `/`, `/docs/`, dotfiles, and all `404` responses (`script-src 'self' https://plausible.io` with zero `'unsafe-inline'` and zero `'wasm-unsafe-eval'`), blocks dotfiles (`location ~ /\.`) ahead of all `/docs/` asset locations, and applies tiered `Cache-Control` headers (`365d` for `/docs/_astro/`, `30d` for images/fonts, `1d` for non-fingerprinted CSS/JS/JSON).
+- **Sanitization**: `_site/README.md` must never exist in build output; public changelog pages must contain zero unpublished headings; all generated HTML and static search indexes must contain zero private local paths or internal infrastructure project identifiers.
+- **OEM vs. distributor boundary**: Header, hero, and CTA surfaces remain clean under the AI Systems & Security product line (`DuDuClaw`, `Vettalon`), with Dudu Technology Ltd. (Tax ID `94139082`) endorsement in the footer and distributor referral limited to FAQ and `llms-full.txt`.

@@ -65,7 +65,12 @@ export default defineConfig({
       // GitHub icon button for the OS repository via SiteLink.astro; Footer.astro
       // appends the trilingual parent-brand endorsement, legal links, and
       // Apache-2.0 notice under Starlight's pagination.
+      // Pure-JS static search replaces Pagefind WASM so /docs/ runs under
+      // strict CSP (`script-src 'self' https://plausible.io`) with zero
+      // `'unsafe-inline'` or `'wasm-unsafe-eval'`.
+      pagefind: false,
       components: {
+        Search: './src/components/Search.astro',
         SocialIcons: './src/components/SiteLink.astro',
         Footer: './src/components/Footer.astro',
       },

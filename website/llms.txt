@@ -11,15 +11,16 @@
 - Live ISO 與落盤目標碟 WIC 信任鏈分界：Live 安裝器 ISO 本身為未簽 bzImage（boot.conf、無自動註冊）；寫入目標碟的 WIC 與獨立 .wic.zst 才含 UEFI Secure Boot PE 簽章 UKI 與 SHA-256 dm-verity（v1.0.0 GA 正式版再加入 TPM2-LUKS PCR 7 + Signed PCR 11）。
 - 待實體機覆核清單：Intel N305 / AMD Ryzen 7 8845HS 實機開機與安裝、實體 dTPM／fTPM 註冊與解鎖、iGPU Vulkan 卸載與效能、HDMI／DP 音訊、Intel BE200 Wi-Fi 7、無螢幕開機、KVM／Windows 虛擬機、雙螢幕 DRM 與多輪重啟網卡穩定性。
 - v0.4.0 起 gateway 以一般帳號 duduclaw 執行且升級為單向（回滾下限 1.73.4-y1-bringup）；維護模式 SSH（duduclaw-maint，預設關閉、後台逐次匯入暫存公鑰進入受限選單）僅限桌面版 duduclaw-image-appliance，精簡基礎版 duduclaw-image-ab 不含該套件；v1.0.0 GA 桌面版預打包五套開源 AI CLI（商業 CLI 改由後台或 CLI 線上安裝），並採線上 Flathub 安裝應用程式。
-- OS 預設外連端點：GitHub Releases（映像與 A/B 更新）、Flathub 線上安裝、商業授權模式下之控制平面；開源模式不強制外連。官網與文件站字型（Nunito Sans，OFL-1.1）採本機自託管，零 Google Fonts CDN 外連。
+- OS 預設外連端點：GitHub Releases（映像與 A/B 更新）、Flathub 線上安裝、商業授權模式下之控制平面；開源模式不強制外連。官網與文件站字型（Uncut Sans，OFL-1.1）採本機自託管，零 Google Fonts CDN 外連。
 
 ## 主要頁面
 
 - [首頁](https://os.duduclaw.dudustudio.monster/): 產品定位、v0.6.0 現況與 v1.0.0 GA 候選驗證範圍、桌面截圖、版本與硬體、FAQ
 - [下載 v0.6.0](https://os.duduclaw.dudustudio.monster/download.html): 最新公開版六個主要映像資產、SHA-256 與 minisign 驗簽、燒錄步驟
-- [文件站](https://os.duduclaw.dudustudio.monster/docs/): OS 與平台文件，繁體中文、English、日本語
+- [文件站](https://os.duduclaw.dudustudio.monster/docs/): OS 文件與釘選至獨立平台 v1.89.0 的平台文件，繁體中文、English、日本語
 - [OS README](https://os.duduclaw.dudustudio.monster/docs/os/readme/): 專案總覽、映像內容與建置方式
-- [功能地圖](https://os.duduclaw.dudustudio.monster/docs/os/feature-map/): 官網與三語文件站核心頁面、路由、驗證指令與預期截圖清單
+- [功能地圖](https://os.duduclaw.dudustudio.monster/docs/os/feature-map/): OS 功能與驗收狀態
+- [網站功能地圖](https://os.duduclaw.dudustudio.monster/docs/os/website-feature-map/): 官網與三語文件站頁面、路由及驗證指令
 - [CHANGELOG](https://os.duduclaw.dudustudio.monster/docs/os/changelog/): 每個版本的變更與升級界線
 - [AI runtimes 指南](https://os.duduclaw.dudustudio.monster/docs/os/guides/ai-runtimes/): 桌面版預打包的五套開源 AI CLI、商業 CLI 線上安裝與授權索引
 - [硬體需求](https://os.duduclaw.dudustudio.monster/docs/os/guides/hardware-requirements/): CPU、UEFI／Secure Boot／TPM2-LUKS 界線與儲存條件

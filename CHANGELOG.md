@@ -20,7 +20,12 @@ DuDuClaw OS 所有值得記錄的變更都在這裡。版號與 DuDuClaw 平台*
 ### Security
 - **TPM2-LUKS**。符合工廠預備條件的 `/data` 使用 LUKS2，解鎖綁定 PCR 7 與 Signed PCR 11。A/B UKI 共用 PCR 政策公鑰，各槽簽署自己的 PCR 11 量測。既有 ext4 的升級保留原資料格式。
 
-## [0.6.0] - 待發布
+## Website & Docs Sync (2026-12-25)
+
+### Changed
+- **官網、`llms*.txt` 與文件站同步公開平台 v1.89.0 文件並升級 v3 介面**：以獨立 DuDuClaw 平台已正式發布之 `v1.89.0` 公開文件重新同步 `features`、`guides`、`architecture`、`spec`、`api` 三語文件；於官網、`llms.txt`、`llms-full.txt` 與原生對照表清楚區分「獨立 DuDuClaw 平台 `v1.89.0`（正式版）」與「現行 DuDuClaw OS `v0.6.0`（2026-12-23 pre-GA 預覽版，內嵌平台 `1.88.0`）」，並完成本地託管 `Uncut Sans` 零 CDN 字體、減法 inline SVG 信任鏈架構圖、404 頁面 head 連結清理與無 Cookie Plausible 事件追蹤。既有 OS `v0.6.0` 硬體目標、Secure Boot、六分割區 dm-verity、QEMU OVMF 驗證範圍與回滾下限（`1.73.4-y1-bringup`）維持誠實揭露，待後續 OS 映像與真機覆核完成後再行更新。
+
+## [0.6.0] - 2026-12-23
 
 ### Added
 - 發版腳本支援依序疊加 kas 設定。Secure Boot 與 dm-verity 發版可檢查暫存金鑰、EFI 簽章、ESP、GPT 與 roothash，並收錄 Live ISO 和 slot B OTA 所需產物。

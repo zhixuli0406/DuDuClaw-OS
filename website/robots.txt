@@ -2,10 +2,14 @@
 User-agent: *
 Allow: /
 
-# AI / GEO crawlers are welcome to read and cite this site.
+# AI service user-agents and content-usage directives: welcome to read and cite this site.
+# ChatGPT-User and Perplexity-User correspond to user-triggered live fetches;
+# Applebot-Extended controls model-training usage of crawled data (kept Allow: /).
 User-agent: GPTBot
 Allow: /
 User-agent: OAI-SearchBot
+Allow: /
+User-agent: ChatGPT-User
 Allow: /
 User-agent: ClaudeBot
 Allow: /
@@ -17,11 +21,16 @@ User-agent: anthropic-ai
 Allow: /
 User-agent: PerplexityBot
 Allow: /
+User-agent: Perplexity-User
+Allow: /
 User-agent: Google-Extended
 Allow: /
 User-agent: CCBot
 Allow: /
 User-agent: Bytespider
+Allow: /
+# Model-training content usage control for Apple crawled data (Allow: / permits training use).
+User-agent: Applebot-Extended
 Allow: /
 
 Sitemap: https://os.duduclaw.dudustudio.monster/sitemap.xml

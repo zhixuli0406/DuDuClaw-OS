@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="zh-Hant-TW" class="theme-duduclaw-os" data-site="duduclaw-os" data-site-id="duduclaw_os_site">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>誠實 v0.6.0 pre-GA 硬體驗證矩陣 · DuDuClaw OS</title>
+<meta name="description" content="DuDuClaw OS v0.6.0 pre-GA 誠實驗證矩陣：清楚對照 QEMU OVMF 已實證項目與 v1.0.0 GA 實體機待覆核項目（Intel N305 / Ryzen 7 8845HS、Vulkan iGPU、TPM2-LUKS），並提供目標硬體規格。">
+<meta name="robots" content="index, follow">
+<link rel="canonical" href="https://os.duduclaw.dudustudio.monster/hardware.html">
+<link rel="alternate" hreflang="zh-TW" href="https://os.duduclaw.dudustudio.monster/hardware.html">
+<link rel="alternate" hreflang="x-default" href="https://os.duduclaw.dudustudio.monster/hardware.html">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://www.dudustudio.monster/#organization",
+      "name": "Dudu Technology Ltd.",
+      "alternateName": "嘟嘟數位科技有限公司",
+      "legalName": "嘟嘟數位科技有限公司",
+      "taxID": "94139082",
+      "address": {
+        "@type": "PostalAddress",
+        "streetAddress": "一心二路42號3樓",
+        "addressLocality": "高雄市前鎮區",
+        "postalCode": "806002",
+        "addressCountry": "TW"
+      },
+      "url": "https://www.dudustudio.monster/"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        { "@type": "ListItem", "position": 1, "name": "DuDuClaw OS", "item": "https://os.duduclaw.dudustudio.monster/" },
+        { "@type": "ListItem", "position": 2, "name": "硬體驗證矩陣", "item": "https://os.duduclaw.dudustudio.monster/hardware.html" }
+      ]
+    }
+  ]
+}
+</script>
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="DuDuClaw OS">
+<meta property="og:url" content="https://os.duduclaw.dudustudio.monster/hardware.html">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:title" content="誠實 v0.6.0 pre-GA 硬體驗證矩陣 · DuDuClaw OS">
+<meta property="og:description" content="明確對照 QEMU OVMF 已實證範圍與 v1.0.0 GA 實體機待覆核項目，零過度承諾。">
+<meta property="og:image" content="https://os.duduclaw.dudustudio.monster/assets/brand/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="DuDuClaw OS 誠實 v0.6.0 pre-GA 硬體驗證矩陣">
+
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#090A0D" media="(prefers-color-scheme: dark)">
+
+<link rel="stylesheet" href="assets/css/site.css">
+<script src="assets/js/theme-init.js"></script>
+<script async src="https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js"></script>
+<script src="plausible-init.js"></script>
+</head>
+<body>
+
+<a class="skip-link" href="#main">跳到主要內容</a>
+
+<svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute">
+  <defs>
+    <symbol id="mark-os" viewBox="23.0 38.0 1231.0 1231.0"><g class="ink" style="fill:var(--logo-ink,#0A0D12)" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M6520 11193 c-28 -26 -62 -82 -251 -416 -43 -76 -94 -164 -113 -195
+-18 -31 -62 -106 -96 -167 -35 -60 -164 -285 -288 -500 -496 -862 -577 -1033
+-672 -1425 -58 -240 -62 -295 -67 -801 -6 -620 10 -770 116 -1039 153 -394
+445 -688 1155 -1170 27 -18 195 -137 336 -239 58 -41 175 -125 261 -185 86
+-61 279 -201 428 -311 149 -110 281 -207 293 -215 21 -14 21 -14 14 70 -3 47
+-13 308 -21 580 -8 272 -20 615 -25 761 -25 668 -6 871 104 1087 147 290 361
+460 776 616 339 128 442 186 593 334 186 184 271 354 272 542 0 128 -32 207
+-112 281 -27 24 -238 227 -470 452 l-423 410 -2 612 -3 613 -24 26 c-27 28
+-76 42 -113 31 -12 -4 -233 -217 -490 -473 l-467 -466 -49 105 c-27 57 -122
+262 -212 454 -90 193 -166 355 -170 360 -4 6 -34 68 -65 138 -62 139 -80 157
+-149 157 -25 0 -45 -8 -66 -27z M4392 7085 c-968 -643 -1509 -1112 -2023
+-1755 -705 -882 -1024 -1836 -924 -2770 93 -880 722 -1648 1455 -1776 88 -15
+328 -16 3100 -9 2134 5 3007 10 3012 18 26 42 21 611 -7 787 -120 760 -636
+1571 -1476 2319 -449 399 -724 612 -1499 1156 -639 449 -895 679 -1093 985
+-191 295 -274 590 -293 1040 -4 88 -10 160 -13 160 -3 0 -111 -70 -239 -155z"/></g><g class="accent" style="fill:var(--mark-accent,#34D399)" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M11255 7273 c-201 -28 -596 -153 -893 -282 -1455 -636 -2239 -1930
+-1835 -3031 69 -189 217 -461 390 -716 256 -378 431 -747 517 -1089 84 -336
+88 -792 11 -1206 -34 -183 -36 -172 28 -164 607 75 1114 503 1312 1110 59 178
+76 286 82 501 9 310 -26 500 -191 1029 -232 741 -289 1069 -256 1465 44 539
+223 936 815 1805 38 55 105 154 151 221 104 153 126 196 127 250 1 94 -87 131
+-258 107z"/></g></symbol>
+    <symbol id="mark-company" viewBox="-2.5 15.0 1236.0 1236.0"><g class="ink" style="fill:currentColor" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M2138 11555 c-188 -52 -333 -218 -358 -411 -7 -53 -10 -947 -8 -2734
+3 -2448 4 -2657 20 -2685 22 -41 56 -71 100 -90 78 -32 36 -50 708 302 179 93
+406 212 505 263 99 51 255 133 347 182 92 48 170 88 173 88 3 0 47 23 98 52
+99 56 138 88 431 358 306 283 327 300 351 300 57 0 60 -7 260 -655 149 -483
+197 -631 208 -638 7 -4 215 -113 462 -241 248 -128 506 -262 575 -298 69 -36
+240 -125 380 -198 140 -73 339 -177 442 -231 102 -55 189 -99 192 -99 3 0 101
+-51 218 -113 574 -306 612 -321 736 -286 58 16 150 104 172 164 19 51 28 3378
+10 3556 -31 311 -188 573 -445 745 -58 39 -879 455 -2265 1149 -1196 598
+-2364 1183 -2595 1300 -300 151 -437 215 -479 223 -75 15 -177 14 -238 -3z"/></g><g class="accent" style="fill:currentColor" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M8556 7552 c-2 -4 -5 -713 -5 -1575 -1 -1088 -5 -1584 -12 -1620 -61
+-289 -351 -495 -646 -458 -131 16 -79 -8 -1223 586 -151 78 -414 215 -585 303
+-911 470 -1229 634 -1315 679 -582 305 -610 316 -775 316 -249 1 -452 -148
+-528 -388 l-22 -70 0 -1250 c0 -1397 -4 -1310 71 -1493 89 -216 223 -354 479
+-490 308 -164 611 -328 1255 -679 151 -82 316 -171 365 -198 50 -26 113 -60
+140 -75 28 -15 140 -76 250 -135 110 -59 229 -125 265 -145 36 -21 106 -59
+155 -85 50 -26 128 -69 175 -95 47 -26 162 -90 255 -140 94 -51 218 -119 277
+-151 236 -130 348 -123 616 37 321 191 734 437 1062 634 190 114 406 243 480
+287 74 43 279 165 455 270 1323 788 1256 747 1326 815 116 115 199 259 241
+418 l23 85 0 1325 c0 1425 1 1383 -52 1555 -51 165 -140 310 -273 448 -119
+125 -211 182 -602 375 -189 93 -682 339 -1095 545 -414 207 -755 373 -757 369z"/></g></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  </defs>
+</svg>
+
+<header class="v3-nav is-over-hero">
+  <div class="wrap nav-inner">
+    <a class="brand" href="index.html">
+      <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#mark-os"></use></svg>
+      <span>DuDuClaw OS</span>
+    </a>
+    <nav class="nav-links" aria-label="主要導覽">
+      <a href="index.html">總覽</a>
+      <a href="architecture.html">五層架構</a>
+      <a href="hardware.html" aria-current="page">硬體驗證</a>
+      <a href="download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"nav","target":"download_page"}'>下載</a>
+      <a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"nav"}'>文件</a>
+    </nav>
+    <div class="nav-tools">
+      <a class="icon-btn" href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" aria-label="在 GitHub 上檢視 DuDuClaw OS" data-track-event="outbound_github" data-track-props='{"placement":"nav"}'>
+        <svg class="icon" aria-hidden="true"><use href="#i-github"></use></svg>
+      </a>
+      <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="切換主題">
+        <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+      </button>
+      <button class="icon-btn nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="nav-panel" aria-label="開啟導覽選單">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+      </button>
+    </div>
+  </div>
+  <div class="nav-panel" id="nav-panel" data-open="false">
+    <a href="index.html">總覽</a>
+    <a href="architecture.html">五層架構</a>
+    <a href="hardware.html" aria-current="page">硬體驗證</a>
+    <a href="download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"nav","target":"download_page"}'>下載</a>
+    <a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"nav"}'>文件</a>
+    <a href="https://duduclaw.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"duduclaw","placement":"nav"}'>DuDuClaw 平台</a>
+    <a href="https://vettalon.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"vettalon","placement":"nav"}'>Vettalon</a>
+    <a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"nav"}'>GitHub</a>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- Compact Obsidian Subpage Stage -->
+  <section class="subpage-stage v3-dot-grid" data-qa-hero>
+    <div class="wrap">
+      <nav class="breadcrumb" aria-label="麵包屑">
+        <a href="index.html">DuDuClaw OS</a>
+        <span aria-hidden="true">/</span>
+        <span>硬體驗證矩陣</span>
+      </nav>
+      <h1>誠實 v0.6.0 pre-GA 驗證矩陣</h1>
+      <p class="subpage-lead">明確區分「QEMU OVMF 已實證項目」與「v1.0.0 GA 實體機待覆核項目」，杜絕過度承諾。</p>
+      <div class="page-head-actions">
+        <a class="btn btn-primary" href="download.html" data-qa-primary-cta data-track-event="cta_primary_click" data-track-props='{"placement":"hardware_hero","target":"download_page"}'>
+          <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+          下載 v0.6.0 測試映像
+        </a>
+        <a class="btn btn-ghost" href="#matrix">跳至驗證對照表</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive Verification Matrix -->
+  <section class="section" id="matrix" aria-labelledby="matrix-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="matrix-title">QEMU 已驗 vs 實體機待覆核對照</h2>
+        <p>使用下方狀態篩選器快速檢視現行公開版 <code>v0.6.0</code>（2026-12-23，內嵌平台 <code>1.88.0</code>）與 <code>v1.0.0 GA</code> 候選的實際驗證邊界。</p>
+      </div>
+
+      <div class="selector needs-js" data-hw-filter-bar>
+        <div class="selector-group">
+          <span class="selector-label" id="lbl-hw-status">篩選狀態</span>
+          <div class="segmented" role="group" aria-labelledby="lbl-hw-status">
+            <button class="seg-btn" type="button" data-hw-filter="all" aria-pressed="true">全部</button>
+            <button class="seg-btn" type="button" data-hw-filter="verified" aria-pressed="false">QEMU 已驗</button>
+            <button class="seg-btn" type="button" data-hw-filter="candidate" aria-pressed="false">隔離 swtpm（v1.0.0 候選）</button>
+            <button class="seg-btn" type="button" data-hw-filter="pending" aria-pressed="false">實機待覆核</button>
+          </div>
+        </div>
+        <span class="hw-filter-meta" id="hw-count" aria-live="polite">顯示 10 / 10 項</span>
+      </div>
+
+      <div class="table-scroll">
+        <table class="table-cards">
+          <caption>DuDuClaw OS v0.6.0 pre-GA 實證證據與 v1.0.0 GA 實體機覆核清單</caption>
+          <thead>
+            <tr>
+              <th scope="col">驗證項目</th>
+              <th scope="col">測試目標 / 範圍</th>
+              <th scope="col">目前驗證狀態</th>
+              <th scope="col">誠實說明與 v1.0.0 GA 界線</th>
+            </tr>
+          </thead>
+          <tbody data-hw-matrix-body>
+            <tr data-hw-status="verified">
+              <th scope="row">UEFI Secure Boot + dm-verity 開機登入</th>
+              <td data-label="測試目標 / 範圍"><code>duduclaw-qemux86-64</code>（QEMU OVMF）</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="verified">QEMU 已驗</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">目標碟 WIC 啟用自簽 <code>PK/KEK/db</code> 與 PE 簽章 UKI，確認根檔案系統以唯讀 <code>dm-0</code> 掛載至登入提示。</td>
+            </tr>
+            <tr data-hw-status="verified">
+              <th scope="row">無 GPU 本機 CPU 推論（llama-server）</th>
+              <td data-label="測試目標 / 範圍"><code>duduclaw-qemux86-64</code>（x86-64-v3 AVX2）</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="verified">QEMU 已驗</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">無獨立或整合 GPU 時自動退回 AVX2 CPU 推論並實測通過；模型權重須由使用者另行下載。</td>
+            </tr>
+            <tr data-hw-status="verified">
+              <th scope="row">duduclaw-sysd 與桌面版維護 SSH</th>
+              <td data-label="測試目標 / 範圍"><code>duduclaw-image-appliance</code>（v0.6.0）</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="verified">QEMU 已驗</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線"><code>duduclaw-sysd</code> 為唯一 gateway root 通道；受限維護帳號 <code>duduclaw-maint</code> 預設關閉且僅限桌面版，基礎版不含。</td>
+            </tr>
+            <tr data-hw-status="verified">
+              <th scope="row">三組產物靜態信任鏈與 Live ISO 比對</th>
+              <td data-label="測試目標 / 範圍">QEMU／Generic 桌面版與基礎版（6 資產）</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="verified">QEMU 已驗</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">通過六分割區 GPT、ESP 註冊檔、EFI 簽章、roothash 與 Live ISO 內嵌 WIC 逐位元組核對（Live ISO 本身為未簽安裝環境）。</td>
+            </tr>
+            <tr data-hw-status="candidate">
+              <th scope="row">TPM2-LUKS（PCR 7 + Signed PCR 11）</th>
+              <td data-label="測試目標 / 範圍">v1.0.0 GA 候選隔離 <code>swtpm</code> 環境</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="candidate">隔離 swtpm 已驗</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">未啟用於現行 <code>v0.6.0</code>；<code>v1.0.0 GA</code> 候選已完成隔離 <code>swtpm</code> 驗收並保留既有 ext4 升級路徑，法務與資安收斂中。</td>
+            </tr>
+            <tr data-hw-status="candidate">
+              <th scope="row">Node Mesh OS 原語與平台 1.89.0 對齊</th>
+              <td data-label="測試目標 / 範圍">v1.0.0 GA 候選（桌面版 + gateway）</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="candidate">隔離 swtpm 已驗</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">含 <code>duduclaw-spawnd.socket</code>、受限 cgroup 委派與 Outbound WSS，待 <code>v1.0.0</code> 正式發版切換下載。</td>
+            </tr>
+            <tr data-hw-status="pending">
+              <th scope="row">Intel N305 / Ryzen 7 8845HS 實機開機與安裝</th>
+              <td data-label="測試目標 / 範圍"><code>duduclaw-genericx86-64</code> 實體 x86-64</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="pending">實機待覆核</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">尚未於真實 N305 與 8845HS 主機完成 UEFI NVMe 安裝、Setup Mode 註冊與多輪重啟覆核。</td>
+            </tr>
+            <tr data-hw-status="pending">
+              <th scope="row">實體 DRM 雙螢幕與人機共駕輸出</th>
+              <td data-label="測試目標 / 範圍">Intel N305 / Ryzen 7 實體顯示器</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="pending">實機待覆核</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">共駕預設關閉，凍結與接手曾於早期映像驗證；真實 DRM 雙螢幕與無螢幕開機列於 <code>v1.0.0 GA</code> 覆核清單。</td>
+            </tr>
+            <tr data-hw-status="pending">
+              <th scope="row">Vulkan iGPU 推論卸載（ANV / RADV）</th>
+              <td data-label="測試目標 / 範圍">Intel ANV / AMD RADV 整合顯示核心</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="pending">實機待覆核</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">已編譯進 <code>llama.cpp</code>，尚未於 N305 與 8845HS 實體機量測實際 Vulkan 卸載穩定性與吞吐量。</td>
+            </tr>
+            <tr data-hw-status="pending">
+              <th scope="row">實體 dTPM/fTPM、Wi-Fi 7、音訊與 KVM/VM</th>
+              <td data-label="測試目標 / 範圍">非變磚 TPM2-LUKS / BE200 / HDMI-DP / VM</td>
+              <td data-label="目前驗證狀態"><span class="status-tag" data-tone="pending">實機待覆核</span></td>
+              <td data-label="誠實說明與 v1.0.0 GA 界線">實體 dTPM/fTPM 解鎖、Intel BE200 Wi-Fi 7、HDMI/DP 音訊、KVM/Windows VM 與網卡命名穩定性均待真機覆核。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Target Hardware Requirements & Editions -->
+  <section class="section section-rule" id="specs" aria-labelledby="specs-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="specs-title">目標硬體門檻與兩個版本</h2>
+        <p>以下為建置目標與規劃規格（非實體機相容認證）。僅支援 x86-64-v3（AVX2）＋ UEFI ＋ SSD，不支援 arm64 / Apple Silicon / 純 legacy BIOS。</p>
+      </div>
+
+      <div class="table-scroll">
+        <table class="table-cards">
+          <caption>目標硬體規格（建置與規劃門檻，尚待實機覆核）</caption>
+          <thead>
+            <tr>
+              <th scope="col">配置等級</th>
+              <th scope="col">處理器（須支援 AVX2）</th>
+              <th scope="col">記憶體</th>
+              <th scope="col">儲存空間（須為 SSD）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">最低門檻</th>
+              <td data-label="處理器（須支援 AVX2）">x86-64-v3（Intel Haswell / AMD Zen 起）</td>
+              <td data-label="記憶體">4 GB</td>
+              <td data-label="儲存空間（須為 SSD）">64 GB SSD</td>
+            </tr>
+            <tr>
+              <th scope="row">建議配置</th>
+              <td data-label="處理器（須支援 AVX2）">Intel N100 / N305 或 Ryzen 5</td>
+              <td data-label="記憶體">8 GB</td>
+              <td data-label="儲存空間（須為 SSD）">128 GB SSD</td>
+            </tr>
+            <tr>
+              <th scope="row">本機模型與多工</th>
+              <td data-label="處理器（須支援 AVX2）">AMD Ryzen 7 8845HS 等級</td>
+              <td data-label="記憶體">16 GB 以上</td>
+              <td data-label="儲存空間（須為 SSD）">256 GB SSD 以上</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid grid-2" style="margin-top:28px">
+        <article class="surface-block">
+          <h3>桌面版（duduclaw-image-appliance）</h3>
+          <p>完整交辦桌面、AI CLI 工具鏈、本機 <code>llama.cpp</code> 與受限維護帳號 <code>duduclaw-maint</code>。</p>
+          <ul>
+            <li>六分割區 GPT A/B、目標碟 Secure Boot 與 dm-verity</li>
+            <li>提供真機（<code>genericx86-64</code>）與 QEMU（<code>qemux86-64</code>）目標</li>
+            <li>v1.0.0 GA 候選預打包五套開源 AI CLI，商業 CLI 與 Flathub 採線上安裝</li>
+          </ul>
+        </article>
+        <article class="surface-block">
+          <h3>基礎版（精簡 Live，duduclaw-image-ab）</h3>
+          <p>輕量 gateway 值班機測試用，區網瀏覽器即可進入後台（埠 <code>18789</code>）。</p>
+          <ul>
+            <li>同樣的六分割區 A/B、目標碟 Secure Boot 與 dm-verity 佈局</li>
+            <li>不含應用層、AI CLI、<code>llama.cpp</code> 與 <code>duduclaw-maint</code> 套件</li>
+            <li>v0.6.0 提供真機目標（<code>genericx86-64</code>）ISO 與整碟 WIC</li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="section-action">
+        <a class="btn btn-primary" href="download.html#assets" data-track-event="cta_primary_click" data-track-props='{"placement":"hardware_bottom","target":"assets_anchor"}'>
+          <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+          前往下載頁選取目標映像
+        </a>
+        <a class="inline-link" href="docs/os/guides/hardware-requirements/" data-track-event="outbound_docs" data-track-props='{"placement":"hardware_page"}'>
+          檢視完整硬體需求文件
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow"></use></svg>
+        </a>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="index.html">
+          <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#mark-os"></use></svg>
+          <span>DuDuClaw OS</span>
+        </a>
+        <p>嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Systems &amp; Security 產品線下，DuDuClaw 的專用值班機與核心隔離基座，基座為 Yocto Project 6.0「wrynose」。</p>
+      </div>
+      <div>
+        <h4>站內分頁</h4>
+        <ul>
+          <li><a href="index.html">總覽與急停模擬</a></li>
+          <li><a href="architecture.html">五層隔離架構</a></li>
+          <li><a href="download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"footer","target":"download_page"}'>下載 v0.6.0</a></li>
+          <li><a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>三語文件站</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>專案與安全</h4>
+        <ul>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>GitHub</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>Releases</a></li>
+          <li><a href="docs/os/changelog/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>CHANGELOG</a></li>
+          <li><a href="docs/os/security/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>SECURITY.md</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>產品線</h4>
+        <ul>
+          <li><a href="https://duduclaw.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"duduclaw","placement":"footer"}'>DuDuClaw 平台</a></li>
+          <li><a href="https://vettalon.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"vettalon","placement":"footer"}'>Vettalon</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>平台 GitHub</a></li>
+          <li><a href="docs/os/guides/hardware-requirements/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>硬體需求指南</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-company">
+      <svg class="company-mark" role="img" aria-label="Dudu Technology Ltd." focusable="false"><use href="#mark-company"></use></svg>
+      <p>Dudu Technology Ltd. · 嘟嘟數位科技有限公司 · 統編 94139082</p>
+    </div>
+    <p class="footer-legal">
+      <span>© 2026 嘟嘟數位科技有限公司</span>
+      <span>DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；<code>duduclaw-shell</code> 編譯產物依 <code>GPL-3.0-or-later</code> 散布；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 <code>/usr/share/licenses</code>、SPDX SBOM 與 <code>WRITTEN-OFFER.txt</code>；站點字型 Uncut Sans 採自託管 <a href="assets/fonts/UncutSans-LICENSE.txt">OFL-1.1</a>）</span>
+      <span>OS 預設外連端點：GitHub Releases、Flathub 線上安裝、商業授權模式下之控制平面（<code>api.duduclaw.dudustudio.monster</code>；開源模式不強制外連）</span>
+      <span>Linux® 是 Linus Torvalds 的註冊商標</span>
+      <a href="privacy.html">隱私權政策</a>
+      <a href="https://www.dudustudio.monster/terms.html" rel="noopener" data-utm-skip="true">服務條款</a>
+      <a href="https://www.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"company","placement":"footer"}'>公司網站</a>
+    </p>
+  </div>
+</footer>
+
+<script src="assets/js/site.js"></script>
+<script src="assets/js/os-interactive.js" defer></script>
+<script src="assets/js/analytics-events.js" defer></script>
+</body>
+</html>

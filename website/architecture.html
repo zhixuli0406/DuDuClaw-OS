@@ -1,0 +1,548 @@
+<!doctype html>
+<html lang="zh-Hant-TW" class="theme-duduclaw-os" data-site="duduclaw-os" data-site-id="duduclaw_os_site">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>五層隔離互動架構解剖 · DuDuClaw OS</title>
+<meta name="description" content="互動解剖 DuDuClaw OS 五層核心隔離架構：L5 duduclaw-comp 影子輸出共駕、L4 rootless Podman、L3 duduclaw-sysd、L2 六分割區 GPT A/B + dm-verity 與 L1 UEFI Secure Boot 信任鏈。">
+<meta name="robots" content="index, follow">
+<link rel="canonical" href="https://os.duduclaw.dudustudio.monster/architecture.html">
+<link rel="alternate" hreflang="zh-TW" href="https://os.duduclaw.dudustudio.monster/architecture.html">
+<link rel="alternate" hreflang="x-default" href="https://os.duduclaw.dudustudio.monster/architecture.html">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://www.dudustudio.monster/#organization",
+      "name": "Dudu Technology Ltd.",
+      "alternateName": "嘟嘟數位科技有限公司",
+      "legalName": "嘟嘟數位科技有限公司",
+      "taxID": "94139082",
+      "address": {
+        "@type": "PostalAddress",
+        "streetAddress": "一心二路42號3樓",
+        "addressLocality": "高雄市前鎮區",
+        "postalCode": "806002",
+        "addressCountry": "TW"
+      },
+      "url": "https://www.dudustudio.monster/"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        { "@type": "ListItem", "position": 1, "name": "DuDuClaw OS", "item": "https://os.duduclaw.dudustudio.monster/" },
+        { "@type": "ListItem", "position": 2, "name": "五層隔離架構", "item": "https://os.duduclaw.dudustudio.monster/architecture.html" }
+      ]
+    }
+  ]
+}
+</script>
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="DuDuClaw OS">
+<meta property="og:url" content="https://os.duduclaw.dudustudio.monster/architecture.html">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:title" content="五層隔離互動架構解剖 · DuDuClaw OS">
+<meta property="og:description" content="逐層點擊解剖 DuDuClaw OS 從 UEFI Secure Boot、六分割區 dm-verity 到 duduclaw-comp 影子輸出的五層隔離設計與 v0.6.0 pre-GA 驗證狀態。">
+<meta property="og:image" content="https://os.duduclaw.dudustudio.monster/assets/brand/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="DuDuClaw OS 五層隔離互動架構解剖">
+
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#090A0D" media="(prefers-color-scheme: dark)">
+
+<link rel="stylesheet" href="assets/css/site.css">
+<script src="assets/js/theme-init.js"></script>
+<script async src="https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js"></script>
+<script src="plausible-init.js"></script>
+</head>
+<body>
+
+<a class="skip-link" href="#main">跳到主要內容</a>
+
+<svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute">
+  <defs>
+    <symbol id="mark-os" viewBox="23.0 38.0 1231.0 1231.0"><g class="ink" style="fill:var(--logo-ink,#0A0D12)" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M6520 11193 c-28 -26 -62 -82 -251 -416 -43 -76 -94 -164 -113 -195
+-18 -31 -62 -106 -96 -167 -35 -60 -164 -285 -288 -500 -496 -862 -577 -1033
+-672 -1425 -58 -240 -62 -295 -67 -801 -6 -620 10 -770 116 -1039 153 -394
+445 -688 1155 -1170 27 -18 195 -137 336 -239 58 -41 175 -125 261 -185 86
+-61 279 -201 428 -311 149 -110 281 -207 293 -215 21 -14 21 -14 14 70 -3 47
+-13 308 -21 580 -8 272 -20 615 -25 761 -25 668 -6 871 104 1087 147 290 361
+460 776 616 339 128 442 186 593 334 186 184 271 354 272 542 0 128 -32 207
+-112 281 -27 24 -238 227 -470 452 l-423 410 -2 612 -3 613 -24 26 c-27 28
+-76 42 -113 31 -12 -4 -233 -217 -490 -473 l-467 -466 -49 105 c-27 57 -122
+262 -212 454 -90 193 -166 355 -170 360 -4 6 -34 68 -65 138 -62 139 -80 157
+-149 157 -25 0 -45 -8 -66 -27z M4392 7085 c-968 -643 -1509 -1112 -2023
+-1755 -705 -882 -1024 -1836 -924 -2770 93 -880 722 -1648 1455 -1776 88 -15
+328 -16 3100 -9 2134 5 3007 10 3012 18 26 42 21 611 -7 787 -120 760 -636
+1571 -1476 2319 -449 399 -724 612 -1499 1156 -639 449 -895 679 -1093 985
+-191 295 -274 590 -293 1040 -4 88 -10 160 -13 160 -3 0 -111 -70 -239 -155z"/></g><g class="accent" style="fill:var(--mark-accent,#34D399)" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M11255 7273 c-201 -28 -596 -153 -893 -282 -1455 -636 -2239 -1930
+-1835 -3031 69 -189 217 -461 390 -716 256 -378 431 -747 517 -1089 84 -336
+88 -792 11 -1206 -34 -183 -36 -172 28 -164 607 75 1114 503 1312 1110 59 178
+76 286 82 501 9 310 -26 500 -191 1029 -232 741 -289 1069 -256 1465 44 539
+223 936 815 1805 38 55 105 154 151 221 104 153 126 196 127 250 1 94 -87 131
+-258 107z"/></g></symbol>
+    <symbol id="mark-company" viewBox="-2.5 15.0 1236.0 1236.0"><g class="ink" style="fill:currentColor" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M2138 11555 c-188 -52 -333 -218 -358 -411 -7 -53 -10 -947 -8 -2734
+3 -2448 4 -2657 20 -2685 22 -41 56 -71 100 -90 78 -32 36 -50 708 302 179 93
+406 212 505 263 99 51 255 133 347 182 92 48 170 88 173 88 3 0 47 23 98 52
+99 56 138 88 431 358 306 283 327 300 351 300 57 0 60 -7 260 -655 149 -483
+197 -631 208 -638 7 -4 215 -113 462 -241 248 -128 506 -262 575 -298 69 -36
+240 -125 380 -198 140 -73 339 -177 442 -231 102 -55 189 -99 192 -99 3 0 101
+-51 218 -113 574 -306 612 -321 736 -286 58 16 150 104 172 164 19 51 28 3378
+10 3556 -31 311 -188 573 -445 745 -58 39 -879 455 -2265 1149 -1196 598
+-2364 1183 -2595 1300 -300 151 -437 215 -479 223 -75 15 -177 14 -238 -3z"/></g><g class="accent" style="fill:currentColor" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M8556 7552 c-2 -4 -5 -713 -5 -1575 -1 -1088 -5 -1584 -12 -1620 -61
+-289 -351 -495 -646 -458 -131 16 -79 -8 -1223 586 -151 78 -414 215 -585 303
+-911 470 -1229 634 -1315 679 -582 305 -610 316 -775 316 -249 1 -452 -148
+-528 -388 l-22 -70 0 -1250 c0 -1397 -4 -1310 71 -1493 89 -216 223 -354 479
+-490 308 -164 611 -328 1255 -679 151 -82 316 -171 365 -198 50 -26 113 -60
+140 -75 28 -15 140 -76 250 -135 110 -59 229 -125 265 -145 36 -21 106 -59
+155 -85 50 -26 128 -69 175 -95 47 -26 162 -90 255 -140 94 -51 218 -119 277
+-151 236 -130 348 -123 616 37 321 191 734 437 1062 634 190 114 406 243 480
+287 74 43 279 165 455 270 1323 788 1256 747 1326 815 116 115 199 259 241
+418 l23 85 0 1325 c0 1425 1 1383 -52 1555 -51 165 -140 310 -273 448 -119
+125 -211 182 -602 375 -189 93 -682 339 -1095 545 -414 207 -755 373 -757 369z"/></g></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  </defs>
+</svg>
+
+<header class="v3-nav is-over-hero">
+  <div class="wrap nav-inner">
+    <a class="brand" href="index.html">
+      <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#mark-os"></use></svg>
+      <span>DuDuClaw OS</span>
+    </a>
+    <nav class="nav-links" aria-label="主要導覽">
+      <a href="index.html">總覽</a>
+      <a href="architecture.html" aria-current="page">五層架構</a>
+      <a href="hardware.html">硬體驗證</a>
+      <a href="download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"nav","target":"download_page"}'>下載</a>
+      <a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"nav"}'>文件</a>
+    </nav>
+    <div class="nav-tools">
+      <a class="icon-btn" href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" aria-label="在 GitHub 上檢視 DuDuClaw OS" data-track-event="outbound_github" data-track-props='{"placement":"nav"}'>
+        <svg class="icon" aria-hidden="true"><use href="#i-github"></use></svg>
+      </a>
+      <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="切換主題">
+        <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+      </button>
+      <button class="icon-btn nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="nav-panel" aria-label="開啟導覽選單">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+      </button>
+    </div>
+  </div>
+  <div class="nav-panel" id="nav-panel" data-open="false">
+    <a href="index.html">總覽</a>
+    <a href="architecture.html" aria-current="page">五層架構</a>
+    <a href="hardware.html">硬體驗證</a>
+    <a href="download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"nav","target":"download_page"}'>下載</a>
+    <a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"nav"}'>文件</a>
+    <a href="https://duduclaw.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"duduclaw","placement":"nav"}'>DuDuClaw 平台</a>
+    <a href="https://vettalon.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"vettalon","placement":"nav"}'>Vettalon</a>
+    <a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"nav"}'>GitHub</a>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- Compact Obsidian Subpage Stage -->
+  <section class="subpage-stage v3-dot-grid" data-qa-hero>
+    <div class="wrap">
+      <nav class="breadcrumb" aria-label="麵包屑">
+        <a href="index.html">DuDuClaw OS</a>
+        <span aria-hidden="true">/</span>
+        <span>五層隔離架構</span>
+      </nav>
+      <h1>五層核心隔離互動解剖</h1>
+      <p class="subpage-lead">點擊任一隔離層級亮起脈衝路徑，即時檢視防禦威脅類型與 <code>v0.6.0 pre-GA</code> 驗證現況。</p>
+      <div class="page-head-actions">
+        <a class="btn btn-primary" href="#arch-lab" data-qa-primary-cta>開始互動解剖</a>
+        <a class="btn btn-ghost" href="download.html">下載 v0.6.0</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive 5-Layer Anatomy Lab -->
+  <section class="section" id="arch-lab" aria-labelledby="anatomy-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="anatomy-title">點擊層級檢視隔離邊界與脈衝路徑</h2>
+        <p>由上至下涵蓋視窗共駕仲裁、非特權執行、最小特權介面、六分割區防竄改到韌體開機信任鏈。</p>
+      </div>
+
+      <div class="arch-lab" data-arch-lab data-selected-layer="5">
+        <!-- Desktop Interactive SVG -->
+        <div class="arch-svg-card v3-crosshair-box">
+          <svg class="arch-svg" viewBox="0 0 760 540" width="760" height="540" role="group" aria-label="DuDuClaw OS 五層隔離互動解剖圖" xmlns="http://www.w3.org/2000/svg">
+            <text x="16" y="24" class="svg-head">LAYER STACK (CLICK OR TAB + ENTER TO INSPECT)</text>
+
+            <!-- L5: Windowing & Co-Driving -->
+            <g class="arch-layer-group" id="arch-layer-5" data-arch-layer="5" data-active="true" role="button" tabindex="0" aria-pressed="true" aria-controls="arch-inspector" aria-label="L5 視窗與人機共駕層">
+              <rect x="16" y="40" width="728" height="92" class="arch-row-bg"/>
+              <rect x="16" y="40" width="5" height="92" class="arch-bar"/>
+              <line x1="21" y1="131" x2="744" y2="131" class="arch-pulse"/>
+              <text x="34" y="64" class="svg-code">L5</text>
+              <text x="34" y="86" class="svg-title">視窗與人機共駕層</text>
+              <text x="34" y="108" class="svg-sub">duduclaw-comp</text>
+
+              <line x1="184" y1="50" x2="184" y2="122" class="svg-divider"/>
+
+              <rect x="200" y="54" width="128" height="62" class="svg-chip-box"/>
+              <text x="212" y="76" class="svg-chip-text">人類主螢幕</text>
+              <text x="212" y="98" class="svg-sub">seat0 鍵鼠優先</text>
+
+              <line x1="330" y1="85" x2="352" y2="85" class="arch-pulse"/>
+
+              <rect x="356" y="54" width="160" height="62" class="svg-chip-box"/>
+              <text x="368" y="76" class="svg-chip-text">輸入仲裁煞車</text>
+              <text x="368" y="98" class="svg-sub">Super+Esc 即凍</text>
+
+              <line x1="518" y1="85" x2="540" y2="85" class="arch-pulse"/>
+
+              <rect x="544" y="54" width="184" height="62" class="svg-chip-box"/>
+              <text x="556" y="76" class="svg-chip-mono">duduclaw-shadow-0</text>
+              <text x="556" y="98" class="svg-sub">無頭影子輸出隔離</text>
+            </g>
+
+            <!-- L4: Application & Container Isolation -->
+            <g class="arch-layer-group" id="arch-layer-4" data-arch-layer="4" data-active="false" role="button" tabindex="0" aria-pressed="false" aria-controls="arch-inspector" aria-label="L4 應用與執行隔離層">
+              <rect x="16" y="144" width="728" height="86" class="arch-row-bg"/>
+              <rect x="16" y="144" width="5" height="86" class="arch-bar"/>
+              <line x1="21" y1="229" x2="744" y2="229" class="arch-pulse"/>
+              <text x="34" y="168" class="svg-code">L4</text>
+              <text x="34" y="190" class="svg-title">應用與執行隔離層</text>
+              <text x="34" y="212" class="svg-sub">rootless Podman</text>
+
+              <line x1="184" y1="154" x2="184" y2="220" class="svg-divider"/>
+              <text x="202" y="172" class="svg-chip-text">duduclaw (uid 1000) · Gateway 1.88.0 · AI CLI · llama.cpp</text>
+              <text x="202" y="194" class="svg-sub">NoNewPrivileges · 阻斷 pasta 連回主機 · 拒 TIOCSTI 注入</text>
+              <text x="202" y="214" class="svg-chip-mono">v0.6.0 已出貨 · QEMU 已驗 CPU 推論</text>
+            </g>
+
+            <!-- L3: Privilege Interface & Network -->
+            <g class="arch-layer-group" id="arch-layer-3" data-arch-layer="3" data-active="false" role="button" tabindex="0" aria-pressed="false" aria-controls="arch-inspector" aria-label="L3 特權介面與網路層">
+              <rect x="16" y="242" width="728" height="86" class="arch-row-bg"/>
+              <rect x="16" y="242" width="5" height="86" class="arch-bar"/>
+              <line x1="21" y1="327" x2="744" y2="327" class="arch-pulse"/>
+              <text x="34" y="266" class="svg-code">L3</text>
+              <text x="34" y="288" class="svg-title">特權介面與網路層</text>
+              <text x="34" y="310" class="svg-sub">duduclaw-sysd</text>
+
+              <line x1="184" y1="252" x2="184" y2="318" class="svg-divider"/>
+              <text x="202" y="270" class="svg-chip-text">唯一受控 root 服務 · 預設拒絕防火牆 · SSH 預設關閉</text>
+              <text x="202" y="292" class="svg-sub">duduclaw-maint (UID 4800 暫存公鑰受限選單，僅限桌面版)</text>
+              <text x="202" y="312" class="svg-chip-mono">v0.6.0 已出貨 · 精簡基礎版不含 maint</text>
+            </g>
+
+            <!-- L2: Partition & Anti-Tamper -->
+            <g class="arch-layer-group" id="arch-layer-2" data-arch-layer="2" data-active="false" role="button" tabindex="0" aria-pressed="false" aria-controls="arch-inspector" aria-label="L2 分割區與防竄改層">
+              <rect x="16" y="340" width="728" height="86" class="arch-row-bg"/>
+              <rect x="16" y="340" width="5" height="86" class="arch-bar"/>
+              <line x1="21" y1="425" x2="744" y2="425" class="arch-pulse"/>
+              <text x="34" y="364" class="svg-code">L2</text>
+              <text x="34" y="386" class="svg-title">分割區與防竄改層</text>
+              <text x="34" y="408" class="svg-sub">GPT A/B + dm-verity</text>
+
+              <line x1="184" y1="350" x2="184" y2="416" class="svg-divider"/>
+              <text x="202" y="368" class="svg-chip-text">六分割區 GPT · root-a/b 掛載唯讀 dm-0 · 獨立 /data</text>
+              <text x="202" y="390" class="svg-sub">A/B 雙槽更新異常自動回滾（回滾下限 1.73.4-y1-bringup）</text>
+              <text x="202" y="410" class="svg-chip-mono">v0.6.0 QEMU OVMF 實證通過</text>
+            </g>
+
+            <!-- L1: Firmware & Boot Trust -->
+            <g class="arch-layer-group" id="arch-layer-1" data-arch-layer="1" data-active="false" role="button" tabindex="0" aria-pressed="false" aria-controls="arch-inspector" aria-label="L1 韌體與開機信任鏈">
+              <rect x="16" y="438" width="728" height="88" class="arch-row-bg"/>
+              <rect x="16" y="438" width="5" height="88" class="arch-bar"/>
+              <line x1="21" y1="525" x2="744" y2="525" class="arch-pulse"/>
+              <text x="34" y="462" class="svg-code">L1</text>
+              <text x="34" y="484" class="svg-title">韌體與開機信任鏈</text>
+              <text x="34" y="506" class="svg-sub">UEFI Secure Boot</text>
+
+              <line x1="184" y1="448" x2="184" y2="516" class="svg-divider"/>
+              <text x="202" y="466" class="svg-chip-text">ESP 自簽 PK/KEK/db → 雙簽 UKI → 離線 minisign 驗簽</text>
+              <text x="202" y="488" class="svg-sub">目標碟 WIC 啟用信任鏈（Live ISO 為未簽安裝環境）</text>
+              <text x="202" y="508" class="svg-chip-mono">TPM2-LUKS (PCR 7 + Signed PCR 11) 列 v1.0.0 GA</text>
+            </g>
+          </svg>
+        </div>
+
+        <!-- Mobile Vertical Layer Picker (390px zero-overflow) -->
+        <div class="arch-mobile-picker" role="group" aria-label="選擇五層隔離架構層級">
+          <button class="arch-mobile-btn" type="button" data-arch-btn="5" aria-pressed="true" aria-controls="arch-inspector">
+            <span><span class="mono">L5</span> <strong>視窗與人機共駕層</strong>duduclaw-comp · duduclaw-shadow-0</span>
+          </button>
+          <button class="arch-mobile-btn" type="button" data-arch-btn="4" aria-pressed="false" aria-controls="arch-inspector">
+            <span><span class="mono">L4</span> <strong>應用與執行隔離層</strong>uid 1000 · rootless Podman</span>
+          </button>
+          <button class="arch-mobile-btn" type="button" data-arch-btn="3" aria-pressed="false" aria-controls="arch-inspector">
+            <span><span class="mono">L3</span> <strong>特權介面與網路層</strong>duduclaw-sysd · duduclaw-maint</span>
+          </button>
+          <button class="arch-mobile-btn" type="button" data-arch-btn="2" aria-pressed="false" aria-controls="arch-inspector">
+            <span><span class="mono">L2</span> <strong>分割區與防竄改層</strong>六分割區 GPT A/B · dm-verity</span>
+          </button>
+          <button class="arch-mobile-btn" type="button" data-arch-btn="1" aria-pressed="false" aria-controls="arch-inspector">
+            <span><span class="mono">L1</span> <strong>韌體與開機信任鏈</strong>UEFI Secure Boot · 雙簽 UKI</span>
+          </button>
+        </div>
+
+        <!-- Live Threat & Verification Inspector -->
+        <aside class="arch-inspector" id="arch-inspector" aria-live="polite">
+          <div class="arch-inspector-head">
+            <span class="arch-ins-code" data-ins-code>L5</span>
+            <h3 data-ins-name>視窗與人機共駕層</h3>
+          </div>
+          <p class="arch-ins-comp" data-ins-comp>duduclaw-comp · duduclaw-shell · duduclaw-shadow-0</p>
+
+          <div class="arch-ins-section">
+            <span class="arch-ins-label">隔離機制</span>
+            <p data-ins-mech>自研 Wayland Compositor 將 AI 圖形任務隔離於無頭影子輸出 duduclaw-shadow-0；實體鍵鼠事件由 compositor 優先仲裁並即時凍結 AI（不排隊），Super+Enter 交還、Super+Esc 急停。</p>
+          </div>
+
+          <div class="arch-ins-section">
+            <span class="arch-ins-label">防禦威脅類型</span>
+            <ul class="arch-ins-threats" data-ins-threats>
+              <li>防禦 AI 搶佔人類前景視窗與焦點劫持</li>
+              <li>防禦被凍結期間偷塞排隊鍵擊或誤按確認</li>
+              <li>強制將登入與付款等後果性操作留給真人接手</li>
+            </ul>
+          </div>
+
+          <div class="arch-ins-section">
+            <span class="arch-ins-label">v0.6.0 pre-GA 驗證現況</span>
+            <p><span class="status-tag" data-ins-status data-tone="pending">v0.6.0 已編譯（預設關閉）· 真機 DRM 待覆核</span></p>
+            <p style="margin-top:8px" data-ins-detail>共駕功能預設關閉，須逐位 AI 員工啟用；凍結與接手曾於早期映像驗證，實體機 DRM 與雙螢幕列於 v1.0.0 GA 待覆核清單。</p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- Platform v1.89.0 vs OS v0.6.0 Version Separation -->
+  <section class="section section-rule" id="version-boundary" aria-labelledby="version-boundary-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="version-boundary-title">獨立平台 v1.89.0 與 OS v0.6.0 誠實分界</h2>
+        <p>OS 映像與獨立 DuDuClaw 平台各自獨立計版；現行公開下載版 <code>v0.6.0</code> 內嵌平台 <code>1.88.0</code>，本站 <code>/docs/</code> 同步獨立平台 <code>v1.89.0</code>。</p>
+      </div>
+
+      <div class="table-scroll">
+        <table class="table-cards">
+          <caption>獨立 DuDuClaw 平台（v1.89.0）與現行 DuDuClaw OS（v0.6.0）版本對照</caption>
+          <thead>
+            <tr>
+              <th scope="col">比較項目</th>
+              <th scope="col">獨立 DuDuClaw 平台（v1.89.0）</th>
+              <th scope="col">DuDuClaw OS v0.6.0（pre-GA）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">發行狀態</th>
+              <td data-label="獨立 DuDuClaw 平台（v1.89.0）">已正式發布（以平台 GitHub Releases 為準）</td>
+              <td data-label="DuDuClaw OS v0.6.0（pre-GA）">2026-12-23 pre-GA 預覽版，真機覆核進行中</td>
+            </tr>
+            <tr>
+              <th scope="row">平台核心版本</th>
+              <td data-label="獨立 DuDuClaw 平台（v1.89.0）"><code>v1.89.0</code>（含桌面版 <code>desktop-v1.89.0</code>）</td>
+              <td data-label="DuDuClaw OS v0.6.0（pre-GA）">內嵌 <code>1.88.0</code>（<code>v1.0.0 GA</code> 候選已同步 <code>1.89.0</code>）</td>
+            </tr>
+            <tr>
+              <th scope="row">本站文件來源</th>
+              <td data-label="獨立 DuDuClaw 平台（v1.89.0）"><code>/docs/</code> 平台文件已同步自公開平台 <code>v1.89.0</code></td>
+              <td data-label="DuDuClaw OS v0.6.0（pre-GA）"><code>/docs/os/</code> 對應現行 OS <code>v0.6.0</code> 實際映像</td>
+            </tr>
+            <tr>
+              <th scope="row">適用環境</th>
+              <td data-label="獨立 DuDuClaw 平台（v1.89.0）">既有 macOS、Windows 或 Linux 電腦與伺服器</td>
+              <td data-label="DuDuClaw OS v0.6.0（pre-GA）">專用 x86-64 UEFI 值班機（目前限可重裝測試環境）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="surface-block" style="margin-top:28px">
+        <h3>發布產物釘選 minisign 公鑰</h3>
+        <p>所有 v0.6.0 映像資產與 <code>SHA256SUMS</code> 皆由此離線公鑰簽署（v0.1.0 起固定為同一把）。</p>
+        <div class="code key-block" style="margin-top:12px">
+          <button class="copy-btn" type="button" data-copy="minisign-key" data-track-event="os_copy_verify_cmd" data-track-props='{"cmd_id":"minisign_key"}'>
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
+            <span data-copy-label>複製</span>
+          </button>
+          <pre><code id="minisign-key">RWQyI00ugZ/+WVisQ2ZnKeTqFs8Ze8h2X11FO9Z8le0YubFMXYTwQD7n</code></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Real QEMU Desktop Gallery -->
+  <section class="section section-rule" id="desktop" aria-labelledby="desktop-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="desktop-title">QEMU 實拍桌面環境</h2>
+        <p>以下六張為 2026-10-07 使用 v0.2.0 發布映像於 QEMU 拍攝（v0.6.0 尚未重拍，將於 v1.0.0 GA 前重拍；尚無真機拍攝畫面）。</p>
+      </div>
+
+      <p class="section-meta">實拍版本：v0.2.0（QEMU OVMF） · v0.6.0 尚未重拍</p>
+      <div class="tablist" role="tablist" aria-label="桌面畫面">
+        <button role="tab" id="tab-home-light" aria-controls="panel-home-light" aria-selected="true" type="button">首頁（淺色）</button>
+        <button role="tab" id="tab-home-dark" aria-controls="panel-home-dark" aria-selected="false" type="button">首頁（深色）</button>
+        <button role="tab" id="tab-launcher" aria-controls="panel-launcher" aria-selected="false" type="button">Launcher</button>
+        <button role="tab" id="tab-lock" aria-controls="panel-lock" aria-selected="false" type="button">鎖定畫面</button>
+        <button role="tab" id="tab-oobe" aria-controls="panel-oobe" aria-selected="false" type="button">AI Runtime 授權</button>
+        <button role="tab" id="tab-installer" aria-controls="panel-installer" aria-selected="false" type="button">安裝精靈</button>
+      </div>
+
+      <div class="tabpanel" id="panel-home-light" role="tabpanel" aria-labelledby="tab-home-light" tabindex="0">
+        <div class="frame">
+          <picture>
+            <source media="(max-width: 600px)" type="image/avif" srcset="assets/screens/home-desktop-mobile.avif" width="640" height="670">
+            <source media="(max-width: 600px)" type="image/webp" srcset="assets/screens/home-desktop-mobile.webp" width="640" height="670">
+            <source media="(max-width: 600px)" srcset="assets/screens/home-desktop-mobile.png" width="640" height="670">
+            <source type="image/avif" srcset="assets/screens/home-desktop.avif">
+            <source type="image/webp" srcset="assets/screens/home-desktop.webp">
+            <img src="assets/screens/home-desktop.png" alt="v0.2.0 在 QEMU 上的淺色主題首頁" width="1280" height="800" loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <p class="caption">開機第一眼即為交辦列、常用建議與底部 Dock。</p>
+      </div>
+
+      <div class="tabpanel" id="panel-home-dark" role="tabpanel" aria-labelledby="tab-home-dark" tabindex="0" hidden>
+        <div class="frame">
+          <picture>
+            <source media="(max-width: 600px)" type="image/avif" srcset="assets/screens/home-dark-mobile.avif" width="640" height="670">
+            <source media="(max-width: 600px)" type="image/webp" srcset="assets/screens/home-dark-mobile.webp" width="640" height="670">
+            <source media="(max-width: 600px)" srcset="assets/screens/home-dark-mobile.png" width="640" height="670">
+            <source type="image/avif" srcset="assets/screens/home-dark.avif">
+            <source type="image/webp" srcset="assets/screens/home-dark.webp">
+            <img src="assets/screens/home-dark.png" alt="v0.2.0 在 QEMU 上的深色主題首頁" width="1280" height="800" loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <p class="caption">首次設定精靈選擇深色外觀後的首頁樣貌。</p>
+      </div>
+
+      <div class="tabpanel" id="panel-launcher" role="tabpanel" aria-labelledby="tab-launcher" tabindex="0" hidden>
+        <div class="frame">
+          <picture>
+            <source type="image/avif" srcset="assets/screens/launcher.avif">
+            <source type="image/webp" srcset="assets/screens/launcher.webp">
+            <img src="assets/screens/launcher.png" alt="v0.2.0 在 QEMU 上的 Launcher 搜尋面板" width="1280" height="800" loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <p class="caption">按 Super+K 隨時叫出交辦列與應用程式搜尋。</p>
+      </div>
+
+      <div class="tabpanel" id="panel-lock" role="tabpanel" aria-labelledby="tab-lock" tabindex="0" hidden>
+        <div class="frame">
+          <picture>
+            <source type="image/avif" srcset="assets/screens/lock-screen.avif">
+            <source type="image/webp" srcset="assets/screens/lock-screen.webp">
+            <img src="assets/screens/lock-screen.png" alt="v0.2.0 在 QEMU 上的鎖定畫面" width="1280" height="800" loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <p class="caption">鎖定畫面同步顯示離開時間與待核准項目摘要。</p>
+      </div>
+
+      <div class="tabpanel" id="panel-oobe" role="tabpanel" aria-labelledby="tab-oobe" tabindex="0" hidden>
+        <div class="frame">
+          <picture>
+            <source type="image/avif" srcset="assets/screens/oobe-ai-runtimes.avif">
+            <source type="image/webp" srcset="assets/screens/oobe-ai-runtimes.webp">
+            <img src="assets/screens/oobe-ai-runtimes.png" alt="v0.2.0 在 QEMU 上的首次設定精靈 AI Runtime 授權頁" width="1280" height="800" loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <p class="caption">首次設定精靈可綁定供應商帳號或略過待進系統後補設（此 v0.2.0 截圖含早期 Gemini CLI 列，v0.5.0 起已自映像移除）。</p>
+      </div>
+
+      <div class="tabpanel" id="panel-installer" role="tabpanel" aria-labelledby="tab-installer" tabindex="0" hidden>
+        <div class="frame">
+          <picture>
+            <source type="image/avif" srcset="assets/screens/installer-language.avif">
+            <source type="image/webp" srcset="assets/screens/installer-language.webp">
+            <img src="assets/screens/installer-language.png" alt="v0.2.0 桌面版安裝器 ISO 在 QEMU 上的三語語言選擇頁" width="1280" height="800" loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <p class="caption">安裝器 ISO 開機後支援繁體中文、English 與日本語介面。</p>
+      </div>
+
+      <div class="section-action">
+        <a class="btn btn-primary" href="hardware.html">前往誠實硬體驗證矩陣</a>
+        <a class="inline-link" href="download.html">前往下載 v0.6.0 <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="index.html">
+          <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#mark-os"></use></svg>
+          <span>DuDuClaw OS</span>
+        </a>
+        <p>嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI Systems &amp; Security 產品線下，DuDuClaw 的專用值班機與核心隔離基座，基座為 Yocto Project 6.0「wrynose」。</p>
+      </div>
+      <div>
+        <h4>站內分頁</h4>
+        <ul>
+          <li><a href="index.html">總覽與急停模擬</a></li>
+          <li><a href="hardware.html">硬體驗證矩陣</a></li>
+          <li><a href="download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"footer","target":"download_page"}'>下載 v0.6.0</a></li>
+          <li><a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>三語文件站</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>專案與安全</h4>
+        <ul>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>GitHub</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw-OS/releases" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>Releases</a></li>
+          <li><a href="docs/os/changelog/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>CHANGELOG</a></li>
+          <li><a href="docs/os/security/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>SECURITY.md</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>產品線</h4>
+        <ul>
+          <li><a href="https://duduclaw.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"duduclaw","placement":"footer"}'>DuDuClaw 平台</a></li>
+          <li><a href="https://vettalon.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"vettalon","placement":"footer"}'>Vettalon</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"footer"}'>平台 GitHub</a></li>
+          <li><a href="docs/os/guides/hardware-requirements/" data-track-event="outbound_docs" data-track-props='{"placement":"footer"}'>硬體需求指南</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-company">
+      <svg class="company-mark" role="img" aria-label="Dudu Technology Ltd." focusable="false"><use href="#mark-company"></use></svg>
+      <p>Dudu Technology Ltd. · 嘟嘟數位科技有限公司 · 統編 94139082</p>
+    </div>
+    <p class="footer-legal">
+      <span>© 2026 嘟嘟數位科技有限公司</span>
+      <span>DuDuClaw-OS 建置層（meta-duduclaw）與自研元件採 Apache-2.0 授權；<code>duduclaw-shell</code> 編譯產物依 <code>GPL-3.0-or-later</code> 散布；完整可開機映像內含 Linux 核心、systemd、BusyBox 等第三方開源套件，分別適用各自之 GPL/LGPL/MIT/BSD/OFL 授權（現行公開版 v0.6.0 尚待補齊合規產出，規劃於 v1.0.0 GA 正式發版時隨附映像內 <code>/usr/share/licenses</code>、SPDX SBOM 與 <code>WRITTEN-OFFER.txt</code>；站點字型 Uncut Sans 採自託管 <a href="assets/fonts/UncutSans-LICENSE.txt">OFL-1.1</a>）</span>
+      <span>OS 預設外連端點：GitHub Releases、Flathub 線上安裝、商業授權模式下之控制平面（<code>api.duduclaw.dudustudio.monster</code>；開源模式不強制外連）</span>
+      <span>Linux® 是 Linus Torvalds 的註冊商標</span>
+      <a href="privacy.html">隱私權政策</a>
+      <a href="https://www.dudustudio.monster/terms.html" rel="noopener" data-utm-skip="true">服務條款</a>
+      <a href="https://www.dudustudio.monster/" rel="noopener" data-placement="footer" data-track-event="cross_site_nav" data-track-props='{"target_site":"company","placement":"footer"}'>公司網站</a>
+    </p>
+  </div>
+</footer>
+
+<script src="assets/js/site.js"></script>
+<script src="assets/js/os-interactive.js" defer></script>
+<script src="assets/js/analytics-events.js" defer></script>
+</body>
+</html>

@@ -35,6 +35,8 @@ fi
 required_files=(
   ".build-provenance.json"
   "index.html"
+  "architecture.html"
+  "hardware.html"
   "download.html"
   "privacy.html"
   "robots.txt"
@@ -43,6 +45,7 @@ required_files=(
   "llms-full.txt"
   "plausible-init.js"
   "assets/js/theme-init.js"
+  "assets/js/os-interactive.js"
   "assets/js/analytics-events.js"
   "docs/index.html"
   "docs/en/index.html"
@@ -68,7 +71,7 @@ if (( html_count < MIN_HTML_PAGES )); then
   exit 1
 fi
 
-for page in "index.html" "download.html" "privacy.html" "docs/index.html" "docs/404.html"; do
+for page in "index.html" "architecture.html" "hardware.html" "download.html" "privacy.html" "docs/index.html" "docs/404.html"; do
   if ! grep -Fq 'https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js' "$SITE_DIR/$page"; then
     echo "verify-site-bundle: missing Plausible script in $page" >&2
     exit 1

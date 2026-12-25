@@ -3,7 +3,10 @@
 > 嘟嘟數位科技有限公司（Dudu Technology Ltd.）AI 系統與資安產品線（AI Systems & Security）下，DuDuClaw 的專用值班機與核心隔離基座。內嵌 DuDuClaw AI 員工平台與交辦桌面的 x86-64 Linux 作業系統映像。目前公開下載之最新發布版為 v0.6.0（2026-12-23，內嵌平台 1.88.0，已於 QEMU OVMF 驗證目標碟 WIC 之 Secure Boot 與 dm-verity）；v1.0.0 GA 候選版（內嵌平台 1.89.0、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）已完成隔離 swtpm 驗收，正進行發版前法務與資安收斂，正式發版後將切換下載。
 
 - 官網: https://os.duduclaw.dudustudio.monster/
+- 五層隔離架構: https://os.duduclaw.dudustudio.monster/architecture.html
+- 硬體驗證矩陣: https://os.duduclaw.dudustudio.monster/hardware.html
 - 下載: https://os.duduclaw.dudustudio.monster/download.html
+- 隱私權說明: https://os.duduclaw.dudustudio.monster/privacy.html
 - 文件: https://os.duduclaw.dudustudio.monster/docs/
 - 原始碼: https://github.com/zhixuli0406/DuDuClaw-OS
 - 原廠研發: Dudu Technology Ltd.（嘟嘟數位科技有限公司，統編 94139082，https://www.dudustudio.monster/）

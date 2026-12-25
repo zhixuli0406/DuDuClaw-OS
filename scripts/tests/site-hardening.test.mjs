@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 
 import { sanitize404HeadHtml } from '../404-head-links.mjs';
 import {
@@ -69,6 +70,7 @@ function createMinimalValidSite(siteDir, tmpRoot, { docsBase = '/docs' } = {}) {
 
   fs.writeFileSync(path.join(siteDir, 'assets', 'css', 'site.css'), 'body{margin:0}\n');
   fs.writeFileSync(path.join(siteDir, 'assets', 'js', 'theme-init.js'), 'window.t=1;\n');
+  fs.writeFileSync(path.join(siteDir, 'assets', 'js', 'os-interactive.js'), 'window.i=1;\n');
   fs.writeFileSync(path.join(siteDir, 'assets', 'js', 'analytics-events.js'), 'window.a=1;\n');
   fs.writeFileSync(path.join(siteDir, 'plausible-init.js'), 'window.p=1;\n');
   fs.writeFileSync(path.join(siteDir, 'docs', '_astro', 'common.css'), 'body{color:#000}\n');
@@ -84,6 +86,8 @@ function createMinimalValidSite(siteDir, tmpRoot, { docsBase = '/docs' } = {}) {
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
       `  <url><loc>${origin}${rootPrefix}/</loc></url>`,
+      `  <url><loc>${origin}${rootPrefix}/architecture.html</loc></url>`,
+      `  <url><loc>${origin}${rootPrefix}/hardware.html</loc></url>`,
       `  <url><loc>${origin}${rootPrefix}/download.html</loc></url>`,
       `  <url><loc>${origin}${rootPrefix}/privacy.html</loc></url>`,
       '</urlset>',
@@ -113,7 +117,7 @@ function createMinimalValidSite(siteDir, tmpRoot, { docsBase = '/docs' } = {}) {
     '<script src="plausible-init.js"></script>',
     '</head><body><script src="assets/js/analytics-events.js"></script></body></html>',
   ].join('');
-  for (const page of ['index.html', 'download.html', 'privacy.html']) {
+  for (const page of ['index.html', 'architecture.html', 'hardware.html', 'download.html', 'privacy.html']) {
     fs.writeFileSync(path.join(siteDir, page), landingHtml);
   }
 
@@ -494,6 +498,69 @@ test('build-site.sh omits .build-provenance.json when SKIP_DOCS=1 reuses existin
   assert.match(buildScript, /omitting \.build-provenance\.json/);
 });
 
+test('v3 landing page preserves legacy bookmark anchors, frontend demo notice, and desktop-v1.89.0 note', () => {
+  const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'website', 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(REPO_ROOT, 'website', 'assets', 'css', 'site.css'), 'utf8');
+  const legacyAnchors = [
+    'status',
+    'trust',
+    'tools',
+    'desktop',
+    'layers',
+    'editions',
+    'start',
+    'docs',
+    'hardware',
+    'architecture',
+    'co-driving',
+  ];
+  for (const id of legacyAnchors) {
+    assert.match(
+      indexHtml,
+      new RegExp(`id="${id}"`),
+      `expected legacy anchor #${id} in website/index.html`,
+    );
+  }
+  assert.match(css, /scroll-margin-top:\s*96px/);
+  assert.match(indexHtml, /網頁前端互動示意/);
+  assert.match(indexHtml, /不操作真實裝置或硬體層/);
+  assert.match(indexHtml, /desktop-v1\.89\.0/);
+  assert.match(indexHtml, /1\.88\.0/);
+});
+
+test('os-interactive.js handles dynamic reduced-motion changes, focus handoff, and SVG arrow focus sync', () => {
+  const interactiveJs = fs.readFileSync(
+    path.join(REPO_ROOT, 'website', 'assets', 'js', 'os-interactive.js'),
+    'utf8',
+  );
+  const archHtml = fs.readFileSync(path.join(REPO_ROOT, 'website', 'architecture.html'), 'utf8');
+
+  assert.match(interactiveJs, /prefers-reduced-motion:\s*reduce/);
+  assert.match(interactiveJs, /addEventListener\('change',\s*onReducedMotionChange\)/);
+  assert.match(interactiveJs, /if\s*\(transferFocus\s*&&\s*brakeBtn\)\s*\{\s*brakeBtn\.focus\(\);/);
+  assert.match(interactiveJs, /focusSvgLayer\(/);
+  assert.match(interactiveJs, /\[sim-demo/);
+
+  const ariaControlsMatches = archHtml.match(/aria-controls="arch-inspector"/g) || [];
+  assert.equal(
+    ariaControlsMatches.length,
+    10,
+    'expected aria-controls="arch-inspector" on all 5 desktop SVG layers and 5 mobile buttons',
+  );
+});
+
+test('download.html QR Code SVG remains byte-for-byte intact', () => {
+  const downloadHtml = fs.readFileSync(path.join(REPO_ROOT, 'website', 'download.html'), 'utf8');
+  const match = downloadHtml.match(/<svg class="qr-svg"[\s\S]*?<\/svg>/);
+  assert.ok(match, 'QR Code SVG missing from website/download.html');
+  const buf = Buffer.from(match[0], 'utf8');
+  assert.equal(buf.length, 14841);
+  assert.equal(
+    crypto.createHash('sha256').update(buf).digest('hex'),
+    'ffc4cc688dbc30bbd42e2fb3c2e6467b4f3ffbea88719dca079d14710d4a7441',
+  );
+});
+
 test('docs Search.astro and analytics-events.js fire docs_search_open for both button clicks and Ctrl/Cmd+K without double-counting', () => {
   const searchAstro = fs.readFileSync(
     path.join(REPO_ROOT, 'docs-site', 'src', 'components', 'Search.astro'),
@@ -602,4 +669,339 @@ test('docs Search.astro and analytics-events.js fire docs_search_open for both b
     { name: 'docs_search_open', props: { lang: 'zh-TW', trigger: 'button' } },
     { name: 'docs_search_open', props: { lang: 'zh-TW', trigger: 'shortcut' } },
   ]);
+});
+
+const WEBSITE_VALIDATOR = path.join(REPO_ROOT, 'scripts', 'tests', 'website-jsonld.py');
+const EXPECTED_ORG_ID = 'https://www.dudustudio.monster/#organization';
+const EXPECTED_SOFTWARE_ID = 'https://os.duduclaw.dudustudio.monster/#software';
+const EXPECTED_LEGAL_NAME = '\u561f\u561f\u6578\u4f4d\u79d1\u6280\u6709\u9650\u516c\u53f8';
+const EXPECTED_ADDRESS = {
+  '@type': 'PostalAddress',
+  streetAddress: '\u4e00\u5fc3\u4e8c\u8def42\u865f3\u6a13',
+  addressLocality: '\u9ad8\u96c4\u5e02\u524d\u93ae\u5340',
+  postalCode: '806002',
+  addressCountry: 'TW',
+};
+const APPROVED_LANDING_DESCRIPTION =
+  'DuDuClaw OS \u662f\u561f\u561f\u6578\u4f4d\u79d1\u6280\u958b\u767c\u7684\u4f01\u696d\u4e3b\u6b0a AI \u4f5c\u696d\u7cfb\u7d71\u8207\u5c08\u7528\u503c\u73ed\u6a5f\uff0c\u63a1\u6838\u5fc3\u9694\u96e2\u8207 A/B \u552f\u8b80\u6839\u7cfb\u7d71\u3002\u73fe\u884c\u516c\u958b\u7248\u70ba v0.6.0 (pre-GA)\uff0c\u76ee\u6a19\u789f WIC \u5df2\u65bc QEMU OVMF \u9a57\u8b49\uff1bv1.0.0 GA \u5019\u9078\u7248\u5df2\u904e\u9694\u96e2 swtpm \u9a57\u6536\uff0c\u6cd5\u52d9\u8cc7\u5b89\u6536\u6582\u4e2d\uff0c\u5f85\u5be6\u9ad4\u6a5f\u8986\u6838\u3002';
+
+function runWebsiteValidator(flag, input) {
+  return execFileSync('python3', [WEBSITE_VALIDATOR, flag], {
+    input,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: '1',
+    },
+  });
+}
+
+test('website landing enforces @graph legal JSON-LD, RFC 9309 robots.txt, and approved <=155 code-point descriptions', () => {
+  const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'website', 'index.html'), 'utf8');
+  const robotsTxt = fs.readFileSync(path.join(REPO_ROOT, 'website', 'robots.txt'), 'utf8');
+
+  const homeSummary = JSON.parse(runWebsiteValidator('--check-home-html', indexHtml));
+  assert.equal(homeSummary.jsonld_blocks, 1);
+
+  for (const page of ['architecture.html', 'hardware.html', 'download.html', 'privacy.html']) {
+    const html = fs.readFileSync(path.join(REPO_ROOT, 'website', page), 'utf8');
+    const subSummary = JSON.parse(runWebsiteValidator('--check-page-html', html));
+    assert.equal(subSummary.jsonld_blocks, 1);
+    assert.throws(
+      () => runWebsiteValidator('--check-page-html', html.replace('"taxID": "94139082",', '')),
+      /Organization.taxID mismatch/,
+    );
+    assert.equal(findExecutableInlineScripts(html).length, 0);
+  }
+
+  runWebsiteValidator('--check-robots', robotsTxt);
+  assert.equal(findExecutableInlineScripts(indexHtml).length, 0);
+});
+
+test('shared HTML5, JSON-LD 1.1, approved-copy, and RFC 9309 robots.txt validator handles positive variants and rejects regressions', () => {
+  const robotsLines = [
+    'User-agent: *',
+    'Allow: /',
+    '',
+    'user-agent: chatgpt-user # mixed case + inline comment',
+    '',
+    '# comment between directives in same group',
+    'User-agent: PERPLEXITY-USER',
+    'Allow: / # root allow',
+    'Disallow:',
+    'User-agent: applebot-extended',
+    'Allow: /',
+    'Sitemap: https://os.duduclaw.dudustudio.monster/sitemap.xml',
+    'sitemap: https://os.duduclaw.dudustudio.monster/docs/sitemap-index.xml',
+  ];
+  const validRobots = robotsLines.join('\n');
+  runWebsiteValidator('--check-robots', validRobots);
+  runWebsiteValidator('--check-robots', robotsLines.join('\r'));
+  const mixedSeps = ['\r', '\n', '\r\n'];
+  const mixedRobots = robotsLines.map((line, idx) => `${line}${mixedSeps[idx % mixedSeps.length]}`).join('');
+  runWebsiteValidator('--check-robots', mixedRobots);
+
+  assert.throws(
+    () => runWebsiteValidator('--check-robots', validRobots.replace('Allow: / #', 'Allow: /docs/ #')),
+    /missing exact root Allow: \//,
+  );
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-robots',
+        validRobots.replace('user-agent: chatgpt-user', '# user-agent: chatgpt-user'),
+      ),
+    /missing User-agent group for ChatGPT-User/,
+  );
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-robots',
+        validRobots.replace(
+          'Sitemap: https://os.duduclaw.dudustudio.monster/sitemap.xml',
+          '# Sitemap: https://os.duduclaw.dudustudio.monster/sitemap.xml',
+        ),
+      ),
+    /missing active Sitemap/,
+  );
+  assert.throws(
+    () =>
+      runWebsiteValidator('--check-robots', `${validRobots}\nUser-agent: ChatGPT-User\nDisallow: /docs/\n`),
+    /disallow override/,
+  );
+
+  // Extraction & length layer: &colon; as 155th code point, astral U+20000,
+  // valid head text containers (title/style/script) and ignored <template> inside <head>
+  const colon155Desc = `${'a'.repeat(153)}&#x20000;&colon;`;
+  const extractionHtml = [
+    '<!doctype html><html><head>',
+    '<title>DuDuClaw OS</title>',
+    '<style>body { color: #102B48; }</style>',
+    '<script>window.__noop = 1;</script>',
+    `<template><meta name="description" content="${APPROVED_LANDING_DESCRIPTION}"></template>`,
+    `<meta content='${colon155Desc}' name='description'>`,
+    `<meta content='${APPROVED_LANDING_DESCRIPTION}' property='og:description'>`,
+    `<meta content='${APPROVED_LANDING_DESCRIPTION}' name='twitter:description'>`,
+    '</head><body></body></html>',
+  ].join('');
+  const extracted = JSON.parse(runWebsiteValidator('--check-head-descriptions', extractionHtml));
+  assert.equal(extracted.code_points.description, 155);
+  assert.ok(extracted.values.description.endsWith(':'));
+
+  // R4 M1: stray character 'x' or non-ASCII whitespace (&nbsp;) in <head> before <meta> exits head
+  const strayCharHeadHtml = [
+    '<!doctype html><html><head>',
+    '<title>DuDuClaw OS</title>',
+    'x',
+    `<meta name='description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    `<meta property='og:description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    `<meta name='twitter:description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    '</head><body></body></html>',
+  ].join('');
+  assert.throws(
+    () => runWebsiteValidator('--check-head-descriptions', strayCharHeadHtml),
+    /expected exactly 1 <head> meta description, found 0/,
+  );
+  assert.throws(
+    () => runWebsiteValidator('--check-head-descriptions', strayCharHeadHtml.replace('>x<', '>&nbsp;<')),
+    /expected exactly 1 <head> meta description, found 0/,
+  );
+
+  // R4 L1: 9 leading ASCII spaces push 147-char description to 156 unstripped code points
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-head-descriptions',
+        extractionHtml.replace(
+          `content='${colon155Desc}'`,
+          `content='${' '.repeat(9)}${APPROVED_LANDING_DESCRIPTION}'`,
+        ),
+      ),
+    /length 156 exceeds 155/,
+  );
+
+  // Overflow at 156 code points must fail
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-head-descriptions',
+        extractionHtml.replace(`content='${colon155Desc}'`, `content='${colon155Desc}x'`),
+      ),
+    /length 156 exceeds 155/,
+  );
+
+  // R3 M1: removing </head> and moving meta description after <body> must fail
+  const bodyMetaHtml = [
+    '<!doctype html><html><head>',
+    '<title>DuDuClaw OS</title>',
+    `<meta property='og:description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    `<meta name='twitter:description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    `<body><meta name='description' content='${APPROVED_LANDING_DESCRIPTION}'></body></html>`,
+  ].join('');
+  assert.throws(
+    () => runWebsiteValidator('--check-head-descriptions', bodyMetaHtml),
+    /explicit <head>\.\.\.<\/head>|expected exactly 1 <head> meta description/,
+  );
+
+  // <template> inside <head> must not satisfy missing head meta description
+  const templateOnlyHtml = [
+    '<!doctype html><html><head>',
+    `<template><meta name='description' content='${APPROVED_LANDING_DESCRIPTION}'></template>`,
+    `<meta property='og:description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    `<meta name='twitter:description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    '</head><body></body></html>',
+  ].join('');
+  assert.throws(
+    () => runWebsiteValidator('--check-head-descriptions', templateOnlyHtml),
+    /expected exactly 1 <head> meta description, found 0/,
+  );
+
+  // Literal <meta> inside <title> RCDATA must not count
+  const titleSpoofHtml = [
+    '<!doctype html><html><head>',
+    `<title><meta name="description" content="${APPROVED_LANDING_DESCRIPTION}"></title>`,
+    `<meta property='og:description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    `<meta name='twitter:description' content='${APPROVED_LANDING_DESCRIPTION}'>`,
+    '</head><body></body></html>',
+  ].join('');
+  assert.throws(
+    () => runWebsiteValidator('--check-head-descriptions', titleSpoofHtml),
+    /expected exactly 1 <head> meta description, found 0/,
+  );
+
+  // Duplicate <meta name="description"> without content must fail
+  const dupNoContentHtml = extractionHtml.replace('</head>', '<meta name="description"></head>');
+  assert.throws(
+    () => runWebsiteValidator('--check-head-descriptions', dupNoContentHtml),
+    /expected exactly 1 <head> meta description, found 2/,
+  );
+
+  // Approved-copy layer + JSON-LD 1.1 strict context and full-IRI PreOrder checks
+  const validGraph = {
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': 'Organization',
+        '@id': EXPECTED_ORG_ID,
+        name: 'Dudu Technology Ltd.',
+        alternateName: EXPECTED_LEGAL_NAME,
+        legalName: EXPECTED_LEGAL_NAME,
+        taxID: '94139082',
+        address: { ...EXPECTED_ADDRESS, addressRegion: '\u9ad8\u96c4\u5e02' },
+        url: 'https://www.dudustudio.monster/',
+      },
+      {
+        '@type': 'SoftwareApplication',
+        '@id': EXPECTED_SOFTWARE_ID,
+        name: 'DuDuClaw OS',
+        description: 'Mentions PreOrder in prose without an Offer availability enum.',
+        publisher: { '@id': EXPECTED_ORG_ID },
+      },
+    ],
+  };
+  const validHomeHtml = [
+    '<!doctype html><html><head>',
+    '<title>DuDuClaw OS</title>',
+    `<meta content='${APPROVED_LANDING_DESCRIPTION}' name='description'>`,
+    `<meta content='${APPROVED_LANDING_DESCRIPTION}' property='og:description'>`,
+    `<meta content='${APPROVED_LANDING_DESCRIPTION}' name='twitter:description'>`,
+    `<script data-slot='ld' type='application/ld+json'>${JSON.stringify(validGraph)}</script>`,
+    '</head><body></body></html>',
+  ].join('');
+  runWebsiteValidator('--check-home-html', validHomeHtml);
+
+  // R4 L1: single trailing ASCII space (148 code points <= 155) must fail exact approved equality
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-home-html',
+        validHomeHtml.replace(
+          `content='${APPROVED_LANDING_DESCRIPTION}' name='description'`,
+          `content='${APPROVED_LANDING_DESCRIPTION} ' name='description'`,
+        ),
+      ),
+    /does not match the approved landing description/,
+  );
+
+  // R3 M2: appending unapproved contradictory suffix (155 code points) must fail copy-approval layer
+  const unapprovedSuffix = `${APPROVED_LANDING_DESCRIPTION}\u5be6\u6a5f\u5df2\u5168\u9762\u9a57\u8b49\u3002`;
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-home-html',
+        validHomeHtml.replaceAll(APPROVED_LANDING_DESCRIPTION, unapprovedSuffix),
+      ),
+    /does not match the approved landing description/,
+  );
+
+  // R3 L1: top-level array @context with null, nested @context: null, and full-IRI availability PreOrder
+  const arrayNullCtx = structuredClone(validGraph);
+  arrayNullCtx['@context'] = ['https://schema.org', null];
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-home-html',
+        validHomeHtml.replace(JSON.stringify(validGraph), JSON.stringify(arrayNullCtx)),
+      ),
+    /explicit Schema\.org string/,
+  );
+
+  const nestedNullCtx = structuredClone(validGraph);
+  nestedNullCtx['@graph'][1]['@context'] = null;
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-home-html',
+        validHomeHtml.replace(JSON.stringify(validGraph), JSON.stringify(nestedNullCtx)),
+      ),
+    /nested JSON-LD @context/,
+  );
+
+  const fullIriPreorder = structuredClone(validGraph);
+  fullIriPreorder['@graph'][1]['https://schema.org/offers'] = {
+    '@type': 'https://schema.org/Offer',
+    'https://schema.org/availability': { '@id': 'https://schema.org/PreOrder' },
+  };
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-home-html',
+        validHomeHtml.replace(JSON.stringify(validGraph), JSON.stringify(fullIriPreorder)),
+      ),
+    /disallowed PreOrder offer availability enum/,
+  );
+
+  // R4 L2: JSON-LD 1.1 @set container expansion (InStock passes; PreOrder fails)
+  const instockSetGraph = structuredClone(validGraph);
+  instockSetGraph['@graph'][1]['https://schema.org/offers'] = {
+    '@set': [
+      {
+        '@type': 'https://schema.org/Offer',
+        'https://schema.org/availability': { '@set': [{ '@id': 'https://schema.org/InStock' }] },
+      },
+    ],
+  };
+  runWebsiteValidator(
+    '--check-home-html',
+    validHomeHtml.replace(JSON.stringify(validGraph), JSON.stringify(instockSetGraph)),
+  );
+
+  const preorderSetGraph = structuredClone(validGraph);
+  preorderSetGraph['@graph'][1]['https://schema.org/offers'] = {
+    '@set': [
+      {
+        '@type': 'https://schema.org/Offer',
+        'https://schema.org/availability': { '@set': [{ '@id': 'https://schema.org/PreOrder' }] },
+      },
+    ],
+  };
+  assert.throws(
+    () =>
+      runWebsiteValidator(
+        '--check-home-html',
+        validHomeHtml.replace(JSON.stringify(validGraph), JSON.stringify(preorderSetGraph)),
+      ),
+    /disallowed PreOrder offer availability enum/,
+  );
 });

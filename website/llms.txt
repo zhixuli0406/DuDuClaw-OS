@@ -15,7 +15,9 @@
 
 ## 主要頁面
 
-- [首頁](https://os.duduclaw.dudustudio.monster/): 產品定位、v0.6.0 現況與 v1.0.0 GA 候選驗證範圍、桌面截圖、版本與硬體、FAQ
+- [首頁](https://os.duduclaw.dudustudio.monster/): 產品定位、核心規格帶、人機共駕急停互動模擬器、分流導覽與 FAQ
+- [五層隔離架構](https://os.duduclaw.dudustudio.monster/architecture.html): L5 duduclaw-comp 至 L1 UEFI Secure Boot 互動解剖、平台 v1.89.0 vs OS v0.6.0 分界與 QEMU 桌面圖集
+- [硬體驗證矩陣](https://os.duduclaw.dudustudio.monster/hardware.html): QEMU OVMF 已實證 vs v1.0.0 GA 實體機待覆核篩選對照表、目標硬體規格與版本比較
 - [下載 v0.6.0](https://os.duduclaw.dudustudio.monster/download.html): 最新公開版六個主要映像資產、SHA-256 與 minisign 驗簽、燒錄步驟
 - [文件站](https://os.duduclaw.dudustudio.monster/docs/): OS 文件與釘選至獨立平台 v1.89.0 的平台文件，繁體中文、English、日本語
 - [OS README](https://os.duduclaw.dudustudio.monster/docs/os/readme/): 專案總覽、映像內容與建置方式

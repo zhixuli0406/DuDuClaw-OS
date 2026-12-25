@@ -1,6 +1,6 @@
 # DuDuClaw OS 官方網站
 
-這是 DuDuClaw OS 的官方網站原始檔：兩頁靜態網站（首頁與下載頁），純 HTML／CSS／vanilla JS，
+這是 DuDuClaw OS 的官方網站原始檔：五頁靜態網站（首頁、架構、硬體、下載與隱私權說明），純 HTML／CSS／vanilla JS，
 沒有框架、沒有建置步驟。字型（Uncut Sans，SIL OFL-1.1）改為本機靜態自託管於 `assets/fonts/`，**零 Google Fonts CDN 外連**（避免歐盟 GDPR IP 傳輸風險）；外部資源僅載入 Plausible 隱私友善分析腳本（無 Cookie）。
 
 ## 目錄結構
@@ -8,14 +8,17 @@
 ```
 website/
 ├── index.html              首頁
+├── architecture.html       五層隔離架構
+├── hardware.html            硬體驗證矩陣
 ├── download.html           最新公開版 v0.6.0 下載頁（六個主要資產、驗簽、燒錄；附 v1.0.0 GA 候選狀態說明）
+├── privacy.html            隱私權與本機儲存說明頁（零外部字型 CDN、無 Cookie Plausible、本機 localStorage 邊界）
 ├── plausible-init.js       Plausible 分析初始化同源腳本（搭配 pa-em1GzaJ2tKQDemmm0Ac5j.js）
 ├── favicon.svg             C1 貓 mark（深色瀏覽器介面下 ink 層轉米白）
 ├── favicon.ico             Codex 的 duduclaw-os app-icon.ico
 ├── apple-touch-icon.png    180×180，由 duduclaw-os avatar-1024.png 縮出
 ├── site.webmanifest        manifest，圖示指向 assets/brand/icon-192／512.png
-├── robots.txt              允許所有爬蟲（含 AI 爬蟲），列出兩份 sitemap
-├── sitemap.xml             首頁、下載頁與 /docs/；文件站另有 Starlight 產生的 docs/sitemap-index.xml
+├── robots.txt              允許所有爬蟲與 AI 服務 user-agent／內容使用指令，列出兩份 sitemap
+├── sitemap.xml             五個行銷頁；文件站另有 Starlight 產生的 docs/sitemap-index.xml
 ├── llms.txt                給 LLM 讀的站點摘要（llmstxt.org 格式）
 ├── llms-full.txt           llms.txt 的完整版：版本差異、資產、硬體、安全界線
 ├── .nojekyll               讓 GitHub Pages 原樣輸出，不跑 Jekyll
@@ -34,15 +37,16 @@ JSON-LD，以及 `robots.txt`、`sitemap.xml`、`llms.txt`、`llms-full.txt`。G
 
 ## SEO 與 GEO
 
-- 兩頁都有 `<meta name="robots" content="index, follow">`、canonical 與 hreflang（`zh-TW` 加 `x-default`，目前只有繁中一種語言）。
-- 首頁的 JSON-LD 是 `@graph`：`Organization`（Dudu Technology Ltd.／嘟嘟數位科技有限公司）與 `SoftwareApplication`
-  （版本、信任鏈與待實體機覆核範圍、Apache-2.0）。下載頁只放 `BreadcrumbList`。
-- `robots.txt` 明列 GPTBot、ClaudeBot、PerplexityBot、Google-Extended 等 AI 爬蟲為允許，並列出 `sitemap.xml` 與文件站的 `docs/sitemap-index.xml`。
-- `llms.txt`／`llms-full.txt` 的事實只能取自兩頁現有文案與 `site.js` 的 `RELEASE`，不另外加宣稱。
+- 五頁都有 `<meta name="robots" content="index, follow">`、canonical 與 hreflang（`zh-TW` 加 `x-default`，目前只有繁中一種語言）。
+- 首頁的 JSON-LD 是 `@graph`：`Organization`（Dudu Technology Ltd.／`legalName` 嘟嘟數位科技有限公司、`taxID` `94139082` 與公司登記 `PostalAddress`）與 `SoftwareApplication`
+  （版本、信任鏈與待實體機覆核範圍、Apache-2.0，零 `PreOrder` Offer）。其餘行銷頁皆以同一個 `Organization` 識別碼與完整法定資料搭配 `BreadcrumbList`。
+- `robots.txt` 明列 GPTBot、OAI-SearchBot、ChatGPT-User、ClaudeBot、PerplexityBot、Perplexity-User、Google-Extended、Applebot-Extended 等 AI 服務的 user-agent 與內容使用指令為允許（其中 `ChatGPT-User` 與 `Perplexity-User` 對應使用者觸發的即時擷取，`Applebot-Extended` 用於控制已爬取資料的模型訓練用途，現行維持 `Allow: /` 政策），並列出 `sitemap.xml` 與文件站的 `docs/sitemap-index.xml`。
+- 首頁 `meta description`（以及 `og:description`、`twitter:description`）各別維持在 155 個 Unicode 字元以內，並逐筆誠實標註 `v0.6.0 (pre-GA)`、`v1.0.0 GA` 候選狀態與待實體機覆核邊界。
+- `llms.txt`／`llms-full.txt` 的事實只能取自官網現有文案與 `site.js` 的 `RELEASE`，不另外加宣稱。
 - `scripts/build-site.sh` 組完 `_site/` 會檢查這四個檔案都在，缺一個就失敗。
 - Cloud Run 的 nginx 以 `text/plain; charset=utf-8` 送 `.txt`、`application/xml; charset=utf-8` 送 `.xml`
   （`deploy/cloudrun/mime.types` 與 `nginx.conf` 的 `charset`）；沒有 charset 時瀏覽器可能把中文的 llms.txt 解成亂碼。
-- 改完 JSON-LD 跑一次下面這行，每個 `application/ld+json` 區塊都要能解析：
+- 改完 JSON-LD、SEO 描述或 `robots.txt` 後跑一次下面這行，每個 `application/ld+json` 區塊、`@graph` 法定主體與 `publisher` 關聯、`robots.txt` RFC 9309 規則與首頁三筆描述（長度與誠實邊界）都要通過：
 
 ```bash
 python3 scripts/tests/website-jsonld.py

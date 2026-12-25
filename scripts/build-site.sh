@@ -96,10 +96,9 @@ if [[ "${LANDING_ONLY:-0}" != "1" ]]; then
   node "$REPO_ROOT/scripts/externalize-inline-scripts.mjs" "$SITE_OUT/docs" "$DOCS_BASE" "$SITE_OUT"
 fi
 
-# Crawler-facing files live in website/ and are copied verbatim above. Fail
-# loudly if one goes missing (for example dropped in a merge) instead of
-# deploying a site whose robots.txt or llms.txt returns 404.
-for f in robots.txt sitemap.xml llms.txt llms-full.txt; do
+# Multi-page landing routes and crawler-facing files live in website/ and are
+# copied verbatim above. Fail loudly if any expected page or metadata file goes missing.
+for f in index.html architecture.html hardware.html download.html privacy.html robots.txt sitemap.xml llms.txt llms-full.txt; do
   if [[ ! -s "$SITE_OUT/$f" ]]; then
     echo "build-site: $f missing from $SITE_OUT (expected website/$f)" >&2
     exit 1

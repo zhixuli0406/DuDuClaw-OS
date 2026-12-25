@@ -126,6 +126,10 @@ const ALL_KEYS: &[Key] = &[
     Key::RuntimeAuthLoginAction,
     Key::RuntimeProviderNoteLoginOrKey,
     Key::RuntimeProviderNoteKeyOnly,
+    Key::RuntimeProviderNoteBundledLoginOrKey,
+    Key::RuntimeProviderNoteBundledKeyOnly,
+    Key::RuntimeProviderNoteOnlineInstallRequired,
+    Key::RuntimeAuthStatusOnlineInstall,
     Key::RuntimeAuthLoginUnavailableHere,
     Key::RuntimeAuthKeyFor,
     Key::RuntimeAuthKeyCollapse,
@@ -175,6 +179,9 @@ const ALL_KEYS: &[Key] = &[
     Key::FinishSummaryRuntime,
     Key::FinishSummaryPrivacy,
     Key::FinishSummaryTemplates,
+    Key::FinishSummaryDashboard,
+    Key::FinishShortcutHint,
+    Key::FinishShortcutHintLocal,
     Key::FinishRuntimeAuthorized,
     Key::FinishRuntimeAuthorizedCount,
     Key::FinishRuntimeDeferred,
@@ -276,6 +283,8 @@ const ALL_KEYS: &[Key] = &[
     Key::LiveInstallDiskExcludedMedium,
     Key::LiveInstallDiskMediumUnknown,
     Key::LiveInstallProgressPreparing,
+    Key::LiveInstallConfirmSecureBootTitle,
+    Key::LiveInstallConfirmSecureBootBody,
 ];
 
 const ALL_LOCALES: [Locale; 3] = [Locale::ZhTw, Locale::En, Locale::JaJp];
@@ -313,7 +322,7 @@ fn all_keys_has_the_expected_count_and_no_duplicates() {
     // the eleven `org.freedesktop.Notifications` panel keys
     // (`NotifAppSectionLabel` … `NotifAgeDays`); 183 before that, from D4a
     // §6's `NetworkPortalOpenButton`.
-    assert_eq!(ALL_KEYS.len(), 248);
+    assert_eq!(ALL_KEYS.len(), 257);
     let mut seen = std::collections::HashSet::new();
     for key in ALL_KEYS {
         assert!(seen.insert(key), "duplicate key in ALL_KEYS: {key:?}");

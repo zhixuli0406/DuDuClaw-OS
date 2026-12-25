@@ -105,33 +105,93 @@
     });
   }
 
+  function detectDocsSection(pathname) {
+    var clean = String(pathname || '');
+    var idx = clean.indexOf('/docs/');
+    if (idx === -1) return '';
+    var rest = clean.slice(idx + 6).replace(/^\/+/, '');
+    if (!rest) return 'index';
+    var parts = rest.split('/').filter(Boolean);
+    if (parts[0] === 'en' || parts[0] === 'ja') parts.shift();
+    return sanitizeUtm(parts[0] || 'index') || 'index';
+  }
+
   function init() {
     var root = document.documentElement;
-    var siteId = sanitizeUtm(root.getAttribute('data-site-id') || 'duduclaw_os_site') || 'duduclaw_os_site';
-    var lang = (root.getAttribute('lang') || '').toLowerCase().indexOf('zh') === 0 ? 'zh-TW' : 'en';
+    var pathname = (window.location && window.location.pathname) || '';
+    var isDocs = pathname === '/docs' || pathname.indexOf('/docs/') !== -1;
+    var defaultSiteId = isDocs ? 'duduclaw_os_docs' : 'duduclaw_os_site';
+    var siteId = sanitizeUtm(root.getAttribute('data-site-id') || defaultSiteId) || defaultSiteId;
+    var rawLang = (root.getAttribute('lang') || '').toLowerCase();
+    var lang = rawLang.indexOf('zh') === 0 ? 'zh-TW' : rawLang.indexOf('ja') === 0 ? 'ja' : 'en';
 
     decorateOutboundLinks(siteId, lang);
 
+    var handledSearchClick = false;
+    function clearHandledSearchClick() {
+      handledSearchClick = false;
+    }
+
+    if (isDocs) {
+      document.addEventListener('docs-search:open', function (ev) {
+        var trigger = sanitizeUtm(ev && ev.detail && ev.detail.trigger) || 'button';
+        if (trigger === 'button') {
+          handledSearchClick = true;
+          if (typeof setTimeout === 'function') setTimeout(clearHandledSearchClick, 0);
+        }
+        track('docs_search_open', { lang: lang, trigger: trigger });
+      });
+
+      document.addEventListener('keydown', function (ev) {
+        if (!ev || !(ev.metaKey || ev.ctrlKey)) return;
+        if (String(ev.key || '').toLowerCase() !== 'k') return;
+        var siteSearch = document.querySelector && document.querySelector('site-search');
+        if (siteSearch && siteSearch.getAttribute('data-search-ready') === 'true') return;
+        if (document.body && document.body.hasAttribute && document.body.hasAttribute('data-search-modal-open')) {
+          return;
+        }
+        track('docs_search_open', { lang: lang, trigger: 'shortcut' });
+      });
+    }
+
     document.addEventListener('click', function (ev) {
-      var el = ev.target && ev.target.closest ? ev.target.closest('[data-track-event]') : null;
-      if (!el) return;
-      var eventName = el.getAttribute('data-track-event');
-      var rawProps = el.getAttribute('data-track-props');
-      var props = {};
-      if (rawProps) {
-        try {
-          var parsed = JSON.parse(rawProps);
-          Object.keys(parsed).forEach(function (key) {
-            props[key] = parsed[key];
-          });
-        } catch (err) {
-          /* Ignore malformed JSON props */
+      if (!ev.target || !ev.target.closest) return;
+
+      var el = ev.target.closest('[data-track-event]');
+      if (el) {
+        var eventName = el.getAttribute('data-track-event');
+        var rawProps = el.getAttribute('data-track-props');
+        var props = {};
+        if (rawProps) {
+          try {
+            var parsed = JSON.parse(rawProps);
+            Object.keys(parsed).forEach(function (key) {
+              props[key] = parsed[key];
+            });
+          } catch (err) {
+            /* Ignore malformed JSON props */
+          }
+        }
+        if (!Object.prototype.hasOwnProperty.call(props, 'lang')) {
+          props.lang = lang;
+        }
+        track(eventName, props);
+        return;
+      }
+
+      if (isDocs) {
+        if (ev.target.closest('.expressive-code .copy button')) {
+          track('docs_code_copy', { lang: lang, section: detectDocsSection(pathname) });
+          return;
+        }
+        if (ev.target.closest('site-search button[data-open-modal]')) {
+          if (handledSearchClick) {
+            handledSearchClick = false;
+            return;
+          }
+          track('docs_search_open', { lang: lang, trigger: 'button' });
         }
       }
-      if (!Object.prototype.hasOwnProperty.call(props, 'lang')) {
-        props.lang = lang;
-      }
-      track(eventName, props);
     });
   }
 

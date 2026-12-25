@@ -582,7 +582,7 @@ fn workspace(palette: ShellPalette, operator_name: Option<&str>, cx: &mut Contex
                 .child(greeting_text(operator_name)),
         )
         .child(composer(palette, cx))
-        .child(suggestion_chips(palette))
+        .child(suggestion_chips(palette, cx))
 }
 
 /// WP-fix-QEMU-a (2026-09-05): a time-of-day salutation plus the REAL
@@ -723,19 +723,24 @@ fn composer(palette: ShellPalette, cx: &mut Context<ShellView>) -> Stateful<Div>
         .on_click(on_click)
 }
 
-fn suggestion_chips(palette: ShellPalette) -> Div {
-    // Main.dc.html: bg `rgba(255,255,255,0.85)` light (`surface`) / `rgba
-    // (39,39,42,0.85)` dark — `surface_hover` (`#27272a`), NOT
-    // `surface_raised` — a genuine per-canvas choice (see `crate::palette`'s
-    // own header comment: this crate deliberately does NOT try to reduce
-    // every "raised surface" call site to one field, since the boards
-    // themselves don't). Border: opaque `SURFACE_BORDER` light / `rgba(255,
-    // 255,255,0.10)` dark.
+fn suggestion_chips(palette: ShellPalette, cx: &mut Context<ShellView>) -> Div {
     let bg_hex = if palette.is_dark() { palette.surface_hover } else { palette.surface };
     let border_color = if palette.is_dark() { theme::alpha(0xffffff, 0.10) } else { theme::alpha(theme::light::SURFACE_BORDER, 1.0) };
 
-    div().flex().gap(px(8.)).children(fake_data::SUGGESTION_CHIPS.iter().map(move |label| {
+    div().flex().gap(px(8.)).children(fake_data::SUGGESTION_CHIPS.iter().enumerate().map(|(index, label)| {
+        let prompt = *label;
+        let on_click = cx.listener(move |view, _ev, window, cx| {
+            if crate::diag_enabled() {
+                eprintln!("[hit] suggestion chip -> open Launcher with prompt");
+            }
+            view.surface.open(Overlay::Launcher);
+            view.settle_launcher_query(window, cx);
+            view.launcher_query_field.field.update(cx, |field, cx| field.set_content(prompt, cx));
+            cx.notify();
+        });
         div()
+            .id(("shell-suggestion-chip", index))
+            .cursor_pointer()
             .bg(theme::alpha(bg_hex, 0.85))
             .border_1()
             .border_color(border_color)
@@ -743,10 +748,10 @@ fn suggestion_chips(palette: ShellPalette) -> Div {
             .px(px(12.))
             .py(px(4.))
             .text_size(px(12.))
-            // Main.dc.html: `#52525c` light / `#d4d4d8` dark — text ladder
-            // rank 2, see `crate::palette`'s own header comment.
             .text_color(theme::alpha(palette.text_secondary, 1.0))
-            .child(*label)
+            .hover(move |style| style.bg(theme::alpha(palette.surface_hover, 1.0)))
+            .child(prompt)
+            .on_click(on_click)
     }))
 }
 

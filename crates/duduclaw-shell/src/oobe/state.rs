@@ -56,12 +56,9 @@ pub enum OobeStep {
     /// passive detection pass with no precondition either — Continue is
     /// always enabled.
     InputDetection,
-    /// §B-1 step 2: "網路（未連網阻塞、明確 retry）" — §A consensus #2
-    /// (network precedes account and blocks progress, cited against
-    /// Windows 11 Home requiring network and ChromeOS blocking dead on no
-    /// network). The task brief itself settles the "can this be deferred
-    /// like RuntimeAuth?" question explicitly: NO — blocking, no "稍後再
-    /// 說" escape hatch. Not in `is_skippable`'s allow-list.
+    /// Optional network setup step. Open-source mode supports offline setup
+    /// and local `llama.cpp` inference without mandatory internet access, so
+    /// operators may either connect or skip/continue offline.
     Network,
     /// §B-1 step 3: "系統更新檢查（自動）" — §A consensus #6 ("更新內建在
     /// OOBE 中段、關鍵更新不可拒", all three device-type OSes surveyed).
@@ -171,11 +168,9 @@ impl OobeStep {
         self.index().checked_sub(1).and_then(Self::from_index)
     }
 
-    /// Whether this step offers a "skip"/"defer" action — see each
-    /// variant's own doc comment above for the citation backing its
-    /// answer.
+    /// Whether this step offers a "skip"/"defer" action.
     pub fn is_skippable(self) -> bool {
-        matches!(self, OobeStep::RuntimeAuth | OobeStep::Templates)
+        matches!(self, OobeStep::Network | OobeStep::RuntimeAuth | OobeStep::Templates)
     }
 
     /// Stable machine-readable id — used by `DUDUCLAW_SHELL_DEBUG_OOBE_STEP`
@@ -281,12 +276,11 @@ impl OobeFlow {
         self.state.selections.language.to_locale()
     }
 
-    /// Whether `next()` would succeed right now, without mutating —
-    /// `Network`/`AccountCreate` are the only two blocking preconditions
-    /// (see their own `OobeStep` doc comments); every other step has none.
+    /// Whether `next()` would succeed right now, without mutating.
+    /// Only `AccountCreate` has a blocking precondition; `Network` allows
+    /// offline continuation to align with the open-source offline guarantee.
     pub fn can_advance(&self) -> bool {
         match self.state.current_step {
-            OobeStep::Network => self.state.selections.network_connected,
             OobeStep::AccountCreate => self.state.selections.account_created,
             _ => true,
         }
@@ -338,11 +332,8 @@ impl OobeFlow {
     /// Enter-key handler, the two places that actually hold an
     /// `OobeUiState`, call this one instead. Every step other than
     /// `Network` behaves identically to `can_advance()`.
-    pub fn can_advance_with_wired(&self, wired_online: bool) -> bool {
-        match self.state.current_step {
-            OobeStep::Network => self.state.selections.network_connected || wired_online,
-            _ => self.can_advance(),
-        }
+    pub fn can_advance_with_wired(&self, _wired_online: bool) -> bool {
+        self.can_advance()
     }
 
     /// The `next()` twin of `can_advance_with_wired` — see that method's
@@ -389,12 +380,18 @@ impl OobeFlow {
         account_claim_in_flight: bool,
         net_connect_submittable: bool,
     ) -> EnterOutcome {
+        if self.state.current_step == OobeStep::Network
+            && net_connect_submittable
+            && !self.state.selections.network_connected
+            && !wired_online
+        {
+            return EnterOutcome::SubmitNetworkConnect;
+        }
         if self.can_advance_with_wired(wired_online) {
             return EnterOutcome::Advance;
         }
         match self.state.current_step {
             OobeStep::AccountCreate if !account_claim_in_flight => EnterOutcome::SubmitAccount,
-            OobeStep::Network if net_connect_submittable => EnterOutcome::SubmitNetworkConnect,
             _ => EnterOutcome::Blocked,
         }
     }
@@ -673,9 +670,9 @@ mod tests {
     // ── skippability, per-step citation (see each variant's doc comment) ──
 
     #[test]
-    fn only_runtime_auth_and_templates_are_skippable() {
+    fn network_runtime_auth_and_templates_are_skippable() {
         for step in OobeStep::ALL {
-            let expected = matches!(step, OobeStep::RuntimeAuth | OobeStep::Templates);
+            let expected = matches!(step, OobeStep::Network | OobeStep::RuntimeAuth | OobeStep::Templates);
             assert_eq!(step.is_skippable(), expected, "{step:?}");
         }
     }
@@ -712,42 +709,48 @@ mod tests {
     }
 
     #[test]
-    fn network_step_blocks_next_until_connected() {
+    fn network_step_allows_offline_continue_and_skip() {
         let mut flow = OobeFlow::new();
         flow.next(); // Language -> InputDetection
         flow.next(); // InputDetection -> Network
         assert_eq!(flow.current(), OobeStep::Network);
-        assert!(!flow.can_advance());
-        assert!(!flow.next());
-        assert_eq!(flow.current(), OobeStep::Network, "must not advance without a connection");
-        flow.set_network("DuDu-Office", true);
-        assert!(flow.can_advance());
-        assert!(flow.next());
+        assert!(flow.can_advance(), "offline setup must not block at Network");
+        assert!(flow.current().is_skippable());
+        assert!(flow.skip());
         assert_eq!(flow.current(), OobeStep::Update);
+        assert!(!flow.selections().network_connected);
+
+        let mut flow2 = OobeFlow::new();
+        flow2.next();
+        flow2.next();
+        assert!(flow2.next(), "continuing offline from Network must advance");
+        assert_eq!(flow2.current(), OobeStep::Update);
     }
 
     #[test]
-    fn network_step_has_no_defer_escape_hatch() {
-        // Task brief settles this explicitly: unlike RuntimeAuth, Network
-        // offers no "later" path — it is simply not skippable.
+    fn offline_oobe_can_complete_end_to_end_without_network() {
         let mut flow = OobeFlow::new();
-        flow.next(); // Language -> InputDetection
-        flow.next(); // InputDetection -> Network
-        assert_eq!(flow.current(), OobeStep::Network);
-        assert!(!flow.current().is_skippable());
-        assert!(!flow.skip());
-        assert_eq!(flow.current(), OobeStep::Network);
+        while flow.current() != OobeStep::Finish {
+            if flow.current() == OobeStep::AccountCreate {
+                flow.set_account_created(true);
+            }
+            assert!(flow.next(), "must advance offline from {:?}", flow.current());
+        }
+        assert!(flow.next());
+        assert!(flow.completed());
+        assert!(!flow.selections().network_connected);
     }
 
     #[test]
     fn back_from_a_blocked_step_still_works() {
         let mut flow = OobeFlow::new();
-        flow.next(); // Language -> InputDetection
-        flow.next(); // InputDetection -> Network
-        assert_eq!(flow.current(), OobeStep::Network);
+        while flow.current() != OobeStep::AccountCreate {
+            flow.next();
+        }
+        assert_eq!(flow.current(), OobeStep::AccountCreate);
         assert!(!flow.can_advance());
         assert!(flow.back());
-        assert_eq!(flow.current(), OobeStep::InputDetection);
+        assert_eq!(flow.current(), OobeStep::Update);
     }
 
     #[test]
@@ -999,31 +1002,24 @@ mod tests {
     // ── D4a-5: can_advance_with_wired / next_with_wired ─────────────────
 
     #[test]
-    fn can_advance_with_wired_lets_a_wired_only_connection_through_the_network_step() {
+    fn can_advance_with_wired_allows_offline_and_wired_connections_on_network_step() {
         let mut flow = OobeFlow::new();
         flow.next(); // Language -> InputDetection
         flow.next(); // InputDetection -> Network
         assert_eq!(flow.current(), OobeStep::Network);
-        assert!(!flow.can_advance(), "no Wi-Fi join and no wired signal — still blocked via the ORIGINAL method");
-        assert!(!flow.can_advance_with_wired(false));
-        assert!(flow.can_advance_with_wired(true), "a wired-online signal alone must be enough");
+        assert!(flow.can_advance());
+        assert!(flow.can_advance_with_wired(false));
+        assert!(flow.can_advance_with_wired(true));
     }
 
     #[test]
-    fn next_with_wired_advances_past_network_on_a_wired_signal_without_ever_persisting_a_wifi_join() {
+    fn next_with_wired_advances_past_network_without_persisting_a_fake_wifi_join() {
         let mut flow = OobeFlow::new();
         flow.next();
         flow.next();
         assert_eq!(flow.current(), OobeStep::Network);
-        assert!(!flow.next_with_wired(false));
-        assert_eq!(flow.current(), OobeStep::Network);
-
         assert!(flow.next_with_wired(true));
         assert_eq!(flow.current(), OobeStep::Update);
-        // The whole point of D4a §5.4-2: wired connectivity is an
-        // environmental fact, never written into the persisted Wi-Fi join
-        // fields — unplugging the cable and reloading must not leave the
-        // flow believing it already joined a network.
         assert!(!flow.selections().network_connected);
         assert_eq!(flow.selections().network_ssid, None);
     }
@@ -1073,12 +1069,12 @@ mod tests {
     }
 
     #[test]
-    fn enter_outcome_is_blocked_on_network_with_nothing_selected_to_submit() {
+    fn enter_outcome_advances_on_network_when_offline_with_nothing_selected() {
         let mut flow = OobeFlow::new();
         flow.next(); // -> InputDetection
         flow.next(); // -> Network
         assert_eq!(flow.current(), OobeStep::Network);
-        assert_eq!(flow.enter_outcome(false, false, false), EnterOutcome::Blocked);
+        assert_eq!(flow.enter_outcome(false, false, false), EnterOutcome::Advance);
     }
 
     #[test]

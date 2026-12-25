@@ -27,15 +27,17 @@
 // this is a real, load-bearing design choice worth naming explicitly here
 // rather than a gap that happens to look like one.
 
-use gpui::{div, img, prelude::*, px, Div, FontWeight};
+use gpui::{div, img, prelude::*, px, Context, Div, FontWeight};
 
 use duduclaw_native_gui::theme;
 
 use crate::home;
 use crate::i18n::{t, t1, Key};
-use crate::palette::ShellPalette;
+use crate::oobe::network;
 use crate::oobe::widgets;
 use crate::oobe::{OobeFlow, PrivacyToggle, TemplateChoice};
+use crate::palette::ShellPalette;
+use crate::ShellView;
 
 /// ICON-3 (2026-08-23): this step's header art is the ORIGAMI CAT at 72px
 /// tall, not the 40×40 circular paw mark it was between 2026-08-21 and this
@@ -54,18 +56,14 @@ use crate::oobe::{OobeFlow, PrivacyToggle, TemplateChoice};
 /// so passing only a height would stretch it.
 const CAT_HEIGHT: f32 = 72.;
 const CAT_WIDTH: f32 = 264. / 512. * CAT_HEIGHT;
+const DASHBOARD_PORT: u16 = 18789;
 
-pub(super) fn render(flow: &OobeFlow, wired_online: bool) -> Div {
+pub(super) fn render(flow: &OobeFlow, wired_online: bool, lan_ip: Option<&str>) -> Div {
     let s = flow.selections();
     let locale = flow.locale();
     let palette = flow.palette();
 
     let privacy_on_count = PrivacyToggle::ALL.into_iter().filter(|toggle| flow.privacy_toggle_on(*toggle)).count();
-    // WP-C (2026-09-05): the `RuntimeAuth` step authorizes PROVIDERS now, so
-    // the summary says how many rather than a bare 「已授權」. The bare form
-    // is still the honest answer for a state file written before that round
-    // — it carries `runtime_authorized` but has no per-provider list to
-    // count, and reporting 「已授權 0 家」 for it would be a lie.
     let authorized_count = flow.authorized_provider_count();
     let runtime_summary = if authorized_count > 0 {
         t1(locale, Key::FinishRuntimeAuthorizedCount, &authorized_count.to_string())
@@ -78,17 +76,14 @@ pub(super) fn render(flow: &OobeFlow, wired_online: bool) -> Div {
     };
     let template_summary = match &s.template_choice {
         Some(TemplateChoice::Express) => t(locale, Key::FinishTemplatesExpress).to_string(),
-        // `id` (e.g. "retail") stays as the persisted slug, not looked up
-        // against a translated display name — `oobe::fake_data`'s template
-        // titles are their own knowingly-untranslated stub this round (see
-        // `steps::templates`'s own comment on `template_card`), so there is
-        // no translated string to substitute here yet either.
         Some(TemplateChoice::Custom(id)) => t1(locale, Key::FinishTemplatesCustom, id),
         Some(TemplateChoice::Skipped) => t(locale, Key::FinishTemplatesSkipped).to_string(),
         None => t(locale, Key::FinishTemplatesNotChosen).to_string(),
     };
 
-    let summary_rows: [(&'static str, String); 6] = [
+    let (url, is_lan_reachable) = resolve_dashboard_access(lan_ip);
+
+    let summary_rows: [(&'static str, String); 7] = [
         (t(locale, Key::FinishSummaryLanguage), s.language.label().to_string()),
         (
             t(locale, Key::FinishSummaryNetwork),
@@ -104,12 +99,22 @@ pub(super) fn render(flow: &OobeFlow, wired_online: bool) -> Div {
             if privacy_on_count == 0 { t(locale, Key::FinishPrivacyAllOff).to_string() } else { t1(locale, Key::FinishPrivacyOnCount, &privacy_on_count.to_string()) },
         ),
         (t(locale, Key::FinishSummaryTemplates), template_summary),
+        (t(locale, Key::FinishSummaryDashboard), url),
     ];
 
     let mut rows = div().flex().flex_col().gap(px(8.));
     for (label, value) in summary_rows {
         rows = rows.child(summary_row(label, value, palette));
     }
+    rows = rows.child(
+        div()
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(palette.border())
+            .text_size(px(theme::TEXT_XS))
+            .text_color(theme::alpha(palette.muted_foreground, 1.0))
+            .child(t(locale, shortcut_hint_key(is_lan_reachable))),
+    );
 
     div()
         .flex()
@@ -120,6 +125,84 @@ pub(super) fn render(flow: &OobeFlow, wired_online: bool) -> Div {
         .child(widgets::title(t(locale, Key::FinishTitle), palette))
         .child(widgets::subtitle(t(locale, Key::FinishSubtitle), palette))
         .child(widgets::card(rows, palette))
+}
+
+/// Probes a local non-loopback IPv4 address in the background when entering
+/// Finish without a cached `lan_ip` (for example, Live Install resuming at
+/// `RuntimeAuth` without visiting the Network step).
+pub(super) fn on_step_entered(view: &mut ShellView, cx: &mut Context<ShellView>) {
+    if view.oobe_ui.lan_ip().is_some() || view.oobe_ui.finish_lan_ip_probing {
+        return;
+    }
+    view.oobe_ui.finish_lan_ip_probing = true;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let probed = network::probe_local_lan_ipv4().or_else(|| {
+            let (backend, _) = network::select_backend();
+            backend.network_status().ok().and_then(|status| status.lan_ip)
+        });
+        let _ = tx.send(probed);
+    });
+
+    cx.spawn(async move |weak, cx| loop {
+        match rx.try_recv() {
+            Ok(probed) => {
+                let _ = weak.update(cx, |view, cx| {
+                    view.oobe_ui.fallback_lan_ip = probed;
+                    view.oobe_ui.finish_lan_ip_probing = false;
+                    cx.notify();
+                });
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let _ = weak.update(cx, |view, _cx| {
+                    view.oobe_ui.finish_lan_ip_probing = false;
+                });
+                break;
+            }
+        }
+        cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+    })
+    .detach();
+}
+
+fn is_non_lan_ip(raw: &str) -> bool {
+    match raw.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.is_unspecified() || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolves the dashboard URL and reports whether it is reachable over the LAN
+/// (rather than loopback-only `127.0.0.1`).
+pub(crate) fn resolve_dashboard_access(lan_ip: Option<&str>) -> (String, bool) {
+    match lan_ip.map(str::trim).filter(|ip| !ip.is_empty() && !is_non_lan_ip(ip)) {
+        Some(ip) if ip.contains(':') => (format!("http://[{ip}]:{DASHBOARD_PORT}"), true),
+        Some(ip) => (format!("http://{ip}:{DASHBOARD_PORT}"), true),
+        None => (format!("http://127.0.0.1:{DASHBOARD_PORT}"), false),
+    }
+}
+
+/// Picks the Finish-page access hint: LAN browser guidance only when a real
+/// non-loopback address is shown; otherwise local browser guidance.
+pub(crate) fn shortcut_hint_key(is_lan_reachable: bool) -> Key {
+    if is_lan_reachable {
+        Key::FinishShortcutHint
+    } else {
+        Key::FinishShortcutHintLocal
+    }
+}
+
+/// Formats the reachable dashboard URL for the Finish summary: uses the LAN IP
+/// when known, or falls back to local loopback when offline.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn dashboard_url(lan_ip: Option<&str>) -> String {
+    resolve_dashboard_access(lan_ip).0
 }
 
 /// The finish page's network row. A wired link carries no SSID and is never
@@ -151,8 +234,8 @@ fn summary_row(label: &'static str, value: String, palette: ShellPalette) -> Div
 
 #[cfg(test)]
 mod network_summary_tests {
-    use super::network_summary;
-    use crate::i18n::Locale;
+    use super::{dashboard_url, network_summary, resolve_dashboard_access, shortcut_hint_key};
+    use crate::i18n::{Key, Locale};
 
     #[test]
     fn wired_link_without_ssid_is_reported_as_connected() {
@@ -170,5 +253,36 @@ mod network_summary_tests {
     #[test]
     fn a_joined_wifi_network_shows_its_ssid_even_when_wired_is_also_up() {
         assert_eq!(network_summary(Locale::En, Some("DuDu-Office"), true, true), "DuDu-Office");
+    }
+
+    #[test]
+    fn dashboard_url_formats_ipv4_ipv6_and_offline_fallback() {
+        assert_eq!(dashboard_url(Some("192.168.1.23")), "http://192.168.1.23:18789");
+        assert_eq!(dashboard_url(Some("fd00::12")), "http://[fd00::12]:18789");
+        assert_eq!(dashboard_url(None), "http://127.0.0.1:18789");
+        assert_eq!(dashboard_url(Some("  ")), "http://127.0.0.1:18789");
+    }
+
+    #[test]
+    fn resolve_dashboard_access_uses_local_hint_for_loopback_or_missing_ip() {
+        assert_eq!(
+            resolve_dashboard_access(Some("192.168.1.23")),
+            ("http://192.168.1.23:18789".to_string(), true)
+        );
+        assert_eq!(shortcut_hint_key(true), Key::FinishShortcutHint);
+
+        assert_eq!(
+            resolve_dashboard_access(None),
+            ("http://127.0.0.1:18789".to_string(), false)
+        );
+        assert_eq!(
+            resolve_dashboard_access(Some("127.0.0.1")),
+            ("http://127.0.0.1:18789".to_string(), false)
+        );
+        assert_eq!(
+            resolve_dashboard_access(Some("::1")),
+            ("http://127.0.0.1:18789".to_string(), false)
+        );
+        assert_eq!(shortcut_hint_key(false), Key::FinishShortcutHintLocal);
     }
 }

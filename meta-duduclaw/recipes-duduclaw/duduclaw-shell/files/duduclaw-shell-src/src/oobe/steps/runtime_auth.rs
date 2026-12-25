@@ -130,16 +130,18 @@ fn provider_row(
     let login_open = ui.runtime_login.provider() == Some(entry.id);
 
     let (status_text, status_color) = match kind {
+        None if entry.requires_online_install() => (t(locale, Key::RuntimeAuthStatusOnlineInstall), palette.warning),
         None => (t(locale, Key::RuntimeAuthStatusUnset), palette.muted_foreground),
         Some(RuntimeCredentialKind::ApiKey) => (t(locale, Key::RuntimeAuthStatusKeySaved), palette.success),
         Some(RuntimeCredentialKind::Login) => (t(locale, Key::RuntimeAuthStatusLoggedIn), palette.success),
     };
 
-    // A row whose CLI login this build cannot start says so in place of the
-    // generic note — see `runtime_providers`'s header comment for why the
-    // button must stay inert rather than authenticate the wrong vendor.
     let login_blocked = entry.login_runtime.is_some() && !entry.login_dispatchable();
-    let note = if login_blocked { t(locale, Key::RuntimeAuthLoginUnavailableHere) } else { t(locale, entry.note_key()) };
+    let note = if login_blocked && !entry.requires_online_install() {
+        t(locale, Key::RuntimeAuthLoginUnavailableHere)
+    } else {
+        t(locale, entry.note_key())
+    };
 
     let key_click = cx.listener(move |view, _ev, _window, cx| {
         // A key typed for one provider must never be carried into another

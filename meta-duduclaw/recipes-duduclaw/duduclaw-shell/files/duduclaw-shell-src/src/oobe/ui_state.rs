@@ -266,6 +266,11 @@ pub struct OobeUiState {
     /// being unplugged between renders must be re-observed on the next
     /// scan, never remembered from an earlier point in this process's life.
     pub net_status: Option<network::NetworkStatus>,
+    /// Fallback non-loopback LAN IP probed when OOBE reaches Finish without a
+    /// `net_status` snapshot (for example, Live Install resuming at RuntimeAuth).
+    pub fallback_lan_ip: Option<String>,
+    /// Prevents overlapping background LAN IP probes on the Finish step.
+    pub finish_lan_ip_probing: bool,
     /// The gateway said first-run setup already completed on this machine
     /// (`NetError::FirstRunCompleted`) — OOBE is being re-run. Counts as
     /// online in `wired_online()` so the Network step is passable.
@@ -485,6 +490,15 @@ impl OobeUiState {
     /// unplugged.
     pub fn wired_online(&self) -> bool {
         self.net_first_run_done || self.net_status.as_ref().is_some_and(|s| s.internet.counts_as_connected() && s.has_ip)
+    }
+
+    /// Primary LAN IP address from the latest gateway network status snapshot,
+    /// or from the Finish-step local IPv4 fallback probe when Network was skipped.
+    pub fn lan_ip(&self) -> Option<&str> {
+        self.net_status
+            .as_ref()
+            .and_then(|s| s.lan_ip.as_deref())
+            .or(self.fallback_lan_ip.as_deref())
     }
 
     /// D4a-7 (2026-08-31): the ONE mutator for `net_continue_blocked` — see
@@ -865,18 +879,18 @@ mod tests {
         // `field_reassign_with_default` on the first line without losing
         // this test's own point (reusing one `ui` across four snapshots).
         let mut ui = OobeUiState {
-            net_status: Some(network::NetworkStatus { internet: network::InternetState::Online, has_ip: true, wifi_ssid: None, portal_url: None }),
+            net_status: Some(network::NetworkStatus { internet: network::InternetState::Online, has_ip: true, lan_ip: None, wifi_ssid: None, portal_url: None }),
             ..Default::default()
         };
         assert!(ui.wired_online());
 
-        ui.net_status = Some(network::NetworkStatus { internet: network::InternetState::Portal, has_ip: true, wifi_ssid: None, portal_url: Some("http://x/".to_string()) });
+        ui.net_status = Some(network::NetworkStatus { internet: network::InternetState::Portal, has_ip: true, lan_ip: None, wifi_ssid: None, portal_url: Some("http://x/".to_string()) });
         assert!(ui.wired_online(), "portal counts as connected — D4a §5.4-2");
 
-        ui.net_status = Some(network::NetworkStatus { internet: network::InternetState::Offline, has_ip: true, wifi_ssid: None, portal_url: None });
+        ui.net_status = Some(network::NetworkStatus { internet: network::InternetState::Offline, has_ip: true, lan_ip: None, wifi_ssid: None, portal_url: None });
         assert!(!ui.wired_online(), "offline must never count, even with an IP");
 
-        ui.net_status = Some(network::NetworkStatus { internet: network::InternetState::Online, has_ip: false, wifi_ssid: None, portal_url: None });
+        ui.net_status = Some(network::NetworkStatus { internet: network::InternetState::Online, has_ip: false, lan_ip: None, wifi_ssid: None, portal_url: None });
         assert!(!ui.wired_online(), "online with no IP address is a contradiction, not trusted blindly");
     }
 
@@ -928,7 +942,7 @@ mod tests {
     fn continue_blocked_notice_hides_once_wired_online_becomes_true() {
         let mut ui = OobeUiState {
             net_continue_blocked: true,
-            net_status: Some(network::NetworkStatus { internet: network::InternetState::Online, has_ip: true, wifi_ssid: None, portal_url: None }),
+            net_status: Some(network::NetworkStatus { internet: network::InternetState::Online, has_ip: true, lan_ip: None, wifi_ssid: None, portal_url: None }),
             ..Default::default()
         };
         assert!(!ui.should_show_net_continue_blocked_notice(false));
@@ -937,5 +951,23 @@ mod tests {
         // pure re-derivation every render call, never a one-shot latch.
         ui.net_status = None;
         assert!(ui.should_show_net_continue_blocked_notice(false));
+    }
+
+    #[test]
+    fn lan_ip_prefers_net_status_and_falls_back_to_probed_ip() {
+        let mut ui = OobeUiState::default();
+        assert_eq!(ui.lan_ip(), None);
+
+        ui.fallback_lan_ip = Some("192.168.1.40".to_string());
+        assert_eq!(ui.lan_ip(), Some("192.168.1.40"));
+
+        ui.net_status = Some(network::NetworkStatus {
+            internet: network::InternetState::Online,
+            has_ip: true,
+            lan_ip: Some("10.0.0.12".to_string()),
+            wifi_ssid: None,
+            portal_url: None,
+        });
+        assert_eq!(ui.lan_ip(), Some("10.0.0.12"));
     }
 }

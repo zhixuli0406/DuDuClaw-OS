@@ -257,11 +257,17 @@ const indexUrl = `${base}search-index-${locale}.json`;
         openBtn.setAttribute('aria-keyshortcuts', 'Meta+K');
       }
 
+      let openingEvent: Event | null = null;
+
       const closeModal = () => {
         if (dialog.open) dialog.close();
       };
 
       const onWindowClick = (event: MouseEvent) => {
+        if (event === openingEvent) {
+          openingEvent = null;
+          return;
+        }
         const target = event.target as HTMLElement | null;
         if (!target) return;
         if (target.closest('a[href]')) {
@@ -366,20 +372,27 @@ const indexUrl = `${base}search-index-${locale}.json`;
         }
       };
 
-      const openModal = (event?: Event) => {
+      const openModal = (event?: Event, trigger: 'button' | 'shortcut' = 'button') => {
         if (!dialog.open) {
+          openingEvent = event ?? null;
           dialog.showModal();
           document.body.toggleAttribute('data-search-modal-open', true);
           window.addEventListener('click', onWindowClick);
+          this.dispatchEvent(
+            new CustomEvent('docs-search:open', {
+              bubbles: true,
+              detail: { trigger },
+            }),
+          );
         }
         input.focus();
-        event?.stopPropagation();
         void ensureIndex().catch(() => {
           this.docsPromise = null;
         });
       };
 
-      openBtn.addEventListener('click', openModal);
+      this.setAttribute('data-search-ready', 'true');
+      openBtn.addEventListener('click', (event: MouseEvent) => openModal(event, 'button'));
       closeBtn.addEventListener('click', closeModal);
       clearBtn?.addEventListener('click', () => {
         input.value = '';
@@ -391,6 +404,7 @@ const indexUrl = `${base}search-index-${locale}.json`;
       });
 
       dialog.addEventListener('close', () => {
+        openingEvent = null;
         document.body.toggleAttribute('data-search-modal-open', false);
         window.removeEventListener('click', onWindowClick);
       });
@@ -399,7 +413,7 @@ const indexUrl = `${base}search-index-${locale}.json`;
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
           event.preventDefault();
           if (dialog.open) closeModal();
-          else openModal();
+          else openModal(undefined, 'shortcut');
         }
       });
     }

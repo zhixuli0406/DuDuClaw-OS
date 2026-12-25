@@ -147,11 +147,12 @@ fn licence_card(palette: ShellPalette) -> Div {
             div()
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::alpha(palette.muted_foreground, 1.0))
-                .child("DuDuClaw OS 建立在 Linux、systemd、Mesa、Wayland 等開放原始碼專案之上。"),
+                .child("DuDuClaw OS 建立在 Linux、systemd、Mesa、Wayland 等開放原始碼專案之上。建置層採 Apache-2.0，桌面殼組合二進位（duduclaw-shell）依 GPL-3.0-or-later 釋出。"),
         )
-        .child(widgets::value_row("授權文件位置", "/usr/share/doc/".to_string(), palette))
+        .child(widgets::value_row("授權文件位置", "/usr/share/licenses/duduclaw-os/".to_string(), palette))
+        .child(widgets::value_row("共用授權全文", "/usr/share/common-licenses/".to_string(), palette))
         .child(widgets::notice_static(
-            "本版尚未內建授權瀏覽器，請由支援人員透過終端機或遠端管理介面查閱上述目錄。",
+            "完整授權聲明、NOTICE 與 WRITTEN-OFFER.txt 位於上述映像目錄，請透過終端機或遠端管理介面查閱。",
             Tone::Muted,
             palette,
         ))

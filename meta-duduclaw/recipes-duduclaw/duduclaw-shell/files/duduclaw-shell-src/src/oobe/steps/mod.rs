@@ -63,7 +63,7 @@ pub(super) fn render(
         // The finish summary reads the LIVE wired signal from `ui`, never a
         // persisted flag (D4a §5.4-2: wired connectivity is an environmental
         // fact, not a Wi-Fi join) — see `finish::network_summary`.
-        OobeStep::Finish => finish::render(flow, ui.wired_online()),
+        OobeStep::Finish => finish::render(flow, ui.wired_online(), ui.lan_ip()),
     }
 }
 
@@ -102,4 +102,8 @@ pub(super) fn on_network_step_entered(view: &mut ShellView, cx: &mut Context<She
 
 pub(super) fn on_network_continue_blocked(view: &mut ShellView, cx: &mut Context<ShellView>) {
     network::handle_blocked_continue(view, cx);
+}
+
+pub(crate) fn on_finish_step_entered(view: &mut ShellView, cx: &mut Context<ShellView>) {
+    finish::on_step_entered(view, cx);
 }

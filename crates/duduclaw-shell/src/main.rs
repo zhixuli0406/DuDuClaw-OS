@@ -848,6 +848,7 @@ impl ShellView {
         };
         match outcome {
             oobe::EnterOutcome::Advance => {
+                let mut entered_finish = false;
                 let Some(flow) = self.oobe.as_mut() else {
                     return;
                 };
@@ -857,6 +858,11 @@ impl ShellView {
                     // Theme / operator name / comp notify / drop the flow —
                     // see `ShellView::complete_oobe`'s own doc comment.
                     self.complete_oobe(cx);
+                } else if flow.current() == oobe::OobeStep::Finish {
+                    entered_finish = true;
+                }
+                if entered_finish {
+                    oobe::on_finish_step_entered(self, cx);
                 }
             }
             // `AccountCreate`/`Network`: trigger that step's own submit
@@ -1865,47 +1871,53 @@ fn main() {
         // D4b: the settings app's eight fields, same call site and same
         // "create once, unconditionally" reasoning as every bundle above it.
         let settings_fields = oobe::SettingsFields::new(cx);
-        let shared_state = cx.new(|cx| ShellView {
-            surface: SurfaceState::default(),
-            overlay_ui: overlay::OverlayUiState::default(),
-            audio_ui: audio::AudioUiState::default(),
-            pointer_ui: overlay::pointer_settings::PointerUiState::default(),
-            settings_ui: settings::SettingsUiState::default(),
-            settings_fields,
-            lockscreen: lockscreen::LockScreenState::default(),
-            running_windows: home::running_windows::RunningWindowsFeed::default(),
-            global_task: global_task::GlobalTaskIntentFeed::default(),
-            installed_apps: apps::feed::InstalledAppsFeed::default(),
-            // D6: constructed idle — the bus connection is not made here.
-            // `ShellView::schedule_notification_drain` starts the daemon
-            // thread from the first render pass, so a failing/absent session
-            // bus can never delay or break window creation.
-            notify_runtime: notifyd::NotifyRuntime::default(),
-            notify_center: notifyd::center::NotificationCenter::default(),
-            // A1 result-loopback: nothing delegated yet this session.
-            task_results: task_result::TaskResultTracker::default(),
-            lockscreen_password_field,
-            launcher_query_field,
-            operator_name: initial_operator_name,
-            oobe: initial_oobe,
-            live_install: initial_live_install,
-            oobe_ui: oobe::OobeUiState::default(),
-            oobe_account_fields,
-            oobe_runtime_fields,
-            live_install_account_fields,
-            live_install_wifi_fields,
-            oobe_network_fields,
-            theme: initial_theme,
-            focus_handle: cx.focus_handle(),
-            // Q1 (2026-08-24): through the shipping gate, exactly like the
-            // free `diag_enabled()` — NOT a raw `std::env::var`. This field
-            // drives the boot-time auto-`cmd-k` dispatch and the keystroke
-            // probe below; reading the env directly here was the miss that
-            // let `DUDUCLAW_SHELL_DIAG=1` from `/etc/duduclaw/kiosk.env`
-            // re-enable both in a shipping binary. `debug_env_is_one` folds to
-            // `false` in a shipping build. See `crate::shipping`.
-            diag: shipping::debug_env_is_one("DUDUCLAW_SHELL_DIAG"),
-            diag_scheduled: false,
+        let shared_state = cx.new(|cx| {
+            let mut view = ShellView {
+                surface: SurfaceState::default(),
+                overlay_ui: overlay::OverlayUiState::default(),
+                audio_ui: audio::AudioUiState::default(),
+                pointer_ui: overlay::pointer_settings::PointerUiState::default(),
+                settings_ui: settings::SettingsUiState::default(),
+                settings_fields,
+                lockscreen: lockscreen::LockScreenState::default(),
+                running_windows: home::running_windows::RunningWindowsFeed::default(),
+                global_task: global_task::GlobalTaskIntentFeed::default(),
+                installed_apps: apps::feed::InstalledAppsFeed::default(),
+                // D6: constructed idle — the bus connection is not made here.
+                // `ShellView::schedule_notification_drain` starts the daemon
+                // thread from the first render pass, so a failing/absent session
+                // bus can never delay or break window creation.
+                notify_runtime: notifyd::NotifyRuntime::default(),
+                notify_center: notifyd::center::NotificationCenter::default(),
+                // A1 result-loopback: nothing delegated yet this session.
+                task_results: task_result::TaskResultTracker::default(),
+                lockscreen_password_field,
+                launcher_query_field,
+                operator_name: initial_operator_name,
+                oobe: initial_oobe,
+                live_install: initial_live_install,
+                oobe_ui: oobe::OobeUiState::default(),
+                oobe_account_fields,
+                oobe_runtime_fields,
+                live_install_account_fields,
+                live_install_wifi_fields,
+                oobe_network_fields,
+                theme: initial_theme,
+                focus_handle: cx.focus_handle(),
+                // Q1 (2026-08-24): through the shipping gate, exactly like the
+                // free `diag_enabled()` — NOT a raw `std::env::var`. This field
+                // drives the boot-time auto-`cmd-k` dispatch and the keystroke
+                // probe below; reading the env directly here was the miss that
+                // let `DUDUCLAW_SHELL_DIAG=1` from `/etc/duduclaw/kiosk.env`
+                // re-enable both in a shipping binary. `debug_env_is_one` folds to
+                // `false` in a shipping build. See `crate::shipping`.
+                diag: shipping::debug_env_is_one("DUDUCLAW_SHELL_DIAG"),
+                diag_scheduled: false,
+            };
+            if view.oobe.as_ref().is_some_and(|flow| flow.current() == oobe::OobeStep::Finish) {
+                oobe::on_finish_step_entered(&mut view, cx);
+            }
+            view
         });
 
         // WM-1 (2026-08-23): `app_id` is how `duduclaw-comp` tells the

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import { sanitize404HeadHtml } from '../404-head-links.mjs';
 import {
@@ -491,4 +492,114 @@ test('build-site.sh omits .build-provenance.json when SKIP_DOCS=1 reuses existin
   const buildScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'build-site.sh'), 'utf8');
   assert.match(buildScript, /SKIP_DOCS:-0.*!=.*1/);
   assert.match(buildScript, /omitting \.build-provenance\.json/);
+});
+
+test('docs Search.astro and analytics-events.js fire docs_search_open for both button clicks and Ctrl/Cmd+K without double-counting', () => {
+  const searchAstro = fs.readFileSync(
+    path.join(REPO_ROOT, 'docs-site', 'src', 'components', 'Search.astro'),
+    'utf8',
+  );
+  assert.doesNotMatch(searchAstro, /stopPropagation\s*\(/);
+  assert.match(searchAstro, /event\s*===\s*openingEvent/);
+  assert.match(searchAstro, /new CustomEvent\('docs-search:open'/);
+  assert.match(searchAstro, /openModal\(event,\s*'button'\)/);
+  assert.match(searchAstro, /openModal\(undefined,\s*'shortcut'\)/);
+
+  const analyticsJs = fs.readFileSync(
+    path.join(REPO_ROOT, 'website', 'assets', 'js', 'analytics-events.js'),
+    'utf8',
+  );
+
+  const listeners = new Map();
+  const addListener = (type, fn) => {
+    if (!listeners.has(type)) listeners.set(type, []);
+    listeners.get(type).push(fn);
+  };
+  const emit = (type, ev) => {
+    for (const fn of listeners.get(type) || []) fn(ev);
+  };
+
+  let searchReady = true;
+  let modalOpen = false;
+  const tracked = [];
+
+  const mockSiteSearch = {
+    getAttribute(name) {
+      return name === 'data-search-ready' && searchReady ? 'true' : null;
+    },
+  };
+  const mockOpenBtn = {
+    closest(selector) {
+      return selector === 'site-search button[data-open-modal]' ? mockOpenBtn : null;
+    },
+  };
+
+  const mockDocument = {
+    readyState: 'complete',
+    documentElement: {
+      getAttribute(name) {
+        if (name === 'lang') return 'zh-TW';
+        return null;
+      },
+    },
+    body: {
+      hasAttribute(name) {
+        return name === 'data-search-modal-open' && modalOpen;
+      },
+    },
+    querySelectorAll() {
+      return [];
+    },
+    querySelector(selector) {
+      return selector === 'site-search' ? mockSiteSearch : null;
+    },
+    addEventListener: addListener,
+  };
+
+  const mockWindow = {
+    location: {
+      pathname: '/docs/os/guides/ai-runtimes/',
+      hostname: 'os.duduclaw.dudustudio.monster',
+      search: '',
+    },
+    plausible(name, opts) {
+      tracked.push({ name, props: opts?.props ? { ...opts.props } : null });
+    },
+  };
+
+  vm.runInNewContext(analyticsJs, {
+    window: mockWindow,
+    document: mockDocument,
+    URL,
+    URLSearchParams,
+    setTimeout,
+  });
+
+  // 1. Button click with Search.astro ready: custom event fires before click bubbles -> tracked once
+  emit('docs-search:open', { detail: { trigger: 'button' } });
+  emit('click', { target: mockOpenBtn });
+  assert.deepEqual(tracked, [{ name: 'docs_search_open', props: { lang: 'zh-TW', trigger: 'button' } }]);
+
+  // 2. Ctrl+K / Cmd+K opening modal with Search.astro ready -> tracked once
+  tracked.length = 0;
+  emit('keydown', { ctrlKey: true, metaKey: false, key: 'k' });
+  emit('docs-search:open', { detail: { trigger: 'shortcut' } });
+  assert.deepEqual(tracked, [{ name: 'docs_search_open', props: { lang: 'zh-TW', trigger: 'shortcut' } }]);
+
+  // 3. Ctrl+K closing an already-open modal -> zero events
+  tracked.length = 0;
+  modalOpen = true;
+  emit('keydown', { ctrlKey: false, metaKey: true, key: 'K' });
+  assert.equal(tracked.length, 0);
+
+  // 4. Fallback when Search.astro has not upgraded yet -> both button click and Cmd+K still track
+  tracked.length = 0;
+  searchReady = false;
+  modalOpen = false;
+  emit('click', { target: mockOpenBtn });
+  emit('keydown', { ctrlKey: false, metaKey: true, key: 'k' });
+  assert.deepEqual(tracked, [
+    { name: 'docs_search_open', props: { lang: 'zh-TW', trigger: 'button' } },
+    { name: 'docs_search_open', props: { lang: 'zh-TW', trigger: 'shortcut' } },
+  ]);
 });

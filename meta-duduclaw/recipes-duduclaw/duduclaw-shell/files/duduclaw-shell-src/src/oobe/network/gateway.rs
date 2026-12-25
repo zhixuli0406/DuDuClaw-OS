@@ -340,18 +340,42 @@ fn parse_wifi_conn_status(result: &Value) -> ConnStatus {
     }
 }
 
+fn extract_lan_ip(addresses: &[Value]) -> Option<String> {
+    let mut ipv6_fallback: Option<String> = None;
+    for entry in addresses {
+        let Some(raw) = entry.as_str() else { continue };
+        let host = raw.split('/').next().unwrap_or(raw).trim();
+        let Ok(addr) = host.parse::<std::net::IpAddr>() else { continue };
+        if addr.is_loopback() || addr.is_unspecified() {
+            continue;
+        }
+        match addr {
+            std::net::IpAddr::V4(v4) if !v4.is_link_local() => return Some(v4.to_string()),
+            std::net::IpAddr::V6(v6) => {
+                let first_seg = v6.segments()[0];
+                let is_link_local = (first_seg & 0xffc0) == 0xfe80;
+                if !is_link_local && ipv6_fallback.is_none() {
+                    ipv6_fallback = Some(v6.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    ipv6_fallback
+}
+
 fn parse_network_status(result: &Value) -> NetworkStatus {
     let wifi_ssid = result
         .get("wifi")
         .and_then(|w| w.get("ssid"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let has_ip = result
+    let addresses = result
         .get("ip")
         .and_then(|ip| ip.get("addresses"))
-        .and_then(Value::as_array)
-        .map(|arr| !arr.is_empty())
-        .unwrap_or(false);
+        .and_then(Value::as_array);
+    let has_ip = addresses.map(|arr| !arr.is_empty()).unwrap_or(false);
+    let lan_ip = addresses.and_then(|arr| extract_lan_ip(arr));
     let internet = result
         .get("internet")
         .and_then(Value::as_str)
@@ -364,6 +388,7 @@ fn parse_network_status(result: &Value) -> NetworkStatus {
     NetworkStatus {
         internet,
         has_ip,
+        lan_ip,
         wifi_ssid,
         portal_url,
     }
@@ -761,6 +786,7 @@ mod tests {
         let status = fetch_status_at(&base).expect("status must succeed");
         assert_eq!(status.internet, InternetState::Online);
         assert!(status.has_ip);
+        assert_eq!(status.lan_ip.as_deref(), Some("192.168.1.23"));
         assert_eq!(status.wifi_ssid.as_deref(), Some("DuDu-Office"));
         assert_eq!(status.portal_url, None);
     }

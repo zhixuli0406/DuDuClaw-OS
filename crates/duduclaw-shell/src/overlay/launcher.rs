@@ -191,7 +191,6 @@ pub(super) fn render(
         if let Some(section) = maybe_catalog_section(query, installed, palette, cx) {
             panel = panel.child(section);
         }
-        panel = panel.child(files_section(palette));
     } else {
         panel = panel.child(apps_section(query, installed, palette, cx));
         if let Some(section) = maybe_catalog_section(query, installed, palette, cx) {
@@ -872,54 +871,6 @@ fn verified_badge(tier: VerifiedTier, palette: ShellPalette) -> Div {
         .px(px(8.))
         .py(px(2.))
         .child(t(Locale::ZhTw, label))
-}
-
-fn files_section(palette: ShellPalette) -> Div {
-    let mut rows = div().flex().flex_col().px(px(12.));
-    for item in fake_data::LAUNCHER_FILE_RESULTS {
-        rows = rows.child(file_result_row(item, palette));
-    }
-    div().pt(px(6.)).pb(px(14.)).flex().flex_col().child(section_label(fake_data::LAUNCHER_SECTION_FILES, palette)).child(rows)
-}
-
-fn file_result_row(item: &fake_data::LauncherFileResult, palette: ShellPalette) -> Stateful<Div> {
-    div()
-        .id(item.id)
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .rounded(px(10.))
-        .px(px(10.))
-        .py(px(8.))
-        .child(
-            div()
-                .w(px(30.))
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(16.))
-                .font_weight(FontWeight::MEDIUM)
-                // File-type icon color is IDENTITY, not themed — same
-                // convention `crate::palette`'s own header comment
-                // documents for dock/app-tile colors (a folder is blue, an
-                // xlsx is green, regardless of theme).
-                .text_color(theme::alpha(item.glyph_hex, 1.0))
-                // ICON-1: the board's own file-type icons — a filled blue
-                // folder, and a green spreadsheet with white rules over it
-                // (two stacked layers, since gpui paints one SVG in one
-                // color; see `crate::icons`' header comment). Both keep the
-                // row's IDENTITY `glyph_hex` rather than a theme token, per
-                // the note just above. Falls back to the "夾"/"表"
-                // placeholder if an asset goes missing.
-                .child(icons::icon_or_glyph(
-                    &icons::launcher_file_layers(item.id, item.glyph_hex, palette).unwrap_or_default(),
-                    20.,
-                    item.glyph,
-                )),
-        )
-        .child(div().flex_1().text_size(px(13.5)).child(item.label))
-        .child(div().text_size(px(11.)).text_color(theme::alpha(palette.text_faint, 1.0)).child(item.meta))
 }
 
 fn footer(palette: ShellPalette) -> Div {

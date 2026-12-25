@@ -510,6 +510,13 @@ impl OobeTextField {
         self.inner.update(cx, |input, cx| input.clear(cx));
         cx.notify();
     }
+
+    /// Replaces the field content with `text` (used by Home suggestion chips
+    /// to pre-fill the Launcher delegation box).
+    pub(crate) fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.inner.update(cx, |input, cx| input.set_content(text, cx));
+        cx.notify();
+    }
 }
 
 impl Focusable for OobeTextField {

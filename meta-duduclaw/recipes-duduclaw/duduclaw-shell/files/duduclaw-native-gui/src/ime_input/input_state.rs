@@ -173,6 +173,15 @@ impl ImeTextInput {
         cx.notify();
     }
 
+    /// Replace the committed buffer with `text` and place the caret at the end.
+    pub fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.engine.clear();
+        if !text.is_empty() {
+            self.engine.replace_text_in_range(None, text);
+        }
+        cx.notify();
+    }
+
     /// Re-push presentation knobs. Callers whose colors depend on a runtime
     /// theme (`duduclaw-shell`'s light/dark `ShellPalette`) call this once
     /// per render pass; it is a no-op — no `cx.notify()`, so no render loop —

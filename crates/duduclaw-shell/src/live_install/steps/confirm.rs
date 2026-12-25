@@ -21,10 +21,11 @@
 // with zero risk of two differently-wired buttons on the same screen racing
 // each other.
 
-use gpui::{div, prelude::*, px, Context, Div, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight, Stateful};
 
 use duduclaw_native_gui::theme;
 
+use crate::i18n::{t, Key, Locale};
 use crate::oobe::widgets;
 use crate::palette::ShellPalette;
 use crate::ShellView;
@@ -33,8 +34,16 @@ use super::super::LiveInstallFlow;
 
 pub(super) fn render(flow: &LiveInstallFlow, cx: &mut Context<ShellView>) -> Div {
     let palette = flow.palette();
+    let locale = flow.locale();
 
-    let body = div().flex().flex_col().gap(px(14.)).child(target_summary(flow, palette)).child(warning_banner(palette)).child(confirm_checkbox_row(flow, cx));
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(target_summary(flow, palette))
+        .child(warning_banner(palette))
+        .child(secure_boot_notice(locale, palette))
+        .child(confirm_checkbox_row(flow, cx));
 
     div()
         .flex()
@@ -85,6 +94,39 @@ fn warning_banner(palette: ShellPalette) -> Div {
         .text_size(px(theme::TEXT_XS))
         .text_color(theme::alpha(palette.destructive, 1.0))
         .child("警告：該磁碟所有資料將被清除且無法復原 · Warning: all data on this disk will be permanently erased")
+}
+
+/// Legal Wave G disclosure shown before `install_runner` invokes
+/// `duduclaw-os-install` with `DUDUCLAW_INSTALL_YES=1`: explains factory
+/// UEFI Secure Boot key auto-enrollment in Setup Mode and the operator's
+/// right under GPL-3.0 §6 to clear, replace, or disable Secure Boot keys.
+fn secure_boot_notice(locale: Locale, palette: ShellPalette) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(theme::RADIUS_LG))
+        .border_1()
+        .border_color(palette.surface_border)
+        .bg(theme::alpha(palette.warning, 0.10))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(theme::TEXT_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::alpha(palette.foreground, 1.0))
+                .child(t(locale, Key::LiveInstallConfirmSecureBootTitle)),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(theme::alpha(palette.text_secondary, 1.0))
+                .child(t(locale, Key::LiveInstallConfirmSecureBootBody)),
+        )
 }
 
 /// A hand-rolled checkbox — a small border square that fills solid + shows
@@ -178,5 +220,24 @@ mod tests {
              `widgets::card` instead of wrapping (DESIGN-installer-settings-\
              integration-2026-08.md §6)"
         );
+    }
+
+    #[test]
+    fn confirm_renders_secure_boot_enrollment_and_key_replacement_notice() {
+        use crate::i18n::{t, Key, Locale};
+
+        let source = include_str!("confirm.rs");
+        let start = source.find("fn secure_boot_notice(").expect("secure_boot_notice not found in confirm.rs");
+        let window = &source[start..(start + 1200).min(source.len())];
+        assert!(window.contains(".w_full()"), "secure_boot_notice must keep `.w_full()` so it wraps cleanly inside the card");
+        assert!(window.contains("LiveInstallConfirmSecureBootTitle") && window.contains("LiveInstallConfirmSecureBootBody"));
+
+        for locale in [Locale::ZhTw, Locale::En, Locale::JaJp] {
+            let title = t(locale, Key::LiveInstallConfirmSecureBootTitle);
+            let body = t(locale, Key::LiveInstallConfirmSecureBootBody);
+            assert!(title.contains("Secure Boot"), "{locale:?} title must mention Secure Boot: {title}");
+            assert!(body.contains("Setup Mode") && body.contains("PK/KEK/db"), "{locale:?} body must explain Setup Mode key enrollment: {body}");
+            assert!(body.contains("docs/compliance/secure-boot-installation-info.md"), "{locale:?} body must cite installation info doc: {body}");
+        }
     }
 }

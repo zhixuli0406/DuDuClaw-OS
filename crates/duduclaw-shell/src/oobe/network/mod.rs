@@ -147,18 +147,17 @@ pub(crate) enum ConnStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct NetworkStatus {
     pub(crate) internet: InternetState,
-    /// Non-empty `ip.addresses` on the gateway's wire shape, collapsed to a
-    /// bool — `steps::network`/`OobeUiState::wired_online` only ever need
-    /// "is there an address at all", never the addresses themselves.
+    /// Non-empty `ip.addresses` on the gateway's wire shape.
     pub(crate) has_ip: bool,
+    /// Primary non-loopback LAN IP address (without CIDR prefix) reported in
+    /// `ip.addresses`, used to display the LAN dashboard URL on the OOBE Finish screen.
+    pub(crate) lan_ip: Option<String>,
     /// The currently-associated Wi-Fi SSID, if any (`wifi.ssid`
     /// passthrough) — display only (e.g. the captive-portal notice's "已連
     /// 上 {}"); `can_advance_with_wired` never reads this field.
     pub(crate) wifi_ssid: Option<String>,
     /// Present only when `internet == Portal` — the URL D4a §6's "開啟登入
-    /// 頁" affordance would open, if this crate had a reusable "open a URL"
-    /// path (see `steps::network`'s own header comment for why that button
-    /// is NOT wired this round).
+    /// 頁" affordance opens.
     pub(crate) portal_url: Option<String>,
 }
 
@@ -432,6 +431,79 @@ pub(crate) fn select_backend() -> (Box<dyn NetworkBackend>, NetBackendKind) {
     (Box::new(FakeNetworkBackend::new()), NetBackendKind::Fake)
 }
 
+fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast() && !ip.is_broadcast()
+}
+
+/// Parses `ip -4 -o addr show scope global` output and returns the first
+/// usable non-loopback, non-link-local IPv4 address.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_ip_addr_output(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "inet" {
+                if let Some(cidr) = tokens.next() {
+                    let host = cidr.split('/').next().unwrap_or(cidr).trim();
+                    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                        if is_usable_lan_ipv4(ip) {
+                            return Some(ip.to_string());
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_global_ipv4() -> Option<String> {
+    let output = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ip_addr_output(&stdout)
+}
+
+/// Best-effort local non-loopback IPv4 probe used when OOBE reaches Finish
+/// without a cached `NetworkStatus` (for example, Live Install resuming at
+/// `RuntimeAuth`, or skipping the Network step).
+///
+/// Uses an ephemeral UDP socket `connect` to consult the kernel routing table
+/// without transmitting packets, with a Linux `ip` fallback for isolated
+/// subnets without a default gateway.
+pub(crate) fn probe_local_lan_ipv4() -> Option<String> {
+    for target in [
+        "1.1.1.1:80",
+        "192.0.2.1:80",
+        "10.255.255.254:80",
+        "192.168.0.1:80",
+        "172.16.0.1:80",
+    ] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr() {
+                    let ip = *local.ip();
+                    if is_usable_lan_ipv4(ip) {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(ip) = probe_linux_global_ipv4() {
+        return Some(ip);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +706,27 @@ mod tests {
         // fabricating a wired/portal state it has no way to observe.
         let backend = FakeNetworkBackend::new();
         assert!(matches!(backend.network_status(), Err(NetError::Unavailable(_))));
+    }
+
+    #[test]
+    fn is_usable_lan_ipv4_rejects_loopback_unspecified_and_link_local() {
+        use std::net::Ipv4Addr;
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(169, 254, 1, 10)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::BROADCAST));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 25)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(10, 0, 2, 15)));
+    }
+
+    #[test]
+    fn parse_ip_addr_output_extracts_first_usable_ipv4_and_skips_loopback() {
+        let sample = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n\
+2: eth0  inet 169.254.10.2/16 scope link eth0\\       valid_lft forever preferred_lft forever\n\
+3: wlan0 inet 192.168.50.14/24 brd 192.168.50.255 scope global dynamic wlan0\\       valid_lft 86000sec\n";
+        assert_eq!(parse_ip_addr_output(sample).as_deref(), Some("192.168.50.14"));
+        assert_eq!(parse_ip_addr_output("1: lo inet 127.0.0.1/8 scope host lo\n"), None);
     }
 }

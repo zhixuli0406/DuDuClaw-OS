@@ -277,6 +277,10 @@ pub enum Key {
     /// own doc comment for why the notes are derived, not per-provider).
     RuntimeProviderNoteLoginOrKey,
     RuntimeProviderNoteKeyOnly,
+    RuntimeProviderNoteBundledLoginOrKey,
+    RuntimeProviderNoteBundledKeyOnly,
+    RuntimeProviderNoteOnlineInstallRequired,
+    RuntimeAuthStatusOnlineInstall,
     /// Shown on a row whose CLI login this build cannot start yet — the
     /// gateway would resolve its runtime name to Claude and authenticate the
     /// wrong vendor, so the button is inert and says so.
@@ -347,6 +351,9 @@ pub enum Key {
     FinishSummaryRuntime,
     FinishSummaryPrivacy,
     FinishSummaryTemplates,
+    FinishSummaryDashboard,
+    FinishShortcutHint,
+    FinishShortcutHintLocal,
     FinishRuntimeAuthorized,
     /// WP-C (2026-09-05): the summary now counts providers — takes the
     /// count, so it goes through `t1`, not `t`. `FinishRuntimeAuthorized`
@@ -686,6 +693,11 @@ pub enum Key {
     /// (`install_runner::InstallEvent::Status`), unchanged from before this
     /// round; only the leading "preparing" wording moved into this catalog.
     LiveInstallProgressPreparing,
+    /// Legal Wave G: concise UEFI Secure Boot automatic enrollment and key
+    /// replacement notice shown on the Live Install confirmation step before
+    /// `install_runner` invokes `duduclaw-os-install` with `DUDUCLAW_INSTALL_YES=1`.
+    LiveInstallConfirmSecureBootTitle,
+    LiveInstallConfirmSecureBootBody,
 }
 
 /// Look up `key` in `locale`'s catalog. Never falls through to a "missing
@@ -749,7 +761,7 @@ fn zh_tw(key: Key) -> &'static str {
         Key::CommonSelected => "已選擇",
 
         Key::NetworkTitle => "連接網路",
-        Key::NetworkSubtitlePrompt => "選擇一個 Wi-Fi 網路以繼續",
+        Key::NetworkSubtitlePrompt => "選擇一個 Wi-Fi 網路，或直接略過以離線模式繼續",
         Key::NetworkConnectedTo => "已連線：{}",
         Key::NetworkSecuredBadge => "需密碼",
         Key::NetworkConnectedBadge => "已連線",
@@ -820,7 +832,7 @@ fn zh_tw(key: Key) -> &'static str {
         Key::RuntimeAuthKeyEmpty => "請先貼上金鑰",
         Key::RuntimeAuthKeyLooksWrong => "這不像 API 金鑰，請確認後再試",
         Key::RuntimeAuthUnreachable => "連不上本機服務，稍後在管理面再加",
-        Key::RuntimeAuthProvidersHint => "可以設定多家，也可以一家都不設定先略過",
+        Key::RuntimeAuthProvidersHint => "上方 5 套開源 CLI 已預裝；離線或免金鑰可直接略過，稍後於本機 llama.cpp 或管理面設定",
         Key::RuntimeAuthStatusUnset => "未設定",
         Key::RuntimeAuthStatusKeySaved => "已存金鑰",
         Key::RuntimeAuthStatusLoggedIn => "已登入",
@@ -828,6 +840,10 @@ fn zh_tw(key: Key) -> &'static str {
         Key::RuntimeAuthLoginAction => "登入帳號",
         Key::RuntimeProviderNoteLoginOrKey => "可以登入既有帳號，或改貼 API 金鑰",
         Key::RuntimeProviderNoteKeyOnly => "以 API 金鑰授權",
+        Key::RuntimeProviderNoteBundledLoginOrKey => "已預裝開源 CLI · 可登入帳號或貼 API 金鑰",
+        Key::RuntimeProviderNoteBundledKeyOnly => "已預裝開源 CLI · 以 API 金鑰授權",
+        Key::RuntimeProviderNoteOnlineInstallRequired => "待線上安裝 · 商業 CLI 未預裝，可先貼 API 金鑰或稍後於管理面安裝",
+        Key::RuntimeAuthStatusOnlineInstall => "待線上安裝",
         Key::RuntimeAuthLoginUnavailableHere => "這台機器還不能用登入的方式設定，請改貼 API 金鑰",
         Key::RuntimeAuthKeyFor => "{} 的 API 金鑰",
         Key::RuntimeAuthKeyCollapse => "收起",
@@ -888,6 +904,9 @@ fn zh_tw(key: Key) -> &'static str {
         Key::FinishSummaryRuntime => "AI Runtime",
         Key::FinishSummaryPrivacy => "隱私",
         Key::FinishSummaryTemplates => "板模",
+        Key::FinishSummaryDashboard => "管理後台網址",
+        Key::FinishShortcutHint => "進入桌面後按 Super+K（⌘K）即可開始交辦任務，或於區網瀏覽器開啟上方網址",
+        Key::FinishShortcutHintLocal => "進入桌面後按 Super+K（⌘K）即可開始交辦任務，或於本機瀏覽器開啟上方網址",
         Key::FinishRuntimeAuthorized => "已授權",
         Key::FinishRuntimeAuthorizedCount => "已授權 {} 家",
         Key::FinishRuntimeDeferred => "已延後",
@@ -1028,6 +1047,10 @@ fn zh_tw(key: Key) -> &'static str {
         Key::LiveInstallDiskExcludedMedium => "已排除安裝媒介 /dev/{}",
         Key::LiveInstallDiskMediumUnknown => "無法確認安裝媒介，請小心選擇",
         Key::LiveInstallProgressPreparing => "準備中… — {}",
+        Key::LiveInstallConfirmSecureBootTitle => "UEFI Secure Boot 自動註冊與換鑰權益",
+        Key::LiveInstallConfirmSecureBootBody => {
+            "若主機 UEFI 處於 Setup Mode，首次開機將自動註冊出廠 Secure Boot 金鑰（PK/KEK/db）以驗證系統完整性。您隨時可於 UEFI 韌體設定清除或更換為自訂金鑰，或停用 Secure Boot；詳見 docs/compliance/secure-boot-installation-info.md。"
+        }
     }
 }
 
@@ -1062,7 +1085,7 @@ fn en(key: Key) -> &'static str {
         Key::CommonSelected => "Selected",
 
         Key::NetworkTitle => "Connect to a network",
-        Key::NetworkSubtitlePrompt => "Choose a Wi-Fi network to continue",
+        Key::NetworkSubtitlePrompt => "Choose a Wi-Fi network, or skip to continue offline",
         Key::NetworkConnectedTo => "Connected to {}",
         Key::NetworkSecuredBadge => "Password required",
         Key::NetworkConnectedBadge => "Connected",
@@ -1133,7 +1156,7 @@ fn en(key: Key) -> &'static str {
         Key::RuntimeAuthKeyEmpty => "Paste a key first",
         Key::RuntimeAuthKeyLooksWrong => "That does not look like an API key — check it and try again",
         Key::RuntimeAuthUnreachable => "The local service was unreachable — add it in the dashboard later",
-        Key::RuntimeAuthProvidersHint => "Set up as many as you like, or none at all and skip",
+        Key::RuntimeAuthProvidersHint => "The top 5 open-source CLIs are pre-installed; skip to run offline with local llama.cpp or configure later in the dashboard",
         Key::RuntimeAuthStatusUnset => "Not set",
         Key::RuntimeAuthStatusKeySaved => "Key saved",
         Key::RuntimeAuthStatusLoggedIn => "Signed in",
@@ -1141,6 +1164,10 @@ fn en(key: Key) -> &'static str {
         Key::RuntimeAuthLoginAction => "Sign in",
         Key::RuntimeProviderNoteLoginOrKey => "Sign in with an existing account, or paste an API key",
         Key::RuntimeProviderNoteKeyOnly => "Authorized with an API key",
+        Key::RuntimeProviderNoteBundledLoginOrKey => "Pre-installed open-source CLI · sign in or paste an API key",
+        Key::RuntimeProviderNoteBundledKeyOnly => "Pre-installed open-source CLI · authorize with an API key",
+        Key::RuntimeProviderNoteOnlineInstallRequired => "Online install required · commercial CLI not bundled; paste an API key or install from Dashboard",
+        Key::RuntimeAuthStatusOnlineInstall => "Online install",
         Key::RuntimeAuthLoginUnavailableHere => "Signing in is not available on this machine yet — paste an API key instead",
         Key::RuntimeAuthKeyFor => "API key for {}",
         Key::RuntimeAuthKeyCollapse => "Collapse",
@@ -1201,6 +1228,9 @@ fn en(key: Key) -> &'static str {
         Key::FinishSummaryRuntime => "AI runtime",
         Key::FinishSummaryPrivacy => "Privacy",
         Key::FinishSummaryTemplates => "Template",
+        Key::FinishSummaryDashboard => "Dashboard URL",
+        Key::FinishShortcutHint => "Press Super+K (⌘K) on the desktop to delegate your first task, or open the URL above from your LAN",
+        Key::FinishShortcutHintLocal => "Press Super+K (⌘K) on the desktop to delegate your first task, or open the URL above in a local browser",
         Key::FinishRuntimeAuthorized => "Authorized",
         Key::FinishRuntimeAuthorizedCount => "{} provider(s) authorized",
         Key::FinishRuntimeDeferred => "Deferred",
@@ -1341,6 +1371,10 @@ fn en(key: Key) -> &'static str {
         Key::LiveInstallDiskExcludedMedium => "Install medium excluded: /dev/{}",
         Key::LiveInstallDiskMediumUnknown => "Could not identify the install medium — choose carefully",
         Key::LiveInstallProgressPreparing => "Preparing… — {}",
+        Key::LiveInstallConfirmSecureBootTitle => "UEFI Secure Boot auto-enrollment & key ownership",
+        Key::LiveInstallConfirmSecureBootBody => {
+            "If UEFI firmware is in Setup Mode, first boot automatically enrolls factory Secure Boot keys (PK/KEK/db) to verify system integrity. You can clear or replace them with your own keys, or disable Secure Boot at any time in UEFI Firmware Setup (see docs/compliance/secure-boot-installation-info.md)."
+        }
     }
 }
 
@@ -1375,7 +1409,7 @@ fn ja_jp(key: Key) -> &'static str {
         Key::CommonSelected => "選択済み",
 
         Key::NetworkTitle => "ネットワークに接続",
-        Key::NetworkSubtitlePrompt => "続けるには Wi-Fi ネットワークを選択してください",
+        Key::NetworkSubtitlePrompt => "Wi-Fi ネットワークを選択するか、スキップしてオフラインで続行してください",
         Key::NetworkConnectedTo => "{} に接続済み",
         Key::NetworkSecuredBadge => "パスワードが必要",
         Key::NetworkConnectedBadge => "接続済み",
@@ -1446,7 +1480,7 @@ fn ja_jp(key: Key) -> &'static str {
         Key::RuntimeAuthKeyEmpty => "先にキーを貼り付けてください",
         Key::RuntimeAuthKeyLooksWrong => "API キーの形式ではないようです。確認してもう一度お試しください",
         Key::RuntimeAuthUnreachable => "ローカルサービスに接続できません。後で管理画面から追加してください",
-        Key::RuntimeAuthProvidersHint => "何社でも設定できます。設定せずにスキップしても構いません",
+        Key::RuntimeAuthProvidersHint => "上位 5 つのオープンソース CLI は同梱済みです。オフラインの llama.cpp で使う場合や後で設定する場合はスキップできます",
         Key::RuntimeAuthStatusUnset => "未設定",
         Key::RuntimeAuthStatusKeySaved => "キー保存済み",
         Key::RuntimeAuthStatusLoggedIn => "ログイン済み",
@@ -1454,6 +1488,10 @@ fn ja_jp(key: Key) -> &'static str {
         Key::RuntimeAuthLoginAction => "アカウントでログイン",
         Key::RuntimeProviderNoteLoginOrKey => "既存アカウントでログイン、または API キーを貼り付け",
         Key::RuntimeProviderNoteKeyOnly => "API キーで認証",
+        Key::RuntimeProviderNoteBundledLoginOrKey => "オープンソース CLI 同梱済み · ログインまたは API キー",
+        Key::RuntimeProviderNoteBundledKeyOnly => "オープンソース CLI 同梱済み · API キーで認証",
+        Key::RuntimeProviderNoteOnlineInstallRequired => "オンライン導入が必要 · 商用 CLI は未同梱。API キー入力または管理画面から導入",
+        Key::RuntimeAuthStatusOnlineInstall => "要オンライン導入",
         Key::RuntimeAuthLoginUnavailableHere => "このマシンではまだログインを使えません。API キーを貼り付けてください",
         Key::RuntimeAuthKeyFor => "{} の API キー",
         Key::RuntimeAuthKeyCollapse => "閉じる",
@@ -1514,6 +1552,9 @@ fn ja_jp(key: Key) -> &'static str {
         Key::FinishSummaryRuntime => "AI ランタイム",
         Key::FinishSummaryPrivacy => "プライバシー",
         Key::FinishSummaryTemplates => "テンプレート",
+        Key::FinishSummaryDashboard => "管理ダッシュボード",
+        Key::FinishShortcutHint => "デスクトップで Super+K（⌘K）を押して最初のタスクを依頼するか、LAN ブラウザから上の URL を開いてください",
+        Key::FinishShortcutHintLocal => "デスクトップで Super+K（⌘K）を押して最初のタスクを依頼するか、この端末のブラウザから上の URL を開いてください",
         Key::FinishRuntimeAuthorized => "認証済み",
         Key::FinishRuntimeAuthorizedCount => "{} 社を認証済み",
         Key::FinishRuntimeDeferred => "あとで設定",
@@ -1654,6 +1695,10 @@ fn ja_jp(key: Key) -> &'static str {
         Key::LiveInstallDiskExcludedMedium => "インストールメディアを除外しました：/dev/{}",
         Key::LiveInstallDiskMediumUnknown => "インストールメディアを確認できませんでした。慎重に選択してください",
         Key::LiveInstallProgressPreparing => "準備中です… — {}",
+        Key::LiveInstallConfirmSecureBootTitle => "UEFI Secure Boot 自動登録および鍵置換の権利",
+        Key::LiveInstallConfirmSecureBootBody => {
+            "UEFI ファームウェアが Setup Mode の場合、初回起動時にシステム整合性検証のため工場出荷時の Secure Boot 鍵（PK/KEK/db）が自動登録されます。UEFI ファームウェア設定からいつでも鍵の消去・独自鍵への置換または Secure Boot の無効化が可能です（詳細は docs/compliance/secure-boot-installation-info.md）。"
+        }
     }
 }
 

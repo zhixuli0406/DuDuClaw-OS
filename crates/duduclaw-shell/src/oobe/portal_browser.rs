@@ -124,6 +124,15 @@ pub(crate) fn open_login_page(url: &str) {
     open_checked(url, "oobe/runtime-auth", "CLI sign-in page");
 }
 
+/// Opens the local DuDuClaw management dashboard in the appliance browser.
+pub(crate) fn open_local_dashboard() {
+    let url = std::env::var("DUDUCLAW_SHELL_GATEWAY_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:18789/".to_string());
+    open_checked(&url, "controlcenter", "local dashboard");
+}
+
 /// Shared body. `log_tag`/`what` only shape the diagnostics — the refusal
 /// rule and the candidate order are identical for both callers, on purpose.
 fn open_checked(url: &str, log_tag: &str, what: &str) {

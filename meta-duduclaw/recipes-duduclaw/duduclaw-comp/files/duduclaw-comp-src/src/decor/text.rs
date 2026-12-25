@@ -300,7 +300,7 @@ mod tests {
         // The whole point of coding-convention 1: never slice a CJK string by
         // byte index. If this ever regresses to `&s[..n]` it panics here.
         let f = fonts();
-        let title = "嘟嘟數位工作室－值班機視窗管理測試視窗標題";
+        let title = "嘟嘟數位科技有限公司－值班機視窗管理測試視窗標題";
         let out = f.truncate_to_width(title, 13.0, 60);
         assert!(out.ends_with('…'));
         // Every retained character must be a whole character from the input.

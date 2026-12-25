@@ -174,6 +174,8 @@ pub use state::{OobeFlow, OobeStep};
 /// otherwise-private `widgets` module.
 pub(crate) use state::EnterOutcome;
 pub(crate) use steps::handle_enter_submit;
+pub(crate) use steps::on_finish_step_entered;
+pub(crate) use portal_browser::open_local_dashboard;
 /// WP-oobe-tab (2026-08-23): per-step Tab/Shift-Tab focus order — see
 /// `focus_order.rs`'s own header comment. `main.rs`'s `on_focus_next`/`on_
 /// focus_prev` action handlers are the only callers.

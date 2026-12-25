@@ -106,23 +106,15 @@ enum InstallEvent {
     Finished(Result<(), String>),
 }
 
-/// Builds `oobe_state.json`'s content the SAME way a real OOBE run would
-/// produce it — by constructing `crate::oobe::OobeState` through its own
-/// `serde::Serialize` impl, never by hand-formatting a JSON string. This is
-/// the whole point of doing this in Rust rather than in
-/// `duduclaw-os-install.sh` (design doc §8.2, "oobe_state.json 格式漂移"):
-/// the shell script only ever `cp`s bytes it doesn't parse, so the ONE
-/// place this shape can drift out of sync with what `oobe::persistence::
-/// load_state` expects to read back on the target machine's first boot
-/// stays right here, next to the struct definition it mirrors.
+/// Builds `oobe_state.json` via `OobeState`'s `serde::Serialize` impl so the
+/// schema cannot drift from `oobe::persistence::load_state`.
 ///
-/// `completed: true` + `current_step: OobeStep::Finish` is what makes
-/// `resolve_boot_flow` (untouched by this round — design doc §9) return
-/// `None` on that first boot: straight to Home, no second OOBE. Every other
-/// `OobeSelections` field not named in this fn's signature is left at
-/// `OobeSelections::default()` — network/runtime-auth/privacy/template
-/// choices, none of which this round's live wizard collects yet (design
-/// doc §5 defers Wi-Fi collection to a later stage).
+/// The Live ISO installer already collects language, theme, and operator
+/// account credentials (injected via `pending-account.json`), so first boot on
+/// the target disk resumes OOBE at `OobeStep::RuntimeAuth` with
+/// `completed: false` instead of skipping OOBE outright. That way the operator
+/// still configures AI runtimes, privacy, templates, and sees the finish
+/// summary without re-entering language or account details.
 fn build_oobe_state_json(language: LanguageChoice, theme: ThemeChoice, operator_name: Option<&str>) -> String {
     let selections = OobeSelections {
         language,
@@ -131,7 +123,7 @@ fn build_oobe_state_json(language: LanguageChoice, theme: ThemeChoice, operator_
         account_created: true,
         ..OobeSelections::default()
     };
-    let state = OobeState { completed: true, current_step: OobeStep::Finish, selections };
+    let state = OobeState { completed: false, current_step: OobeStep::RuntimeAuth, selections };
     serde_json::to_string_pretty(&state).unwrap_or_else(|e| {
         // `OobeState` has no field that can fail to serialize (no map with
         // non-string keys, no NaN float, nothing gpui-specific) — this arm
@@ -606,34 +598,27 @@ mod tests {
     // ── build_oobe_state_json / build_pending_account_json (WP2) ─────────
 
     #[test]
-    fn build_oobe_state_json_round_trips_into_a_completed_state_at_finish() {
+    fn build_oobe_state_json_round_trips_into_incomplete_state_at_runtime_auth() {
         let json = build_oobe_state_json(LanguageChoice::En, ThemeChoice::Dark, Some("Louis"));
         let parsed: OobeState = serde_json::from_str(&json).expect("must deserialize back into OobeState");
 
-        assert!(parsed.completed, "the target machine must skip OOBE on first boot");
-        assert_eq!(parsed.current_step, OobeStep::Finish);
+        assert!(!parsed.completed, "first boot after live install must enter OOBE rather than skipping it");
+        assert_eq!(parsed.current_step, OobeStep::RuntimeAuth);
         assert_eq!(parsed.selections.language, LanguageChoice::En);
         assert_eq!(parsed.selections.theme, ThemeChoice::Dark);
         assert_eq!(parsed.selections.operator_name.as_deref(), Some("Louis"));
         assert!(parsed.selections.account_created);
     }
 
-    /// The whole point of building this via `serde::Serialize` rather than
-    /// a hand-formatted string (design doc §8.2): the resulting state must
-    /// actually make `resolve_boot_flow` — untouched, still the same
-    /// function 11 existing OOBE tests already lock down — resolve to
-    /// `None`, i.e. "go straight to Home", exactly the outcome the whole
-    /// design hinges on.
     #[test]
-    fn build_oobe_state_json_resolves_straight_to_home_on_boot() {
+    fn build_oobe_state_json_resolves_to_oobe_runtime_auth_on_first_boot() {
         let json = build_oobe_state_json(LanguageChoice::ZhTw, ThemeChoice::Light, Some("操作員"));
         let parsed: OobeState = serde_json::from_str(&json).expect("must deserialize back into OobeState");
 
-        assert_eq!(
-            crate::oobe::resolve_boot_flow(None, None, None, parsed),
-            None,
-            "a fresh target machine reading this file must land directly on Home, never re-run OOBE"
-        );
+        let flow = crate::oobe::resolve_boot_flow(None, None, None, parsed)
+            .expect("first boot after live install must open OOBE for runtime setup");
+        assert_eq!(flow.current(), OobeStep::RuntimeAuth);
+        assert!(!flow.completed());
     }
 
     #[test]

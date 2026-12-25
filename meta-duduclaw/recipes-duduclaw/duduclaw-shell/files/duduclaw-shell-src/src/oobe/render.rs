@@ -153,6 +153,7 @@ fn button_row(step: OobeStep, flow: &OobeFlow, ui: &OobeUiState, cx: &mut Contex
         // header comment.
         let wired_online = view.oobe_ui.wired_online();
         let mut entered_network = false;
+        let mut entered_finish = false;
         let mut blocked_on_network = false;
         if let Some(flow) = view.oobe.as_mut() {
             let step_before = flow.current();
@@ -169,6 +170,8 @@ fn button_row(step: OobeStep, flow: &OobeFlow, ui: &OobeUiState, cx: &mut Contex
                     // operator's own click, just landing on the NEXT
                     // step), not a render-time side effect.
                     entered_network = true;
+                } else if flow.current() == OobeStep::Finish {
+                    entered_finish = true;
                 }
             } else if step_before == OobeStep::Network {
                 // Blocked ON `Network`'s own precondition. Only reachable
@@ -185,6 +188,8 @@ fn button_row(step: OobeStep, flow: &OobeFlow, ui: &OobeUiState, cx: &mut Contex
             steps::on_network_step_entered(view, cx);
         } else if blocked_on_network {
             steps::on_network_continue_blocked(view, cx);
+        } else if entered_finish {
+            steps::on_finish_step_entered(view, cx);
         }
         cx.notify();
     });

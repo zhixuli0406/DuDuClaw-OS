@@ -829,8 +829,25 @@ fn footer_row(palette: ShellPalette, agents_on_duty: usize, waiting: usize, cx: 
                 .items_center()
                 .gap(px(14.))
                 .child(lock_button(palette, cx))
-                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(theme::alpha(link_text, 1.0)).child(fake_data::CC_FOOTER_LINK)),
+                .child(dashboard_link_button(link_text, cx)),
         )
+}
+
+fn dashboard_link_button(link_text: u32, cx: &mut Context<ShellView>) -> Stateful<Div> {
+    let on_click = cx.listener(|view, _ev, _window, cx| {
+        view.surface.close();
+        crate::oobe::open_local_dashboard();
+        cx.notify();
+    });
+    div()
+        .id("cc-open-dashboard")
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::alpha(link_text, 1.0))
+        .hover(move |style| style.text_color(theme::alpha(link_text, 0.8)))
+        .child(fake_data::CC_FOOTER_LINK)
+        .on_click(on_click)
 }
 
 /// Locks the screen and closes ControlCenter in the same click — shares

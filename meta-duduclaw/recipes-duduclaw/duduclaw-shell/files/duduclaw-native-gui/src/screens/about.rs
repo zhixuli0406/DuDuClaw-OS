@@ -134,7 +134,7 @@ fn mark_image() -> Arc<Image> {
 // documentation-classification convention) — this crate has no separately
 // hosted docs site to link to instead.
 const OFFICIAL_WEBSITE_URL: &str = "https://duduclaw.dudustudio.monster";
-const DOCS_URL: &str = "https://github.com/zhixuli0406/DuDuClaw/tree/main/docs";
+const DOCS_URL: &str = "https://os.duduclaw.dudustudio.monster/docs/";
 const LICENSE_URL: &str = "https://github.com/zhixuli0406/DuDuClaw/blob/main/LICENSE";
 
 // ── Data model ─────────────────────────────────────────────────────────

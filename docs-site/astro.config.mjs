@@ -96,6 +96,13 @@ export default defineConfig({
             src: `${siteRootPrefix}/plausible-init.js`,
           },
         },
+        {
+          tag: 'script',
+          attrs: {
+            defer: true,
+            src: `${siteRootPrefix}/assets/js/analytics-events.js`,
+          },
+        },
       ],
       defaultLocale: 'root',
       locales: {

@@ -65,7 +65,7 @@ done
 chmod 0755 "$stage/maint-shell"
 
 # Execute the recipe functions with the same variable expansion as BitBake.
-export IMAGE_ROOTFS="$fixture" sysconfdir=/etc nonarch_libdir=/usr/lib datadir=/usr/share \
+export IMAGE_ROOTFS="$fixture" bindir=/usr/bin sysconfdir=/etc nonarch_libdir=/usr/lib datadir=/usr/share \
     systemd_system_unitdir=/usr/lib/systemd/system libexecdir=/usr/libexec DUDUCLAW_IMAGE_TEST_LOGIN=0
 bbfatal() { printf '%s\n' "$*" >&2; exit 1; }
 eval "$(sed -n '/^duduclaw_ab_static_fstab () {$/,/^}$/p' "$layer/classes/duduclaw-ab-partflags.bbclass")"

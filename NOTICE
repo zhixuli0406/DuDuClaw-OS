@@ -90,3 +90,17 @@ Third-Party Notices and Attribution
    `/usr/share/licenses/duduclaw-os/`. Release assets also ship `NOTICE`,
    `WRITTEN-OFFER.txt`, SPDX SBOM, per-image `license.manifest`, and the
    per-release copyleft corresponding source archive.
+
+6. Hardware Firmware Blobs (`linux-firmware`)
+   Hardware-target images (`duduclaw-genericx86-64`) include redistributable
+   device firmware packages from the upstream `linux-firmware` repository
+   (such as `linux-firmware-i915`, `linux-firmware-iwlwifi`,
+   `linux-firmware-amdgpu`, `linux-firmware-mediatek`, and
+   `linux-firmware-rtl-nic`), each governed by its respective vendor
+   redistribution license.
+
+   Complete upstream firmware attribution and vendor license texts are
+   installed inside the image at `/lib/firmware/WHENCE` and the corresponding
+   vendor `LICENSE.*` (such as `LICENSE.i915` and `LICENSE.amdgpu`) and
+   `LICENCE.*` files under `/lib/firmware/` (as well as per-package license
+   records under `/usr/share/common-licenses/`).

@@ -144,9 +144,23 @@ def extract_pyeof_blocks(path: Path) -> list[str]:
     return blocks
 
 
+def run_bb_python_func(src: str, filename: str, env: dict[str, object]) -> None:
+    """Compile and execute a BitBake python task body inside a real function frame, matching BitBake."""
+    wrapped = "def _bb_task(d):\n" + textwrap.indent(src, "    ") + "\n"
+    ast.parse(wrapped, filename=filename)
+    ns = dict(env)
+    exec(compile(wrapped, filename, "exec"), ns)
+    ns["_bb_task"](env["d"])
+
+
 class MockData:
-    def __init__(self, values: dict[str, str]) -> None:
+    def __init__(
+        self,
+        values: dict[str, str],
+        flags: dict[tuple[str, str], str] | None = None,
+    ) -> None:
         self.values = dict(values)
+        self.flags = dict(flags or {})
 
     def getVar(self, key: str) -> str | None:
         return self.values.get(key)
@@ -154,8 +168,22 @@ class MockData:
     def setVar(self, key: str, value: str) -> None:
         self.values[key] = value
 
+    def getVarFlag(self, key: str, flag: str) -> str | None:
+        return self.flags.get((key, flag))
+
+    def appendVarFlag(self, key: str, flag: str, value: str) -> None:
+        self.flags[(key, flag)] = self.flags.get((key, flag), "") + value
+
+
+class _MockBBUtils:
+    @staticmethod
+    def mkdirhier(path: str) -> None:
+        os.makedirs(path, exist_ok=True)
+
 
 class MockBB:
+    utils = _MockBBUtils()
+
     def note(self, msg: str) -> None:
         pass
 
@@ -275,7 +303,27 @@ class H01ShellLicenseTests(unittest.TestCase):
                 "PACKAGE NAME: busybox\n"
                 "PACKAGE VERSION: 1.37.0\n"
                 "RECIPE NAME: busybox\n"
-                "LICENSE: GPL-2.0-only\n",
+                "LICENSE: GPL-2.0-only\n\n"
+                "PACKAGE NAME: nss\n"
+                "PACKAGE VERSION: 3.110\n"
+                "RECIPE NAME: nss\n"
+                "LICENSE: MPL-2.0\n\n"
+                "PACKAGE NAME: example-mit\n"
+                "PACKAGE VERSION: 1.0\n"
+                "RECIPE NAME: example-mit\n"
+                "LICENSE: EXAMPLE & MIT\n\n"
+                "PACKAGE NAME: licenseref-mpl\n"
+                "PACKAGE VERSION: 1.0\n"
+                "RECIPE NAME: licenseref-mpl\n"
+                "LICENSE: LicenseRef-vendor-MPL-2.0\n\n"
+                "PACKAGE NAME: licenseref-gpl\n"
+                "PACKAGE VERSION: 1.0\n"
+                "RECIPE NAME: licenseref-gpl\n"
+                "LICENSE: LicenseRef-custom-GPL-3.0\n\n"
+                "PACKAGE NAME: mpl-custom\n"
+                "PACKAGE VERSION: 1.0\n"
+                "RECIPE NAME: mpl-custom\n"
+                "LICENSE: MPL-custom\n",
                 encoding="utf-8",
             )
             pkgdata = root / "pkgdata"
@@ -292,17 +340,24 @@ class H01ShellLicenseTests(unittest.TestCase):
                 "PN: busybox\nPV: 1.37.0\nPR: r0\n",
                 encoding="utf-8",
             )
+            (pkgdata / "runtime/nss").write_text(
+                "PN: nss\nPV: 3.110\nPR: r0\n",
+                encoding="utf-8",
+            )
             src_dir = root / "sources"
             arch_dir = src_dir / "x86_64-duduclaw-linux"
             shell_pf = arch_dir / "duduclaw-shell-1.65.3-r0"
             rt_pf = arch_dir / "duduclaw-ai-runtimes-1.0-r0"
             busybox_pf = arch_dir / "busybox-1.37.0-r0"
+            nss_pf = arch_dir / "nss-3.110-r0"
             shell_pf.mkdir(parents=True)
             rt_pf.mkdir(parents=True)
             busybox_pf.mkdir(parents=True)
+            nss_pf.mkdir(parents=True)
             (shell_pf / "duduclaw-shell-1.65.3-r0-patched.tar.xz").write_bytes(b"shell-S-only")
             (rt_pf / "duduclaw-ai-runtimes-1.0-r0-patched.tar.xz").write_bytes(b"binary-tarball-do-not-ship")
             (busybox_pf / "busybox-1.37.0-r0-patched.tar.xz").write_bytes(b"busybox-patched")
+            (nss_pf / "nss-3.110-r0-patched.tar.xz").write_bytes(b"nss-mpl2-patched")
 
             snapshot_path = root / "duduclaw-image-appliance-20261225.copyleft-snapshot.json"
 
@@ -341,10 +396,14 @@ class H01ShellLicenseTests(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("RECIPE_COUNT=3", res_ok.stdout)
-            self.assertIn("FILE_COUNT=4", res_ok.stdout)
+            self.assertIn("RECIPE_COUNT=4", res_ok.stdout)
+            self.assertIn("FILE_COUNT=5", res_ok.stdout)
 
             orig_snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            snap_recipe_names = {e["recipe_name"] for e in orig_snap["recipes"]}
+            self.assertIn("nss", snap_recipe_names)
+            for non_copyleft in ("example-mit", "licenseref-mpl", "licenseref-gpl", "mpl-custom"):
+                self.assertNotIn(non_copyleft, snap_recipe_names)
             rt_entries = [e for e in orig_snap["recipes"] if e["recipe_name"] == "duduclaw-ai-runtimes"]
             self.assertEqual(len(rt_entries), 1)
             self.assertEqual(rt_entries[0]["mode"], "corresponding-source")
@@ -355,6 +414,7 @@ class H01ShellLicenseTests(unittest.TestCase):
                     "python3", "-",
                     str(image_path), "duduclaw-image-appliance-20261225",
                     str(lic_path), str(src_dir), str(snapshot_path),
+                    "x86_64-duduclaw-linux",
                 ],
                 input=verify_py,
                 capture_output=True,
@@ -379,6 +439,7 @@ class H01ShellLicenseTests(unittest.TestCase):
                     "python3", "-",
                     str(image_path), "duduclaw-image-appliance-20261225",
                     str(lic_path), str(src_dir), str(snapshot_path),
+                    "x86_64-duduclaw-linux",
                 ],
                 input=verify_py,
                 capture_output=True,
@@ -400,7 +461,7 @@ class H01ShellLicenseTests(unittest.TestCase):
             for script_src, argv in (
                 (
                     verify_py,
-                    [str(image_path), "duduclaw-image-appliance-20261225", str(lic_path), str(src_dir), str(snapshot_path)],
+                    [str(image_path), "duduclaw-image-appliance-20261225", str(lic_path), str(src_dir), str(snapshot_path), "x86_64-duduclaw-linux"],
                 ),
                 (
                     capture_py,
@@ -416,27 +477,29 @@ class H01ShellLicenseTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("must include both *-patched.tar.* and *-corresponding-source.tar.*", res.stderr)
 
-            # 5) Tampering snapshot to drop duduclaw-shell completely must fail verify (manifest-driven).
-            snap_dropped = dict(orig_snap)
-            snap_dropped["recipes"] = [
-                e for e in orig_snap["recipes"] if e["recipe_name"] != "duduclaw-shell"
-            ]
-            snap_dropped["recipe_count"] = 2
-            snap_dropped["file_count"] = 2
-            snapshot_path.write_text(json.dumps(snap_dropped), encoding="utf-8")
+            # 5) Tampering snapshot to drop duduclaw-shell or pure MPL-2.0 nss must fail verify (manifest-driven).
+            for drop_target in ("duduclaw-shell", "nss"):
+                snap_dropped = dict(orig_snap)
+                snap_dropped["recipes"] = [
+                    e for e in orig_snap["recipes"] if e["recipe_name"] != drop_target
+                ]
+                snap_dropped["recipe_count"] = 3
+                snap_dropped["file_count"] = len(snap_dropped["recipes"])
+                snapshot_path.write_text(json.dumps(snap_dropped), encoding="utf-8")
 
-            res_dropped = subprocess.run(
-                [
-                    "python3", "-",
-                    str(image_path), "duduclaw-image-appliance-20261225",
-                    str(lic_path), str(src_dir), str(snapshot_path),
-                ],
-                input=verify_py,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res_dropped.returncode, 0)
-            self.assertIn("missing 1 GPL/LGPL recipe(s) required by license.manifest", res_dropped.stderr)
+                res_dropped = subprocess.run(
+                    [
+                        "python3", "-",
+                        str(image_path), "duduclaw-image-appliance-20261225",
+                        str(lic_path), str(src_dir), str(snapshot_path),
+                        "x86_64-duduclaw-linux",
+                    ],
+                    input=verify_py,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res_dropped.returncode, 0)
+                self.assertIn("missing 1 GPL/LGPL/MPL recipe(s) required by license.manifest", res_dropped.stderr)
 
     def test_cargo_manifests_declare_gpl3_and_stay_synced(self) -> None:
         pairs = [
@@ -509,6 +572,12 @@ class H01ShellLicenseTests(unittest.TestCase):
             "vendor/ripgrep/COPYING",
             "MPL-2.0",
             "Flathub",
+            "linux-firmware",
+            "/lib/firmware/WHENCE",
+            "LICENSE.*",
+            "LICENSE.i915",
+            "LICENSE.amdgpu",
+            "LICENCE.*",
         ):
             self.assertIn(required, root_notice)
 
@@ -530,11 +599,29 @@ class H01ShellLicenseTests(unittest.TestCase):
             "libvips-cpp-soversion.patch",
             "https://github.com/lovell/sharp-libvips",
             "https://github.com/libvips/libvips",
+            "/usr/share/licenses/duduclaw-os/secure-boot-installation-info.md",
         ):
             self.assertIn(required, root_offer)
 
+        root_sb_info = (REPO_ROOT / "docs/compliance/secure-boot-installation-info.md").read_text(
+            encoding="utf-8"
+        )
+        recipe_sb_info = (legal_files / "secure-boot-installation-info.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(
+            root_sb_info,
+            recipe_sb_info,
+            "docs/compliance/secure-boot-installation-info.md and recipe copy must be byte-identical",
+        )
+
         legal_bb = (RECIPES / "duduclaw-legal-notices/duduclaw-legal-notices.bb").read_text(
             encoding="utf-8"
+        )
+        self.assertIn("file://secure-boot-installation-info.md", parse_bb_var(legal_bb, "SRC_URI").split())
+        self.assertIn(
+            "${D}${datadir}/licenses/duduclaw-os/secure-boot-installation-info.md",
+            legal_bb,
         )
         chksums = parse_lic_chksums(legal_bb)
         self.assertEqual(
@@ -542,6 +629,8 @@ class H01ShellLicenseTests(unittest.TestCase):
             OE_COMMON_LICENSE_MD5["Apache-2.0"],
         )
         for fname in (
+            "NOTICE",
+            "secure-boot-installation-info.md",
             "LICENSE-Smithay-MIT.txt",
             "OFL-Inter.txt",
             "OFL-NotoSansTC.txt",
@@ -1691,6 +1780,643 @@ esac
                     text,
                     f"outdated H-02/H-03 claim {claim!r} still present in {path}",
                 )
+
+
+class WaveF1LegalPolishTests(unittest.TestCase):
+    """Wave F-1 legal compliance convergence checks (H-01/H-04/H-05/M-03/M-04)."""
+
+    def test_h01_site_and_docs_footers_disclose_gpl3_shell(self) -> None:
+        for rel in (
+            "website/index.html",
+            "website/download.html",
+            "website/privacy.html",
+            "docs-site/src/components/Footer.astro",
+        ):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("duduclaw-shell", text, f"{rel} missing duduclaw-shell disclosure")
+            self.assertIn("GPL-3.0-or-later", text, f"{rel} missing GPL-3.0-or-later disclosure")
+
+    def test_h04_distro_copyleft_include_covers_mpl(self) -> None:
+        distro_conf = (DISTRO / "duduclaw-os.conf").read_text(encoding="utf-8")
+        tokens = set(parse_bb_var(distro_conf, "COPYLEFT_LICENSE_INCLUDE").split())
+        self.assertTrue({"GPL*", "LGPL*", "AGPL*", "MPL*"}.issubset(tokens))
+
+    def test_h05_live_installer_discloses_secure_boot_rights(self) -> None:
+        installer = RECIPES / "duduclaw-os-installer/files/duduclaw-os-install.sh"
+        text = installer.read_text(encoding="utf-8")
+        self.assertIn("Secure Boot", text)
+        self.assertIn("Setup Mode", text)
+        self.assertIn("/usr/share/licenses/duduclaw-os/secure-boot-installation-info.md", text)
+        # Disclose that auto-enrollment applies only to images carrying Secure Boot keys.
+        self.assertIn("\u672a\u7c3d\u7ae0\uff0f\u7121\u91d1\u9470\u958b\u767c\u6620\u50cf\u4e0d\u89f8\u767c\u81ea\u52d5\u767b\u9304", text)
+        self.assertIn('if [ "${DUDUCLAW_INSTALL_YES:-0}" != "1" ]; then', text)
+
+    def test_m04_privacy_endpoints_and_uncut_sans_alignment(self) -> None:
+        privacy = (REPO_ROOT / "website/privacy.html").read_text(encoding="utf-8")
+        for token in ("api.duduclaw.dudustudio.monster", "Flathub", "GitHub Releases"):
+            self.assertIn(token, privacy, f"website/privacy.html missing {token}")
+
+        for readme_name in ("README.md", "README.zh-TW.md"):
+            text = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
+            self.assertIn("Uncut Sans", text, f"{readme_name} missing Uncut Sans")
+            self.assertNotIn("Nunito Sans", text, f"{readme_name} still mentions Nunito Sans")
+
+        for font_dir in (
+            REPO_ROOT / "website/assets/fonts",
+            REPO_ROOT / "docs-site/src/assets/fonts",
+        ):
+            leftovers = list(font_dir.glob("nunito-sans-*.woff2"))
+            self.assertEqual(leftovers, [], f"unused Nunito Sans font files left in {font_dir}: {leftovers}")
+            self.assertTrue((font_dir / "UncutSans-Variable.woff2").is_file())
+            self.assertTrue((font_dir / "UncutSans-LICENSE.txt").is_file())
+            self.assertTrue((font_dir / "OFL.txt").is_file())
+        self.assertTrue((REPO_ROOT / "docs-site/public/fonts/OFL.txt").is_file())
+        self.assertTrue((REPO_ROOT / "docs-site/public/fonts/UncutSans-LICENSE.txt").is_file())
+
+
+class CopyleftSevenRecipesTests(unittest.TestCase):
+    """Regression coverage for the 7 r4 archiver snapshot cases (allarch, glibc-locale, systemd-serialgetty)."""
+
+    def test_target_arches_csv_includes_allarch_vendor_linux_and_excludes_native(self) -> None:
+        release_sh = (REPO_ROOT / "scripts/release-os.sh").read_text(encoding="utf-8")
+        meta_fn = re.search(
+            r"^metadata_value\(\)\s*\{.*?\n\}",
+            release_sh,
+            re.MULTILINE | re.DOTALL,
+        )
+        arches_fn = re.search(
+            r"^target_arches_csv_from_metadata\(\)\s*\{.*?\n\}",
+            release_sh,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(meta_fn)
+        self.assertIsNotNone(arches_fn)
+        assert meta_fn is not None and arches_fn is not None
+
+        for target_os, expected_extra in (("linux", "allarch-poky-linux"), ("linux-gnu", "allarch-poky-linux-gnu")):
+            script = (
+                "set -euo pipefail\n"
+                f"{meta_fn.group(0)}\n"
+                f"{arches_fn.group(0)}\n"
+                "meta=$'TARGET_SYS=\"x86_64-poky-linux\"\\n"
+                "TUNE_PKGARCH=\"core2-64\"\\n"
+                "MACHINE_ARCH=\"duduclaw_qemux86_64\"\\n"
+                f"TARGET_OS=\"{target_os}\"\\n"
+                "TARGET_VENDOR=\"-poky\"'\n"
+                'target_arches_csv_from_metadata "$meta"\n'
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            arches = {tok.strip() for tok in res.stdout.strip().split(",") if tok.strip()}
+            self.assertIn("x86_64-poky-linux", arches)
+            self.assertIn("allarch", arches)
+            self.assertIn("allarch-poky-linux", arches)
+            self.assertIn(expected_extra, arches)
+            self.assertNotIn("x86_64-linux", arches)
+
+    def test_systemd_serialgetty_bbappend_archives_recipe_for_empty_src_uri(self) -> None:
+        bbappend = LAYER / "recipes-core/systemd/systemd-serialgetty.bbappend"
+        self.assertTrue(bbappend.is_file(), f"missing {bbappend}")
+        text = bbappend.read_text(encoding="utf-8")
+        self.assertIn('DUDUCLAW_SERIALGETTY_BBAPPEND := "${THISDIR}/systemd-serialgetty.bbappend"', text)
+        self.assertIn('do_ar_patched[file-checksums] += "${FILE}:True ${DUDUCLAW_SERIALGETTY_BBAPPEND}:True"', text)
+        self.assertNotIn("BBINCLUDED", text)
+
+        prepend_src = extract_bb_python_func(text, "do_ar_patched:prepend")
+        append_src = extract_bb_python_func(text, "do_ar_patched:append")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bb = root / "meta/recipes-core/systemd/systemd-serialgetty.bb"
+            fake_bb.parent.mkdir(parents=True)
+            fake_bb.write_text('LICENSE = "GPL-2.0-or-later"\n', encoding="utf-8")
+            orig_outdir = root / "archiver-sources/x86_64-poky-linux/systemd-serialgetty-1.0-r0"
+
+            d = MockData(
+                {
+                    "ARCHIVER_OUTDIR": str(orig_outdir),
+                    "PF": "systemd-serialgetty-1.0-r0",
+                    "PN": "systemd-serialgetty",
+                    "SRC_URI": "",
+                    "FILE": str(fake_bb),
+                    "DUDUCLAW_SERIALGETTY_BBAPPEND": str(bbappend),
+                },
+                flags={
+                    ("ARCHIVER_MODE", "src"): "patched",
+                    ("ARCHIVER_MODE", "compression"): "xz",
+                },
+            )
+            env = {"d": d, "bb": MockBB()}
+            run_bb_python_func(prepend_src, "do_ar_patched:prepend", env)
+            d.setVar("ARCHIVER_OUTDIR", str(root / "mutated-workdir-outdir"))
+            run_bb_python_func(append_src, "do_ar_patched:append", env)
+
+            tarball = orig_outdir / "systemd-serialgetty-1.0-r0-patched.tar.xz"
+            self.assertTrue(tarball.is_file() and tarball.stat().st_size > 0)
+            with tarfile.open(tarball, "r:xz") as tf:
+                members = {m.name: m for m in tf.getmembers()}
+            self.assertEqual(
+                set(members.keys()),
+                {
+                    "systemd-serialgetty-1.0-r0/systemd-serialgetty.bb",
+                    "systemd-serialgetty-1.0-r0/bbappends/systemd-serialgetty.bbappend",
+                },
+            )
+            for member in members.values():
+                self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, "root", "root"))
+
+            # Non-empty SRC_URI must be a no-op (let OE-core's create_tarball handle it).
+            other_outdir = root / "nonempty-src-uri"
+            d_nonempty = MockData(
+                {
+                    "ARCHIVER_OUTDIR": str(other_outdir),
+                    "PF": "systemd-serialgetty-1.0-r0",
+                    "PN": "systemd-serialgetty",
+                    "SRC_URI": "file://serial-getty@.service",
+                    "FILE": str(fake_bb),
+                },
+                flags={("ARCHIVER_MODE", "src"): "patched"},
+            )
+            env_nonempty = {"d": d_nonempty, "bb": MockBB()}
+            run_bb_python_func(prepend_src, "do_ar_patched:prepend", env_nonempty)
+            run_bb_python_func(append_src, "do_ar_patched:append", env_nonempty)
+            self.assertFalse(other_outdir.exists())
+
+            # Missing _DUDUCLAW_AR_OUTDIR capture must fail closed.
+            d_missing_outdir = MockData(
+                {
+                    "PF": "systemd-serialgetty-1.0-r0",
+                    "PN": "systemd-serialgetty",
+                    "SRC_URI": "",
+                    "FILE": str(fake_bb),
+                },
+                flags={("ARCHIVER_MODE", "src"): "patched"},
+            )
+            with self.assertRaisesRegex(RuntimeError, "_DUDUCLAW_AR_OUTDIR was not captured"):
+                run_bb_python_func(append_src, "do_ar_patched:append", {"d": d_missing_outdir, "bb": MockBB()})
+
+    def test_all_seven_r4_recipes_capture_verify_package_and_negative_gates(self) -> None:
+        release_sh = (REPO_ROOT / "scripts/release-os.sh").read_text(encoding="utf-8")
+        capture_py = extract_heredoc_in_shell_func(release_sh, "capture_copyleft_source_snapshot")
+        verify_py = extract_heredoc_in_shell_func(release_sh, "verify_existing_copyleft_source_snapshot")
+        package_py = extract_heredoc_in_shell_func(release_sh, "package_same_batch_copyleft_sources")
+
+        bbappend = LAYER / "recipes-core/systemd/systemd-serialgetty.bbappend"
+        bbappend_text = bbappend.read_text(encoding="utf-8")
+        prepend_src = extract_bb_python_func(bbappend_text, "do_ar_patched:prepend")
+        append_src = extract_bb_python_func(bbappend_text, "do_ar_patched:append")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image_path = root / "duduclaw-image-appliance-20261225.wic"
+            image_path.write_bytes(b"synthetic-r4-appliance-wic")
+
+            lic_blocks = [
+                ("adwaita-icon-theme", "49.0", "adwaita-icon-theme", "LGPL-3.0-only | CC-BY-SA-3.0"),
+                ("ca-certificates", "20260601", "ca-certificates", "GPL-2.0-or-later & MPL-2.0"),
+                ("libc6", "2.43+git", "glibc", "GPL-2.0-only & LGPL-2.1-or-later"),
+                ("glibc-gconv-utf-16", "2.43+git", "glibc-locale", "GPL-2.0-only & LGPL-2.1-or-later"),
+                ("hicolor-icon-theme", "0.18", "hicolor-icon-theme", "GPL-2.0-only"),
+                ("iso-codes", "4.20.1", "iso-codes", "LGPL-2.1-or-later"),
+                ("netbase", "6.5", "netbase", "GPL-2.0-only"),
+                ("systemd-serialgetty", "1.0", "systemd-serialgetty", "GPL-2.0-or-later"),
+                ("libgcc1", "15.3.0", "libgcc", "GPL-3.0-with-GCC-exception"),
+            ]
+            lic_path = root / "license.manifest"
+            lic_path.write_text(
+                "\n".join(
+                    f"PACKAGE NAME: {pkg}\nPACKAGE VERSION: {ver}\nRECIPE NAME: {rname}\nLICENSE: {lic}\n"
+                    for pkg, ver, rname, lic in lic_blocks
+                ),
+                encoding="utf-8",
+            )
+
+            pkgdata = root / "pkgdata"
+            rt = pkgdata / "runtime"
+            rt.mkdir(parents=True)
+            pkgdata_rows = {
+                "adwaita-icon-theme": "PN: adwaita-icon-theme\nPV: 49.0\nPR: r0\n",
+                "ca-certificates": "PN: ca-certificates\nPV: 20260601\nPR: r0\n",
+                "libc6": "PN: glibc\nPV: 2.43+git\nPR: r1\n",
+                "glibc-gconv-utf-16": "PN: glibc-locale\nPV: 2.43+git\nPR: r0\n",
+                "hicolor-icon-theme": "PN: hicolor-icon-theme\nPV: 0.18\nPR: r0\n",
+                "iso-codes": "PN: iso-codes\nPV: 4.20.1\nPR: r0\n",
+                "netbase": "PN: netbase\nPE: 1\nPV: 6.5\nPR: r0\n",
+                "systemd-serialgetty": "PN: systemd-serialgetty\nPV: 1.0\nPR: r0\n",
+                "libgcc1": "PN: libgcc\nPV: 15.3.0\nPR: r0\n",
+            }
+            for pname, content in pkgdata_rows.items():
+                (rt / pname).write_text(content, encoding="utf-8")
+
+            src_dir = root / "sources"
+            target_arch_dir = src_dir / "x86_64-poky-linux"
+            allarch_vendor_dir = src_dir / "allarch-poky-linux"
+            for pf in (
+                "adwaita-icon-theme-49.0-r0",
+                "ca-certificates-20260601-r0",
+                "hicolor-icon-theme-0.18-r0",
+                "iso-codes-4.20.1-r0",
+                "netbase-1_6.5-r0",
+            ):
+                pdir = allarch_vendor_dir / pf
+                pdir.mkdir(parents=True)
+                (pdir / f"{pf}-patched.tar.xz").write_bytes(f"src:{pf}".encode("utf-8"))
+
+            glibc_pf = target_arch_dir / "glibc-2.43+git-r1"
+            glibc_pf.mkdir(parents=True)
+            (glibc_pf / "glibc-2.43+git-r1-patched.tar.xz").write_bytes(b"src:glibc-2.43+git-r1")
+
+            gcc_src_pf = src_dir / "allarch/gcc-source-15.3.0-15.3.0-r0"
+            gcc_src_pf.mkdir(parents=True)
+            (gcc_src_pf / "gcc-source-15.3.0-15.3.0-r0-patched.tar.xz").write_bytes(b"src:gcc-source-15.3.0")
+
+            # Generate systemd-serialgetty-1.0-r0-patched.tar.xz using the real bbappend logic.
+            fake_sg_bb = root / "systemd-serialgetty.bb"
+            fake_sg_bb.write_text('LICENSE = "GPL-2.0-or-later"\n', encoding="utf-8")
+            sg_outdir = target_arch_dir / "systemd-serialgetty-1.0-r0"
+            d_sg = MockData(
+                {
+                    "ARCHIVER_OUTDIR": str(sg_outdir),
+                    "PF": "systemd-serialgetty-1.0-r0",
+                    "PN": "systemd-serialgetty",
+                    "SRC_URI": "",
+                    "FILE": str(fake_sg_bb),
+                    "DUDUCLAW_SERIALGETTY_BBAPPEND": str(bbappend),
+                },
+                flags={
+                    ("ARCHIVER_MODE", "src"): "patched",
+                    ("ARCHIVER_MODE", "compression"): "xz",
+                },
+            )
+            env_sg = {"d": d_sg, "bb": MockBB()}
+            run_bb_python_func(prepend_src, "do_ar_patched:prepend", env_sg)
+            run_bb_python_func(append_src, "do_ar_patched:append", env_sg)
+
+            allowed_csv = "x86_64-poky-linux,core2-64,duduclaw_qemux86_64,core2-64-poky-linux,duduclaw_qemux86_64-poky-linux,allarch,allarch-poky-linux,all-poky-linux"
+            snapshot_path = root / "duduclaw-image-appliance-20261225.copyleft-snapshot.json"
+
+            # Positive: capture succeeds for all 9 recipes (7 r4 + glibc + libgcc), deduplicating glibc+glibc-locale to 8 files.
+            res_ok = subprocess.run(
+                [
+                    "python3", "-",
+                    str(image_path), "duduclaw-image-appliance-20261225",
+                    str(lic_path), str(src_dir), str(pkgdata),
+                    allowed_csv, str(snapshot_path),
+                ],
+                input=capture_py,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("RECIPE_COUNT=9", res_ok.stdout)
+            self.assertIn("FILE_COUNT=8", res_ok.stdout)
+
+            snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            by_recipe = {e["recipe_name"]: e for e in snap["recipes"]}
+            self.assertEqual(by_recipe["glibc-locale"]["mode"], "glibc-shared-patched")
+            self.assertEqual(by_recipe["glibc-locale"]["pr"], "r1")
+            self.assertEqual(by_recipe["glibc-locale"]["source_recipe"], "glibc")
+            self.assertEqual(by_recipe["glibc-locale"]["source_pv"], "2.43+git")
+            self.assertEqual(by_recipe["glibc-locale"]["source_pr"], "r1")
+            self.assertEqual(by_recipe["glibc-locale"]["source_pf"], "glibc-2.43+git-r1")
+            self.assertEqual(by_recipe["libgcc"]["mode"], "gcc-shared-patched")
+            self.assertEqual(by_recipe["libgcc"]["source_recipe"], "gcc-source-15.3.0")
+            self.assertEqual(by_recipe["libgcc"]["source_pv"], "15.3.0")
+            self.assertEqual(by_recipe["libgcc"]["source_pr"], "r0")
+            self.assertEqual(by_recipe["libgcc"]["source_pf"], "gcc-source-15.3.0-15.3.0-r0")
+            self.assertEqual(
+                by_recipe["libgcc"]["rel_path"],
+                "allarch/gcc-source-15.3.0-15.3.0-r0/gcc-source-15.3.0-15.3.0-r0-patched.tar.xz",
+            )
+            self.assertEqual(
+                by_recipe["glibc-locale"]["rel_path"],
+                "x86_64-poky-linux/glibc-2.43+git-r1/glibc-2.43+git-r1-patched.tar.xz",
+            )
+            self.assertEqual(
+                by_recipe["netbase"]["rel_path"],
+                "allarch-poky-linux/netbase-1_6.5-r0/netbase-1_6.5-r0-patched.tar.xz",
+            )
+            self.assertEqual(
+                by_recipe["systemd-serialgetty"]["rel_path"],
+                "x86_64-poky-linux/systemd-serialgetty-1.0-r0/systemd-serialgetty-1.0-r0-patched.tar.xz",
+            )
+
+            # Positive: verify_existing AND capture reuse succeed on the generated snapshot (incl. libgcc).
+            res_verify = subprocess.run(
+                [
+                    "python3", "-",
+                    str(image_path), "duduclaw-image-appliance-20261225",
+                    str(lic_path), str(src_dir), str(snapshot_path),
+                    allowed_csv,
+                ],
+                input=verify_py,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("VERIFIED_SNAPSHOT=", res_verify.stdout)
+
+            res_reuse = subprocess.run(
+                [
+                    "python3", "-",
+                    str(image_path), "duduclaw-image-appliance-20261225",
+                    str(lic_path), str(src_dir), str(pkgdata),
+                    allowed_csv, str(snapshot_path),
+                ],
+                input=capture_py,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("RECIPE_COUNT=9", res_reuse.stdout)
+            self.assertIn("FILE_COUNT=8", res_reuse.stdout)
+
+            # Positive: package_same_batch succeeds when zstd is installed.
+            stage_dir = root / "stage"
+            stage_dir.mkdir()
+            if shutil.which("zstd") is not None:
+                res_pkg = subprocess.run(
+                    [
+                        "python3", "-",
+                        str(src_dir), str(stage_dir), "duduclaw-os-test-v1.0.0", "1932735283",
+                        allowed_csv,
+                        str(snapshot_path), str(image_path), str(lic_path),
+                    ],
+                    input=package_py,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("RECIPE_COUNT=9", res_pkg.stdout)
+                self.assertIn("FILE_COUNT=8", res_pkg.stdout)
+                self.assertIn("ARCHIVE=duduclaw-os-test-v1.0.0.copyleft-sources.tar.zst", res_pkg.stdout)
+                inv_text = (stage_dir / "duduclaw-os-test-v1.0.0.copyleft-sources.txt").read_text(encoding="utf-8")
+                self.assertIn("glibc-locale@2.43+git-r1  mode=glibc-shared-patched", inv_text)
+                self.assertIn("libgcc@15.3.0-r0  mode=gcc-shared-patched", inv_text)
+                self.assertIn("systemd-serialgetty@1.0-r0  mode=patched", inv_text)
+
+            def assert_all_three_reject(tampered_snap: dict, expected_err: str, label: str) -> None:
+                bad_path = root / f"bad-{label}.copyleft-snapshot.json"
+                bad_path.write_text(json.dumps(tampered_snap), encoding="utf-8")
+                for script_name, script_src, argv in (
+                    (
+                        "verify_existing",
+                        verify_py,
+                        [str(image_path), "duduclaw-image-appliance-20261225", str(lic_path), str(src_dir), str(bad_path), allowed_csv],
+                    ),
+                    (
+                        "capture_reuse",
+                        capture_py,
+                        [str(image_path), "duduclaw-image-appliance-20261225", str(lic_path), str(src_dir), str(pkgdata), allowed_csv, str(bad_path)],
+                    ),
+                    (
+                        "package_same_batch",
+                        package_py,
+                        [str(src_dir), str(stage_dir), f"duduclaw-os-{label}-v1.0.0", "1932735283", allowed_csv, str(bad_path), str(image_path), str(lic_path)],
+                    ),
+                ):
+                    res_neg = subprocess.run(["python3", "-"] + argv, input=script_src, capture_output=True, text=True)
+                    self.assertNotEqual(res_neg.returncode, 0, f"{script_name} must reject {label}")
+                    self.assertIn(expected_err, res_neg.stderr, f"{script_name} stderr for {label}: {res_neg.stderr}")
+
+            # Negative 1a: non-glibc recipe claiming mode=glibc-shared-patched must fail across all 3 paths.
+            bad_snap_non_glibc = json.loads(json.dumps(snap))
+            for e in bad_snap_non_glibc["recipes"]:
+                if e["recipe_name"] == "netbase":
+                    e["mode"] = "glibc-shared-patched"
+            assert_all_three_reject(bad_snap_non_glibc, "glibc-shared-patched", "non-glibc-mode")
+
+            # Negative 1b: glibc-shared-patched pointing into native arch (x86_64-linux) must fail across all 3 paths.
+            native_glibc_dir = src_dir / "x86_64-linux/glibc-2.43+git-r1"
+            native_glibc_dir.mkdir(parents=True)
+            native_glibc_tar = native_glibc_dir / "glibc-2.43+git-r1-patched.tar.xz"
+            native_glibc_tar.write_bytes(b"native-glibc-do-not-accept")
+            bad_snap_native_arch = json.loads(json.dumps(snap))
+            for e in bad_snap_native_arch["recipes"]:
+                if e["recipe_name"] == "glibc-locale":
+                    e["source_dir"] = "x86_64-linux/glibc-2.43+git-r1"
+                    e["rel_path"] = "x86_64-linux/glibc-2.43+git-r1/glibc-2.43+git-r1-patched.tar.xz"
+                    e["size"] = native_glibc_tar.stat().st_size
+                    e["sha256"] = sha256_file(native_glibc_tar)
+            assert_all_three_reject(bad_snap_native_arch, "disallowed arch 'x86_64-linux'", "glibc-native-arch")
+
+            # Negative 1c: glibc-shared-patched with wrong source_pv (2.42 vs 2.43+git) must fail across all 3 paths.
+            stale_pv_dir = target_arch_dir / "glibc-2.42-r1"
+            stale_pv_dir.mkdir(parents=True)
+            stale_pv_tar = stale_pv_dir / "glibc-2.42-r1-patched.tar.xz"
+            stale_pv_tar.write_bytes(b"stale-glibc-2.42")
+            bad_snap_wrong_pv = json.loads(json.dumps(snap))
+            for e in bad_snap_wrong_pv["recipes"]:
+                if e["recipe_name"] == "glibc-locale":
+                    e["source_pv"] = "2.42"
+                    e["source_pf"] = "glibc-2.42-r1"
+                    e["source_dir"] = "x86_64-poky-linux/glibc-2.42-r1"
+                    e["rel_path"] = "x86_64-poky-linux/glibc-2.42-r1/glibc-2.42-r1-patched.tar.xz"
+                    e["size"] = stale_pv_tar.stat().st_size
+                    e["sha256"] = sha256_file(stale_pv_tar)
+            assert_all_three_reject(bad_snap_wrong_pv, "glibc-shared-patched", "glibc-wrong-pv")
+
+            # Negative 1d: glibc-shared-patched with stale source_pr (r0 disagreeing with same-batch glibc r1) must fail across all 3 paths.
+            stale_pr_dir = target_arch_dir / "glibc-2.43+git-r0"
+            stale_pr_dir.mkdir(parents=True)
+            stale_pr_tar = stale_pr_dir / "glibc-2.43+git-r0-patched.tar.xz"
+            stale_pr_tar.write_bytes(b"stale-glibc-r0")
+            bad_snap_wrong_pr = json.loads(json.dumps(snap))
+            for e in bad_snap_wrong_pr["recipes"]:
+                if e["recipe_name"] == "glibc-locale":
+                    e["pr"] = "r0"
+                    e["source_pr"] = "r0"
+                    e["source_pf"] = "glibc-2.43+git-r0"
+                    e["source_dir"] = "x86_64-poky-linux/glibc-2.43+git-r0"
+                    e["rel_path"] = "x86_64-poky-linux/glibc-2.43+git-r0/glibc-2.43+git-r0-patched.tar.xz"
+                    e["size"] = stale_pr_tar.stat().st_size
+                    e["sha256"] = sha256_file(stale_pr_tar)
+            assert_all_three_reject(bad_snap_wrong_pr, "disagrees with same-batch glibc entry", "glibc-stale-pr")
+            shutil.rmtree(stale_pv_dir)
+            shutil.rmtree(stale_pr_dir)
+
+            # Negative 1e: symlinked source archive must be rejected across initial capture AND all 3 verification paths.
+            outside_file = root / "outside-secret.tar.xz"
+            outside_file.write_bytes(b"outside-tree-payload")
+            netbase_tar = allarch_vendor_dir / "netbase-1_6.5-r0/netbase-1_6.5-r0-patched.tar.xz"
+            netbase_orig_bytes = netbase_tar.read_bytes()
+            netbase_tar.unlink()
+            netbase_tar.symlink_to(outside_file)
+            try:
+                res_sym_cap = subprocess.run(
+                    [
+                        "python3", "-",
+                        str(image_path), "duduclaw-image-appliance-20261225",
+                        str(lic_path), str(src_dir), str(pkgdata),
+                        allowed_csv, str(root / "sym-capture.copyleft-snapshot.json"),
+                    ],
+                    input=capture_py,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res_sym_cap.returncode, 0)
+                self.assertIn("symlink forbidden", res_sym_cap.stderr)
+                assert_all_three_reject(snap, "symlink forbidden", "symlink-archive")
+            finally:
+                netbase_tar.unlink()
+                netbase_tar.write_bytes(netbase_orig_bytes)
+
+            # Negative 1f: symlinked pf_dir must be rejected during initial capture.
+            outside_dir = root / "outside-iso-codes"
+            outside_dir.mkdir()
+            (outside_dir / "iso-codes-4.20.1-r0-patched.tar.xz").write_bytes(b"outside-iso")
+            iso_dir = allarch_vendor_dir / "iso-codes-4.20.1-r0"
+            iso_orig_bytes = (iso_dir / "iso-codes-4.20.1-r0-patched.tar.xz").read_bytes()
+            shutil.rmtree(iso_dir)
+            iso_dir.symlink_to(outside_dir)
+            try:
+                res_sym_dir = subprocess.run(
+                    [
+                        "python3", "-",
+                        str(image_path), "duduclaw-image-appliance-20261225",
+                        str(lic_path), str(src_dir), str(pkgdata),
+                        allowed_csv, str(root / "sym-dir.copyleft-snapshot.json"),
+                    ],
+                    input=capture_py,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res_sym_dir.returncode, 0)
+                self.assertIn("symlink forbidden", res_sym_dir.stderr)
+            finally:
+                iso_dir.unlink()
+                iso_dir.mkdir()
+                (iso_dir / "iso-codes-4.20.1-r0-patched.tar.xz").write_bytes(iso_orig_bytes)
+
+            # Negative 1g: regular patched entry pointing at wrong PF (wrong recipe/PV/PR) must fail across all 3 paths.
+            hicolor_tar = allarch_vendor_dir / "hicolor-icon-theme-0.18-r0/hicolor-icon-theme-0.18-r0-patched.tar.xz"
+            bad_snap_wrong_pf = json.loads(json.dumps(snap))
+            for e in bad_snap_wrong_pf["recipes"]:
+                if e["recipe_name"] == "iso-codes":
+                    e["source_dir"] = "allarch-poky-linux/hicolor-icon-theme-0.18-r0"
+                    e["rel_path"] = "allarch-poky-linux/hicolor-icon-theme-0.18-r0/hicolor-icon-theme-0.18-r0-patched.tar.xz"
+                    e["size"] = hicolor_tar.stat().st_size
+                    e["sha256"] = sha256_file(hicolor_tar)
+            assert_all_three_reject(bad_snap_wrong_pf, "invalid patched entry PF/filename", "patched-wrong-pf")
+
+            # Negative 1h: regular patched entry pointing at -original.tar.xz must fail across all 3 paths.
+            orig_tar = allarch_vendor_dir / "hicolor-icon-theme-0.18-r0/hicolor-icon-theme-0.18-r0-original.tar.xz"
+            orig_tar.write_bytes(b"forbidden-original-archive")
+            try:
+                bad_snap_orig = json.loads(json.dumps(snap))
+                for e in bad_snap_orig["recipes"]:
+                    if e["recipe_name"] == "hicolor-icon-theme":
+                        e["rel_path"] = "allarch-poky-linux/hicolor-icon-theme-0.18-r0/hicolor-icon-theme-0.18-r0-original.tar.xz"
+                        e["size"] = orig_tar.stat().st_size
+                        e["sha256"] = sha256_file(orig_tar)
+                assert_all_three_reject(bad_snap_orig, "forbidden -original source archive", "patched-original-tarball")
+            finally:
+                orig_tar.unlink(missing_ok=True)
+
+            # Negative 1i: regular patched entry pointing into native arch (x86_64-linux) must fail across all 3 paths.
+            native_nb_dir = src_dir / "x86_64-linux/netbase-1_6.5-r0"
+            native_nb_dir.mkdir(parents=True)
+            native_nb_tar = native_nb_dir / "netbase-1_6.5-r0-patched.tar.xz"
+            native_nb_tar.write_bytes(b"native-netbase")
+            bad_snap_nb_native = json.loads(json.dumps(snap))
+            for e in bad_snap_nb_native["recipes"]:
+                if e["recipe_name"] == "netbase":
+                    e["source_dir"] = "x86_64-linux/netbase-1_6.5-r0"
+                    e["rel_path"] = "x86_64-linux/netbase-1_6.5-r0/netbase-1_6.5-r0-patched.tar.xz"
+                    e["size"] = native_nb_tar.stat().st_size
+                    e["sha256"] = sha256_file(native_nb_tar)
+            assert_all_three_reject(bad_snap_nb_native, "disallowed arch 'x86_64-linux'", "patched-native-arch")
+
+            # Negative 1j: non-GCC recipe claiming mode=gcc-shared-patched must fail across all 3 paths.
+            gcc_tar = gcc_src_pf / "gcc-source-15.3.0-15.3.0-r0-patched.tar.xz"
+            bad_snap_non_gcc = json.loads(json.dumps(snap))
+            for e in bad_snap_non_gcc["recipes"]:
+                if e["recipe_name"] == "netbase":
+                    e["mode"] = "gcc-shared-patched"
+                    e["source_recipe"] = "gcc-source-6.5"
+                    e["source_pv"] = "6.5"
+                    e["source_pr"] = "r0"
+                    e["source_pf"] = "gcc-source-15.3.0-15.3.0-r0"
+                    e["source_dir"] = "allarch/gcc-source-15.3.0-15.3.0-r0"
+                    e["rel_path"] = "allarch/gcc-source-15.3.0-15.3.0-r0/gcc-source-15.3.0-15.3.0-r0-patched.tar.xz"
+                    e["size"] = gcc_tar.stat().st_size
+                    e["sha256"] = sha256_file(gcc_tar)
+            assert_all_three_reject(bad_snap_non_gcc, "gcc-shared-patched", "non-gcc-shared-mode")
+
+            # Negative 2: unknown missing GPL recipe must still fail closed.
+            lic_unknown = root / "license-unknown.manifest"
+            lic_unknown.write_text(
+                lic_path.read_text(encoding="utf-8")
+                + "\nPACKAGE NAME: mystery-gpl\nPACKAGE VERSION: 1.0\nRECIPE NAME: mystery-gpl\nLICENSE: GPL-3.0-only\n",
+                encoding="utf-8",
+            )
+            (rt / "mystery-gpl").write_text("PN: mystery-gpl\nPV: 1.0\nPR: r0\n", encoding="utf-8")
+            res_unknown = subprocess.run(
+                [
+                    "python3", "-",
+                    str(image_path), "duduclaw-image-appliance-20261225",
+                    str(lic_unknown), str(src_dir), str(pkgdata),
+                    allowed_csv, str(root / "unknown.copyleft-snapshot.json"),
+                ],
+                input=capture_py,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_unknown.returncode, 0)
+            self.assertIn("no matching deploy/sources directory 'mystery-gpl-1.0-r0'", res_unknown.stderr)
+
+            # Negative 3: archive placed only in native arch dir (x86_64-linux) must NOT be accepted.
+            native_dir = src_dir / "x86_64-linux/mystery-gpl-1.0-r0"
+            native_dir.mkdir(parents=True)
+            (native_dir / "mystery-gpl-1.0-r0-patched.tar.xz").write_bytes(b"native-only-do-not-pick")
+            res_native = subprocess.run(
+                [
+                    "python3", "-",
+                    str(image_path), "duduclaw-image-appliance-20261225",
+                    str(lic_unknown), str(src_dir), str(pkgdata),
+                    allowed_csv, str(root / "native.copyleft-snapshot.json"),
+                ],
+                input=capture_py,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_native.returncode, 0)
+            self.assertIn("no matching deploy/sources directory 'mystery-gpl-1.0-r0'", res_native.stderr)
+
+            # Negative 4: glibc-locale with missing glibc -patched tarball (only -original present) must fail closed.
+            (glibc_pf / "glibc-2.43+git-r1-patched.tar.xz").unlink()
+            (glibc_pf / "glibc-2.43+git-r1-original.tar.xz").write_bytes(b"original-forbidden")
+            res_no_patched = subprocess.run(
+                [
+                    "python3", "-",
+                    str(image_path), "duduclaw-image-appliance-20261225",
+                    str(lic_path), str(src_dir), str(pkgdata),
+                    allowed_csv, str(root / "no-glibc-patched.copyleft-snapshot.json"),
+                ],
+                input=capture_py,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_no_patched.returncode, 0)
+            self.assertIn("missing required -patched.tar.*", res_no_patched.stderr)
+
+            # Negative 5: glibc-locale when glibc deploy/sources has wrong PR (r0 vs pkgdata r1) must fail closed.
+            shutil.rmtree(glibc_pf)
+            wrong_glibc_pf = target_arch_dir / "glibc-2.43+git-r0"
+            wrong_glibc_pf.mkdir(parents=True)
+            (wrong_glibc_pf / "glibc-2.43+git-r0-patched.tar.xz").write_bytes(b"stale-pr-r0")
+            res_wrong_pr = subprocess.run(
+                [
+                    "python3", "-",
+                    str(image_path), "duduclaw-image-appliance-20261225",
+                    str(lic_path), str(src_dir), str(pkgdata),
+                    allowed_csv, str(root / "wrong-glibc-pr.copyleft-snapshot.json"),
+                ],
+                input=capture_py,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_wrong_pr.returncode, 0)
+            self.assertIn("glibc PR mismatch for glibc-locale", res_wrong_pr.stderr)
 
 
 if __name__ == "__main__":

@@ -203,11 +203,13 @@ if [ "$TARGET_BYTES" -gt 0 ] && [ "$IMG_BYTES" -gt 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Confirm the destructive write.
+# 4. Confirm the destructive write and disclose UEFI Secure Boot key
+#    enrollment and user key-replacement rights (GPL-3.0 §6).
 # ---------------------------------------------------------------------------
 warn "即將把 DuDuClaw OS 寫入 ${TARGET_DEV}，該磁碟上的所有資料將被清除且無法復原。"
+warn "UEFI Secure Boot 權益提示：若目標主機韌體處於 Setup Mode，安裝後首次開機將自動註冊 DuDuClaw OS 自簽金鑰（PK/KEK/db）並啟用簽章驗證；此行為僅適用於內含 Secure Boot 金鑰之目標映像（未簽章／無金鑰開發映像不觸發自動登錄）。你保有完整硬體所有權，隨時可於 UEFI 韌體設定停用 Secure Boot 或清除／更換為自有金鑰以執行修改版系統；完整離線換鑰與重簽步驟詳見 /usr/share/licenses/duduclaw-os/secure-boot-installation-info.md。"
 if [ "${DUDUCLAW_INSTALL_YES:-0}" != "1" ]; then
-    printf '確定要繼續嗎？輸入大寫 YES 確認: '
+    printf '已了解磁碟清除與 Secure Boot 自動註冊／換鑰說明並確定繼續？輸入大寫 YES 確認: '
     read -r confirm
     [ "$confirm" = "YES" ] || fail "使用者取消安裝"
 fi

@@ -375,8 +375,8 @@ test('deploy-cloudrun.sh refuses ALLOW_UNPINNED_PLATFORM_DOCS=1 and LANDING_ONLY
         stdio: 'pipe',
         env: {
           ...process.env,
-          PROJECT: 'example-project',
-          ACCOUNT: 'deployer@example.invalid',
+          GCP_PROJECT_ID: 'fixture-project',
+          DEPLOYER_SA: 'site-deployer@fixture-project.iam.gserviceaccount.com',
           ALLOW_UNPINNED_PLATFORM_DOCS: '1',
           SKIP_BUILD: '1',
         },
@@ -390,8 +390,8 @@ test('deploy-cloudrun.sh refuses ALLOW_UNPINNED_PLATFORM_DOCS=1 and LANDING_ONLY
         stdio: 'pipe',
         env: {
           ...process.env,
-          PROJECT: 'example-project',
-          ACCOUNT: 'deployer@example.invalid',
+          GCP_PROJECT_ID: 'fixture-project',
+          DEPLOYER_SA: 'site-deployer@fixture-project.iam.gserviceaccount.com',
           LANDING_ONLY: '1',
           SKIP_BUILD: '1',
         },

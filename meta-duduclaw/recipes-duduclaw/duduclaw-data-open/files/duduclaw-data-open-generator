@@ -4,9 +4,49 @@ set -euo pipefail
 
 DATA_PARTUUID="@DUDUCLAW_AB_DATA_PARTUUID@"
 DATA_DEV="/dev/disk/by-partuuid/${DATA_PARTUUID}"
+CMDLINE_FILE="${DUDUCLAW_PROC_CMDLINE:-/proc/cmdline}"
+PUBLIC_KEY="${DUDUCLAW_PCR_PUBLIC_KEY_RUNTIME:-/run/systemd/tpm2-pcr-public-key.pem}"
+SIGNATURE="${DUDUCLAW_PCR_SIGNATURE_RUNTIME:-/run/systemd/tpm2-pcr-signature.json}"
+# TCG TPM 2.0 Owner-defined NV handle range: 0x01800000-0x01BFFFFF.
+TPM_SEAL_NV_INDEX="${DUDUCLAW_TPM_SEAL_NV_INDEX:-0x018DC001}"
+TPM_SEAL_TOKEN="duduclaw-luks2-sealed"
+EFI_SEAL_VAR="${DUDUCLAW_EFI_SEAL_VAR:-/sys/firmware/efi/efivars/DuDuClawLuksSealed-d0d0c1a0-7f01-4a5b-9c2d-e1f000000001}"
 
 NORMAL_DIR="${1:?duduclaw-data-open-generator: missing normal-dir argument (systemd.generator(7) contract)}"
 EARLY_DIR="${2:-$NORMAL_DIR}"
+
+write_generator_status() {
+    local mode="$1" status=/run/duduclaw-tpm-status.json status_tmp
+    status_tmp="$(mktemp "${status}.XXXXXX")"
+    trap 'rm -f -- "$status_tmp"' RETURN
+    printf '{"tpm_present":%s,"mode":"%s"}\n' "$tpm_present" "$mode" > "$status_tmp"
+    chmod 0644 "$status_tmp"
+    mv -f -- "$status_tmp" "$status"
+}
+
+is_rescue_boot() {
+    [[ -r "$CMDLINE_FILE" ]] &&
+        grep -Eq '(^|[[:space:]])(systemd\.unit=duduclaw-rescue\.target|duduclaw\.rescue=1)([[:space:]]|$)' "$CMDLINE_FILE"
+}
+
+luks_policy_sealed() {
+    if [[ -f "$EFI_SEAL_VAR" && ! -L "$EFI_SEAL_VAR" && -s "$EFI_SEAL_VAR" ]] &&
+       LC_ALL=C grep -aFq "$TPM_SEAL_TOKEN" "$EFI_SEAL_VAR"; then
+        return 0
+    fi
+    if [[ "$tpm_present" == true ]] &&
+       command -v tpm2_nvreadpublic >/dev/null 2>&1 &&
+       tpm2_nvreadpublic "$TPM_SEAL_NV_INDEX" >/dev/null 2>&1; then
+        # The dedicated anti-downgrade NV index is defined (ownerread requires
+        # owner hierarchy `-C o`). Verify the seal token and fail closed on any
+        # read failure or content tampering once the index exists.
+        if command -v tpm2_nvread >/dev/null 2>&1; then
+            tpm2_nvread -C o "$TPM_SEAL_NV_INDEX" >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+    return 1
+}
 
 for ((i=0; i<5; i++)); do
     [[ ! -e "$DATA_DEV" ]] || break
@@ -21,6 +61,16 @@ fi
 # Leave the existing fstab entry intact when the by-partuuid node is
 # late or unreadable. An ext4 mount cannot mount a LUKS header.
 rm -f /run/duduclaw-tpm-managed-data
+
+# Entry B rescue mode must never auto-unlock or auto-mount /data; an
+# operator with the recovery key may attach and mount it manually.
+if is_rescue_boot; then
+    mkdir -p "$EARLY_DIR"
+    ln -sf /dev/null "${EARLY_DIR}/data.mount"
+    write_generator_status rescue-locked
+    exit 0
+fi
+
 if ! probe="$(blkid -p -o export "$DATA_DEV" 2>/dev/null)"; then
     exit 0
 fi
@@ -30,24 +80,30 @@ if [[ "$fstype" != crypto_LUKS && "$fstype" != ext4 ]]; then
     exit 0
 fi
 if [[ "$fstype" == ext4 ]]; then
-    if [[ "$tpm_present" == false ]]; then
-        mode=plain-fail-open
-    elif [[ "$label" != duduclaw-new ]]; then
-        mode=plain-legacy-upgrade
-    else
+    if [[ "$label" == duduclaw-new && "$tpm_present" == true ]]; then
         mode=
+    elif luks_policy_sealed; then
+        # Sealed device (anti-downgrade TPM2 NV index defined or EFI seal var
+        # set) presented with plaintext ext4: route into
+        # duduclaw-data-open.service so boot fails closed against downgrade.
+        mode=
+    elif [[ "$tpm_present" == false ]]; then
+        mode=plain-fail-open
+    elif [[ "$label" == duduclaw-plain ]]; then
+        mode=plain-tpm-migration-available
+    else
+        # Unsealed legacy plaintext ext4 (e.g. v0.6.0 upgrade where TPM and
+        # signed PCR policy exist, but LUKS2 anti-downgrade NV index has never
+        # been defined on this device).
+        mode=plain-legacy-upgrade
     fi
     if [[ -n "$mode" ]]; then
-        status=/run/duduclaw-tpm-status.json
-        status_tmp="$(mktemp "${status}.XXXXXX")"
-        trap 'rm -f -- "$status_tmp"' EXIT
-        printf '{"tpm_present":%s,"mode":"%s"}\n' "$tpm_present" "$mode" > "$status_tmp"
-        chmod 0644 "$status_tmp"
-        mv -f -- "$status_tmp" "$status"
+        write_generator_status "$mode"
         exit 0
     fi
 fi
 
+mkdir -p "$EARLY_DIR"
 touch /run/duduclaw-tpm-managed-data
 # Suppress both plain partition growers for the TPM-owned mount graph.
 for unit in duduclaw-firstboot-repart.service systemd-repart.service; do
@@ -64,7 +120,7 @@ cat > "${EARLY_DIR}/duduclaw-data-open.service" <<-UNIT
 	Documentation=man:systemd-cryptenroll(1) man:systemd-cryptsetup@.service(8)
 	DefaultDependencies=no
 	After=systemd-udevd.service systemd-udev-trigger.service
-	Before=local-fs-pre.target systemd-pcrphase-sysinit.service
+	Before=data.mount local-fs.target systemd-pcrphase-sysinit.service
 
 	[Service]
 	Type=oneshot

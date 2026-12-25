@@ -1,4 +1,5 @@
-# Add signed PCR policy to all three UKIs through their shared ukify command.
+# Add signed PCR policy to production UKIs (Slot A and Slot B) only.
+# Rescue UKI (Entry B) is explicitly excluded so it can never auto-unlock /data.
 DUDUCLAW_TPM_ENABLE ??= "0"
 DUDUCLAW_PCR_PRIVATE_KEY ?= ""
 DUDUCLAW_PCR_PUBLIC_KEY ?= ""
@@ -16,7 +17,8 @@ def duduclaw_uki_pcr_args(d):
     return " --pcr-private-key=%s --pcr-public-key=%s --phases=:" % (
         shlex.quote(private), shlex.quote(public))
 
-UKIFY_CMD:append = "${@duduclaw_uki_pcr_args(d)}"
+UKIFY_CMD:append:task-uki = "${@duduclaw_uki_pcr_args(d)}"
+UKIFY_CMD:append:task-uki-slotb = "${@duduclaw_uki_pcr_args(d)}"
 
 do_duduclaw_pcr_keys[nostamp] = "1"
 do_duduclaw_pcr_keys() {
@@ -55,4 +57,4 @@ do_duduclaw_pcr_keys() {
         bbfatal "PCR signing requires an RSA-2048 key."
     install -Dm 0444 "$public" "${DEPLOY_DIR_IMAGE}/duduclaw-sb-keys/pcr-public.pem"
 }
-addtask duduclaw_pcr_keys after do_deploy_duduclaw_sb_keys do_prepare_recipe_sysroot before do_uki do_uki_slotb do_uki_rescue
+addtask duduclaw_pcr_keys after do_deploy_duduclaw_sb_keys do_prepare_recipe_sysroot before do_uki do_uki_slotb

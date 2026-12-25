@@ -23,9 +23,9 @@
 # Ordering only: neither service requires a successful reset to start.
 [Unit]
 Description=DuDuClaw factory reset (wipe gateway, kiosk and container data on request)
-RequiresMountsFor=/data
+RequiresMountsFor=/data /boot
 ConditionPathExists=/data/system/factory-reset.pending
-After=data.mount
+After=data.mount boot.mount
 Before=duduclaw-firstboot-provision.service duduclaw-home-owner.service duduclaw-data-migrate.service
 Before=duduclaw-podman.service duduclaw-gateway.service duduclaw-kiosk.service duduclaw-secaudit-scan.service
 Before=iwd.service

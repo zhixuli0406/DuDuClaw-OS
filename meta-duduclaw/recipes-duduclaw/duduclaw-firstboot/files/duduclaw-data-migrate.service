@@ -50,6 +50,7 @@ RemainAfterExit=yes
 User=duduclaw
 Group=duduclaw
 NoNewPrivileges=yes
+InaccessiblePaths=-/run/duduclaw-spawnd
 Environment=DUDUCLAW_HOME=/data/duduclaw
 Environment=HOME=/data/duduclaw
 ExecStart=/usr/bin/duduclaw data-migrate --run

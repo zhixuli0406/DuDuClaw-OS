@@ -165,6 +165,11 @@
 DUDUCLAW_PERSIST_DATA_PARTUUID="@DUDUCLAW_AB_DATA_PARTUUID@"
 DUDUCLAW_PERSIST_DATA_DEV="/dev/disk/by-partuuid/${DUDUCLAW_PERSIST_DATA_PARTUUID}"
 DUDUCLAW_PERSIST_MNT="/mnt/duduclaw-persist"
+DUDUCLAW_PERSIST_TPM_DEV="${DUDUCLAW_PERSIST_TPM_DEV:-/dev/tpm0}"
+DUDUCLAW_PERSIST_TPMRM_DEV="${DUDUCLAW_PERSIST_TPMRM_DEV:-/dev/tpmrm0}"
+DUDUCLAW_PERSIST_PCR_PUBKEY="${DUDUCLAW_PERSIST_PCR_PUBKEY:-/run/systemd/tpm2-pcr-public-key.pem}"
+DUDUCLAW_PERSIST_PCR_SIG="${DUDUCLAW_PERSIST_PCR_SIG:-/run/systemd/tpm2-pcr-signature.json}"
+DUDUCLAW_PERSIST_EFI_SEAL_VAR="${DUDUCLAW_PERSIST_EFI_SEAL_VAR:-/sys/firmware/efi/efivars/DuDuClawLuksSealed-d0d0c1a0-7f01-4a5b-9c2d-e1f000000001}"
 # 2026-10-15 (rootless gateway): /data/system, not /data/duduclaw/system.
 # The gateway home now belongs to uid 1000 (duduclaw-home-owner.service),
 # and the machine-id file below is bind-mounted onto /etc/machine-id; left
@@ -197,7 +202,21 @@ duduclaw_persist_migrate_legacy() {
 	fi
 }
 
+duduclaw_persist_is_rescue_boot() {
+	if [ "${bootparam_duduclaw_rescue:-}" = 1 ]; then
+		return 0
+	fi
+	cmdline_file="${DUDUCLAW_PERSIST_PROC_CMDLINE:-/proc/cmdline}"
+	[ -r "$cmdline_file" ] || return 1
+	grep -Eq '(^|[[:space:]])(duduclaw\.rescue=1|systemd\.unit=duduclaw-rescue\.target)([[:space:]]|$)' "$cmdline_file"
+}
+
 duduclaw_persist_enabled() {
+	# Rescue mode must never mount plaintext /data or stage PCR policy files
+	# during initramfs ahead of duduclaw-data-open-generator.
+	if duduclaw_persist_is_rescue_boot; then
+		return 1
+	fi
 	# Gate at RUNTIME on the same `ro` cmdline token
 	# recipes-core/images/duduclaw-ro-root.inc's own
 	# `UKI_CMDLINE:append = " ro"` bakes in unconditionally whenever that
@@ -223,7 +242,38 @@ duduclaw_persist_enabled() {
 	[ -n "$bootparam_ro" ] || [ -s /.extra/tpm2-pcr-signature.json ]
 }
 
+duduclaw_persist_defer_data_mount() {
+	# Unconditionally defer plaintext /data mounting to rootfs duduclaw-data-open
+	# whenever any TPM device, signed-PCR policy file, EFI anti-downgrade seal
+	# variable, dm-verity root, or rootfs duduclaw-data-open unit/script is
+	# present. Never rely solely on /dev/tpm* readiness in initramfs.
+	if [ -e "$DUDUCLAW_PERSIST_TPM_DEV" ] || [ -e "$DUDUCLAW_PERSIST_TPMRM_DEV" ]; then
+		return 0
+	fi
+	if [ -s "$DUDUCLAW_PERSIST_PCR_PUBKEY" ] || [ -s "$DUDUCLAW_PERSIST_PCR_SIG" ]; then
+		return 0
+	fi
+	if [ -e "$DUDUCLAW_PERSIST_EFI_SEAL_VAR" ]; then
+		return 0
+	fi
+	if [ -n "${bootparam_roothash:-}" ]; then
+		return 0
+	fi
+	if [ -n "${ROOTFS_DIR:-}" ]; then
+		if [ -e "${ROOTFS_DIR}/usr/sbin/duduclaw-data-open.sh" ] || \
+		   [ -e "${ROOTFS_DIR}/usr/lib/systemd/system-generators/duduclaw-data-open-generator" ] || \
+		   [ -e "${ROOTFS_DIR}/lib/systemd/system-generators/duduclaw-data-open-generator" ]; then
+			return 0
+		fi
+	fi
+	return 1
+}
+
 duduclaw_persist_run() {
+	if duduclaw_persist_is_rescue_boot; then
+		msg "duduclaw-persist: rescue boot detected -- skipping PCR staging and /data mount."
+		return 0
+	fi
 	# sd-stub supplies these files in the initrd, and 99-finish moves /run
 	# into the real root. This initrd does not run systemd's copy service.
 	if [ -s /.extra/tpm2-pcr-signature.json ] && [ -s /.extra/tpm2-pcr-public-key.pem ]; then
@@ -231,6 +281,11 @@ duduclaw_persist_run() {
 		cp /.extra/tpm2-pcr-signature.json /.extra/tpm2-pcr-public-key.pem /run/systemd/
 	fi
 	[ -n "$bootparam_ro" ] || return 0
+
+	if duduclaw_persist_defer_data_mount; then
+		msg "duduclaw-persist: TPM/verity/data-open policy detected -- deferring /data mount to rootfs duduclaw-data-open."
+		return 0
+	fi
 
 	if [ -z "$ROOTFS_DIR" ] || ! mountpoint -q "$ROOTFS_DIR"; then
 		msg "duduclaw-persist: \$ROOTFS_DIR is not a mountpoint yet -- this module ran out of its intended order (see this file's own header, 'MODULE ORDERING') or 90-rootfs itself failed. Skipping (fail-open, not fatal -- see this module's own header on why an amenity feature must never be allowed to hang the boot)."

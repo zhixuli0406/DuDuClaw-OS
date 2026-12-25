@@ -36,7 +36,7 @@ Documentation=https://github.com/ggml-org/llama.cpp
 # Ordering only, no Requires=: /data is the partition the env file and the
 # models live on, so starting before it is mounted is pointless -- but a
 # missing /data must leave this unit condition-failed, not failed.
-After=network.target data.mount duduclaw-home-owner.service
+After=network.target data.mount duduclaw-home-owner.service duduclaw-spawnd.socket
 Wants=data.mount
 # Both conditions must hold. The env file is what the gateway writes when a
 # model has been selected; the models directory is where the weights are.
@@ -104,6 +104,7 @@ RestartSec=5
 ProtectSystem=strict
 ProtectHome=yes
 ReadOnlyPaths=/data/duduclaw/models
+InaccessiblePaths=-/run/duduclaw-spawnd
 PrivateTmp=yes
 # Keep the bounded Mesa cache on writable /run on immutable images.
 RuntimeDirectory=duduclaw-llama-server

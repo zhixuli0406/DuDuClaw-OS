@@ -1,0 +1,28 @@
+# DuDuClaw OS factory reset crash-recovery resume unit.
+#
+# When duduclaw-factory-reset.sh erases a LUKS2 /data volume, it persists a
+# non-sensitive sentinel at /boot/duduclaw-factory-reset.in-progress before
+# invoking cryptsetup luksErase, and clears it only after wipefs and
+# mkfs.ext4 -F -L duduclaw-new succeed. If power is lost after luksErase
+# destroys the old LUKS2 keyslots, /data can no longer unlock or mount on the
+# next boot; this unit runs as soon as /boot (ESP) is mounted, finishes
+# reinitializing pristine duduclaw-new ext4, clears the sentinel, and reboots
+# cleanly instead of bricking the device.
+[Unit]
+Description=DuDuClaw factory reset resume (recover interrupted LUKS2 erasure)
+DefaultDependencies=no
+Requires=boot.mount
+RequiresMountsFor=/boot
+After=systemd-udevd.service systemd-udev-trigger.service boot.mount
+Before=duduclaw-data-open.service data.mount systemd-repart.service local-fs.target
+ConditionPathExists=/boot/duduclaw-factory-reset.in-progress
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/usr/sbin/duduclaw-factory-reset.sh --resume
+
+[Install]
+WantedBy=local-fs.target

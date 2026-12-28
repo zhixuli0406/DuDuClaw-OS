@@ -179,7 +179,7 @@ Every subcommand's `v<version>` is optional and defaults to the `VERSION` file, 
 
 ## Documentation
 
-- Website and docs site: <https://os.duduclaw.dudustudio.monster> (home and download pages; the docs site lives at `/docs/` on the same domain, combining this repo's and the platform repo's public docs in zh-TW / en / ja, and never links to GitHub). GitHub itself is kept to the repo, Releases, Issues, and LICENSE.
+- Website and docs site: <https://os.duduclaw.dudustudio.monster> (full-height blueprint with an interactive five-layer isometric cutaway, validation matrix, and image verification and download pages; the docs site lives at `/docs/` on the same domain, combining this repo's and the platform repo's public docs in zh-TW / en / ja, and never links to GitHub). GitHub itself is kept to the repo, Releases, Issues, and LICENSE.
 - [`docs/README.md`](docs/README.md) — the documentation index for this repo (public docs, component references, internal notes, the placement rule).
 - [`meta-duduclaw/README.md`](meta-duduclaw/README.md) — layer reference: layout, image roles, builder container, `kas build`.
 - [`CHANGELOG.md`](CHANGELOG.md) — release history, Keep a Changelog format.

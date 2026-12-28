@@ -573,9 +573,8 @@ test('build-site.sh omits .build-provenance.json when SKIP_DOCS=1 reuses existin
   assert.match(buildScript, /omitting \.build-provenance\.json/);
 });
 
-test('v3 landing page preserves legacy bookmark anchors, frontend demo notice, and desktop-v1.89.0 note', () => {
+test('spec sheet preserves all 11 legacy bookmarks and embedded versus standalone platform versions', () => {
   const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'website', 'index.html'), 'utf8');
-  const css = fs.readFileSync(path.join(REPO_ROOT, 'website', 'assets', 'css', 'site.css'), 'utf8');
   const legacyAnchors = [
     'status',
     'trust',
@@ -596,35 +595,32 @@ test('v3 landing page preserves legacy bookmark anchors, frontend demo notice, a
       `expected legacy anchor #${id} in website/index.html`,
     );
   }
-  assert.match(css, /scroll-margin-top:\s*96px/);
-  assert.match(indexHtml, /網頁前端互動示意/);
-  assert.match(indexHtml, /不操作真實裝置或硬體層/);
   assert.match(indexHtml, /desktop-v1\.89\.0/);
   assert.match(indexHtml, /1\.88\.0/);
 });
 
-test('os-interactive.js handles dynamic reduced-motion changes, focus handoff, and SVG arrow focus sync', () => {
-  const interactiveJs = fs.readFileSync(
-    path.join(REPO_ROOT, 'website', 'assets', 'js', 'os-interactive.js'),
-    'utf8',
-  );
-  const archHtml = fs.readFileSync(path.join(REPO_ROOT, 'website', 'architecture.html'), 'utf8');
-
-  assert.match(interactiveJs, /prefers-reduced-motion:\s*reduce/);
-  assert.match(interactiveJs, /addEventListener\('change',\s*onReducedMotionChange\)/);
-  assert.match(interactiveJs, /if\s*\(transferFocus\s*&&\s*brakeBtn\)\s*\{\s*brakeBtn\.focus\(\);/);
-  assert.match(interactiveJs, /focusSvgLayer\(/);
-  assert.match(interactiveJs, /\[sim-demo/);
-
-  const ariaControlsMatches = archHtml.match(/aria-controls="arch-inspector"/g) || [];
-  assert.equal(
-    ariaControlsMatches.length,
-    10,
-    'expected aria-controls="arch-inspector" on all 5 desktop SVG layers and 5 mobile buttons',
-  );
+test('both isolation cutaways expose five labeled controls and a static reduced-motion mode', () => {
+  const js = fs.readFileSync(path.join(REPO_ROOT, 'website/assets/js/os-interactive.js'), 'utf8');
+  const css = fs.readFileSync(path.join(REPO_ROOT, 'website/assets/css/site.css'), 'utf8');
+  assert.match(js, /prefers-reduced-motion:\s*reduce/);
+  assert.match(js, /reducedMotion\.addEventListener\('change'/);
+  assert.match(js, /reducedMotion\.matches\) return/);
+  assert.match(js, /drawing\.dataset\.focusLayer = layer/);
+  assert.match(js, /canvas\.getContext\('2d'\)/);
+  assert.match(css, /prefers-reduced-motion:\s*reduce[\s\S]*?transition: none/);
+  for (const page of ['index.html', 'architecture.html']) {
+    const html = fs.readFileSync(path.join(REPO_ROOT, 'website', page), 'utf8');
+    for (const layer of [1, 2, 3, 4, 5]) {
+      assert.match(html, new RegExp(`data-layer-select="${layer}" aria-pressed="false" aria-controls="${page === 'index.html' ? 'hero-cutaway' : 'isolation-cutaway'}"`));
+      assert.match(html, new RegExp(`data-cutaway-layer="${layer}"`));
+    }
+    assert.match(html, /<canvas class="trust-canvas" aria-hidden="true"><\/canvas>/);
+    assert.match(html, /class="blueprint-ticker" data-chapter-nav/);
+    assert.doesNotMatch(html, /class="spec-(?:rail|tabs|header)"/);
+  }
 });
 
-test('download.html QR Code SVG remains byte-for-byte intact', () => {
+test('download.html QR Code SVG remains byte-for-byte intact and is the only hashed style exception', () => {
   const downloadHtml = fs.readFileSync(path.join(REPO_ROOT, 'website', 'download.html'), 'utf8');
   const match = downloadHtml.match(/<svg class="qr-svg"[\s\S]*?<\/svg>/);
   assert.ok(match, 'QR Code SVG missing from website/download.html');
@@ -634,6 +630,19 @@ test('download.html QR Code SVG remains byte-for-byte intact', () => {
     crypto.createHash('sha256').update(buf).digest('hex'),
     'ffc4cc688dbc30bbd42e2fb3c2e6467b4f3ffbea88719dca079d14710d4a7441',
   );
+
+  const styles = [...match[0].matchAll(/\sstyle="([^"]+)"/g)].map((attribute) => attribute[1]);
+  assert.deepEqual(styles, ['--logo-ink:#102B48']);
+  const hash = crypto.createHash('sha256').update(styles[0]).digest('base64');
+  const nginx = fs.readFileSync(path.join(REPO_ROOT, 'deploy/cloudrun/nginx.conf'), 'utf8');
+  const policies = [...nginx.matchAll(/add_header Content-Security-Policy "([^"]+)" always;/g)];
+  assert.equal(policies.length, 1);
+  const directives = policies[0][1].split(';').map((directive) => directive.trim());
+  assert.deepEqual(directives.filter((directive) => directive.startsWith('style-src')), [
+    "style-src 'self'",
+    `style-src-attr 'unsafe-hashes' 'sha256-${hash}'`,
+  ]);
+  assert.doesNotMatch(policies[0][1], /'unsafe-inline'/);
 });
 
 test('docs Search.astro and analytics-events.js fire docs_search_open for both button clicks and Ctrl/Cmd+K without double-counting', () => {

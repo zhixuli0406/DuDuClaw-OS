@@ -1,4 +1,4 @@
-/* DuDuClaw OS website core behaviour (Design System v3 — Hybrid Kinetic Lab).
+/* DuDuClaw OS website core behaviour (Blueprint & Spec Sheet).
    Zero framework, zero build step, strict CSP (zero inline scripts or handlers).
 
    RELEASE — single source of truth for active published release metadata in JS.
@@ -75,136 +75,8 @@ var RELEASE = {
 (function () {
   'use strict';
 
-  var root = document.documentElement;
-  var THEME_KEY = 'duduclaw-os-theme';
-
   function each(list, fn) {
     Array.prototype.forEach.call(list, fn);
-  }
-
-  /* ---------- theme ---------- */
-
-  function currentTheme() {
-    var set = root.getAttribute('data-theme');
-    if (set === 'light' || set === 'dark') return set;
-    return 'light';
-  }
-
-  function labelToggle(btn, theme) {
-    var next = theme === 'dark' ? '\u6dfa\u8272' : '\u6df1\u8272';
-    btn.setAttribute('aria-label', '\u5207\u63db\u5230' + next + '\u4e3b\u984c');
-    btn.setAttribute('title', '\u5207\u63db\u5230' + next + '\u4e3b\u984c');
-  }
-
-  function initTheme() {
-    var buttons = document.querySelectorAll('[data-theme-toggle]');
-    if (!buttons.length) return;
-
-    each(buttons, function (btn) {
-      labelToggle(btn, currentTheme());
-    });
-
-    each(buttons, function (btn) {
-      btn.addEventListener('click', function () {
-        var next = currentTheme() === 'dark' ? 'light' : 'dark';
-        root.setAttribute('data-theme', next);
-        try {
-          localStorage.setItem(THEME_KEY, next);
-        } catch (err) {
-          /* Storage blocked; continue with in-memory theme state. */
-        }
-        each(buttons, function (b) {
-          labelToggle(b, next);
-        });
-      });
-    });
-  }
-
-  /* ---------- mobile nav ---------- */
-
-  function initNav() {
-    var toggle = document.querySelector('[data-nav-toggle]');
-    var panel = document.getElementById('nav-panel');
-    if (!toggle || !panel) return;
-
-    function setOpen(open) {
-      panel.setAttribute('data-open', open ? 'true' : 'false');
-      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    }
-
-    setOpen(false);
-
-    toggle.addEventListener('click', function () {
-      setOpen(panel.getAttribute('data-open') !== 'true');
-    });
-
-    each(panel.querySelectorAll('a'), function (link) {
-      link.addEventListener('click', function () {
-        setOpen(false);
-      });
-    });
-
-    document.addEventListener('keydown', function (evt) {
-      if (evt.key === 'Escape' && panel.getAttribute('data-open') === 'true') {
-        setOpen(false);
-        toggle.focus();
-      }
-    });
-  }
-
-  /* ---------- dual-state sticky navbar (obsidian hero -> surgical white body) ---------- */
-
-  function initDualStateNav() {
-    var nav = document.querySelector('.v3-nav');
-    if (!nav) return;
-
-    var stage = document.querySelector('.hero-stage, .subpage-stage');
-    if (!stage) {
-      nav.classList.remove('is-over-hero');
-      return;
-    }
-
-    if ('IntersectionObserver' in window) {
-      var navHeight = nav.offsetHeight || 64;
-      var observer = new IntersectionObserver(
-        function (entries) {
-          entries.forEach(function (entry) {
-            if (entry.isIntersecting) {
-              nav.classList.add('is-over-hero');
-            } else {
-              nav.classList.remove('is-over-hero');
-            }
-          });
-        },
-        {
-          rootMargin: '-' + navHeight + 'px 0px 0px 0px',
-          threshold: 0
-        }
-      );
-      observer.observe(stage);
-      return;
-    }
-
-    var pending = false;
-    function fallbackUpdate() {
-      pending = false;
-      var rect = stage.getBoundingClientRect();
-      if (rect.bottom > (nav.offsetHeight || 64)) {
-        nav.classList.add('is-over-hero');
-      } else {
-        nav.classList.remove('is-over-hero');
-      }
-    }
-    window.addEventListener(
-      'scroll',
-      function () {
-        if (pending) return;
-        pending = true;
-        window.requestAnimationFrame(fallbackUpdate);
-      },
-      { passive: true }
-    );
-    fallbackUpdate();
   }
 
   /* ---------- tabs ---------- */
@@ -262,10 +134,7 @@ var RELEASE = {
       var area = document.createElement('textarea');
       area.value = text;
       area.setAttribute('readonly', '');
-      area.style.position = 'fixed';
-      area.style.top = '0';
-      area.style.left = '-9999px';
-      area.style.opacity = '0';
+      area.className = 'clipboard-fallback';
       document.body.appendChild(area);
       try {
         area.focus();
@@ -340,55 +209,6 @@ var RELEASE = {
     });
   }
 
-  /* ---------- progressive-enhancement scroll reveal (zero stuck opacity: 0) ---------- */
-
-  function initReveal() {
-    var items = document.querySelectorAll('.v3-reveal, .reveal');
-    if (!items.length) return;
-
-    var reduced =
-      window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || !('IntersectionObserver' in window)) {
-      each(items, function (el) {
-        el.classList.add('is-visible');
-      });
-      return;
-    }
-
-    var observer = new IntersectionObserver(
-      function (entries) {
-        entries.forEach(function (entry) {
-          if (entry.isIntersecting) {
-            entry.target.classList.add('is-visible');
-            observer.unobserve(entry.target);
-          }
-        });
-      },
-      { rootMargin: '0px 0px -4% 0px', threshold: 0.02 }
-    );
-
-    each(items, function (el) {
-      var rect = el.getBoundingClientRect();
-      if (rect.top < window.innerHeight * 0.98) {
-        el.classList.add('is-visible');
-      } else {
-        observer.observe(el);
-      }
-    });
-
-    /* Safety fallback: never leave elements stuck invisible on fast scroll or static captures. */
-    window.setTimeout(function () {
-      each(items, function (el) {
-        if (!el.classList.contains('is-visible')) {
-          var rect = el.getBoundingClientRect();
-          if (rect.top < window.innerHeight + 120) {
-            el.classList.add('is-visible');
-          }
-        }
-      });
-    }, 650);
-  }
-
   /* ---------- download segmented filter ---------- */
 
   function initSelector() {
@@ -453,13 +273,9 @@ var RELEASE = {
   /* ---------- boot ---------- */
 
   function boot() {
-    initTheme();
-    initNav();
-    initDualStateNav();
     initTabs();
     initCopy();
     initCopyUrl();
-    initReveal();
     initSelector();
   }
 

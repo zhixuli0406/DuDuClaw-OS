@@ -42,6 +42,7 @@ const t = (zh, en, ja) => ({ label: zh, translations: { en, ja } });
 export default defineConfig({
   site,
   base,
+  build: { inlineStylesheets: 'never' },
   integrations: [
     starlight({
       title: {

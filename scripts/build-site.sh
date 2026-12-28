@@ -94,6 +94,7 @@ if [[ "${LANDING_ONLY:-0}" != "1" ]]; then
   # Extract Starlight inline scripts into SHA-256 deduplicated external files under
   # _site/docs/_astro/ and fail closed if any executable inline script remains in _site/.
   node "$REPO_ROOT/scripts/externalize-inline-scripts.mjs" "$SITE_OUT/docs" "$DOCS_BASE" "$SITE_OUT"
+  python3 "$REPO_ROOT/scripts/externalize-docs-styles.py" "$SITE_OUT/docs" "$DOCS_BASE"
 fi
 
 # Multi-page landing routes and crawler-facing files live in website/ and are

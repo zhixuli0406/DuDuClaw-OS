@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>隱私權與本機儲存說明 · DuDuClaw OS</title>
-<meta name="description" content="DuDuClaw OS 官網與三語文件站（os.duduclaw.dudustudio.monster）之隱私說明：零外部字型 CDN、無 Cookie Plausible 匿名統計、本機 localStorage 主題偏好與第三方連結邊界。">
+<meta name="description" content="DuDuClaw OS 官網與三語文件站（os.duduclaw.dudustudio.monster）之隱私說明：零外部字型 CDN、無 Cookie Plausible 匿名統計、文件站的本機主題偏好與第三方連結邊界。">
 <meta name="robots" content="index, follow">
 <link rel="canonical" href="https://os.duduclaw.dudustudio.monster/privacy.html">
 <link rel="alternate" hreflang="zh-TW" href="https://os.duduclaw.dudustudio.monster/privacy.html">
@@ -46,7 +46,7 @@
 <meta property="og:url" content="https://os.duduclaw.dudustudio.monster/privacy.html">
 <meta property="og:locale" content="zh_TW">
 <meta property="og:title" content="隱私權與本機儲存說明 · DuDuClaw OS">
-<meta property="og:description" content="零外部字型 CDN、無 Cookie Plausible 匿名統計，以及僅存於本機瀏覽器的深淺色主題偏好說明。">
+<meta property="og:description" content="零外部字型 CDN、無 Cookie Plausible 匿名統計，以及文件站的本機主題偏好說明。">
 <meta property="og:image" content="https://os.duduclaw.dudustudio.monster/assets/brand/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -56,21 +56,20 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="manifest" href="site.webmanifest">
-<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#090A0D" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#F4F5F3">
 
 <link rel="stylesheet" href="assets/css/site.css">
 <script src="assets/js/theme-init.js"></script>
 <script async src="https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js"></script>
 <script src="plausible-init.js"></script>
 </head>
-<body>
+<body class="spec-page">
 
 <a class="skip-link" href="#main">跳到主要內容</a>
 
-<svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute">
+<svg class="symbol-library" width="0" height="0" aria-hidden="true" focusable="false">
   <defs>
-    <symbol id="mark-os" viewBox="23.0 38.0 1231.0 1231.0"><g class="ink" style="fill:var(--logo-ink,#0A0D12)" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M6520 11193 c-28 -26 -62 -82 -251 -416 -43 -76 -94 -164 -113 -195
+    <symbol id="mark-os" viewBox="23.0 38.0 1231.0 1231.0"><g class="ink" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M6520 11193 c-28 -26 -62 -82 -251 -416 -43 -76 -94 -164 -113 -195
 -18 -31 -62 -106 -96 -167 -35 -60 -164 -285 -288 -500 -496 -862 -577 -1033
 -672 -1425 -58 -240 -62 -295 -67 -801 -6 -620 10 -770 116 -1039 153 -394
 445 -688 1155 -1170 27 -18 195 -137 336 -239 58 -41 175 -125 261 -185 86
@@ -84,13 +83,13 @@
 -1755 -705 -882 -1024 -1836 -924 -2770 93 -880 722 -1648 1455 -1776 88 -15
 328 -16 3100 -9 2134 5 3007 10 3012 18 26 42 21 611 -7 787 -120 760 -636
 1571 -1476 2319 -449 399 -724 612 -1499 1156 -639 449 -895 679 -1093 985
--191 295 -274 590 -293 1040 -4 88 -10 160 -13 160 -3 0 -111 -70 -239 -155z"/></g><g class="accent" style="fill:var(--mark-accent,#34D399)" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M11255 7273 c-201 -28 -596 -153 -893 -282 -1455 -636 -2239 -1930
+-191 295 -274 590 -293 1040 -4 88 -10 160 -13 160 -3 0 -111 -70 -239 -155z"/></g><g class="accent" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M11255 7273 c-201 -28 -596 -153 -893 -282 -1455 -636 -2239 -1930
 -1835 -3031 69 -189 217 -461 390 -716 256 -378 431 -747 517 -1089 84 -336
 88 -792 11 -1206 -34 -183 -36 -172 28 -164 607 75 1114 503 1312 1110 59 178
 76 286 82 501 9 310 -26 500 -191 1029 -232 741 -289 1069 -256 1465 44 539
 223 936 815 1805 38 55 105 154 151 221 104 153 126 196 127 250 1 94 -87 131
 -258 107z"/></g></symbol>
-    <symbol id="mark-company" viewBox="-2.5 15.0 1236.0 1236.0"><g class="ink" style="fill:currentColor" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M2138 11555 c-188 -52 -333 -218 -358 -411 -7 -53 -10 -947 -8 -2734
+    <symbol id="mark-company" viewBox="-2.5 15.0 1236.0 1236.0"><g class="ink" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M2138 11555 c-188 -52 -333 -218 -358 -411 -7 -53 -10 -947 -8 -2734
 3 -2448 4 -2657 20 -2685 22 -41 56 -71 100 -90 78 -32 36 -50 708 302 179 93
 406 212 505 263 99 51 255 133 347 182 92 48 170 88 173 88 3 0 47 23 98 52
 99 56 138 88 431 358 306 283 327 300 351 300 57 0 60 -7 260 -655 149 -483
@@ -98,7 +97,7 @@
 240 -125 380 -198 140 -73 339 -177 442 -231 102 -55 189 -99 192 -99 3 0 101
 -51 218 -113 574 -306 612 -321 736 -286 58 16 150 104 172 164 19 51 28 3378
 10 3556 -31 311 -188 573 -445 745 -58 39 -879 455 -2265 1149 -1196 598
--2364 1183 -2595 1300 -300 151 -437 215 -479 223 -75 15 -177 14 -238 -3z"/></g><g class="accent" style="fill:currentColor" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M8556 7552 c-2 -4 -5 -713 -5 -1575 -1 -1088 -5 -1584 -12 -1620 -61
+-2364 1183 -2595 1300 -300 151 -437 215 -479 223 -75 15 -177 14 -238 -3z"/></g><g class="accent" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)"><path d="M8556 7552 c-2 -4 -5 -713 -5 -1575 -1 -1088 -5 -1584 -12 -1620 -61
 -289 -351 -495 -646 -458 -131 16 -79 -8 -1223 586 -151 78 -414 215 -585 303
 -911 470 -1229 634 -1315 679 -582 305 -610 316 -775 316 -249 1 -452 -148
 -528 -388 l-22 -70 0 -1250 c0 -1397 -4 -1310 71 -1493 89 -216 223 -354 479
@@ -117,47 +116,15 @@
   </defs>
 </svg>
 
-<header class="v3-nav is-over-hero">
-  <div class="wrap nav-inner">
-    <a class="brand" href="index.html">
-      <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#mark-os"></use></svg>
-      <span>DuDuClaw OS</span>
-    </a>
-    <nav class="nav-links" aria-label="主要導覽">
-      <a href="index.html">總覽</a>
-      <a href="architecture.html">五層架構</a>
-      <a href="hardware.html">硬體驗證</a>
-      <a href="download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"nav","target":"download_page"}'>下載</a>
-      <a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"nav"}'>文件</a>
-    </nav>
-    <div class="nav-tools">
-      <a class="icon-btn" href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" aria-label="在 GitHub 上檢視 DuDuClaw OS" data-track-event="outbound_github" data-track-props='{"placement":"nav"}'>
-        <svg class="icon" aria-hidden="true"><use href="#i-github"></use></svg>
-      </a>
-      <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="切換主題">
-        <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
-        <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
-      </button>
-      <button class="icon-btn nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="nav-panel" aria-label="開啟導覽選單">
-        <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
-      </button>
-    </div>
-  </div>
-  <div class="nav-panel" id="nav-panel" data-open="false">
-    <a href="index.html">總覽</a>
-    <a href="architecture.html">五層架構</a>
-    <a href="hardware.html">硬體驗證</a>
-    <a href="download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"nav","target":"download_page"}'>下載</a>
-    <a href="docs/" data-track-event="outbound_docs" data-track-props='{"placement":"nav"}'>文件</a>
-    <a href="https://duduclaw.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"duduclaw","placement":"nav"}'>DuDuClaw 平台</a>
-    <a href="https://vettalon.dudustudio.monster/" rel="noopener" data-placement="nav" data-track-event="cross_site_nav" data-track-props='{"target_site":"vettalon","placement":"nav"}'>Vettalon</a>
-    <a href="https://github.com/zhixuli0406/DuDuClaw-OS" rel="noopener" data-track-event="outbound_github" data-track-props='{"placement":"nav"}'>GitHub</a>
-  </div>
-</header>
+<nav class="blueprint-ticker" data-chapter-nav aria-label="本頁章節">
+    <a href="#overview" aria-current="location"><span aria-hidden="true">01</span> 隱私權概覽</a>
+    <a href="#privacy-summary-title"><span aria-hidden="true">02</span> 本站資料處理</a>
+    <a href="#privacy-thirdparty-title"><span aria-hidden="true">03</span> 第三方服務</a>
+  </nav>
 
 <main id="main">
 
-  <section class="subpage-stage v3-dot-grid" data-qa-hero>
+  <section class="spec-title" id="overview" data-qa-hero>
     <div class="wrap">
       <nav class="breadcrumb" aria-label="麵包屑">
         <a href="index.html">DuDuClaw OS</a>
@@ -166,7 +133,7 @@
       </nav>
       <div class="bar">
         <h1>隱私權與本機儲存說明</h1>
-        <p class="subpage-lead">本頁說明 <code>os.duduclaw.dudustudio.monster</code>（含首頁、架構頁、硬體驗證頁、下載頁與 <code>/docs/</code> 三語文件站）的網路連線、匿名統計與本機瀏覽器儲存行為。最後更新日期：2026-12-25。</p>
+        <p class="subpage-lead">本頁說明 <code>os.duduclaw.dudustudio.monster</code>（含首頁、架構頁、硬體驗證頁、下載頁與 <code>/docs/</code> 三語文件站）的網路連線、匿名統計與本機瀏覽器儲存行為。最後更新日期：2026-12-28。</p>
         <div class="page-head-actions">
           <a class="btn btn-primary" href="index.html" data-qa-primary-cta>返回 DuDuClaw OS 首頁</a>
           <a class="btn btn-ghost" href="https://www.dudustudio.monster/privacy.html" rel="noopener" data-utm-skip="true">母站總隱私權政策</a>
@@ -200,7 +167,7 @@
             </tr>
             <tr>
               <th scope="row">本機主題偏好</th>
-              <td data-label="實作方式與存放位置">僅於訪客本機瀏覽器 <code>localStorage</code> 保存鍵值 <code>duduclaw-os-theme</code>（官網）與 <code>starlight-theme</code>（文件站）</td>
+              <td data-label="實作方式與存放位置">僅於訪客本機瀏覽器 <code>localStorage</code> 保存文件站的 <code>starlight-theme</code></td>
               <td data-label="是否傳輸個人資料或設定 Cookie">絕不回傳伺服器、非 Cookie；清除瀏覽器網站資料即可移除</td>
             </tr>
             <tr>
@@ -229,8 +196,8 @@
       <div class="section-head">
         <h2 id="privacy-thirdparty-title">第三方下載與母公司總原則</h2>
         <p>當你點擊下載映像檔或查閱原始碼時，瀏覽器會連線至 GitHub（<code>github.com</code>），該連線依 GitHub 隱私權條款處理。若你於 FAQ 點擊前往授權商業總經銷未來企業股份有限公司（<code>www.futurecorp.tw</code>），則適用該公司之隱私與商業條款。</p>
-        <p style="margin-top:12px">就 DuDuClaw OS 作業系統本體而言，預設外連端點包含 GitHub Releases（<code>github.com</code>，映像下載與 A/B 系統更新）、Flathub（<code>flathub.org</code>，桌面應用程式依需求線上安裝），以及商業授權模式下之官方控制平面（<code>api.duduclaw.dudustudio.monster</code>）；<strong>開源模式不強制外連</strong>（斷網與本機 <code>llama.cpp</code> 推論皆可獨立運作，雲端 AI CLI 僅於使用者主動設定並呼叫時連線至對應廠商 API）。</p>
-        <p style="margin-top:12px">關於嘟嘟數位科技有限公司（Dudu Technology Ltd.，統編 94139082）之完整個資保護原則、權利行使與聯絡窗口，請參閱<a href="https://www.dudustudio.monster/privacy.html" rel="noopener" data-utm-skip="true">母站總隱私權政策</a>與<a href="https://www.dudustudio.monster/terms.html" rel="noopener" data-utm-skip="true">服務條款</a>。</p>
+        <p>就 DuDuClaw OS 作業系統本體而言，預設外連端點包含 GitHub Releases（<code>github.com</code>，映像下載與 A/B 系統更新）、Flathub（<code>flathub.org</code>，桌面應用程式依需求線上安裝），以及商業授權模式下之官方控制平面（<code>api.duduclaw.dudustudio.monster</code>）；<strong>開源模式不強制外連</strong>（斷網與本機 <code>llama.cpp</code> 推論皆可獨立運作，雲端 AI CLI 僅於使用者主動設定並呼叫時連線至對應廠商 API）。</p>
+        <p>關於嘟嘟數位科技有限公司（Dudu Technology Ltd.，統編 94139082）之完整個資保護原則、權利行使與聯絡窗口，請參閱<a href="https://www.dudustudio.monster/privacy.html" rel="noopener" data-utm-skip="true">母站總隱私權政策</a>與<a href="https://www.dudustudio.monster/terms.html" rel="noopener" data-utm-skip="true">服務條款</a>。</p>
       </div>
     </div>
   </section>
@@ -239,7 +206,7 @@
 
 <footer class="footer cv-auto">
   <div class="wrap">
-    <div class="footer-company" style="margin-top:0;padding-top:0;border-top:0">
+    <div class="footer-company">
       <svg class="company-mark" role="img" aria-label="Dudu Technology Ltd." focusable="false"><use href="#mark-company"></use></svg>
       <p>Dudu Technology Ltd. · 嘟嘟數位科技有限公司 · 統編 94139082</p>
     </div>
@@ -256,6 +223,7 @@
 </footer>
 
 <script src="assets/js/site.js"></script>
+<script src="assets/js/os-interactive.js" defer></script>
 <script src="assets/js/analytics-events.js" defer></script>
 </body>
 </html>

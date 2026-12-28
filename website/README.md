@@ -24,9 +24,10 @@ website/
 ├── .nojekyll               讓 GitHub Pages 原樣輸出，不跑 Jekyll
 ├── README.md               這份說明
 └── assets/
-    ├── css/site.css        C1 設計 token、自託管 Uncut Sans `@font-face` 與全站樣式
+    ├── css/site.css        規格冊版型、自託管 Uncut Sans `@font-face` 與全站樣式
     ├── fonts/              自託管 Uncut Sans（可變字重 WOFF2）與 `UncutSans-LICENSE.txt`（SIL OFL-1.1）
-    ├── js/site.js          主題切換、導覽、分頁、複製、捲動進場、下載篩選
+    ├── js/site.js          圖集分頁、複製、下載篩選
+    ├── js/os-interactive.js  章節索引、隔離分層聚焦與硬體篩選
     ├── brand/              C1 品牌資產（見下方「品牌與視覺」）
     └── screens/            OS 實際畫面截圖（v0.2.0）
 ```
@@ -52,13 +53,12 @@ JSON-LD，以及 `robots.txt`、`sitemap.xml`、`llms.txt`、`llms-full.txt`。G
 python3 scripts/tests/website-jsonld.py
 ```
 
-## 品牌與視覺（C1，2026-10-16）
+## 硬體剖面與工程規格冊
 
-依公司的 Dudu C1 網頁設計規範（`Dudu_Brand_C1_Web/WEB-DESIGN-SPEC.md`）：米白底 `#F5F4F0`、
-海軍藍文字 `#102B48`、琥珀 `#CC8B2D` 只用在色條、圖示與 focus ring，琥珀色的文字與連結用
-`#8A5A10`（深色主題 `#E0A54F`）。深色主題底色 `#0B1E33`、卡片 `#102B48`。程式碼區塊兩種主題都是海軍藍底。
-字體是 本機自託管之 Uncut Sans（SIL OFL-1.1，置於 `assets/fonts/`，不連 Google Fonts CDN），中文走系統字（PingFang TC、Noto Sans TC、微軟正黑體）。
-反覆出現的細節是左側 4px 的琥珀色條：hero 文字區、下載頁標題、狀態卡與核心能力卡。
+首頁以深炭綠工程藍圖呈現 v0.6.0 pre-GA 五層隔離與 QEMU OVMF 驗證範圍，下方銜接工業白紙規格表。桌機左緣的工程座標會隨章節高亮，窄視口或高度不超過 540px 時改用底緣單行導覽。
+首頁與架構頁可點選 L1–L5，或用 Enter、空白鍵、方向鍵、Home 與 End 切換。外部 JS 更新 `data-focus-layer`，由 CSS 沿 Y 軸拆解剖面，再透過 Canvas 示意由 L1 到 L5 的系統關係。啟用減少動態效果時，剖面維持靜態，點選仍可高亮。
+
+QR SVG 的原始樣式屬性以精確 SHA-256 雜湊列入 `style-src-attr`，其他行內樣式仍受 CSP 封鎖。
 
 `assets/brand/` 的檔案全部來自 Codex 的 C1 輸出，不要手改幾何：
 
@@ -70,20 +70,16 @@ python3 scripts/tests/website-jsonld.py
 | `og.png` | `png/final-duduclaw-os-social.png` | 1200×630 社群卡：先縮成 1260×630，再拿掉文字區與貓之間 60px 的空白欄，左右邊距維持一致 |
 | `icon-192.png`、`icon-512.png` | `png/duduclaw-os/avatar-1024.png` | manifest 圖示 |
 
-頁面上的 logo 是 inline SVG：`<svg class="brand-mark"><use href="#mark-os"></use></svg>`，
-ink 層填 `var(--logo-ink)`（淺色海軍藍、深色米白），琥珀層固定不變。「OS」以文字寫在 wordmark 裡，貓不重畫。
-
-舊的緋紅摺紙貓、3D 貓、走路貓、`lab/` 驗收頁、hero WebGL 色塊、影子工作區的粒子示範與捲動進度條都已移除
-（C1 規範：不留吉祥物動畫、不用漸層與光暈、動態只用 150–200ms 的透明度與位移）。要找回舊實作請看 git 歷史。
+頁面透過 `<use href="#mark-os">` 參照品牌符號，標誌使用單色。
 
 ## 截圖的格式與裁切
 
 每張截圖都出三種格式，`<picture>` 由上而下試 AVIF、WebP，最後才是 PNG，
 所以舊瀏覽器仍然拿得到圖。桌面版一律 1280×800。
 
-截圖資產另保留一組直式細部裁切（640×670）：`home-desktop-mobile`、`home-dark-mobile` 用於首頁圖集的淺／深色首頁分頁，
+截圖資產另保留一組直式細部裁切（640×670）：`home-desktop-mobile`、`home-dark-mobile` 用於架構頁 QEMU 圖集的淺／深色首頁分頁，
 600px 以下顯示交辦列與 Dock 的細部裁切，桌機呈現完整 1280×800 桌面，其餘分頁保持完整畫面。
-`launcher-mobile` 是首頁 hero 右側的產品畫面，取 `launcher.png` 的 `(400, 130)–(1040, 800)`，讓交辦面板置中，各種寬度都用這張。
+`launcher-mobile` 保留 Launcher 的直式資產，裁切自 `launcher.png` 的 `(400, 130)–(1040, 800)`。
 
 換截圖時三種格式都要重出，尺寸寫進 `width` / `height` 屬性避免版面跳動。
 
@@ -101,9 +97,9 @@ AVIF 用 `avifenc -q 60 -s 4`。
 
 ## 互動與腳本
 
-介面互動由 `assets/js/site.js` 負責：主題切換、手機導覽、桌面圖集分頁、複製按鈕、捲動進場、
-下載頁篩選，以及捲動後在導覽列下緣加一條細線。另載入同源初始化腳本 `plausible-init.js` 與外部 Plausible 單站腳本（`https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js`）進行無 Cookie 流量統計。關掉 JavaScript 時頁面內容與下載連結完全不受影響。
-動態只有進場的 200ms 淡入位移與連結卡圖示的 150ms 位移，`prefers-reduced-motion: reduce` 時全部關閉。
+`assets/js/site.js` 負責桌面圖集分頁、複製按鈕與下載篩選。`assets/js/os-interactive.js` 負責章節座標、剖面拆解、Canvas 信任鏈訊號與硬體矩陣篩選。關閉 JavaScript 時仍可閱讀所有規格與下載映像。
+
+頁面透過同源 `plausible-init.js` 與 Plausible 單站腳本進行無 Cookie 流量統計。
 
 ## 本機預覽
 
@@ -116,7 +112,7 @@ python3 -m http.server 8000
 
 檢查清單：
 
-- 淺色與深色主題各走一次（右上角切換鈕，選擇會存在 `localStorage`）
+- 檢查深色藍圖、白紙規格表、手機章節導覽及減少動態效果
 - 桌機 1440px 與手機 390px 兩種寬度
 - 關掉 JavaScript 再看一次下載頁，六個資產應該全部看得到（篩選器會整組隱藏）
 - 用鍵盤走一次：Tab 到「跳到主要內容」、桌面分頁用左右方向鍵切換、FAQ 用 Enter／Space 展開

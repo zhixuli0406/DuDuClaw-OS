@@ -159,7 +159,10 @@ export function writePlatformSourceInfo(provenance, destPath = SOURCE_INFO_JSON)
 }
 
 /** Platform pages inside SECTIONS that stay off this public site. */
-const EXCLUDED_PLATFORM_IDS = new Set(['guides/white-label']);
+export const EXCLUDED_PLATFORM_IDS = new Set([
+  'guides/white-label',
+  'guides/desktop-unblock',
+]);
 
 /**
  * Platform-repo pages whose OS version statements lag behind DuDuClaw OS v1.0.0 GA
@@ -780,6 +783,28 @@ export function stripUnreleasedChangelogSections(body) {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
 }
 
+/**
+ * Remove direct email addresses (`info@dudustudio.monster` / `mailto:`) from
+ * the public synced os/security docs pages across all locales while preserving
+ * GitHub Private Vulnerability Reporting and the statutory privacy disclosure link.
+ */
+export function sanitizePublicSecurityDoc(body) {
+  let out = body.replace(/\r\n/g, '\n');
+  out = out.replace(
+    /###\s+Alternative:\s*Email[\s\S]*?(?=\n###\s|\n##\s|$)/i,
+    [
+      '### Statutory Disclosure Channel',
+      '',
+      'For statutory privacy or legal compliance notices when GitHub Private Vulnerability Reporting is unavailable, use the official disclosure channels published on the [Dudu Technology Ltd. Privacy Policy](https://www.dudustudio.monster/privacy.html).',
+      '',
+    ].join('\n'),
+  );
+  out = out.replace(/mailto:info@dudustudio\.monster/gi, 'https://www.dudustudio.monster/privacy.html');
+  out = out.replace(/\*\*info@dudustudio\.monster\*\*/gi, '[Dudu Technology Ltd. Privacy Policy](https://www.dudustudio.monster/privacy.html)');
+  out = out.replace(/info@dudustudio\.monster/gi, 'https://www.dudustudio.monster/privacy.html');
+  return out;
+}
+
 function main() {
   const provenance = verifyApprovedPlatformSource(PLATFORM_DOCS);
   writePlatformSourceInfo(provenance, SOURCE_INFO_JSON);
@@ -811,7 +836,9 @@ function main() {
     const effectiveBody =
       p.id === 'os/changelog'
         ? stripUnreleasedChangelogSections(stripEmptyUnreleasedSection(body))
-        : body;
+        : p.id === 'os/security'
+          ? sanitizePublicSecurityDoc(body)
+          : body;
     const transformed = transformLinks(effectiveBody, {
       sourceFile: p.source,
       outFile,

@@ -209,8 +209,8 @@
               <td data-label="是否傳輸個人資料或設定 Cookie">無 Cookie、不跨站追蹤、不留存個人識別資料（PII）；請求傳輸當下 Plausible 僅暫時處理 IP 位址與 User-Agent 以計算每日匿名雜湊（不保存原始 IP），並記錄頁面網址、來源（Referrer）與 UTM 參數</td>
             </tr>
             <tr>
-              <th scope="row">四層 UTM 參數透傳</th>
-              <td data-label="實作方式與存放位置">僅於記憶體中讀取網址列 <code>utm_source</code> / <code>utm_medium</code> / <code>utm_campaign</code> / <code>utm_content</code> 並附於合法跨站／總經銷連結（排除 GitHub 與法務頁）</td>
+              <th scope="row">五鍵 UTM 參數透傳</th>
+              <td data-label="實作方式與存放位置">僅於記憶體中讀取網址列 <code>utm_source</code> / <code>utm_medium</code> / <code>utm_campaign</code> / <code>utm_content</code> / <code>utm_term</code>，並透傳至站內下載／導覽連結與合法跨站／總經銷連結（排除 GitHub 與法務頁）</td>
               <td data-label="是否傳輸個人資料或設定 Cookie">不寫入 Cookie、不寫入 <code>localStorage</code> 或 <code>sessionStorage</code></td>
             </tr>
             <tr>

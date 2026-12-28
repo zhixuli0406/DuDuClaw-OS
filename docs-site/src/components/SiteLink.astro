@@ -47,6 +47,7 @@ const OS_REPO = 'https://github.com/zhixuli0406/DuDuClaw-OS';
 <a
   class="site-link"
   href={mainSite}
+  data-placement="docs_header"
   data-track-event="docs_nav_site"
   data-track-props={JSON.stringify({ placement: 'docs_header', target: 'main_site', lang: locale })}
 >
@@ -63,6 +64,7 @@ const OS_REPO = 'https://github.com/zhixuli0406/DuDuClaw-OS';
 <a
   class="site-link site-link-plain site-link-download"
   href={downloadUrl}
+  data-placement="docs_header"
   data-track-event="cta_primary_click"
   data-track-props={JSON.stringify({ placement: 'docs_header', target: 'download_page', lang: locale })}
 >
@@ -111,8 +113,10 @@ const OS_REPO = 'https://github.com/zhixuli0406/DuDuClaw-OS';
   .site-link {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 0.35rem;
-    padding: 0.35rem 0.7rem;
+    min-height: 44px;
+    padding: 0.45rem 0.85rem;
     border: 1px solid var(--sl-color-hairline);
     border-radius: 999px;
     color: var(--sl-color-gray-2);
@@ -137,6 +141,8 @@ const OS_REPO = 'https://github.com/zhixuli0406/DuDuClaw-OS';
   }
 
   .site-link-download {
+    min-width: 44px;
+    min-height: 44px;
     color: var(--sl-color-text-accent);
     border-color: var(--ddc-accent-line);
     background: var(--ddc-accent-soft);
@@ -158,20 +164,27 @@ const OS_REPO = 'https://github.com/zhixuli0406/DuDuClaw-OS';
   }
 
   @media (max-width: 50rem) {
+    .site-link,
+    .site-link-download {
+      min-width: 44px;
+      min-height: 44px;
+    }
+
     .site-link-plain,
     .site-icon {
       margin-inline-start: 0;
     }
   }
 
-  /* Same shape as the main site's header GitHub button (website/ .icon-btn):
-     a 40px square, monoline icon, no border, muted until hover. */
+  /* Monoline GitHub icon button sized to >= 44px touch target across viewports. */
   .site-icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
     margin-inline-start: 0.3rem;
     border-radius: var(--ddc-radius-btn);
     color: var(--sl-color-gray-3);

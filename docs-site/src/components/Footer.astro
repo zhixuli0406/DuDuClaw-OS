@@ -23,6 +23,7 @@ const copy = {
     outbound:
       'OS 預設外連端點：GitHub Releases（映像與 A/B 更新）、Flathub 線上安裝，以及商業授權模式下之控制平面（api.duduclaw.dudustudio.monster）；開源模式不強制外連。',
     trademark: 'Linux® 是 Linus Torvalds 的註冊商標',
+    download: '下載映像',
     duduclaw: 'DuDuClaw 平台',
     vettalon: 'Vettalon',
     privacy: '隱私權政策',
@@ -39,6 +40,7 @@ const copy = {
     outbound:
       'Default OS outbound endpoints: GitHub Releases (images & A/B updates), Flathub online installs, and the control plane under commercial licensing mode (api.duduclaw.dudustudio.monster); open-source mode does not enforce mandatory outbound connections.',
     trademark: 'Linux® is the registered trademark of Linus Torvalds',
+    download: 'Download',
     duduclaw: 'DuDuClaw',
     vettalon: 'Vettalon',
     privacy: 'Privacy Policy',
@@ -55,6 +57,7 @@ const copy = {
     outbound:
       'OS の既定外部通信先：GitHub Releases（イメージ・A/B 更新）、Flathub オンラインインストール、および商用ライセンスモード時のコントロールプレーン（api.duduclaw.dudustudio.monster）。オープンソースモードでは外部通信を強制しません。',
     trademark: 'Linux® は Linus Torvalds の登録商標です',
+    download: 'ダウンロード',
     duduclaw: 'DuDuClaw プラットフォーム',
     vettalon: 'Vettalon',
     privacy: 'プライバシーポリシー',
@@ -97,11 +100,35 @@ const c = copy[locale];
   <p class="ddc-footer-legal">
     <span>{c.copyright}</span>
     <span>{c.trademark}</span>
-    <a href="https://duduclaw.dudustudio.monster/" rel="noopener">{c.duduclaw}</a>
-    <a href="https://vettalon.dudustudio.monster/" rel="noopener">{c.vettalon}</a>
-    <a href={`${mainSite}privacy.html`}>{c.privacy}</a>
-    <a href="https://www.dudustudio.monster/terms.html" rel="noopener">{c.terms}</a>
-    <a href="https://www.dudustudio.monster/" rel="noopener">{c.corporate}</a>
+    <a
+      href={`${mainSite}download.html`}
+      data-placement="docs_footer"
+      data-track-event="cta_primary_click"
+      data-track-props={JSON.stringify({ placement: 'docs_footer', target: 'download_page', lang: locale })}
+    >{c.download}</a>
+    <a
+      href="https://duduclaw.dudustudio.monster/"
+      rel="noopener"
+      data-placement="docs_footer"
+      data-track-event="cross_site_nav"
+      data-track-props={JSON.stringify({ target_site: 'duduclaw', placement: 'docs_footer', lang: locale })}
+    >{c.duduclaw}</a>
+    <a
+      href="https://vettalon.dudustudio.monster/"
+      rel="noopener"
+      data-placement="docs_footer"
+      data-track-event="cross_site_nav"
+      data-track-props={JSON.stringify({ target_site: 'vettalon', placement: 'docs_footer', lang: locale })}
+    >{c.vettalon}</a>
+    <a href={`${mainSite}privacy.html`} data-utm-skip="true">{c.privacy}</a>
+    <a href="https://www.dudustudio.monster/terms.html" rel="noopener" data-utm-skip="true">{c.terms}</a>
+    <a
+      href="https://www.dudustudio.monster/"
+      rel="noopener"
+      data-placement="docs_footer"
+      data-track-event="cross_site_nav"
+      data-track-props={JSON.stringify({ target_site: 'company', placement: 'docs_footer', lang: locale })}
+    >{c.corporate}</a>
   </p>
 </div>
 

@@ -27,7 +27,9 @@ import {
 import {
   APPROVED_PLATFORM_COMMITS,
   APPROVED_PLATFORM_SECTION_TREES,
+  EXCLUDED_PLATFORM_IDS,
   collectPlatformPages,
+  sanitizePublicSecurityDoc,
   verifyApprovedPlatformSource,
   writePlatformSourceInfo,
 } from '../../docs-site/scripts/sync-docs.mjs';
@@ -126,8 +128,11 @@ function createMinimalValidSite(siteDir, tmpRoot, { docsBase = '/docs' } = {}) {
     `<link rel="stylesheet" href="${normBase}/_astro/common.css">`,
     '<script async src="https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js"></script>',
     `<script src="${rootPrefix}/plausible-init.js"></script>`,
+    `<script defer src="${rootPrefix}/assets/js/analytics-events.js"></script>`,
     `<script src="${normBase}/_astro/inline-abc.js"></script>`,
-    '</head><body><main><h1>Docs</h1></main></body></html>',
+    '</head><body><header>',
+    `<a class="site-link site-link-plain site-link-download" href="${rootPrefix}/download.html" data-track-event="cta_primary_click" data-track-props='{"placement":"docs_header","target":"download_page"}'>Download</a>`,
+    '</header><main><h1>Docs</h1></main></body></html>',
   ].join('');
   fs.writeFileSync(path.join(siteDir, 'docs', 'index.html'), docsPage);
   fs.writeFileSync(path.join(siteDir, 'docs', 'en', 'index.html'), docsPage);
@@ -139,6 +144,7 @@ function createMinimalValidSite(siteDir, tmpRoot, { docsBase = '/docs' } = {}) {
     `<link rel="stylesheet" href="${normBase}/_astro/common.css">`,
     '<script async src="https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js"></script>',
     `<script src="${rootPrefix}/plausible-init.js"></script>`,
+    `<script defer src="${rootPrefix}/assets/js/analytics-events.js"></script>`,
     '</head><body><h1>404</h1></body></html>',
   ].join('');
   fs.writeFileSync(path.join(siteDir, 'docs', '404.html'), page404);
@@ -370,6 +376,24 @@ test('sync-docs rejects unapproved git commits and missing/empty sections fail-c
       () => collectPlatformPages(emptySection, { allowUnpinned: true }),
       /required whitelisted platform docs section is empty: features/,
     );
+
+    // Excluded internal guides (desktop-unblock & white-label) must never enter public docs across all locales
+    assert.equal(EXCLUDED_PLATFORM_IDS.has('guides/desktop-unblock'), true);
+    const exclDocs = path.join(tmp, 'excluded-docs');
+    for (const s of ['features', 'guides', 'architecture', 'spec', 'api']) {
+      fs.mkdirSync(path.join(exclDocs, s, 'zh-TW'), { recursive: true });
+      fs.mkdirSync(path.join(exclDocs, s, 'ja-JP'), { recursive: true });
+      fs.writeFileSync(path.join(exclDocs, s, '01-demo.md'), '# Demo\n');
+    }
+    fs.writeFileSync(path.join(exclDocs, 'guides', 'desktop-unblock.md'), '# Unblock\nClick More info -> Run anyway.\n');
+    fs.writeFileSync(path.join(exclDocs, 'guides', 'zh-TW', 'desktop-unblock.md'), '# 解除阻塞\n請按其他資訊後按仍要執行。\n');
+    fs.writeFileSync(path.join(exclDocs, 'guides', 'ja-JP', 'desktop-unblock.md'), '# 解除\nSmartScreen でこのまま実行。\n');
+    const collected = collectPlatformPages(exclDocs, { allowUnpinned: true });
+    assert.equal(
+      collected.some((p) => p.id === 'guides/desktop-unblock'),
+      false,
+      'guides/desktop-unblock must be excluded across all locales',
+    );
   });
 });
 
@@ -489,6 +513,57 @@ test('site-provenance and verify-site-bundle bind bundleDigest, reject post-buil
       () => runBundleGate(validSubpath, { DOCS_BASE: '/DuDuClaw-OS/docs', MIN_LOCALE_DOCS_PAGES: '2' }),
       /locale zh-TW has only 1 docs pages/,
     );
+
+    // 9. Refuses when a docs page omits external analytics-events.js
+    const enDocsPath = path.join(validSubpath, 'docs', 'en', 'index.html');
+    const savedEnDocs = fs.readFileSync(enDocsPath, 'utf8');
+    fs.writeFileSync(
+      enDocsPath,
+      savedEnDocs.replace('<script defer src="/DuDuClaw-OS/assets/js/analytics-events.js"></script>', ''),
+    );
+    stampValidProvenance(validSubpath, tmp);
+    assert.throws(
+      () => runBundleGate(validSubpath, { DOCS_BASE: '/DuDuClaw-OS/docs' }),
+      /missing same-origin assets\/js\/analytics-events\.js|docs HTML missing external analytics-events\.js/,
+    );
+
+    // 10. Refuses when a docs page omits tracked SiteLink download CTA
+    fs.writeFileSync(enDocsPath, savedEnDocs.replace('data-track-event="cta_primary_click"', ''));
+    stampValidProvenance(validSubpath, tmp);
+    assert.throws(
+      () => runBundleGate(validSubpath, { DOCS_BASE: '/DuDuClaw-OS/docs' }),
+      /missing tracked SiteLink download CTA/,
+    );
+    fs.writeFileSync(enDocsPath, savedEnDocs);
+    stampValidProvenance(validSubpath, tmp);
+
+    // 11. Refuses Windows SmartScreen bypass wording across ANY public HTML (zh-TW / en / ja)
+    for (const phrase of [
+      'Click More info and then Run anyway to install.',
+      '請點選「其他資訊」再按「仍要執行」繼續安裝。',
+      'SmartScreen が表示されたら詳細情報からこのまま実行をクリック。',
+    ]) {
+      fs.writeFileSync(enDocsPath, savedEnDocs.replace('<h1>Docs</h1>', `<h1>Docs</h1><p>${phrase}</p>`));
+      stampValidProvenance(validSubpath, tmp);
+      assert.throws(
+        () => runBundleGate(validSubpath, { DOCS_BASE: '/DuDuClaw-OS/docs' }),
+        /Windows SmartScreen bypass wording found/,
+      );
+    }
+    fs.writeFileSync(enDocsPath, savedEnDocs);
+    stampValidProvenance(validSubpath, tmp);
+
+    // 12. Refuses leaked /docs/guides/desktop-unblock route
+    const leakedDir = path.join(validSubpath, 'docs', 'guides', 'desktop-unblock');
+    fs.mkdirSync(leakedDir, { recursive: true });
+    fs.writeFileSync(path.join(leakedDir, 'index.html'), savedEnDocs);
+    stampValidProvenance(validSubpath, tmp);
+    assert.throws(
+      () => runBundleGate(validSubpath, { DOCS_BASE: '/DuDuClaw-OS/docs' }),
+      /excluded internal docs route leaked/,
+    );
+    fs.rmSync(path.join(validSubpath, 'docs', 'guides'), { recursive: true, force: true });
+    stampValidProvenance(validSubpath, tmp);
   });
 });
 
@@ -669,6 +744,187 @@ test('docs Search.astro and analytics-events.js fire docs_search_open for both b
     { name: 'docs_search_open', props: { lang: 'zh-TW', trigger: 'button' } },
     { name: 'docs_search_open', props: { lang: 'zh-TW', trigger: 'shortcut' } },
   ]);
+});
+
+test('analytics-events.js passes all 5 UTM keys in memory (including standalone utm_content), decorates /download.html and cross-site links, tracks /docs/* clicks without cookies/storage, and SiteLink/custom.css enforce 44px touch targets', () => {
+  const analyticsJs = fs.readFileSync(
+    path.join(REPO_ROOT, 'website', 'assets', 'js', 'analytics-events.js'),
+    'utf8',
+  );
+  const analyticsCodeOnly = analyticsJs.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(analyticsCodeOnly, /document\.cookie|localStorage|sessionStorage/);
+
+  function runScenario({ search, pathname = '/docs/', lang = 'zh-TW', links = [] }) {
+    const listeners = new Map();
+    const tracked = [];
+    const anchors = links.map((spec) => {
+      const attrs = { ...(spec.attrs || {}), href: spec.href };
+      const node = {
+        get href() {
+          return attrs.href;
+        },
+        set href(v) {
+          attrs.href = v;
+        },
+        getAttribute(name) {
+          return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
+        },
+        setAttribute(name, value) {
+          attrs[name] = String(value);
+        },
+        closest(selector) {
+          if (selector === '[data-track-event]' && attrs['data-track-event']) return node;
+          if (selector === 'a[href]' && attrs.href) return node;
+          return null;
+        },
+      };
+      return node;
+    });
+
+    const mockDocument = {
+      readyState: 'complete',
+      documentElement: {
+        getAttribute(name) {
+          if (name === 'lang') return lang;
+          return null;
+        },
+      },
+      body: {
+        hasAttribute() {
+          return false;
+        },
+      },
+      querySelectorAll(selector) {
+        return selector === 'a[href]' ? anchors : [];
+      },
+      querySelector() {
+        return null;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+    };
+
+    const mockWindow = {
+      location: {
+        href: `https://os.duduclaw.dudustudio.monster${pathname}${search}`,
+        pathname,
+        hostname: 'os.duduclaw.dudustudio.monster',
+        search,
+      },
+      plausible(name, opts) {
+        tracked.push({ name, props: opts?.props ? { ...opts.props } : null });
+      },
+    };
+
+    vm.runInNewContext(analyticsJs, {
+      window: mockWindow,
+      document: mockDocument,
+      URL,
+      URLSearchParams,
+      setTimeout,
+    });
+
+    const click = (anchor) => {
+      for (const fn of listeners.get('click') || []) {
+        fn({ target: anchor });
+      }
+    };
+
+    return { anchors, tracked, click };
+  }
+
+  // 1. All 5 UTM keys propagated on /docs/ -> /download.html and cross-site links; GitHub & privacy stay clean
+  const full = runScenario({
+    search: '?utm_source=test&utm_medium=organic&utm_campaign=q4&utm_content=docs_probe&utm_term=yocto_os',
+    links: [
+      {
+        href: '/download.html',
+        attrs: {
+          'data-placement': 'docs_header',
+          'data-track-event': 'cta_primary_click',
+          'data-track-props': '{"placement":"docs_header","target":"download_page","lang":"zh-TW"}',
+        },
+      },
+      {
+        href: 'https://duduclaw.dudustudio.monster/',
+        attrs: {
+          'data-placement': 'docs_header',
+          'data-track-event': 'cross_site_nav',
+          'data-track-props': '{"target_site":"duduclaw","placement":"docs_header","lang":"zh-TW"}',
+        },
+      },
+      {
+        href: 'https://github.com/zhixuli0406/DuDuClaw-OS/releases',
+        attrs: {},
+      },
+      {
+        href: '/privacy.html',
+        attrs: {},
+      },
+    ],
+  });
+
+  assert.equal(
+    full.anchors[0].href,
+    '/download.html?utm_source=test&utm_medium=organic&utm_campaign=q4&utm_content=docs_probe&utm_term=yocto_os',
+  );
+  assert.equal(
+    full.anchors[1].href,
+    'https://duduclaw.dudustudio.monster/?utm_source=test&utm_medium=organic&utm_campaign=q4&utm_content=docs_probe&utm_term=yocto_os',
+  );
+  assert.equal(full.anchors[2].href, 'https://github.com/zhixuli0406/DuDuClaw-OS/releases');
+  assert.equal(full.anchors[3].href, '/privacy.html');
+
+  full.click(full.anchors[0]);
+  full.click(full.anchors[1]);
+  full.click(full.anchors[2]);
+  assert.deepEqual(full.tracked, [
+    { name: 'cta_primary_click', props: { placement: 'docs_header', target: 'download_page', lang: 'zh-TW' } },
+    { name: 'cross_site_nav', props: { target_site: 'duduclaw', placement: 'docs_header', lang: 'zh-TW' } },
+    { name: 'outbound_github', props: { placement: 'docs_content', section: 'index', lang: 'zh-TW' } },
+  ]);
+
+  // 2. Standalone utm_content is preserved on both /download.html and cross-site links (with utm_source fallback)
+  const standalone = runScenario({
+    search: '?utm_content=docs_probe',
+    pathname: '/docs/en/guides/mcp-bridge/',
+    lang: 'en',
+    links: [
+      { href: '/download.html', attrs: { 'data-placement': 'docs_header' } },
+      { href: 'https://vettalon.dudustudio.monster/', attrs: { 'data-placement': 'docs_header' } },
+    ],
+  });
+  assert.equal(standalone.anchors[0].href, '/download.html?utm_content=docs_probe');
+  const vettalonUrl = new URL(standalone.anchors[1].href);
+  assert.equal(vettalonUrl.searchParams.get('utm_content'), 'docs_probe');
+  assert.equal(vettalonUrl.searchParams.get('utm_source'), 'duduclaw_os_docs');
+
+  // 3. SiteLink.astro and docs-site custom.css enforce 44px touch targets and tracked download entry
+  const siteLinkAstro = fs.readFileSync(
+    path.join(REPO_ROOT, 'docs-site', 'src', 'components', 'SiteLink.astro'),
+    'utf8',
+  );
+  assert.match(siteLinkAstro, /site-link-download/);
+  assert.match(siteLinkAstro, /data-track-event="cta_primary_click"/);
+  assert.match(siteLinkAstro, /min-height:\s*44px/);
+
+  const customCss = fs.readFileSync(
+    path.join(REPO_ROOT, 'docs-site', 'src', 'styles', 'custom.css'),
+    'utf8',
+  );
+  assert.match(customCss, /--sl-menu-button-size:\s*2\.75rem/);
+  assert.match(customCss, /starlight-menu-button button[\s\S]*min-width:\s*44px/);
+  assert.match(customCss, /min-height:\s*44px/);
+
+  // 4. Public /docs/*/os/security/ sanitizer removes info@ and mailto: leaks
+  const sanitized = sanitizePublicSecurityDoc(
+    '## Reporting\n\n### Alternative: Email\n\nSend an email to **info@dudustudio.monster** or mailto:info@dudustudio.monster.\n\n## Scope\n',
+  );
+  assert.doesNotMatch(sanitized, /info@|mailto:/i);
+  assert.match(sanitized, /https:\/\/www\.dudustudio\.monster\/privacy\.html/);
+  assert.match(sanitized, /## Scope/);
 });
 
 const WEBSITE_VALIDATOR = path.join(REPO_ROOT, 'scripts', 'tests', 'website-jsonld.py');

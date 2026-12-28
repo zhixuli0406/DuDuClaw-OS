@@ -71,7 +71,7 @@ if (( html_count < MIN_HTML_PAGES )); then
   exit 1
 fi
 
-for page in "index.html" "architecture.html" "hardware.html" "download.html" "privacy.html" "docs/index.html" "docs/404.html"; do
+for page in "index.html" "architecture.html" "hardware.html" "download.html" "privacy.html" "docs/index.html" "docs/en/index.html" "docs/ja/index.html" "docs/404.html"; do
   if ! grep -Fq 'https://plausible.io/js/pa-em1GzaJ2tKQDemmm0Ac5j.js' "$SITE_DIR/$page"; then
     echo "verify-site-bundle: missing Plausible script in $page" >&2
     exit 1
@@ -79,6 +79,35 @@ for page in "index.html" "architecture.html" "hardware.html" "download.html" "pr
   if ! grep -Fq 'plausible-init.js' "$SITE_DIR/$page"; then
     echo "verify-site-bundle: missing same-origin plausible-init.js in $page" >&2
     exit 1
+  fi
+  if ! grep -Fq 'assets/js/analytics-events.js' "$SITE_DIR/$page"; then
+    echo "verify-site-bundle: missing same-origin assets/js/analytics-events.js in $page" >&2
+    exit 1
+  fi
+done
+
+for docs_page in "docs/index.html" "docs/en/index.html" "docs/ja/index.html"; do
+  if ! grep -Fq 'site-link-download' "$SITE_DIR/$docs_page" || \
+     ! grep -Fq 'download.html' "$SITE_DIR/$docs_page" || \
+     ! grep -Fq 'data-track-event="cta_primary_click"' "$SITE_DIR/$docs_page"; then
+    echo "verify-site-bundle: missing tracked SiteLink download CTA in $docs_page" >&2
+    exit 1
+  fi
+done
+
+for excluded_docs in "docs/guides/desktop-unblock" "docs/en/guides/desktop-unblock" "docs/ja/guides/desktop-unblock"; do
+  if [[ -e "$SITE_DIR/$excluded_docs" ]]; then
+    echo "verify-site-bundle: excluded internal docs route leaked into $SITE_DIR/$excluded_docs" >&2
+    exit 1
+  fi
+done
+
+for sec_page in "docs/os/security/index.html" "docs/en/os/security/index.html" "docs/ja/os/security/index.html"; do
+  if [[ -f "$SITE_DIR/$sec_page" ]]; then
+    if grep -Eiq 'info@|mailto:' "$SITE_DIR/$sec_page"; then
+      echo "verify-site-bundle: email or mailto leak found in $sec_page" >&2
+      exit 1
+    fi
   fi
 done
 
@@ -194,9 +223,13 @@ function assertRegularNonEmptyFile(filePath) {
   return stat.isFile() && !stat.isSymbolicLink() && stat.size > 0;
 }
 
-// 2. Scan all HTML files for inline scripts, locale page counts, and JS/CSS asset references
+// 2. Scan all HTML files for inline scripts, SmartScreen bypass phrasing, docs analytics script injection, locale page counts, and JS/CSS asset references
+const SMARTSCREEN_BYPASS_RE =
+  /(?:\brun\s+anyway\b|仍要執行|仍要执行|其他資訊[\s\S]{0,40}(?:仍要)?執行|詳細資訊[\s\S]{0,40}仍要執行|詳細情報[\s\S]{0,40}(?:このまま|そのまま)?実行|smartscreen[\s\S]{0,240}(?:more\s+info|run\s+anyway|其他資訊|仍要執行|仍要执行|詳細情報|このまま実行))/iu;
 const htmlFiles = walkHtml(siteDir).sort();
 const inlineViolations = [];
+const smartscreenViolations = [];
+const missingDocsAnalytics = [];
 const missingAssets = [];
 const localeCounts = { 'zh-TW': 0, en: 0, ja: 0 };
 let checkedAssetRefs = 0;
@@ -210,6 +243,11 @@ for (const file of htmlFiles) {
     inlineViolations.push(`${relPosix} (${foundInline.length})`);
   }
 
+  const bypassMatch = html.match(SMARTSCREEN_BYPASS_RE);
+  if (bypassMatch) {
+    smartscreenViolations.push(`${relPosix} (${bypassMatch[0].replace(/\s+/gu, ' ').slice(0, 60)})`);
+  }
+
   if (relPosix.startsWith('docs/') && relPosix !== 'docs/404.html') {
     const docsRel = relPosix.slice('docs/'.length);
     if (docsRel === 'en/index.html' || docsRel.startsWith('en/')) localeCounts.en += 1;
@@ -217,12 +255,16 @@ for (const file of htmlFiles) {
     else localeCounts['zh-TW'] += 1;
   }
 
+  let hasAnalyticsScript = false;
   for (const match of html.matchAll(ASSET_TAG_RE)) {
     const token = match[0];
     const lower = token.toLowerCase();
     let ref = null;
     if (lower.startsWith('<script')) {
       ref = readAttr(match[1] || '', 'src');
+      if (ref && /(?:^|\/)assets\/js\/analytics-events\.js(?:[?#]|$)/u.test(ref)) {
+        hasAnalyticsScript = true;
+      }
     } else if (lower.startsWith('<link')) {
       const attrs = match[2] || '';
       const rel = (readAttr(attrs, 'rel') || '').toLowerCase().split(/\s+/u);
@@ -242,10 +284,28 @@ for (const file of htmlFiles) {
       missingAssets.push(`${relPosix} -> ${ref} (missing ${path.relative(siteDir, resolved.candidate)})`);
     }
   }
+
+  if (relPosix.startsWith('docs/') && !hasAnalyticsScript) {
+    missingDocsAnalytics.push(relPosix);
+  }
 }
 
 if (inlineViolations.length > 0) {
   console.error(`verify-site-bundle: executable inline scripts found: ${inlineViolations.slice(0, 10).join(', ')}`);
+  process.exit(1);
+}
+
+if (smartscreenViolations.length > 0) {
+  console.error(
+    `verify-site-bundle: Windows SmartScreen bypass wording found (${smartscreenViolations.length}): ${smartscreenViolations.slice(0, 10).join('; ')}`,
+  );
+  process.exit(1);
+}
+
+if (missingDocsAnalytics.length > 0) {
+  console.error(
+    `verify-site-bundle: docs HTML missing external analytics-events.js (${missingDocsAnalytics.length}): ${missingDocsAnalytics.slice(0, 10).join(', ')}`,
+  );
   process.exit(1);
 }
 

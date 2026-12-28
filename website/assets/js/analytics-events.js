@@ -1,9 +1,9 @@
-/* Cookieless Plausible custom event delegation and 4-layer UTM pass-through.
+/* Cookieless Plausible custom event delegation and 5-key in-memory UTM pass-through.
    Zero cookies, zero localStorage/sessionStorage attribution, CSP-compliant. */
 (function () {
   'use strict';
 
-  var UTM_KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content'];
+  var UTM_KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'];
   var RESELLER_HOST = 'www.futurecorp.tw';
   var ECOSYSTEM_HOSTS = {
     'duduclaw.dudustudio.monster': 'duduclaw',
@@ -17,12 +17,6 @@
     'npmjs.com': true,
     'www.npmjs.com': true
   };
-  var LEGAL_PATHS = {
-    '/privacy.html': true,
-    '/terms.html': true,
-    '/en/privacy.html': true,
-    '/en/terms.html': true
-  };
 
   function sanitizeUtm(value) {
     return String(value || '')
@@ -31,16 +25,51 @@
       .slice(0, 64);
   }
 
+  function isLegalPath(pathname) {
+    var lower = String(pathname || '').toLowerCase();
+    return (
+      lower === '/privacy.html' ||
+      lower === '/terms.html' ||
+      lower.slice(-13) === '/privacy.html' ||
+      lower.slice(-11) === '/terms.html'
+    );
+  }
+
+  function isHtmlNavigationPath(pathname) {
+    var clean = String(pathname || '');
+    if (!clean || clean.charAt(clean.length - 1) === '/') return true;
+    var lastSegment = clean.slice(clean.lastIndexOf('/') + 1);
+    if (lastSegment.indexOf('.') === -1) return true;
+    return /\.html?$/i.test(lastSegment);
+  }
+
   function readInboundUtms() {
     var out = {};
     if (typeof URLSearchParams !== 'function') return out;
-    var params = new URLSearchParams(window.location.search);
+    var search = (window.location && window.location.search) || '';
+    var params = new URLSearchParams(search);
     for (var i = 0; i < UTM_KEYS.length; i += 1) {
       var key = UTM_KEYS[i];
       var clean = sanitizeUtm(params.get(key));
       if (clean) out[key] = clean;
     }
     return out;
+  }
+
+  function hasAnyUtm(utms) {
+    for (var i = 0; i < UTM_KEYS.length; i += 1) {
+      if (utms[UTM_KEYS[i]]) return true;
+    }
+    return false;
+  }
+
+  function appendMissingUtms(url, inbound) {
+    for (var i = 0; i < UTM_KEYS.length; i += 1) {
+      var k = UTM_KEYS[i];
+      if (inbound[k] && !url.searchParams.has(k)) {
+        url.searchParams.set(k, inbound[k]);
+      }
+    }
   }
 
   function track(name, props) {
@@ -53,24 +82,35 @@
     }
   }
 
-  function decorateOutboundLinks(siteId, lang) {
+  function resolveHref(rawHref) {
+    if (!rawHref) return null;
+    try {
+      var base = (window.location && window.location.href) || 'https://os.duduclaw.dudustudio.monster/';
+      return new URL(rawHref, base);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function decorateLinks(siteId, lang) {
     var inbound = readInboundUtms();
-    var hasInbound = Boolean(inbound.utm_source || inbound.utm_campaign);
-    var links = document.querySelectorAll('a[href^="https://"]');
+    var hasInbound = hasAnyUtm(inbound);
+    var links = document.querySelectorAll('a[href]');
     var langSlug = sanitizeUtm(lang);
+    var currentHost = ((window.location && window.location.hostname) || '').toLowerCase();
+    var currentPath = (window.location && window.location.pathname) || '/';
 
     Array.prototype.forEach.call(links, function (anchor) {
       if (anchor.getAttribute('data-utm-skip') === 'true') return;
-      var url;
-      try {
-        url = new URL(anchor.href);
-      } catch (err) {
-        return;
-      }
+      var rawHref = (anchor.getAttribute('href') || '').trim();
+      if (!rawHref || rawHref.charAt(0) === '#') return;
+
+      var url = resolveHref(rawHref);
+      if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return;
 
       var host = url.hostname.toLowerCase();
       if (EXCLUDED_HOSTS[host]) return;
-      if (LEGAL_PATHS[url.pathname.toLowerCase()]) return;
+      if (isLegalPath(url.pathname)) return;
 
       var placement = sanitizeUtm(anchor.getAttribute('data-placement') || 'inline') || 'inline';
 
@@ -79,20 +119,28 @@
         url.searchParams.set('utm_medium', 'reseller_referral');
         url.searchParams.set('utm_campaign', inbound.utm_campaign || 'evergreen_enterprise');
         var resellerContent =
-          placement + '_' + langSlug + (inbound.utm_source ? '_from-' + inbound.utm_source : '');
+          placement +
+          '_' +
+          langSlug +
+          (inbound.utm_source
+            ? '_from-' + inbound.utm_source
+            : inbound.utm_content
+              ? '_tag-' + inbound.utm_content
+              : '');
         url.searchParams.set('utm_content', sanitizeUtm(resellerContent));
+        if (inbound.utm_term && !url.searchParams.has('utm_term')) {
+          url.searchParams.set('utm_term', inbound.utm_term);
+        }
         anchor.href = url.toString();
         return;
       }
 
       var targetSlug = ECOSYSTEM_HOSTS[host];
-      if (targetSlug && host !== window.location.hostname.toLowerCase()) {
+      if (targetSlug && host !== currentHost) {
         if (hasInbound) {
-          for (var j = 0; j < UTM_KEYS.length; j += 1) {
-            var k = UTM_KEYS[j];
-            if (inbound[k] && !url.searchParams.has(k)) {
-              url.searchParams.set(k, inbound[k]);
-            }
+          appendMissingUtms(url, inbound);
+          if (!url.searchParams.has('utm_source')) {
+            url.searchParams.set('utm_source', siteId);
           }
         } else if (!url.searchParams.has('utm_source')) {
           url.searchParams.set('utm_source', siteId);
@@ -101,6 +149,21 @@
           url.searchParams.set('utm_content', sanitizeUtm(placement + '_to_' + targetSlug));
         }
         anchor.href = url.toString();
+        return;
+      }
+
+      if (hasInbound && currentHost && host === currentHost) {
+        if (url.pathname === currentPath && url.hash) return;
+        if (!isHtmlNavigationPath(url.pathname)) return;
+        appendMissingUtms(url, inbound);
+        var nextHref = /^https?:/i.test(rawHref)
+          ? url.toString()
+          : url.pathname + url.search + url.hash;
+        if (typeof anchor.setAttribute === 'function') {
+          anchor.setAttribute('href', nextHref);
+        } else {
+          anchor.href = nextHref;
+        }
       }
     });
   }
@@ -116,6 +179,47 @@
     return sanitizeUtm(parts[0] || 'index') || 'index';
   }
 
+  function trackFallbackDocsLink(anchor, pathname, lang) {
+    var rawHref = (anchor.getAttribute && anchor.getAttribute('href')) || anchor.href || '';
+    if (!rawHref || rawHref.charAt(0) === '#') return;
+    var url = resolveHref(rawHref);
+    if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return;
+
+    var host = url.hostname.toLowerCase();
+    var currentHost = ((window.location && window.location.hostname) || '').toLowerCase();
+    var section = detectDocsSection(pathname);
+
+    if (host === 'github.com' || host === 'www.github.com') {
+      track('outbound_github', { placement: 'docs_content', section: section, lang: lang });
+      return;
+    }
+
+    if (host === RESELLER_HOST) {
+      track('outbound_reseller', { placement: 'docs_content', lang: lang });
+      return;
+    }
+
+    var targetSlug = ECOSYSTEM_HOSTS[host];
+    if (targetSlug && host !== currentHost && !isLegalPath(url.pathname)) {
+      track('cross_site_nav', {
+        target_site: targetSlug,
+        placement: 'docs_content',
+        section: section,
+        lang: lang
+      });
+      return;
+    }
+
+    if (currentHost && host === currentHost && /\/download\.html$/i.test(url.pathname)) {
+      track('cta_primary_click', {
+        placement: 'docs_content',
+        target: 'download_page',
+        section: section,
+        lang: lang
+      });
+    }
+  }
+
   function init() {
     var root = document.documentElement;
     var pathname = (window.location && window.location.pathname) || '';
@@ -125,7 +229,7 @@
     var rawLang = (root.getAttribute('lang') || '').toLowerCase();
     var lang = rawLang.indexOf('zh') === 0 ? 'zh-TW' : rawLang.indexOf('ja') === 0 ? 'ja' : 'en';
 
-    decorateOutboundLinks(siteId, lang);
+    decorateLinks(siteId, lang);
 
     var handledSearchClick = false;
     function clearHandledSearchClick() {
@@ -190,6 +294,11 @@
             return;
           }
           track('docs_search_open', { lang: lang, trigger: 'button' });
+          return;
+        }
+        var anchor = ev.target.closest('a[href]');
+        if (anchor) {
+          trackFallbackDocsLink(anchor, pathname, lang);
         }
       }
     });

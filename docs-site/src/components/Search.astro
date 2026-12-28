@@ -433,17 +433,21 @@ const indexUrl = `${base}search-index-${locale}.json`;
     button[data-open-modal] {
       display: flex;
       align-items: center;
+      justify-content: center;
       gap: 0.5rem;
       border: 0;
       background-color: transparent;
       color: var(--sl-color-gray-1);
       cursor: pointer;
-      height: 2.5rem;
+      min-width: 2.75rem;
+      min-height: 2.75rem;
+      height: 2.75rem;
       font-size: var(--sl-text-xl);
     }
 
     @media (min-width: 50rem) {
       button[data-open-modal] {
+        justify-content: flex-start;
         border: 1px solid var(--sl-color-hairline);
         border-radius: 0.5rem;
         padding-inline-start: 0.75rem;
@@ -451,6 +455,8 @@ const indexUrl = `${base}search-index-${locale}.json`;
         background-color: var(--sl-color-black);
         color: var(--sl-color-gray-2);
         font-size: var(--sl-text-sm);
+        height: 2.5rem;
+        min-height: 2.5rem;
         width: 100%;
         max-width: 22rem;
       }

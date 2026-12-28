@@ -28,6 +28,7 @@
 
   --sl-content-width: 50rem;
   --sl-text-code: 0.875rem;
+  --sl-menu-button-size: 2.75rem;
 
   --ddc-amber: #cc8b2d;
   --ddc-navy: #102b48;
@@ -349,6 +350,35 @@ starlight-menu-button button,
 }
 
 @media (max-width: 50rem) {
+  starlight-menu-button button,
+  button.sl-menu-button {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  site-search button[data-open-modal] {
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+  }
+
+  .expressive-code .copy button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .sl-link-button {
+    min-height: 44px;
+  }
+
+  .back-to-site a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
   .hero {
     padding-block: 1.5rem 2rem;
     gap: 1.25rem;

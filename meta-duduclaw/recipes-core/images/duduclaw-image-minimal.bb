@@ -20,6 +20,8 @@ LICENSE = "Apache-2.0"
 
 require recipes-core/images/core-image-minimal.bb
 
+inherit duduclaw-copyleft-snapshot
+
 IMAGE_FEATURES += "ssh-server-dropbear"
 
 # --- UKI + systemd-boot chain -----------------------------------------

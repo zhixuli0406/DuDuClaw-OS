@@ -42,6 +42,7 @@ LAYER = REPO_ROOT / "meta-duduclaw"
 RECIPES = LAYER / "recipes-duduclaw"
 IMAGES = LAYER / "recipes-core/images"
 DISTRO = LAYER / "conf/distro"
+COPYLEFT_CAPTURE = LAYER / "libexec/duduclaw-copyleft-snapshot.py"
 
 # Verified OpenEmbedded-Core (wrynose commit 5d1aa5c806c061a2994f4decb59016610f093213)
 # common-licenses MD5 digests.
@@ -191,6 +192,127 @@ class MockBB:
         raise RuntimeError(msg)
 
 
+class WicSnapshotTests(unittest.TestCase):
+    def test_image_complete_captures_live_dependency_rebuild(self) -> None:
+        hook_path = LAYER / "classes/duduclaw-copyleft-snapshot.bbclass"
+        hook_text = hook_path.read_text(encoding="utf-8")
+        hook = extract_bb_python_func(hook_text, "duduclaw_capture_wic_snapshot")
+        self.assertIn('IMAGE_POSTPROCESS_COMMAND:append = " duduclaw_capture_wic_snapshot"', hook_text)
+        self.assertIn('do_image_complete[file-checksums]', hook_text)
+        self.assertIn("inherit duduclaw-copyleft-snapshot", (IMAGES / "duduclaw-image-minimal.bb").read_text())
+        release_sh = (REPO_ROOT / "scripts/release-os.sh").read_text(encoding="utf-8")
+        verify_script = extract_heredoc_in_shell_func(release_sh, "verify_existing_copyleft_source_snapshot")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            stage = root / "stage"
+            deploy = root / "deploy/images/qemux86-64"
+            sources = root / "deploy/sources"
+            pkgdata = root / "pkgdata"
+            licenses = root / "deploy/licenses"
+            arch = "x86_64-duduclaw-linux"
+            pkgarch = "qemux86-64"
+            link_name = "duduclaw-image-appliance-qemux86-64.rootfs"
+            stage.mkdir()
+            deploy.mkdir(parents=True)
+            (pkgdata / "runtime").mkdir(parents=True)
+            (pkgdata / "runtime/busybox").write_text("PN: busybox\nPV: 1.37.0\nPR: r0\n")
+            archive = sources / arch / "busybox-1.37.0-r0/busybox-1.37.0-r0-patched.tar.xz"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"patched sources")
+
+            def batch(timestamp: str, contents: bytes) -> tuple[str, Path, Path, Path]:
+                stem = f"{link_name}-{timestamp}"
+                wic = stage / f"{stem}.wic"
+                wic.write_bytes(contents)
+                manifest = licenses / pkgarch / stem / "license.manifest"
+                manifest.parent.mkdir(parents=True)
+                snapshot = deploy / f"{stem}.copyleft-snapshot.json"
+                return stem, wic, manifest, snapshot
+
+            def write_manifest(path: Path) -> None:
+                path.write_text(
+                    "PACKAGE NAME: busybox\nRECIPE NAME: busybox\n"
+                    "PACKAGE VERSION: 1.37.0\nLICENSE: GPL-2.0-only\n"
+                )
+
+            def complete(stem: str) -> None:
+                data = MockData({
+                    "IMAGE_FSTYPES": "ext4 wic",
+                    "IMAGE_NAME": stem,
+                    "IMGDEPLOYDIR": str(stage),
+                    "DEPLOY_DIR_IMAGE": str(deploy),
+                    "LICENSE_DIRECTORY": str(licenses),
+                    "SSTATE_PKGARCH": pkgarch,
+                    "PKGDATA_DIR": str(pkgdata),
+                    "DEPLOY_DIR_SRC": str(sources),
+                    "TARGET_SYS": arch,
+                    "TARGET_VENDOR": "-duduclaw",
+                    "TARGET_OS": "linux",
+                    "TUNE_PKGARCH": "x86_64",
+                    "MACHINE_ARCH": pkgarch,
+                    "DUDUCLAW_COPYLEFT_SNAPSHOT_SCRIPT": str(COPYLEFT_CAPTURE),
+                })
+                run_bb_python_func(hook, str(hook_path), {"d": data, "bb": MockBB()})
+
+            old_stem, old_wic, old_manifest, old_snapshot = batch("20261225174211", b"first WIC")
+            write_manifest(old_manifest)
+            complete(old_stem)
+            old_snapshot_bytes = old_snapshot.read_bytes()
+            old_deployed_wic = deploy / old_wic.name
+            shutil.copyfile(old_wic, old_deployed_wic)
+            image_link = deploy / f"{link_name}.wic"
+            image_link.symlink_to(old_deployed_wic.name)
+
+            stem, wic, manifest, snapshot = batch("20261225175528", b"rebuilt by the Live ISO dependency")
+            with self.assertRaisesRegex(RuntimeError, "same-batch license.manifest"):
+                complete(stem)
+            manifest.symlink_to(old_manifest)
+            with self.assertRaisesRegex(RuntimeError, "same-batch license.manifest"):
+                complete(stem)
+            manifest.unlink()
+            write_manifest(manifest)
+
+            # The release verifier must fail when only the older snapshot exists.
+            def verify(wic_path: Path, snapshot_path: Path) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["python3", "-", str(wic_path), stem, str(manifest), str(sources), str(snapshot_path), arch],
+                    input=verify_script, capture_output=True, text=True,
+                )
+
+            self.assertIn("snapshot missing or invalid", verify(wic, snapshot).stderr)
+            self.assertIn("does not match", verify(wic, old_snapshot).stderr)
+            self.assertFalse(snapshot.exists())
+            archive.unlink()
+            with self.assertRaisesRegex(RuntimeError, "copyleft snapshot failed"):
+                complete(stem)
+            self.assertFalse(snapshot.exists())
+            self.assertEqual(list(deploy.glob(".*.tmp.*")), [])
+            archive.write_bytes(b"patched sources")
+
+            # do_image_complete sees the staged WIC even while the deploy link is stale.
+            complete(stem)
+            self.assertEqual(image_link.resolve(), old_deployed_wic)
+            self.assertEqual(json.loads(snapshot.read_bytes())["image_sha256"], sha256_file(wic))
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o444)
+            deployed_wic = deploy / wic.name
+            shutil.copyfile(wic, deployed_wic)
+            image_link.unlink()
+            image_link.symlink_to(deployed_wic.name)
+            verified = verify(image_link.resolve(), snapshot)
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+
+            before = snapshot.read_bytes()
+            inode = snapshot.stat().st_ino
+            complete(stem)
+            self.assertEqual(snapshot.stat().st_ino, inode)
+            wic.write_bytes(b"conflicting same-stem rebuild")
+            with self.assertRaisesRegex(RuntimeError, "immutable snapshot conflict"):
+                complete(stem)
+            self.assertEqual(snapshot.read_bytes(), before)
+            self.assertEqual(old_snapshot.read_bytes(), old_snapshot_bytes)
+            self.assertEqual(list(deploy.glob(".*.tmp.*")), [])
+
+
 class H01ShellLicenseTests(unittest.TestCase):
     """H-01 Option A: duduclaw-shell / duduclaw-native-gui GPL-3.0-or-later compliance."""
 
@@ -279,7 +401,7 @@ class H01ShellLicenseTests(unittest.TestCase):
 
     def test_release_script_manifest_driven_complete_source_enforcement(self) -> None:
         release_sh = (REPO_ROOT / "scripts/release-os.sh").read_text(encoding="utf-8")
-        capture_py = extract_heredoc_in_shell_func(release_sh, "capture_copyleft_source_snapshot")
+        capture_py = COPYLEFT_CAPTURE.read_text(encoding="utf-8")
         verify_py = extract_heredoc_in_shell_func(release_sh, "verify_existing_copyleft_source_snapshot")
         package_py = extract_heredoc_in_shell_func(release_sh, "package_same_batch_copyleft_sources")
         ast.parse(capture_py)
@@ -1956,7 +2078,7 @@ class CopyleftSevenRecipesTests(unittest.TestCase):
 
     def test_all_seven_r4_recipes_capture_verify_package_and_negative_gates(self) -> None:
         release_sh = (REPO_ROOT / "scripts/release-os.sh").read_text(encoding="utf-8")
-        capture_py = extract_heredoc_in_shell_func(release_sh, "capture_copyleft_source_snapshot")
+        capture_py = COPYLEFT_CAPTURE.read_text(encoding="utf-8")
         verify_py = extract_heredoc_in_shell_func(release_sh, "verify_existing_copyleft_source_snapshot")
         package_py = extract_heredoc_in_shell_func(release_sh, "package_same_batch_copyleft_sources")
 

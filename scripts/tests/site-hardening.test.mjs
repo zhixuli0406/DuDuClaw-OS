@@ -595,7 +595,7 @@ test('spec sheet preserves all 11 legacy bookmarks and embedded versus standalon
       `expected legacy anchor #${id} in website/index.html`,
     );
   }
-  assert.match(indexHtml, /desktop-v1\.89\.0/);
+  assert.match(indexHtml, /href="https:\/\/github\.com\/zhixuli0406\/DuDuClaw\/releases\/tag\/desktop-v1\.89\.1"/);
   assert.match(indexHtml, /1\.88\.0/);
 });
 

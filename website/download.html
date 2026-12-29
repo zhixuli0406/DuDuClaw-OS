@@ -158,10 +158,17 @@
       <div class="status-panel bar">
         <h2 id="notes-title">下載前須知</h2>
         <p>請先備份目標碟。Live ISO 為未簽安裝環境，目標碟 WIC 的信任鏈已於 QEMU OVMF 驗證，實體機仍待覆核。</p>
+        <p>在既有系統上獨立安裝 DuDuClaw，可下載<a href="https://github.com/zhixuli0406/DuDuClaw/releases/tag/v1.89.1" rel="noopener">核心 <code>v1.89.1</code></a>。<a href="https://github.com/zhixuli0406/DuDuClaw/releases/tag/desktop-v1.89.1" rel="noopener">桌面版 <code>desktop-v1.89.1</code></a> 提供以下安裝檔。</p>
+        <ul class="status-list">
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw/releases/download/desktop-v1.89.1/DuDuClaw_1.89.1_aarch64.dmg" rel="noopener">macOS Apple Silicon（DMG）</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw/releases/download/desktop-v1.89.1/DuDuClaw_1.89.1_x64.dmg" rel="noopener">macOS Intel（DMG）</a></li>
+          <li><a href="https://github.com/zhixuli0406/DuDuClaw/releases/download/desktop-v1.89.1/DuDuClaw_1.89.1_x64_en-US.msi" rel="noopener">Windows x64（MSI）</a></li>
+          <li>Linux x64（<a href="https://github.com/zhixuli0406/DuDuClaw/releases/download/desktop-v1.89.1/DuDuClaw_1.89.1_amd64.AppImage" rel="noopener">AppImage</a>、<a href="https://github.com/zhixuli0406/DuDuClaw/releases/download/desktop-v1.89.1/DuDuClaw_1.89.1_amd64.deb" rel="noopener">DEB</a>）</li>
+        </ul>
         <details>
           <summary>查看版本、韌體與升級限制</summary>
           <ul class="status-list">
-          <li><strong>OS 映像與獨立平台版本區分</strong>：本頁提供之 DuDuClaw OS <code>v0.6.0</code> 映像內嵌平台版本為 <code>1.88.0</code>；獨立 DuDuClaw 平台已正式發布 <code>v1.89.0</code>（本站文件同步自 <code>v1.89.0</code>），平台 <code>v1.89.0</code> 新增功能尚未進入 <code>v0.6.0</code> 映像。</li>
+          <li><strong>OS 映像與獨立平台版本區分</strong>：DuDuClaw OS <code>v0.6.0</code> 映像內嵌平台 <code>1.88.0</code>。本站平台文件釘選至 <code>v1.89.0</code>，該版新增功能尚未進入 <code>v0.6.0</code> 映像。</li>
           <li><strong>現行公開下載為 v0.6.0（pre-GA 預覽版，內嵌平台 <code>1.88.0</code>）</strong>：下方六個直連資產皆指向已上線、可驗簽之 <code>v0.6.0</code> GitHub Release。<code>duduclaw-qemux86-64</code> 已於 QEMU OVMF 啟用 Secure Boot 與 dm-verity 開機至登入提示（唯讀 <code>dm-0</code> 根檔案系統）並驗證無 GPU 下 <code>llama-server</code> CPU 推論；三組產物皆通過六分割區 GPT、ESP 註冊資料、EFI 簽章、dm-verity roothash 靜態查核與 Live ISO 內嵌 WIC 逐位元組比對。<em>（v0.6.0 尚未啟用 TPM2-LUKS。）</em></li>
           <li><strong>v1.0.0 GA 候選版（內嵌平台 <code>1.89.0</code>、TPM2-LUKS PCR 7 + Signed PCR 11、Node Mesh）正進行發版前法務與資安收斂</strong>：已完成隔離 <code>swtpm</code> 驗收（導入無 <code>-y1-bringup</code> 之 GA 版本線 <code>1.89.0</code>、工廠預備 <code>/data</code> LUKS2 綁定 PCR 7 + Signed PCR 11、既有 ext4 升級保留格式，以及桌面版 Node Mesh 原語），待法務與資安收斂並正式發版後，本頁下載連結、精確位元組數與 QR Code 將統一切換至 <code>v1.0.0</code>。</li>
           <li><strong>Live ISO（未簽安裝環境）與落盤目標碟 WIC 信任鏈嚴格分界</strong>：Live 安裝器 ISO（<code>.live-desktop.iso</code>／<code>.live.iso</code>）本身以 <code>boot.conf</code> 載入<strong>未簽章 <code>bzImage</code></strong> 且<strong>無自動註冊</strong>，從 USB 開機跑安裝精靈前請先於韌體關閉 Secure Boot；寫入目標 SSD 的內嵌 WIC 與獨立 <code>.wic.zst</code> 才包含 <strong>UEFI Secure Boot PE 簽章 UKI</strong>、<strong>SHA-256 dm-verity</strong>（六分割區 GPT）與 ESP <code>PK/KEK/db</code> 註冊檔（<code>v1.0.0 GA</code> 正式版再加入 TPM2-LUKS PCR 7 + Signed PCR 11）。</li>

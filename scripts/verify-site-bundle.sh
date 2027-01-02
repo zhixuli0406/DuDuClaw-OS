@@ -413,7 +413,7 @@ if (missingSearchPages.length > 0) {
 }
 
 console.log(
-  `verify-site-bundle: provenance=${provenance.commit.slice(0, 12)} (v1.89.0); checked ${checkedAssetRefs} JS/CSS refs, ${checkedSitemapUrls} sitemap URLs, ${checkedSearchUrls} search-index URLs; locale docs zh-TW=${localeCounts['zh-TW']} en=${localeCounts.en} ja=${localeCounts.ja}`,
+  `verify-site-bundle: provenance=${provenance.commit.slice(0, 12)} (${provenance.platform_release}); checked ${checkedAssetRefs} JS/CSS refs, ${checkedSitemapUrls} sitemap URLs, ${checkedSearchUrls} search-index URLs; locale docs zh-TW=${localeCounts['zh-TW']} en=${localeCounts.en} ja=${localeCounts.ja}`,
 );
 EOF
 

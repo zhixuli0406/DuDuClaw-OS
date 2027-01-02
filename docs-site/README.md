@@ -111,10 +111,10 @@ whitelist, which makes the decision reviewable in a diff.
 
 The platform checkout is found via `DUDUCLAW_PLATFORM_DOCS`, defaulting to
 `../DuDuClaw/docs` next to this repo (CI pins `zhixuli0406/DuDuClaw` to the
-public `v1.89.0` commit `00aff05cda9aad01a33abf203b67570e73c1ebe0` in
+public `v1.90.0` release, commit `cad23fff211895a627230884c6426ba63133ff74` in
 `platform/docs`). By default `scripts/sync-docs.mjs` fails closed if the
 directory is missing, if any required whitelisted section is missing or empty,
-or if the git commit / section tree hashes do not match the approved `v1.89.0`
+or if the git commit / section tree hashes do not match the approved `v1.90.0`
 public baseline (set `ALLOW_UNPINNED_PLATFORM_DOCS=1` only for local
 development against an unpinned checkout).
 

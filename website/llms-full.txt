@@ -17,7 +17,7 @@
 
 DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下，專為 DuDuClaw 打造的 Linux 專用值班機與核心隔離基座。在桌面輸入交辦事項、追蹤進度，再由人處理需要核准的操作；管理後台也能從區網瀏覽器打開（http://<機器 IP>:18789）。按 Super+K 叫出交辦列。桌面版內建交辦列與五套開源 AI CLI 工具鏈（商業 CLI 可透過後台線上安裝），共駕開啟後可用影子工作區讓 AI 操作應用程式，人保留接手（Super+Enter 交還）與急停（Super+Esc）。
 
-現行公開下載版 v0.6.0 內嵌 DuDuClaw 平台 1.88.0；v1.0.0 GA 候選版內嵌 DuDuClaw 平台 1.89.0（DISTRO_VERSION 1.89.0，移除 -y1-bringup 尾碼）。兩者基座皆為 Yocto Project 6.0「wrynose」與 Linux 6.18；OS 版號與平台版號各自獨立。 獨立 DuDuClaw 平台已發布 v1.89.1，本站平台文件釘選至 v1.89.0。
+現行公開下載版 v0.6.0 內嵌 DuDuClaw 平台 1.88.0；v1.0.0 GA 候選版內嵌 DuDuClaw 平台 1.89.0（DISTRO_VERSION 1.89.0，移除 -y1-bringup 尾碼）。兩者基座皆為 Yocto Project 6.0「wrynose」與 Linux 6.18；OS 版號與平台版號各自獨立。本站平台文件釘選至獨立 DuDuClaw 平台 v1.90.0 正式版。
 
 ## 現況（照實標註：區分 v0.6.0 公開版與 v1.0.0 GA 候選版）
 
@@ -34,7 +34,7 @@ DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下
 - 維護模式 SSH（duduclaw-maint，uid/gid 4800）僅限桌面版 duduclaw-image-appliance：Dropbear 預設關閉，管理員從後台為每次維護時段匯入暫存公鑰後開放 22 埠並進入受限選單，禁止 root、密碼登入與連接埠轉送，關閉維護時段即撤銷公鑰並結束連線。精簡基礎版 duduclaw-image-ab SSH 同樣預設關閉，但不含 duduclaw-maint 維護套件。
 - 四分割區（v0.4.0／v0.5.0）與六分割區（v0.6.0 起含 root-a-verity／root-b-verity）GPT 幾何不同，舊版四分割區機器須以安裝器重裝；六分割區 v0.6.0 為後續 v1.0.0 GA 的 A/B 升級基線。
 
-- 平台版本區分：獨立 DuDuClaw 平台已正式發布 v1.89.1（桌面版為 desktop-v1.89.1），本站文件同步自公開平台 v1.89.0；現行 DuDuClaw OS v0.6.0 映像內嵌之平台版本為 1.88.0。平台 v1.89.0 新增功能（成員收件匣通知、逐裝置瀏覽器推播、受控自動化與 Gmail 逐封核准草稿、Odoo 19 JSON-2 唯讀入口、通道路由升級預覽，以及平台側 Linux sysd T6 回滾與 cgroup v2 DelegateSubgroup=gateway 調整）均尚未進入 v0.6.0 映像，待後續對應 OS 映像與驗收證據完成後再行調整。
+- 平台版本區分：獨立 DuDuClaw 核心 v1.90.0 與桌面版 desktop-v1.90.0 均已正式發布。現行 DuDuClaw OS v0.6.0 pre-GA 映像內嵌平台 1.88.0。平台 v1.89.0 新增功能（成員收件匣通知、逐裝置瀏覽器推播、受控自動化與 Gmail 逐封核准草稿、Odoo 19 JSON-2 唯讀入口、通道路由升級預覽，以及平台側 Linux sysd T6 回滾與 cgroup v2 DelegateSubgroup=gateway 調整）均尚未進入 v0.6.0 映像，待後續對應 OS 映像與驗收證據完成後再行調整。
 
 ## 兩種版本
 
@@ -75,8 +75,8 @@ DuDuClaw OS 是嘟嘟數位科技有限公司 AI Systems & Security 產品線下
 
 ## 相關產品
 
-- [獨立安裝核心 v1.89.1](https://github.com/zhixuli0406/DuDuClaw/releases/tag/v1.89.1) 與 [桌面版 desktop-v1.89.1](https://github.com/zhixuli0406/DuDuClaw/releases/tag/desktop-v1.89.1)
-- DuDuClaw（可部署在現有電腦的 AI 員工平台，已正式發布 v1.89.1）: https://duduclaw.dudustudio.monster/
+- [獨立安裝核心 v1.90.0](https://github.com/zhixuli0406/DuDuClaw/releases/tag/v1.90.0) 與 [桌面版 desktop-v1.90.0](https://github.com/zhixuli0406/DuDuClaw/releases/tag/desktop-v1.90.0)
+- DuDuClaw（可部署在現有電腦的 AI 員工平台，現行公開版以 GitHub Releases 為準）: https://duduclaw.dudustudio.monster/
 - Vettalon（多模型對抗式資安稽核器）: https://vettalon.dudustudio.monster/
 
 ## 原廠研發與商業經銷界線

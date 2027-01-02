@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Build and verify cryptographic bundle provenance for _site/.
- * Binds the approved v1.89.0 platform docs commit + five section tree hashes
+ * Binds the approved platform docs commit + five section tree hashes
  * to the deterministic sorted SHA-256 digest of every file in _site/ (excluding
  * .build-provenance.json itself). Fails closed on any post-build tampering,
  * stale reused dist, private path leak, or unapproved source commit.
@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import {
   APPROVED_PLATFORM_COMMITS,
   APPROVED_PLATFORM_SECTION_TREES,
+  PLATFORM_DOCS_VERSION,
 } from '../docs-site/scripts/sync-docs.mjs';
 
 export const PROVENANCE_FILENAME = '.build-provenance.json';
@@ -95,7 +96,7 @@ export function writeBuildProvenance(siteDir, sourceInfoPath) {
   const attestation = {
     schema: PROVENANCE_SCHEMA,
     verified: true,
-    platform_release: 'v1.89.0',
+    platform_release: PLATFORM_DOCS_VERSION,
     commit: sourceInfo.commit,
     section_trees: { ...sourceInfo.section_trees },
     bundle_file_count: fileCount,

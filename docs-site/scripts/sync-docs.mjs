@@ -69,16 +69,16 @@ const BASE = docsBasePrefix();
 /** Public whitelist for the platform repo. Nothing else is ever read. */
 const SECTIONS = ['features', 'guides', 'architecture', 'spec', 'api'];
 
-/** Approved public v1.89.0 platform commits and their pinned whitelisted docs tree hashes. */
+/** Public source pinned to the v1.90.0 release. */
+export const PLATFORM_DOCS_VERSION = 'v1.90.0';
 export const APPROVED_PLATFORM_COMMITS = new Set([
-  '00aff05cda9aad01a33abf203b67570e73c1ebe0',
-  'a589f6e0ec7e05598a5a8d6c37aea44f1897756f',
+  'cad23fff211895a627230884c6426ba63133ff74',
 ]);
 
 export const APPROVED_PLATFORM_SECTION_TREES = {
-  features: 'b9562a38fc21f25221ae93a4c338ccd3ad93f0a7',
-  guides: '12d0d1abfa14c9284e6c9851e9e00e095905b954',
-  architecture: '083efa8c2aca3dae51e29fbb2afa6bf7e8edf7c2',
+  features: '96c3b1f2601e093cf2f7293feb7bf8c096c001cd',
+  guides: 'dffd8e9839f2361ae7d75c237a65db0040607006',
+  architecture: '7aa1336a46b0016e924a513126b12c09c53f3c02',
   spec: '3ebe9b460072d5b3a2e75c6db6347bffe92b538f',
   api: '57134fc8f72648a5d7e64fdace235b51717bb8a3',
 };
@@ -103,7 +103,7 @@ export function verifyApprovedPlatformSource(
     head = gitOutput(platformDocsDir, ['rev-parse', 'HEAD']);
   } catch (err) {
     throw new Error(
-      `sync-docs: platform docs at ${platformDocsDir} must be a clean git checkout pinned to v1.89.0 ` +
+      `sync-docs: platform docs at ${platformDocsDir} must be a clean git checkout pinned to ${PLATFORM_DOCS_VERSION} ` +
         `(set ALLOW_UNPINNED_PLATFORM_DOCS=1 only for local development): ${err.message}`,
     );
   }
@@ -111,7 +111,7 @@ export function verifyApprovedPlatformSource(
   if (!APPROVED_PLATFORM_COMMITS.has(head)) {
     throw new Error(
       `sync-docs: refusing unapproved platform docs commit ${head} at ${platformDocsDir} ` +
-        `(expected public v1.89.0 commit ${[...APPROVED_PLATFORM_COMMITS].join(' or ')}; ` +
+        `(expected ${PLATFORM_DOCS_VERSION} delivery source ${[...APPROVED_PLATFORM_COMMITS].join(' or ')}; ` +
         `set ALLOW_UNPINNED_PLATFORM_DOCS=1 only for local development)`,
     );
   }
@@ -149,7 +149,7 @@ export function writePlatformSourceInfo(provenance, destPath = SOURCE_INFO_JSON)
   const payload = {
     schema: 'duduclaw-os.platform-docs-source.v1',
     verified: Boolean(provenance.verified),
-    platform_release: provenance.verified ? 'v1.89.0' : null,
+    platform_release: provenance.verified ? PLATFORM_DOCS_VERSION : null,
     commit: provenance.verified ? provenance.commit : null,
     section_trees: provenance.verified ? provenance.sectionTrees : {},
   };
@@ -543,7 +543,7 @@ export function collectPlatformPages(platformDocsDir = PLATFORM_DOCS, options = 
   if (!fs.existsSync(platformDocsDir) || !fs.statSync(platformDocsDir).isDirectory()) {
     throw new Error(
       `sync-docs: required platform docs directory not found at ${platformDocsDir} ` +
-        `(set DUDUCLAW_PLATFORM_DOCS to the public v1.89.0 platform docs checkout)`,
+        `(set DUDUCLAW_PLATFORM_DOCS to the pinned ${PLATFORM_DOCS_VERSION} platform docs checkout)`,
     );
   }
 
@@ -805,6 +805,61 @@ export function sanitizePublicSecurityDoc(body) {
   return out;
 }
 
+// The pinned v1.90.0 source carries the pre-release RM-247 copy. Keep the
+// technical sections and development evidence from the verified source.
+const GOOGLE_SETUP_RELEASE_COPY = {
+  root: {
+    title: 'Google 帳號自動建置與分步卡片引導',
+    status: '核心 v1.90.0 與桌面版 desktop-v1.90.0 已正式發布。RM-247 提供外部瀏覽器分步卡片與 OAuth 用戶端 JSON 匯入。預設桌面精靈尚未接上原生瀏覽器自動建置。',
+    verification: '下列為功能開發階段的驗證紀錄，紀錄依當時的提交與分支列出。各項未驗證狀態反映當時的測試範圍。',
+  },
+  en: {
+    title: 'Google Account Auto-Setup and Step-Card Guided Onboarding',
+    status: 'Core v1.90.0 and desktop-v1.90.0 are available. RM-247 adds browser step cards and OAuth JSON import. The default desktop wizard still lacks native automation.',
+    verification: 'These records describe verification during feature development, by commit and branch. The unverified items reflect the scope of those checks.',
+  },
+  ja: {
+    title: 'Google アカウント自動セットアップとステップカード案内',
+    status: 'コア v1.90.0 とデスクトップ版 desktop-v1.90.0 は公開済みです。RM-247 は外部ブラウザでのステップカード案内と OAuth クライアント JSON の取り込みを提供します。既定のデスクトップウィザードはネイティブブラウザの自動操作に未対応です。',
+    verification: '以下は機能開発時の検証記録です。当時のコミットとブランチを記載し、未検証項目はその時点の検証範囲を示します。',
+  },
+};
+
+function googleSetupOverviewCopy(raw, locale) {
+  const row = /^\| 87 \| \[[^\r\n]+\]\(87-google-auto-setup\.md\) \| [^\r\n]+ \|$/gm;
+  const copy = GOOGLE_SETUP_RELEASE_COPY[locale];
+  if (!copy || raw.match(row)?.length !== 1) {
+    throw new Error('sync-docs: the RM-247 overview row changed; review the release copy');
+  }
+  return raw.replace(row, `| 87 | [${copy.title}](87-google-auto-setup.md) | ${copy.status} |`);
+}
+
+function googleSetupReleaseCopy(raw, locale) {
+  const copy = GOOGLE_SETUP_RELEASE_COPY[locale];
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  const scope = lines.findIndex(line => line.startsWith('## 1. '));
+  const design = lines.findIndex(line => line.startsWith('## 2. '));
+  const verification = lines.findIndex(line => line.startsWith('## 6. '));
+  const firstCheck = lines.findIndex((line, index) => index > verification && line.startsWith('1. **'));
+  const signoff = lines.findIndex((line, index) => index > firstCheck && line.startsWith('5. **'));
+  if (!copy || scope < 3 || design <= scope || verification <= design ||
+      firstCheck <= verification || signoff <= firstCheck ||
+      !lines[2].startsWith('> ') || !lines[2].includes(' · [') ||
+      !lines[scope - 2].includes('`v1.89.0`') || lines.slice(signoff + 1).some(line => line.trim())) {
+    throw new Error('sync-docs: the RM-247 upstream guide changed; review the release copy');
+  }
+
+  const languageLinks = lines[2].replace(/^> .*? · /, '> ');
+  const setupLinks = lines[scope - 2].replace('`v1.89.0`', '`v1.90.0`');
+  return [
+    `# ${copy.title}`, '', copy.status, '', languageLinks, '',
+    lines[scope], '', setupLinks, '',
+    ...lines.slice(design, verification),
+    lines[verification], '', copy.verification, '', lines[verification + 2], '',
+    ...lines.slice(firstCheck, signoff),
+  ].join('\n');
+}
+
 function main() {
   const provenance = verifyApprovedPlatformSource(PLATFORM_DOCS);
   writePlatformSourceInfo(provenance, SOURCE_INFO_JSON);
@@ -829,7 +884,11 @@ function main() {
     seen.add(key);
 
     const outFile = filePathFor(p.id, p.locale);
-    const raw = sanitizeSyncedText(fs.readFileSync(p.source, 'utf8'));
+    let raw = sanitizeSyncedText(fs.readFileSync(p.source, 'utf8'));
+    if (p.origin === 'platform') {
+      if (p.id === 'features/87-google-auto-setup') raw = googleSetupReleaseCopy(raw, p.locale);
+      if (p.id === 'features/index') raw = googleSetupOverviewCopy(raw, p.locale);
+    }
     const fallbackTitle = path.basename(p.source, '.md');
     const { title, description, body } = extractFrontmatterParts(raw, fallbackTitle);
 

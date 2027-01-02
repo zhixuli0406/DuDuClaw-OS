@@ -345,7 +345,7 @@ test('sync-docs rejects unapproved git commits and missing/empty sections fail-c
       fs.mkdirSync(path.join(nonGit, s), { recursive: true });
       fs.writeFileSync(path.join(nonGit, s, '01-demo.md'), '# Demo\n');
     }
-    assert.throws(() => verifyApprovedPlatformSource(nonGit), /must be a clean git checkout pinned to v1\.89\.0/);
+    assert.throws(() => verifyApprovedPlatformSource(nonGit), /must be a clean git checkout pinned to v1\.90\.0/);
 
     const repo = path.join(tmp, 'unapproved-repo');
     const docsDir = path.join(repo, 'docs');
@@ -595,7 +595,7 @@ test('spec sheet preserves all 11 legacy bookmarks and embedded versus standalon
       `expected legacy anchor #${id} in website/index.html`,
     );
   }
-  assert.match(indexHtml, /href="https:\/\/github\.com\/zhixuli0406\/DuDuClaw\/releases\/tag\/desktop-v1\.89\.1"/);
+  assert.match(indexHtml, /href="https:\/\/github\.com\/zhixuli0406\/DuDuClaw\/releases\/tag\/desktop-v1\.90\.0"/);
   assert.match(indexHtml, /1\.88\.0/);
 });
 
